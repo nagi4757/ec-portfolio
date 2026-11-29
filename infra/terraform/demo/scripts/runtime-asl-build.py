@@ -685,8 +685,31 @@ def od_standby():
  b.choice('SsmOnlineChoice',[("$ssmOnline",'ReacquireReadiness'),("$attempts<40",'WaitSsm')],'Failure');b.wait('WaitSsm',15,'ReadSsmOnline');b.reacquire('ReacquireReadiness','OdReadiness',['failover-prep'])
  b.local_smoke('OdReadiness',"'${od_instance_id}'",'${od_readiness_document_name}','AttestOd',modes=['failover-prep']);b.attest('AttestOd','PromoteOd')
  b.child('PromoteOd','${origin_guard_arn}',{'intent':'promote-od'},'ReleasePromoteOd',['failover-prep']);b.release('ReleasePromoteOd','WaitOdPromotion')
+ b.s['ReleasePromoteOd']['Assign']={'promoteAt':E('$millis()')}
  b.wait('WaitOdPromotion',15,'ReadOdPromotion');b.read('ReadOdPromotion','ec2','describeAddresses',{'AllocationIds':['${eip_allocation_id}']},'OdPromoted',{'newHolder':E('$states.result.Addresses[0].InstanceId'),'polls':E('$polls+1')})
- b.choice('OdPromoted',[("$newHolder='${od_instance_id}'",'ReacquireE2e'),("$polls<28",'WaitOdPromotion')],'Failed');b.reacquire('ReacquireE2e','OdEndToEnd',['od-active'])
+ b.choice('OdPromoted',[("$newHolder='${od_instance_id}'",'ReacquireE2e')],'ReadRecoveryMode');b.reacquire('ReacquireE2e','OdEndToEnd',['od-active'])
+ # The promote-od child may abort by design: origin-guard's StablePromotionPolicy keeps a Spot holder that is healthy again
+ # (AbortOdMode: failover-prep -> spot-active, then StopPreparedOd). The parent cannot describe its child (StartExecution
+ # only), so it ends SUCCEEDED only when the durable state shows that abort finished: the mode moved to spot-active after
+ # PromoteOd under the same arming, the EIP is on a healthy production Spot that the promotion item names, OD is stopped
+ # with its public IPv4 off, no lease is held, and the mode reads the same again. Anything else waits inside the same 28
+ # polls and then fails as before.
+ b.read('ReadRecoveryMode','dynamodb','getItem',{'TableName':TABLE,'Key':{'pk':S('mode')},'ConsistentRead':True},'RecoveryModeChoice',{'recoveryMode':E('$exists($states.result.Item) ? $states.result.Item : {}')})
+ aborted=("$recoveryMode.state.S='spot-active' and $recoveryMode.enabled.BOOL=true and $recoveryMode.scope.S=$mode.scope.S and $recoveryMode.approvalRef.S=$mode.approvalRef.S"
+          " and ($mode.scope.S='production' or $recoveryMode.armedUntil.S=$mode.armedUntil.S) and $exists($recoveryMode.updatedAt.N) and $number($recoveryMode.updatedAt.N)>=$promoteAt")
+ b.choice('RecoveryModeChoice',[(aborted,'RecoverySnapshot'),("$polls<28",'WaitOdPromotion')],'Failed')
+ b.snapshot('RecoverySnapshot','ReadRecoveryLease','Recovery')
+ b.read('ReadRecoveryLease','dynamodb','getItem',{'TableName':TABLE,'Key':{'pk':S('lock#runtime')},'ConsistentRead':True},'ReadRecoveryPromotion',{'recoveryLease':E('$exists($states.result.Item) ? $states.result.Item : {}')})
+ b.read('ReadRecoveryPromotion','dynamodb','getItem',{'TableName':TABLE,'Key':{'pk':S('promotion')},'ConsistentRead':True},'ReadRecoveryModeAgain',{'recoveryPromotion':E('$exists($states.result.Item) ? $states.result.Item : {}')})
+ b.read('ReadRecoveryModeAgain','dynamodb','getItem',{'TableName':TABLE,'Key':{'pk':S('mode')},'ConsistentRead':True},'SpotRecoveredChoice',{'recoveryModeNow':E('$exists($states.result.Item) ? $states.result.Item : {}')})
+ recovered=("$recoveryModeNow.state.S='spot-active' and $recoveryModeNow.approvalRef.S=$recoveryMode.approvalRef.S and $recoveryModeNow.updatedAt.N=$recoveryMode.updatedAt.N"
+  " and $holder!='' and $holder!='${od_instance_id}' and $holder in $group.Instances[LifecycleState='InService' and HealthStatus='Healthy'].InstanceId"
+  " and $instances[InstanceId=$holder][0].State.Name='running' and $instances[InstanceId=$holder][0].InstanceLifecycle='spot' and $instances[InstanceId=$holder][0].IamInstanceProfile.Arn='${spot_instance_profile_arn}'"
+  " and $instances[InstanceId='${od_instance_id}'][0].State.Name='stopped' and $odPublic=false"
+  " and $recoveryPromotion.holder.S=$holder and $recoveryPromotion.target.S=$holder"
+  " and ($not($exists($recoveryLease.pk.S)) or $number($recoveryLease.expiresAt.N)<=$millis())")
+ b.choice('SpotRecoveredChoice',[(recovered,'SpotRecovered'),("$polls<28",'WaitOdPromotion')],'Failed')
+ b.add('SpotRecovered',{'Type':'Succeed','Comment':'The promote-od child kept the healthy Spot holder (spot-recovered) and the prepared OD is stopped again. No failover took place.','Output':{'outcome':'spot-recovered','holder':E('$holder')}})
  b.local_smoke('OdEndToEnd',"'${od_instance_id}'",'${od_readiness_document_name}','Release',mode='endToEnd')
  b.local_smoke('RefreshOdReadiness',"'${od_instance_id}'",'${od_readiness_document_name}','RefreshOdTarget');b.add('RefreshOdTarget',{'Type':'Pass','Assign':{'failbackTarget':E('$target'),'target':'${od_instance_id}'},'Next':'RefreshOdAttestation'});b.attest('RefreshOdAttestation','RestoreFailbackTarget');b.add('RestoreFailbackTarget',{'Type':'Pass','Assign':{'target':E('$failbackTarget')},'Next':'FailbackSmoke'});b.s['PathChoice']['Choices'][1]['Next']='RefreshOdReadiness'
  b.local_smoke('FailbackSmoke','$target','${spot_smoke_document_name}','AttestFailback');b.attest('AttestFailback','FailbackMode')
