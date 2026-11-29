@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Offline mutations execute real generated JSONata and the strict fixture's atomic DynamoDB condition interpreter.
 import assert from 'node:assert/strict';
-import {readDoc,fixture,transform,evaluate,contract,vars,replay,caughtResponseLossFixture,notReady,readyResult,hostFailure,prepareFixture,prepareInput,sent,afterFirstRead,raceSpot,raceFixture,guardSignal,guardPromote,foreignLease,QUIESCE,orphanFixture,reconcile,awsWrites,crossedClose,failingRun,racingPrepares,closeFixture,closeInput,runClose,closing,lostResponse,handoff,odHeldClose,closeHandoff,handoffDecisions,LEASE_HANDOFF,RDS_START_PENDING,rdsStart,rdsPolls} from './runtime-asl.test.mjs';
+import {readDoc,fixture,transform,evaluate,contract,vars,replay,caughtResponseLossFixture,notReady,readyResult,hostFailure,prepareFixture,prepareInput,sent,afterFirstRead,raceSpot,raceFixture,guardSignal,guardPromote,foreignLease,QUIESCE,orphanFixture,reconcile,awsWrites,crossedClose,failingRun,racingPrepares,closeFixture,closeInput,runClose,closing,lostResponse,handoff,odHeldClose,closeHandoff,handoffDecisions,LEASE_HANDOFF,RDS_START_PENDING,rdsStart,rdsPolls,recoveredPromotion,spotRecovered} from './runtime-asl.test.mjs';
 const fixed=Date.parse('2026-10-21T09:00:00.000Z'),SPOT='i-00000000000000002';
 const owner='arn:aws:states:ap-northeast-1:111111111111:execution:MOCK:test',token='MOCK-token',until=fixed+8880000;
 const names=['day-open','ready-check','day-close','origin-guard','od-standby'];
@@ -235,6 +235,33 @@ await behavioral('approval-reset-no-write','origin-guard',()=>fixture({mode:md()
  await hb('standby-no-child-arn','od-standby',standby,d=>{delete d.States.PromoteOd.Assign},async(r,mut)=>assert.equal(r.parent.status,mut?'FAIL':'PASS'));
  await hb('standby-not-waiting','od-standby',standby,d=>{d.States.ReacquireE2e.Catch=[d.States.ReacquireE2e.Catch[1]]},async(r,mut)=>assert.equal(r.parent.status,mut?'FAIL':'PASS'));
  await hb('standby-mode-before-child','od-standby',standby,d=>{const c=d.States.ReacquireE2eLeaseWaitChoice.Choices[0];assert.ok(c.Condition.includes('["failover-prep","od-active"]'));c.Condition=c.Condition.replace('["failover-prep","od-active"]','["od-active"]')},async(r,mut)=>assert.equal(r.parent.status,mut?'FAIL':'PASS'));
+}
+// REHEARSAL-20261129 spot-recovered. Decision mutants: each clause of the two decisions, replaced alone by true, must let a case
+// that is not a finished abort end SUCCEEDED (the scenarios of the suite, on the real origin-guard and od-standby definitions).
+{
+ const OD=vars.od_instance_id,other=(()=>{const p=recoveredPromotion(raceSpot);p.target.S='i-00000000000000009';return p})();
+ const atSecondRead=(edit)=>m=>{const prev=m.o.midHook;m.o.midHook=async(s,x)=>{if(prev)await prev(s,x);if(s==='ReadRecoveryModeAgain')edit(x)}};
+ const premode=(edit)=>({hook:m=>{const md=m.store.get('mode');md.state.S='spot-active';md.updatedAt={N:String(m.now)};edit(md);m.o.odState='stopped';m.o.odPublic=false}});
+ const cases={
+  'od-running':{stop:false},'od-running-public-off':{stop:false,after:m=>{m.o.odPublic=false}},'od-public':{after:m=>{m.o.odPublic=true}},'holder-not-running':{after:m=>{m.o.spotState='stopped'}},'holder-not-inservice':{after:m=>{m.o.spotNeverReady=true}},
+  'promotion-holder':{promotion:recoveredPromotion(OD)},'promotion-holder-only':{promotion:(()=>{const p=recoveredPromotion(raceSpot);p.holder.S=OD;return p})()},'promotion-target':{promotion:other},'lease-held':{after:m=>foreignLease(m,3600000)},
+  'mode-state-changes':{after:atSecondRead(x=>{x.store.get('mode').state.S='day-close'})},'mode-approval-changes':{after:atSecondRead(x=>{x.store.get('mode').approvalRef.S='ANOTHER-APPROVAL'})},
+  'mode-keeps-changing':{after:atSecondRead(x=>{x.store.get('mode').updatedAt={N:String(x.now+1)}})},
+  'stale-spot-active':premode(md=>{md.updatedAt={N:String(fixed-1)}}),'other-approval':premode(md=>{md.approvalRef.S='ANOTHER-APPROVAL'}),
+  'other-arming':{rehearsal:true,...premode(md=>{md.armedUntil.S=new Date(fixed+7200000).toISOString()})}};
+ const recovered=({r,m})=>r.status==='PASS'&&m.trace.at(-1)==='SpotRecovered';
+ for(const[label,opts]of Object.entries(cases)){assert.equal(recovered(await spotRecovered(readDoc('od-standby'),opts)),false,'spot-recovered control '+label);controls++}
+ const clauses={SpotRecoveredChoice:["$recoveryModeNow.state.S='spot-active'",'$recoveryModeNow.approvalRef.S=$recoveryMode.approvalRef.S','$recoveryModeNow.updatedAt.N=$recoveryMode.updatedAt.N',
+   "$holder in $group.Instances[LifecycleState='InService' and HealthStatus='Healthy'].InstanceId","$instances[InstanceId=$holder][0].State.Name='running'","$instances[InstanceId='"+OD+"'][0].State.Name='stopped'",'$odPublic=false',
+   '$recoveryPromotion.holder.S=$holder','$recoveryPromotion.target.S=$holder','($not($exists($recoveryLease.pk.S)) or $number($recoveryLease.expiresAt.N)<=$millis())'],
+  RecoveryModeChoice:['$recoveryMode.approvalRef.S=$mode.approvalRef.S',"($mode.scope.S='production' or $recoveryMode.armedUntil.S=$mode.armedUntil.S)",'$number($recoveryMode.updatedAt.N)>=$promoteAt']};
+ for(const[n,parts]of Object.entries(clauses))for(const part of parts){const doc=readDoc('od-standby'),c=doc.States[n].Choices[0];assert.ok(c.Condition.includes(part),n+' '+part);c.Condition=c.Condition.replace(part,'true');
+  const flipped=[];for(const[label,opts]of Object.entries(cases))if(recovered(await spotRecovered(doc,opts)))flipped.push(label);
+  assert.ok(flipped.length>0,'spot-recovered decision mutant survived: '+n+' without '+part);killed++;byType['spot-recovered-decision']=(byType['spot-recovered-decision']??0)+1}
+ // Behavioural: the abort branch must never lead on to the end-to-end check, and the decision must not succeed by default.
+ for(const[label,edit]of [['abort-continues-promotion',d=>{d.States.SpotRecoveredChoice.Choices[0].Next='FenceReacquireE2e'in d.States?'FenceReacquireE2e':'ReacquireE2e'}],['default-succeeds',d=>{d.States.SpotRecoveredChoice.Default='SpotRecovered'}]]){
+  const doc=readDoc('od-standby');edit(doc);const a=await spotRecovered(doc);const b=await spotRecovered(doc,{stop:false});
+  assert.ok(label==='default-succeeds'?recovered(b):!recovered(a),'spot-recovered behaviour mutant survived: '+label);killed++;byType['spot-recovered-'+label]=1}
 }
 // The database start (REHEARSAL-20261115): each status polled again and each bound of the wait, removed alone, must change a real replay.
 {

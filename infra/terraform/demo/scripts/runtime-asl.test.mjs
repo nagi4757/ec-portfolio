@@ -180,6 +180,7 @@ export async function main(){
  await extendedTests(test,armMode,attestation);
  await bootRaceTests(test,armMode);
  await leaseRaceTests(test);
+ await spotRecoveredTests(test);
  await recoveryTests(test);
  await ownershipTests(test);
  await dayCloseTests(test);
@@ -324,6 +325,40 @@ async function leaseRaceTests(test){
   await test('lease collision: '+label+' while waiting is re-checked by every attempt',async()=>{const m=raceFixture([readyResult()],{ReadSsmOnline:async m=>{foreignLease(m,5000);change(m)}},{holder:''});const r=await run(m);assert.equal(r.status,'FAIL');assert.equal(sent(m),0);assert.ok(!m.store.has('ready#'+od));assert.equal(startCalls(m),1)});
  await test('lease collision: no other workflow can take the waiting path',async()=>{for(const name of names)for(const n of ['OdReadinessLeaseRetry','OdReadinessLeaseRetryChoice','OdReadinessLeaseWait'])assert.equal(n in readDoc(name).States,name==='od-standby',name+'/'+n)});
  await test('exit contract: no other command result branch accepts exit 75 or a NOT_READY line',async()=>{let checked=0;for(const name of names)for(const[n,st]of Object.entries(readDoc(name).States)){if(!st.Resource?.endsWith(':sendCommand')||n==='OdReadiness')continue;const choice=readDoc(name).States[n+'Choice'];for(const output of ['NOT_READY convergence-in-progress','NOT_READY convergence-start-queued'])for(const status of ['Failed','Success']){const b={commandStatus:status,commandCode:75,commandOutput:output,polls:0,odBootAt:fixed,mode:{scope:{S:'rehearsal'},state:{S:'failover-prep'}},states:{context:{Execution:{StartTime:new Date(fixed).toISOString()}}}};for(const c of choice.Choices)assert.equal(await evaluate(c.Condition,b,fixed),false,name+'/'+n+'/'+c.Next);checked++}}assert.equal(checked,44)});
+}
+
+// REHEARSAL-20261129: the promote-od child aborts for a healthy Spot holder (spot-recovered) on the real origin-guard and
+// od-standby definitions, one store and one clock. The parent ends SUCCEEDED only when the abort and the OD stop are done.
+export const recoveredPromotion=(id,at=fixed-600000)=>({pk:{S:'promotion'},holder:{S:id},target:{S:id},at:{N:String(at)},day:{S:'2026-10-21'},dayMoves:{N:'1'},times:{L:[{N:String(at)}]},ttl:{N:String(Math.floor(at/1000)+172800)}});
+export const stopChild=(m)=>replay(readDoc('od-standby'),m,{trigger:'manual',scheduledTime:'manual-race-stop',action:'stop',reason:'spot-recovered'},1500,'stop-child');
+export const spotRecovered=async(doc,{stop=true,after,hook,promotion=recoveredPromotion(raceSpot),rehearsal=false}={})=>{
+ const m=raceFixture([readyResult()],{ReadOdPromotion:async m=>{if(hook){await hook(m);return}const g=await guardPromote(m);assert.equal(g.status,'PASS',m.trace.join(','));assert.ok(m.trace.includes('AbortOdMode'),'the child aborts');if(stop)assert.equal((await stopChild(m)).status,'PASS',m.trace.join(','));if(after)await after(m)}},{promotion,...(rehearsal?{mode:rehearsalMode('spot-active')}:{})});
+ const r=await replay(doc,m,prepareInput(),3000);if(m.hookError)throw m.hookError;return {r,m}};
+async function spotRecoveredTests(test){
+ const doc=()=>readDoc('od-standby'),recovered=(r,m)=>assert.equal(r.status==='PASS'&&m.trace.at(-1)==='SpotRecovered',true,m.trace.slice(-6).join(','));
+ const notHidden=(r,m)=>{assert.equal(r.status,'FAIL',m.trace.slice(-4).join(','));assert.equal(r.error,'Runtime.Failed');assert.ok(!m.trace.includes('SpotRecovered'))};
+ await test('spot-recovered: a healthy Spot keeps the EIP, OD is stopped again, and od-standby ends SUCCEEDED with no failover',async()=>{const{r,m}=await spotRecovered(doc());recovered(r,m);
+  assert.ok(m.trace.includes('AbortOdMode')&&m.trace.includes('StopPreparedOd'));assert.ok(!m.trace.includes('ReacquireE2e'));assert.equal(m.store.get('mode').state.S,'spot-active');assert.equal(m.o.holder,raceSpot);
+  assert.equal(m.o.odState,'stopped');assert.equal(m.o.odPublic,false);assert.ok(!m.store.has('lock#runtime'));assert.equal(m.calls.filter(x=>x.state==='Associate').length,0);assert.equal(m.store.get('promotion').holder.S,raceSpot);
+  assert.equal(m.writes.filter(x=>x.operation==='startExecution'&&JSON.parse(x.args.Input).action==='stop').length,1)});
+ await test('spot-recovered: under a rehearsal arming (as REHEARSAL-20261129) the same abort ends SUCCEEDED and keeps the arming',async()=>{const{r,m}=await spotRecovered(doc(),{rehearsal:true});recovered(r,m);
+  const md=m.store.get('mode');assert.equal(md.scope.S,'rehearsal');assert.equal(md.armedUntil.S,new Date(fixed+3*3600000).toISOString());assert.equal(m.o.holder,raceSpot);assert.equal(m.o.odState,'stopped')});
+ await test('spot-recovered: a spot-active under another rehearsal arming (same approval, another armedUntil) is not this abort',async()=>{const{r,m}=await spotRecovered(doc(),{rehearsal:true,hook:m=>{const md=m.store.get('mode');md.state.S='spot-active';md.armedUntil.S=new Date(fixed+7200000).toISOString();md.updatedAt={N:String(m.now)};m.o.odState='stopped';m.o.odPublic=false}});notHidden(r,m)});
+ await test('spot-recovered: an abort whose OD stop never runs is not hidden: the parent fails after its polls',async()=>{const{r,m}=await spotRecovered(doc(),{stop:false});notHidden(r,m);assert.equal(m.o.odState,'running');assert.equal(m.store.get('mode').state.S,'spot-active')});
+ await test('spot-recovered: OD stopped but its public IPv4 still on is not accepted',async()=>{const{r,m}=await spotRecovered(doc(),{after:m=>{m.o.odPublic=true}});notHidden(r,m)});
+ await test('spot-recovered: a promotion item naming another host is not accepted',async()=>{const{r,m}=await spotRecovered(doc(),{promotion:recoveredPromotion(vars.od_instance_id)});notHidden(r,m)});
+ await test('spot-recovered: a promotion item whose target is another host is not accepted',async()=>{const p=recoveredPromotion(raceSpot);p.target.S='i-00000000000000009';const{r,m}=await spotRecovered(doc(),{promotion:p});notHidden(r,m)});
+ await test('spot-recovered: a lease still held by another run keeps the parent waiting, then it fails',async()=>{const{r,m}=await spotRecovered(doc(),{after:m=>foreignLease(m,3600000)});notHidden(r,m)});
+ await test('spot-recovered: a mode moved to spot-active before PromoteOd is not this abort',async()=>{const{r,m}=await spotRecovered(doc(),{hook:m=>{const md=m.store.get('mode');md.state.S='spot-active';md.updatedAt={N:String(fixed-1)};m.o.odState='stopped';m.o.odPublic=false}});notHidden(r,m);assert.ok(!m.trace.includes('RecoverySnapshot'))});
+ await test('spot-recovered: a spot-active written under another approval is not this abort',async()=>{const{r,m}=await spotRecovered(doc(),{hook:m=>{const md=m.store.get('mode');md.state.S='spot-active';md.approvalRef.S='ANOTHER-APPROVAL';md.updatedAt={N:String(m.now)};m.o.odState='stopped';m.o.odPublic=false}});notHidden(r,m)});
+ const bumpMode=(always)=>m=>{const prev=m.o.midHook;m.o.midHook=async(s,x)=>{if(prev)await prev(s,x);if(s==='ReadRecoveryModeAgain'&&(always||!x.bumped)){x.bumped=true;x.store.get('mode').updatedAt={N:String(x.now+1)}}}};
+ await test('spot-recovered: a mode that changes between the two reads is decided only on a later poll that reads it the same twice',async()=>{const{r,m}=await spotRecovered(doc(),{after:bumpMode(false)});recovered(r,m);assert.ok(m.trace.filter(x=>x==='RecoverySnapshot').length>=2)});
+ await test('spot-recovered: a mode that keeps changing is not accepted',async()=>{const{r,m}=await spotRecovered(doc(),{after:bumpMode(true)});notHidden(r,m)});
+ await test('spot-recovered: a child failure (degraded) still fails the parent as before',async()=>{const m=raceFixture([readyResult()],{ReadOdPromotion:async m=>{await failingRun(m,'ReReadTarget',()=>guardPromote(m))}},{holder:'',spots:[],desired:0});const r=await replay(doc(),m,prepareInput(),3000);if(m.hookError)throw m.hookError;notHidden(r,m);assert.equal(m.store.get('mode').state.S,'degraded')});
+ await test('spot-recovered: a child that never acts ends Failed after the 28 polls, with no recovery read past the mode',async()=>{const m=raceFixture([readyResult()]);const r=await replay(doc(),m,prepareInput(),3000);notHidden(r,m);assert.equal(m.calls.filter(x=>x.state==='ReadOdPromotion').length,27,'the same bound as before: $polls carries the boot poll, as the 27 real reads of REHEARSAL-20261129');assert.ok(!m.trace.includes('RecoverySnapshot'))});
+ await test('spot-recovered: a real promotion goes on to the end-to-end check and never reads the recovery branch',async()=>{const m=raceFixture([readyResult()],{ReadOdPromotion:async m=>{m.o.spotState='shutting-down';assert.equal((await guardPromote(m)).status,'PASS',m.trace.join(','))}});const r=await replay(doc(),m,prepareInput(),3000);if(m.hookError)throw m.hookError;assert.equal(r.status,'PASS',m.trace.join(','));assert.ok(m.trace.includes('ReacquireE2e'));assert.ok(!m.trace.includes('ReadRecoveryMode'));assert.equal(m.o.holder,vars.od_instance_id)});
+ await test('spot-recovered: the branch reads only (no write, no lease) and every new state fails closed',async()=>{const d=doc();for(const n of ['ReadRecoveryMode','RecoverySnapshot','ReadRecoveryLease','ReadRecoveryPromotion','ReadRecoveryModeAgain']){const st=d.States[n];assert.ok(/:(getItem|describe[A-Za-z]+)$/.test(st.Resource),n);assert.ok(st.Catch.every(c=>['Failure','Failed'].includes(c.Next)),n)}
+  for(const n of ['RecoveryModeChoice','SpotRecoveredChoice'])assert.equal(d.States[n].Default,'Failed',n);assert.equal(d.States.SpotRecovered.Type,'Succeed');assert.equal(d.States.ReleasePromoteOd.Next,'WaitOdPromotion')});
 }
 
 // P3-a4. A prepare that ended without Failure, and a close another workflow must not overwrite. Real windows come from the Terraform source.

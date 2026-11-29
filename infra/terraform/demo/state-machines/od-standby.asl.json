@@ -3419,7 +3419,10 @@
         }
       ],
       "Next": "WaitOdPromotion",
-      "TimeoutSeconds": 60
+      "TimeoutSeconds": 60,
+      "Assign": {
+        "promoteAt": "{% $millis() %}"
+      }
     },
     "WaitOdPromotion": {
       "Type": "Wait",
@@ -3465,13 +3468,9 @@
         {
           "Condition": "{% $newHolder='${od_instance_id}' %}",
           "Next": "ReacquireE2e"
-        },
-        {
-          "Condition": "{% $polls<28 %}",
-          "Next": "WaitOdPromotion"
         }
       ],
-      "Default": "Failed"
+      "Default": "ReadRecoveryMode"
     },
     "ReacquireE2e": {
       "Type": "Task",
@@ -3595,6 +3594,482 @@
       ],
       "Next": "FenceOdEndToEnd",
       "TimeoutSeconds": 60
+    },
+    "ReadRecoveryMode": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:getItem",
+      "Arguments": {
+        "TableName": "${table_name}",
+        "Key": {
+          "pk": {
+            "S": "mode"
+          }
+        },
+        "ConsistentRead": true
+      },
+      "Next": "RecoveryModeChoice",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "States.TaskFailed"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 2,
+          "BackoffRate": 2
+        }
+      ],
+      "Assign": {
+        "recoveryMode": "{% $exists($states.result.Item) ? $states.result.Item : {} %}"
+      },
+      "TimeoutSeconds": 60,
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "Failure"
+        }
+      ]
+    },
+    "RecoveryModeChoice": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Condition": "{% $recoveryMode.state.S='spot-active' and $recoveryMode.enabled.BOOL=true and $recoveryMode.scope.S=$mode.scope.S and $recoveryMode.approvalRef.S=$mode.approvalRef.S and ($mode.scope.S='production' or $recoveryMode.armedUntil.S=$mode.armedUntil.S) and $exists($recoveryMode.updatedAt.N) and $number($recoveryMode.updatedAt.N)>=$promoteAt %}",
+          "Next": "RecoverySnapshot"
+        },
+        {
+          "Condition": "{% $polls<28 %}",
+          "Next": "WaitOdPromotion"
+        }
+      ],
+      "Default": "Failed"
+    },
+    "RecoverySnapshot": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:autoscaling:describeAutoScalingGroups",
+      "Arguments": {
+        "AutoScalingGroupNames": [
+          "${asg_name}"
+        ]
+      },
+      "Next": "RecoveryReadInstances",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "States.TaskFailed"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 2,
+          "BackoffRate": 2
+        }
+      ],
+      "Assign": {
+        "group": "{% $states.result.AutoScalingGroups[0] %}"
+      },
+      "TimeoutSeconds": 60,
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "Failure"
+        }
+      ]
+    },
+    "RecoveryReadInstances": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:ec2:describeInstances",
+      "Arguments": {
+        "InstanceIds": "{% $append(['${od_instance_id}'], $exists($group.Instances) ? $group.Instances.InstanceId : []) %}"
+      },
+      "Next": "RecoveryReadAddress",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "States.TaskFailed"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 2,
+          "BackoffRate": 2
+        }
+      ],
+      "Assign": {
+        "instances": "{% $append([], $states.result.Reservations.Instances) %}"
+      },
+      "TimeoutSeconds": 60,
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "Failure"
+        }
+      ]
+    },
+    "RecoveryReadAddress": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:ec2:describeAddresses",
+      "Arguments": {
+        "AllocationIds": [
+          "${eip_allocation_id}"
+        ]
+      },
+      "Next": "RecoveryReadAssociationInstance",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "States.TaskFailed"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 2,
+          "BackoffRate": 2
+        }
+      ],
+      "Assign": {
+        "addresses": "{% $states.result.Addresses %}",
+        "holder": "{% $exists($states.result.Addresses[0].InstanceId) ? $states.result.Addresses[0].InstanceId : '' %}"
+      },
+      "TimeoutSeconds": 60,
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "Failure"
+        }
+      ]
+    },
+    "RecoveryReadAssociationInstance": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:ec2:describeInstances",
+      "Arguments": {
+        "InstanceIds": "{% $distinct($append($append(['${od_instance_id}'], $exists($group.Instances) ? $group.Instances.InstanceId : []), $holder!='' ? [$holder] : [])) %}"
+      },
+      "Next": "RecoveryReadAssociationRecord",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "States.TaskFailed"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 2,
+          "BackoffRate": 2
+        }
+      ],
+      "Assign": {
+        "instances": "{% $append([], $states.result.Reservations.Instances) %}"
+      },
+      "TimeoutSeconds": 60,
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "Failure"
+        }
+      ]
+    },
+    "RecoveryReadAssociationRecord": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:getItem",
+      "Arguments": {
+        "TableName": "${table_name}",
+        "Key": {
+          "pk": {
+            "S": "{% 'instance#' & $holder %}"
+          }
+        },
+        "ConsistentRead": true
+      },
+      "Next": "RecoveryReadOdAttribute",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "States.TaskFailed"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 2,
+          "BackoffRate": 2
+        }
+      ],
+      "Assign": {
+        "holderRecord": "{% $exists($states.result.Item) ? $states.result.Item : {} %}"
+      },
+      "TimeoutSeconds": 60,
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "Failure"
+        }
+      ]
+    },
+    "RecoveryReadOdAttribute": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:ec2:describeNetworkInterfaceAttribute",
+      "Arguments": {
+        "NetworkInterfaceId": "${od_eni_id}",
+        "Attribute": "associatePublicIpAddress"
+      },
+      "Next": "RecoveryReadRds",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "States.TaskFailed"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 2,
+          "BackoffRate": 2
+        }
+      ],
+      "Assign": {
+        "odPublic": "{% $states.result.AssociatePublicIpAddress %}"
+      },
+      "TimeoutSeconds": 60,
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "Failure"
+        }
+      ]
+    },
+    "RecoveryReadRds": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:rds:describeDBInstances",
+      "Arguments": {
+        "DbInstanceIdentifier": "${db_instance_identifier}"
+      },
+      "Next": "RecoveryReadService",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "States.TaskFailed"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 2,
+          "BackoffRate": 2
+        }
+      ],
+      "Assign": {
+        "db": "{% $states.result.DbInstances[0] %}"
+      },
+      "TimeoutSeconds": 60,
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "Failure"
+        }
+      ]
+    },
+    "RecoveryReadService": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:ecs:describeServices",
+      "Arguments": {
+        "Cluster": "${ecs_cluster_arn}",
+        "Services": [
+          "${ecs_service_name}"
+        ]
+      },
+      "Next": "RecoveryReadTaskDefinition",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "States.TaskFailed"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 2,
+          "BackoffRate": 2
+        }
+      ],
+      "Assign": {
+        "service": "{% $states.result.Services[0] %}",
+        "tdArn": "{% $states.result.Services[0].TaskDefinition %}"
+      },
+      "TimeoutSeconds": 60,
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "Failure"
+        }
+      ]
+    },
+    "RecoveryReadTaskDefinition": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:ecs:describeTaskDefinition",
+      "Arguments": {
+        "TaskDefinition": "{% $tdArn %}"
+      },
+      "Next": "RecoverySnapshotGate",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "States.TaskFailed"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 2,
+          "BackoffRate": 2
+        }
+      ],
+      "Assign": {
+        "liveSha": "{% ($images := $states.result.TaskDefinition.ContainerDefinitions[Name='api'].Image; $count($images)=1 and $substringBefore($images[0], ':') = '${expected_image_repository}' ? $substringAfter($images[0], ':') : '') %}"
+      },
+      "TimeoutSeconds": 60,
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "Failure"
+        }
+      ]
+    },
+    "RecoverySnapshotGate": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Condition": "{% $group.AutoScalingGroupName = '${asg_name}' and $group.MinSize = 0 and $group.MaxSize = 2 and $group.CapacityRebalance = false and $count($group.Instances) <= 2 and $count($addresses) = 1 and $addresses[0].AllocationId = '${eip_allocation_id}' and ($holder = '' or $holder = '${od_instance_id}' or $holder in $group.Instances.InstanceId or ($holderRecord.asg.S='${asg_name}' and $instances[InstanceId=$holder][0].IamInstanceProfile.Arn='${spot_instance_profile_arn}' and $instances[InstanceId=$holder][0].InstanceLifecycle='spot' and $instances[InstanceId=$holder][0].State.Name in ['terminated','shutting-down','stopped'])) and $count($instances[InstanceId='${od_instance_id}' and IamInstanceProfile.Arn='${od_instance_profile_arn}'])=1 and $db.DbInstanceIdentifier = '${db_instance_identifier}' and $service.ServiceName = '${ecs_service_name}' and $contains($liveSha, /^[a-f0-9]{40}$/) %}",
+          "Next": "ReadRecoveryLease"
+        }
+      ],
+      "Default": "Failed"
+    },
+    "ReadRecoveryLease": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:getItem",
+      "Arguments": {
+        "TableName": "${table_name}",
+        "Key": {
+          "pk": {
+            "S": "lock#runtime"
+          }
+        },
+        "ConsistentRead": true
+      },
+      "Next": "ReadRecoveryPromotion",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "States.TaskFailed"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 2,
+          "BackoffRate": 2
+        }
+      ],
+      "Assign": {
+        "recoveryLease": "{% $exists($states.result.Item) ? $states.result.Item : {} %}"
+      },
+      "TimeoutSeconds": 60,
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "Failure"
+        }
+      ]
+    },
+    "ReadRecoveryPromotion": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:getItem",
+      "Arguments": {
+        "TableName": "${table_name}",
+        "Key": {
+          "pk": {
+            "S": "promotion"
+          }
+        },
+        "ConsistentRead": true
+      },
+      "Next": "ReadRecoveryModeAgain",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "States.TaskFailed"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 2,
+          "BackoffRate": 2
+        }
+      ],
+      "Assign": {
+        "recoveryPromotion": "{% $exists($states.result.Item) ? $states.result.Item : {} %}"
+      },
+      "TimeoutSeconds": 60,
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "Failure"
+        }
+      ]
+    },
+    "ReadRecoveryModeAgain": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:getItem",
+      "Arguments": {
+        "TableName": "${table_name}",
+        "Key": {
+          "pk": {
+            "S": "mode"
+          }
+        },
+        "ConsistentRead": true
+      },
+      "Next": "SpotRecoveredChoice",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "States.TaskFailed"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 2,
+          "BackoffRate": 2
+        }
+      ],
+      "Assign": {
+        "recoveryModeNow": "{% $exists($states.result.Item) ? $states.result.Item : {} %}"
+      },
+      "TimeoutSeconds": 60,
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "Failure"
+        }
+      ]
+    },
+    "SpotRecoveredChoice": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Condition": "{% $recoveryModeNow.state.S='spot-active' and $recoveryModeNow.approvalRef.S=$recoveryMode.approvalRef.S and $recoveryModeNow.updatedAt.N=$recoveryMode.updatedAt.N and $holder!='' and $holder!='${od_instance_id}' and $holder in $group.Instances[LifecycleState='InService' and HealthStatus='Healthy'].InstanceId and $instances[InstanceId=$holder][0].State.Name='running' and $instances[InstanceId=$holder][0].InstanceLifecycle='spot' and $instances[InstanceId=$holder][0].IamInstanceProfile.Arn='${spot_instance_profile_arn}' and $instances[InstanceId='${od_instance_id}'][0].State.Name='stopped' and $odPublic=false and $recoveryPromotion.holder.S=$holder and $recoveryPromotion.target.S=$holder and ($not($exists($recoveryLease.pk.S)) or $number($recoveryLease.expiresAt.N)<=$millis()) %}",
+          "Next": "SpotRecovered"
+        },
+        {
+          "Condition": "{% $polls<28 %}",
+          "Next": "WaitOdPromotion"
+        }
+      ],
+      "Default": "Failed"
+    },
+    "SpotRecovered": {
+      "Type": "Succeed",
+      "Comment": "The promote-od child kept the healthy Spot holder (spot-recovered) and the prepared OD is stopped again. No failover took place.",
+      "Output": {
+        "outcome": "spot-recovered",
+        "holder": "{% $holder %}"
+      }
     },
     "FenceOdEndToEnd": {
       "Type": "Task",
