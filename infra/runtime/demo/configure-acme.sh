@@ -17,6 +17,9 @@ readonly ORIGIN_TLS_ENV_DIRECTORY="/etc/ec-portfolio"
 readonly ORIGIN_TLS_ENV_FILE="$ORIGIN_TLS_ENV_DIRECTORY/origin-tls.env"
 readonly RENEW_SERVICE_NAME="ec-portfolio-certbot-renew.service"
 readonly RENEW_TIMER_NAME="ec-portfolio-certbot-renew.timer"
+readonly REFRESH_SERVICE_NAME="ec-portfolio-origin-tls-refresh.service"
+readonly REFRESH_SCRIPT_SOURCE="refresh-origin-tls.sh"
+readonly REFRESH_SCRIPT_TARGET="/usr/local/sbin/ec-portfolio-refresh-origin-tls"
 readonly VENDOR_RENEW_TIMER_NAME="certbot-renew.timer"
 readonly SYSTEMD_DIRECTORY="/etc/systemd/system"
 readonly DNF_TIMEOUT_SECONDS="10m"
@@ -127,6 +130,10 @@ resolve_bundle_paths() {
         fail "The bundled renewal service is missing."
     [[ -f "$script_directory/$RENEW_TIMER_NAME" ]] ||
         fail "The bundled renewal timer is missing."
+    [[ -f "$script_directory/$REFRESH_SERVICE_NAME" ]] ||
+        fail "The bundled origin TLS refresh service is missing."
+    [[ -f "$script_directory/$REFRESH_SCRIPT_SOURCE" && -x "$script_directory/$REFRESH_SCRIPT_SOURCE" ]] ||
+        fail "The bundled origin TLS refresh script is missing or not executable."
     [[ -f "$script_directory/$SYNC_SCRIPT_SOURCE" && -x "$script_directory/$SYNC_SCRIPT_SOURCE" ]] ||
         fail "The bundled origin TLS backup script is missing or not executable."
 }
@@ -425,6 +432,22 @@ install_renewal_units() {
     fi
 }
 
+# This host keeps its own certbot state between boots while another host may
+# renew and write the archive, so the state is brought up to the archive at
+# every boot, before Nginx starts. Enabled, not started: the state was issued
+# or validated moments ago, and starting it here would only download it again.
+install_origin_tls_refresh_unit() {
+    install -o root -g root -m 755 \
+        "$script_directory/$REFRESH_SCRIPT_SOURCE" "$REFRESH_SCRIPT_TARGET"
+    install -o root -g root -m 644 \
+        "$script_directory/$REFRESH_SERVICE_NAME" "$SYSTEMD_DIRECTORY/$REFRESH_SERVICE_NAME"
+
+    run_systemctl daemon-reload
+    run_systemctl enable "$REFRESH_SERVICE_NAME"
+    run_systemctl is-enabled --quiet "$REFRESH_SERVICE_NAME" ||
+        fail "The origin TLS refresh service is not enabled."
+}
+
 main() {
     if (( EUID != 0 )); then
         require_command sudo
@@ -468,6 +491,7 @@ main() {
     validate_certificate_contract
     install_origin_tls_backup
     install_renewal_units
+    install_origin_tls_refresh_unit
     back_up_origin_tls_state
 
     log "Certificate issuance and automatic renewal configuration completed successfully."

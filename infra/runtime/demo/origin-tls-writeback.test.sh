@@ -260,6 +260,24 @@ assert_contains "$acme_contents" 'install -o root -g root -m 755 \' \
 assert_contains "$acme_contents" "ORIGIN_TLS_ENV_FILE" \
     "The bucket name must be persisted for the renewal timer."
 
+# --- 12b. configure-acme installs the boot-time refresh, enabled not started -
+# The host configure-acme.sh builds keeps its own state between boots, so it
+# gets the refresh script and unit. Starting it here would only download the
+# state that was just issued or validated, so it is enabled for the next boot.
+assert_contains "$acme_contents" 'REFRESH_SERVICE_NAME="ec-portfolio-origin-tls-refresh.service"' \
+    "configure-acme.sh must name the origin TLS refresh unit."
+assert_contains "$acme_contents" 'REFRESH_SCRIPT_TARGET="/usr/local/sbin/ec-portfolio-refresh-origin-tls"' \
+    "The refresh script must be installed to the fixed path the unit runs."
+assert_contains "$acme_contents" '"$script_directory/$REFRESH_SCRIPT_SOURCE" "$REFRESH_SCRIPT_TARGET"' \
+    "configure-acme.sh must install the refresh script."
+assert_contains "$acme_contents" 'run_systemctl enable "$REFRESH_SERVICE_NAME"' \
+    "configure-acme.sh must enable the refresh unit."
+assert_absent "$acme_contents" 'enable --now "$REFRESH_SERVICE_NAME"' \
+    "configure-acme.sh must not start the refresh unit."
+assert_called_once "$acme_main" "install_origin_tls_refresh_unit" "configure-acme.sh"
+assert_ordered "$acme_main" "install_origin_tls_backup" "install_origin_tls_refresh_unit" \
+    "The refresh unit needs the helper and the env file installed first"
+
 # --- 13. the Certbot global configuration contract --------------------------
 # Certbot reads /etc/letsencrypt/cli.ini and ${XDG_CONFIG_HOME:-~/.config}/
 # letsencrypt/cli.ini before any command-line flag, and either may declare

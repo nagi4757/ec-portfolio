@@ -48,8 +48,12 @@ assert_absent() {
 
 # Builds a certbot-shaped tree: archive/ holds the real files, live/ holds
 # relative symlinks into it, renewal/ and accounts/ carry the rest of the state.
+# $2 is the certificate validity in days and $3 its SAN; the refresh cases vary
+# both to build an older, a newer or a foreign lineage.
 build_fixture() {
     local root="$1"
+    local days="${2:-1}"
+    local san="${3:-DNS:$HOSTNAME_UNDER_TEST}"
     local live="$root/live/$HOSTNAME_UNDER_TEST"
     local archive="$root/archive/$HOSTNAME_UNDER_TEST"
 
@@ -61,7 +65,8 @@ build_fixture() {
     openssl req -x509 -newkey rsa:2048 -nodes \
         -keyout "$archive/privkey1.pem" \
         -out "$archive/cert1.pem" \
-        -days 1 -subj "/CN=$HOSTNAME_UNDER_TEST" >/dev/null 2>&1 ||
+        -days "$days" -subj "/CN=$HOSTNAME_UNDER_TEST" \
+        -addext "subjectAltName=$san" >/dev/null 2>&1 ||
         fail "Could not generate the sandbox certificate fixture."
 
     cp "$archive/cert1.pem" "$archive/chain1.pem"
@@ -831,5 +836,452 @@ assert_contains "$script_contents" "--sse AES256" \
     "The upload must request server side encryption explicitly."
 assert_contains "$script_contents" "refusing to overwrite existing certbot state" \
     "Restore must refuse to overwrite an existing /etc/letsencrypt."
+
+# --- 10. refresh-origin-tls.sh: the On-Demand host follows the archive -----
+# The On-Demand host keeps its tree between boots, and restore refuses an
+# existing tree, so refresh-origin-tls.sh is how its state follows the archive.
+# It replaces the tree only with a newer certificate of the same lineage, and
+# puts the previous tree back on any failure. It sources this suite's
+# SYNC_SCRIPT as its library, so the archive checks under test are the same.
+#
+# Every run happens in a sandbox /etc (ORIGIN_TLS_PARENT_DIRECTORY) with aws,
+# nginx and systemctl replaced by recording fakes. The refresh body is called
+# below its root check, the same way bootstrap-spot-host.test.sh drives its
+# steps. Rollback happens in the script's own EXIT trap, so nothing here traps.
+readonly REFRESH_SCRIPT="$SCRIPT_DIRECTORY/refresh-origin-tls.sh"
+refresh_bin="$work_directory/refresh-bin"
+refresh_call_log="$work_directory/refresh-calls.log"
+real_mv="$(command -v mv)"
+mkdir -p "$refresh_bin"
+
+# aws s3 cp <object> <destination> --only-show-errors: hands over the fixture.
+cat >"$refresh_bin/aws" <<'FAKE'
+#!/usr/bin/env bash
+printf 'aws %s\n' "$*" >>"$REFRESH_CALL_LOG"
+[[ "${FAKE_AWS_STATUS:-0}" == 0 ]] || exit "$FAKE_AWS_STATUS"
+[[ "$1 $2" == "s3 cp" ]] || exit 2
+cp "$FAKE_ARCHIVE" "$4"
+FAKE
+
+# nginx -t. FAKE_NGINX_SIGNAL_PID delivers systemd's SIGTERM to the refresh
+# while it waits on Nginx, which is after the swap.
+cat >"$refresh_bin/nginx" <<'FAKE'
+#!/usr/bin/env bash
+printf 'nginx %s\n' "$*" >>"$REFRESH_CALL_LOG"
+if [[ -n "${FAKE_NGINX_SIGNAL_PID:-}" ]]; then
+    kill -TERM "$FAKE_NGINX_SIGNAL_PID"
+fi
+exit "${FAKE_NGINX_STATUS:-0}"
+FAKE
+
+cat >"$refresh_bin/systemctl" <<'FAKE'
+#!/usr/bin/env bash
+printf 'systemctl %s\n' "$*" >>"$REFRESH_CALL_LOG"
+case "$1" in
+is-active) exit "${FAKE_NGINX_ACTIVE_STATUS:-0}" ;;
+reload) exit "${FAKE_RELOAD_STATUS:-0}" ;;
+*) exit 2 ;;
+esac
+FAKE
+
+# Fails only the rename that installs the staged tree, so the case stops
+# between the two renames. Every other mv is the real one.
+cat >"$refresh_bin/mv" <<FAKE
+#!/usr/bin/env bash
+if [[ -n "\${FAKE_MV_FAIL_INSTALL:-}" && "\$2" == */.ec-portfolio-origin-tls-refresh.*/letsencrypt ]]; then
+    exit 1
+fi
+exec "$real_mv" "\$@"
+FAKE
+chmod 755 "$refresh_bin/aws" "$refresh_bin/nginx" "$refresh_bin/systemctl" "$refresh_bin/mv"
+
+# $1 sandbox /etc, $2 archive the fake aws hands over, rest: extra environment
+run_refresh() {
+    local parent="$1" archive="$2"
+    shift 2
+    : >"$refresh_call_log"
+    env "$@" PATH="$refresh_bin:$PATH" ORIGIN_TLS_PARENT_DIRECTORY="$parent" \
+        ORIGIN_TLS_SYNC_SCRIPT="$SYNC_SCRIPT" \
+        ORIGIN_TLS_BUCKET="sandbox-bucket" FAKE_ARCHIVE="$archive" \
+        REFRESH_CALL_LOG="$refresh_call_log" \
+        bash -c '
+            source "$1"
+            work_directory="$(mktemp -d /tmp/ec-portfolio-origin-tls.XXXXXX)"
+            if [[ -n "${FAKE_SIGNAL_SELF:-}" ]]; then
+                export FAKE_NGINX_SIGNAL_PID="$$"
+            fi
+            refresh_origin_tls_state
+        ' _ "$REFRESH_SCRIPT" 2>&1
+}
+
+# $1 new sandbox /etc, $2 template /etc whose letsencrypt/ is the local tree
+new_refresh_case() {
+    mkdir -p "$1"
+    cp -pR "$2/letsencrypt" "$1/letsencrypt"
+    # Present only in the local tree: if it survives, the tree was not swapped.
+    printf 'local\n' >"$1/letsencrypt/renewal/local-sentinel"
+}
+
+live_fingerprint() {
+    cksum <"$1/letsencrypt/live/$HOSTNAME_UNDER_TEST/fullchain.pem"
+}
+
+# $1 sandbox /etc, $2 template it was copied from, $3 description
+assert_tree_untouched() {
+    [[ -f "$1/letsencrypt/renewal/local-sentinel" ]] ||
+        fail "$3: the local tree was replaced."
+    [[ "$(live_fingerprint "$1")" == "$(live_fingerprint "$2")" ]] ||
+        fail "$3: the local certificate changed."
+    verify_restored_tree_ok "$1/letsencrypt" ||
+        fail "$3: the local tree is no longer complete."
+}
+
+assert_no_refresh_leftovers() {
+    local leftover
+    leftover="$(find "$1" -maxdepth 1 -name '.ec-portfolio-origin-tls-refresh.*' -print)"
+    [[ -z "$leftover" ]] || fail "$2 (left behind: ${leftover##*/})"
+}
+
+# Templates: a stale local tree, the newer tree another host renewed, and a
+# certificate for another name with the newest expiry of all.
+stale_parent="$work_directory/refresh-stale"
+fresh_parent="$work_directory/refresh-fresh"
+foreign_parent="$work_directory/refresh-foreign"
+mkdir -p "$stale_parent/letsencrypt" "$fresh_parent/letsencrypt" "$foreign_parent/letsencrypt"
+build_fixture "$stale_parent/letsencrypt" 5
+build_fixture "$fresh_parent/letsencrypt" 60
+build_fixture "$foreign_parent/letsencrypt" 90 "DNS:other.example.invalid"
+
+stale_archive="$work_directory/refresh-stale.tar.gz"
+fresh_archive="$work_directory/refresh-fresh.tar.gz"
+foreign_archive="$work_directory/refresh-foreign.tar.gz"
+archive_fixture "$stale_parent" "$stale_archive"
+archive_fixture "$fresh_parent" "$fresh_archive"
+archive_fixture "$foreign_parent" "$foreign_archive"
+
+# A newer tree whose certificate does not match its key.
+mismatch_parent="$work_directory/refresh-mismatch"
+mkdir -p "$mismatch_parent"
+cp -pR "$fresh_parent/letsencrypt" "$mismatch_parent/letsencrypt"
+openssl req -x509 -newkey rsa:2048 -nodes \
+    -keyout "$mismatch_parent/letsencrypt/archive/$HOSTNAME_UNDER_TEST/privkey1.pem" \
+    -out "$work_directory/refresh-unused-cert.pem" \
+    -days 1 -subj "/CN=$HOSTNAME_UNDER_TEST" >/dev/null 2>&1
+chmod 600 "$mismatch_parent/letsencrypt/archive/$HOSTNAME_UNDER_TEST/privkey1.pem"
+mismatch_archive="$work_directory/refresh-mismatch.tar.gz"
+archive_fixture "$mismatch_parent" "$mismatch_archive"
+
+# A newer tree whose renewal configuration declares a root hook. Names and
+# entry types are clean, so only the staged-tree sweep can refuse it.
+hook_refresh_parent="$work_directory/refresh-hook"
+mkdir -p "$hook_refresh_parent"
+cp -pR "$fresh_parent/letsencrypt" "$hook_refresh_parent/letsencrypt"
+printf 'deploy_hook = /tmp/evil.sh\n' >>"$hook_refresh_parent/letsencrypt/renewal/$HOSTNAME_UNDER_TEST.conf"
+hook_refresh_archive="$work_directory/refresh-hook.tar.gz"
+archive_fixture "$hook_refresh_parent" "$hook_refresh_archive"
+verify_archive_ok "$hook_refresh_archive" ||
+    fail "The hook fixture must pass the name and metadata checks, or it proves nothing."
+
+refresh_traversal_archive="$work_directory/refresh-traversal.tar.gz"
+craft_archive_with_entry "$refresh_traversal_archive" "../escaped.txt" "$fresh_parent/letsencrypt"
+: >"$work_directory/refresh-zero.tar.gz"
+
+# --- 10a. a newer archive is swapped in and Nginx is checked, then reloaded ---
+case_root="$work_directory/refresh-case-newer"
+new_refresh_case "$case_root" "$stale_parent"
+status=0
+output="$(run_refresh "$case_root" "$fresh_archive")" || status=$?
+(( status == 0 )) || fail "A newer archive must be installed (status $status): $output"
+[[ "$(live_fingerprint "$case_root")" == "$(live_fingerprint "$fresh_parent")" ]] ||
+    fail "The refreshed tree must carry the archive's certificate."
+[[ ! -e "$case_root/letsencrypt/renewal/local-sentinel" ]] ||
+    fail "The local tree must have been replaced as a whole."
+verify_restored_tree_ok "$case_root/letsencrypt" ||
+    fail "The refreshed tree must still be a complete certbot tree."
+calls="$(cat "$refresh_call_log")"
+check_line="$(grep -n '^nginx -t$' <<<"$calls" | head -n 1 | cut -d: -f1 || true)"
+reload_line="$(grep -n '^systemctl reload nginx$' <<<"$calls" | head -n 1 | cut -d: -f1 || true)"
+[[ -n "$check_line" && -n "$reload_line" && "$check_line" -lt "$reload_line" ]] ||
+    fail "A running Nginx must be checked with nginx -t and only then reloaded."
+assert_no_refresh_leftovers "$case_root" "A committed refresh must remove its staging and the previous tree."
+for leak in "PRIVATE KEY" "BEGIN CERTIFICATE"; do
+    assert_absent "$output" "$leak" "refresh must never print key or certificate material."
+done
+
+# At boot Nginx is ordered after the unit and is not running: no reload.
+case_root="$work_directory/refresh-case-newer-boot"
+new_refresh_case "$case_root" "$stale_parent"
+run_refresh "$case_root" "$fresh_archive" FAKE_NGINX_ACTIVE_STATUS=3 >/dev/null ||
+    fail "A newer archive must be installed while Nginx is not running."
+[[ "$(live_fingerprint "$case_root")" == "$(live_fingerprint "$fresh_parent")" ]] ||
+    fail "The refreshed tree must carry the archive's certificate at boot."
+calls="$(cat "$refresh_call_log")"
+assert_contains "$calls" "nginx -t" "The refreshed tree must be checked by Nginx even before it starts."
+assert_absent "$calls" "systemctl reload" "A stopped Nginx must not be reloaded."
+
+# --- 10b. an equal or older archive is a no-op -------------------------------
+# A staging directory an earlier, killed refresh left behind is reported and
+# kept: it may hold the only copy of a previous tree.
+case_root="$work_directory/refresh-case-equal"
+new_refresh_case "$case_root" "$fresh_parent"
+mkdir -p "$case_root/.ec-portfolio-origin-tls-refresh.leftover"
+status=0
+output="$(run_refresh "$case_root" "$fresh_archive")" || status=$?
+(( status == 0 )) || fail "An archive with the same expiry must be a no-op, not a failure: $output"
+assert_tree_untouched "$case_root" "$fresh_parent" "An archive with the same expiry"
+assert_contains "$output" "already the newest" "The no-op must say why nothing changed."
+assert_contains "$output" "WARNING" "A leftover staging directory must be reported."
+[[ -d "$case_root/.ec-portfolio-origin-tls-refresh.leftover" ]] ||
+    fail "A leftover staging directory must never be removed by a later refresh."
+assert_absent "$(cat "$refresh_call_log")" "nginx" "A no-op must not touch Nginx."
+
+case_root="$work_directory/refresh-case-older"
+new_refresh_case "$case_root" "$fresh_parent"
+status=0
+output="$(run_refresh "$case_root" "$stale_archive")" || status=$?
+(( status == 0 )) || fail "An older archive must be a no-op, not a failure: $output"
+assert_tree_untouched "$case_root" "$fresh_parent" "An older archive"
+assert_absent "$(cat "$refresh_call_log")" "nginx" "A no-op must not touch Nginx."
+assert_no_refresh_leftovers "$case_root" "A no-op refresh must remove its staging."
+
+# --- 10c. an invalid, unsafe or foreign archive keeps the local tree ---------
+# The local tree is the stale one, so each archive would otherwise be newer.
+for refresh_case in traversal hook mismatch foreign zero download; do
+    case_root="$work_directory/refresh-case-$refresh_case"
+    new_refresh_case "$case_root" "$stale_parent"
+    case "$refresh_case" in
+    traversal) case_archive="$refresh_traversal_archive" ;;
+    hook) case_archive="$hook_refresh_archive" ;;
+    mismatch) case_archive="$mismatch_archive" ;;
+    foreign) case_archive="$foreign_archive" ;;
+    zero) case_archive="$work_directory/refresh-zero.tar.gz" ;;
+    download) case_archive="$fresh_archive" ;;
+    esac
+    status=0
+    if [[ "$refresh_case" == download ]]; then
+        output="$(run_refresh "$case_root" "$case_archive" FAKE_AWS_STATUS=1)" || status=$?
+    else
+        output="$(run_refresh "$case_root" "$case_archive")" || status=$?
+    fi
+    (( status != 0 )) || fail "A $refresh_case archive must fail the refresh."
+    assert_contains "$output" "ERROR" "A $refresh_case refresh must say why it failed."
+    assert_tree_untouched "$case_root" "$stale_parent" "A $refresh_case archive"
+    assert_absent "$(cat "$refresh_call_log")" "nginx" "A rejected archive must not touch Nginx."
+    assert_no_refresh_leftovers "$case_root" "A rejected refresh must remove its staging."
+done
+
+# --- 10d. a failure after the swap puts the previous tree back ---------------
+for refresh_case in nginx-check reload install-rename signal; do
+    case_root="$work_directory/refresh-case-$refresh_case"
+    new_refresh_case "$case_root" "$stale_parent"
+    status=0
+    case "$refresh_case" in
+    nginx-check)
+        output="$(run_refresh "$case_root" "$fresh_archive" FAKE_NGINX_STATUS=1)" || status=$? ;;
+    reload)
+        output="$(run_refresh "$case_root" "$fresh_archive" FAKE_RELOAD_STATUS=1)" || status=$? ;;
+    install-rename)
+        output="$(run_refresh "$case_root" "$fresh_archive" FAKE_MV_FAIL_INSTALL=1)" || status=$? ;;
+    signal)
+        output="$(run_refresh "$case_root" "$fresh_archive" FAKE_SIGNAL_SELF=1)" || status=$? ;;
+    esac
+    (( status != 0 )) || fail "A $refresh_case failure must fail the refresh."
+    if [[ "$refresh_case" == signal ]]; then
+        (( status == 143 )) || fail "SIGTERM after the swap must exit 143 (got $status)."
+    fi
+    assert_contains "$output" "back in place" "A $refresh_case failure must report the rollback."
+    assert_tree_untouched "$case_root" "$stale_parent" "After a $refresh_case failure"
+    assert_no_refresh_leftovers "$case_root" "A rolled back refresh must remove its staging."
+    calls="$(cat "$refresh_call_log")"
+    if [[ "$refresh_case" != reload ]]; then
+        assert_absent "$calls" "systemctl reload" "A refresh that was not accepted must not reload Nginx."
+    fi
+    if [[ "$refresh_case" == install-rename ]]; then
+        assert_absent "$calls" "nginx -t" "A failed install must stop before Nginx."
+    fi
+done
+
+# --- 10e. no local tree falls back to restore; an unreadable one is refused --
+# restore itself needs root, so it is replaced by a marker: what is asserted is
+# that refresh hands over to it and makes no download of its own first.
+case_root="$work_directory/refresh-case-empty"
+mkdir -p "$case_root"
+: >"$refresh_call_log"
+output="$(PATH="$refresh_bin:$PATH" ORIGIN_TLS_PARENT_DIRECTORY="$case_root" \
+    ORIGIN_TLS_SYNC_SCRIPT="$SYNC_SCRIPT" \
+    ORIGIN_TLS_BUCKET="sandbox-bucket" REFRESH_CALL_LOG="$refresh_call_log" \
+    bash -c '
+        source "$1"
+        work_directory="$(mktemp -d /tmp/ec-portfolio-origin-tls.XXXXXX)"
+        restore() { printf "restore invoked\n"; }
+        refresh_origin_tls_state
+    ' _ "$REFRESH_SCRIPT" 2>&1)" ||
+    fail "A host with no certbot state must fall back to restore: $output"
+assert_contains "$output" "falling back to restore" "The fallback must be logged."
+assert_contains "$output" "restore invoked" "A host with no certbot state must be restored."
+[[ ! -s "$refresh_call_log" ]] || fail "The fallback must leave the download to restore."
+
+case_root="$work_directory/refresh-case-unreadable"
+new_refresh_case "$case_root" "$stale_parent"
+printf 'not a certificate\n' >"$case_root/letsencrypt/archive/$HOSTNAME_UNDER_TEST/fullchain1.pem"
+if run_refresh "$case_root" "$fresh_archive" >/dev/null; then
+    fail "A local certificate that cannot be read must not be replaced."
+fi
+[[ -f "$case_root/letsencrypt/renewal/local-sentinel" ]] ||
+    fail "An unreadable local tree must be left in place."
+[[ ! -s "$refresh_call_log" ]] || fail "Nothing must be downloaded when the local side cannot be compared."
+
+# --- 10f. the expiry is compared exactly, from openssl's fixed date form -----
+parse_bin="$work_directory/parse-bin"
+mkdir -p "$parse_bin"
+cat >"$parse_bin/openssl" <<'FAKE'
+#!/usr/bin/env bash
+case " $* " in
+*" -ext subjectAltName "*)
+    printf 'X509v3 Subject Alternative Name: \n    %s\n' "${FAKE_SAN:-DNS:origin-demo.yoonec.dev}" ;;
+*" -enddate "*) printf 'notAfter=%s\n' "$FAKE_END_DATE" ;;
+*) exit 2 ;;
+esac
+FAKE
+chmod 755 "$parse_bin/openssl"
+
+# $1 openssl notAfter text, rest: extra environment
+parse_not_after() {
+    local end_date="$1"
+    shift
+    env "$@" PATH="$parse_bin:$PATH" FAKE_END_DATE="$end_date" ORIGIN_TLS_SYNC_SCRIPT="$SYNC_SCRIPT" \
+        bash -c 'source "$1"; read_lineage_not_after "$2" parse; printf "%s" "$lineage_not_after"' \
+        _ "$REFRESH_SCRIPT" "$restore_root/letsencrypt" 2>/dev/null
+}
+
+[[ "$(parse_not_after 'Jan  5 03:04:05 2027 GMT')" == "20270105030405" ]] ||
+    fail "A space padded day must parse to a fixed width key."
+[[ "$(parse_not_after 'Dec 31 23:59:59 2026 GMT')" == "20261231235959" ]] ||
+    fail "The last second of a year must parse to a fixed width key."
+for bad_date in 'Foo  5 03:04:05 2027 GMT' 'Jan  5 03:04:05 2027 UTC' 'Jan 5 2027' ''; do
+    if parse_not_after "$bad_date" >/dev/null; then
+        fail "An expiry in an unexpected form must be refused: '$bad_date'"
+    fi
+done
+if parse_not_after 'Jan  5 03:04:05 2027 GMT' \
+    "FAKE_SAN=DNS:origin-demo.yoonec.dev, DNS:other.example.invalid" >/dev/null; then
+    fail "A certificate naming more than the origin must not be treated as its lineage."
+fi
+
+# --- 10g. what refresh-origin-tls.sh may run --------------------------------
+# Nginx and systemctl only from its one Nginx step; certbot never. It reads the
+# archive and never writes it: the one aws call downloads, and the helper's
+# backup is not reachable from it. sync-origin-tls.sh itself stays free of all
+# three (origin-tls-writeback.test.sh, section 8).
+refresh_code="$(sed -e 's/[[:space:]]#.*$//' -e 's/^[[:space:]]*#.*$//' "$REFRESH_SCRIPT")"
+refresh_code_outside_nginx_step="$(sed -e '/^check_and_reload_nginx() {$/,/^}$/d' <<<"$refresh_code")"
+if grep -qE '\b(nginx|systemctl)\b' <<<"$refresh_code_outside_nginx_step"; then
+    fail "Only check_and_reload_nginx may run nginx or systemctl."
+fi
+# Messages name "certbot state"; an invocation names a subcommand.
+if grep -qE '\bcertbot[[:space:]]+(renew|certonly|run|delete|revoke|register|reconfigure)\b|\brun_certbot\b' <<<"$refresh_code"; then
+    fail "refresh-origin-tls.sh must never run certbot."
+fi
+aws_calls="$(grep -E '\baws[[:space:]]+s3' <<<"$refresh_code" || true)"
+[[ "$(grep -c . <<<"$aws_calls")" == 1 ]] ||
+    fail "refresh-origin-tls.sh must make exactly one S3 call."
+assert_contains "$aws_calls" 'aws s3 cp "$(object_uri)" "$archive_file"' \
+    "The one S3 call must download the archive, never upload it."
+for upload_marker in "backup" "--sse" "s3api" "put-object" "PutObject" "create_archive"; do
+    assert_absent "$refresh_code" "$upload_marker" \
+        "refresh-origin-tls.sh must not write the archive ($upload_marker)."
+done
+
+# The archive checks are the helper's, sourced, not copies of them.
+for reused in verify_archive unpack_archive verify_staged_tree_safety verify_restored_tree; do
+    if grep -qE "^$reused\(\)" "$REFRESH_SCRIPT"; then
+        fail "refresh-origin-tls.sh must reuse $reused from the helper, not redefine it."
+    fi
+done
+
+# A missing helper, or one too old to provide the contract, fails closed before
+# anything is read.
+status=0
+output="$(ORIGIN_TLS_SYNC_SCRIPT="$work_directory/no-such-helper" bash "$REFRESH_SCRIPT" 2>&1)" || status=$?
+(( status != 0 )) || fail "refresh-origin-tls.sh must fail without its helper."
+assert_contains "$output" "helper is missing" "A missing helper must be named."
+old_helper="$work_directory/old-helper.sh"
+printf 'log() { :; }\nfail() { printf "%%s\\n" "$*" >&2; exit 1; }\n' >"$old_helper"
+status=0
+output="$(ORIGIN_TLS_SYNC_SCRIPT="$old_helper" bash "$REFRESH_SCRIPT" 2>&1)" || status=$?
+(( status != 0 )) || fail "refresh-origin-tls.sh must fail with a helper that lacks its contract."
+assert_contains "$output" "does not provide" "A helper without the contract must be reported."
+
+refresh_body="$(sed -n '/^refresh_origin_tls_state() {$/,/^}$/p' "$REFRESH_SCRIPT")"
+[[ -n "$refresh_body" ]] || fail "Unable to locate refresh_origin_tls_state."
+swap_at="$(grep -n '^    swap_in_refreshed_tree ' <<<"$refresh_body" | cut -d: -f1 || true)"
+reverify_at="$(grep -n '^    verify_restored_tree "\$LETSENCRYPT_DIRECTORY"$' <<<"$refresh_body" | cut -d: -f1 || true)"
+nginx_at="$(grep -n '^    check_and_reload_nginx$' <<<"$refresh_body" | cut -d: -f1 || true)"
+commit_at="$(grep -n '^    refresh_committed="true"$' <<<"$refresh_body" | cut -d: -f1 || true)"
+[[ -n "$swap_at" && -n "$reverify_at" && -n "$nginx_at" && -n "$commit_at" &&
+    "$swap_at" -lt "$reverify_at" && "$reverify_at" -lt "$nginx_at" && "$nginx_at" -lt "$commit_at" ]] ||
+    fail "refresh must swap, re-verify the installed tree, check Nginx and only then commit."
+[[ "$(grep -c 'check_and_reload_nginx$' "$REFRESH_SCRIPT")" == 1 ]] ||
+    fail "check_and_reload_nginx must be called from refresh only."
+
+# --- 11. the On-Demand refresh unit ------------------------------------------
+# Ordered before Nginx, the API convergence and the renewal, and required by
+# none of them: a failed refresh must leave Nginx serving the existing
+# certificate, with od-readiness (>= 14 days) as the judge.
+readonly REFRESH_UNIT="$SCRIPT_DIRECTORY/ec-portfolio-origin-tls-refresh.service"
+[[ -f "$REFRESH_UNIT" ]] || fail "The refresh unit is missing."
+
+unit_values() {
+    local key="$1" line values=""
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ "$line" == "$key="* ]] && values="$values ${line#*=}"
+    done <"$REFRESH_UNIT"
+    printf '%s ' "$values"
+}
+
+refresh_unit_contents="$(cat "$REFRESH_UNIT")"
+before_values="$(unit_values Before)"
+for ordered_before in nginx.service ec-portfolio-api-converge.service ec-portfolio-certbot-renew.service; do
+    assert_contains "$before_values" " $ordered_before " \
+        "The refresh unit must be ordered before $ordered_before."
+done
+assert_contains "$(unit_values After)" " network-online.target " \
+    "The refresh unit must wait for the network."
+assert_contains "$(unit_values Wants)" " network-online.target " \
+    "The refresh unit must pull in network-online.target."
+for hard_dependency in Requires= RequiredBy= Requisite= BindsTo= PartOf= Upholds=; do
+    if grep -qE "^$hard_dependency" <<<"$refresh_unit_contents"; then
+        fail "The refresh unit must not declare $hard_dependency: a failed refresh must not stop Nginx."
+    fi
+done
+assert_contains "$(unit_values Type)" " oneshot " "The refresh unit must be a oneshot."
+assert_contains "$(unit_values ExecStart)" " /usr/local/sbin/ec-portfolio-refresh-origin-tls " \
+    "The refresh unit must run the installed refresh script."
+assert_contains "$(unit_values EnvironmentFile)" " /etc/ec-portfolio/origin-tls.env " \
+    "The refresh unit must load the bucket name."
+assert_absent "$refresh_unit_contents" "EnvironmentFile=-" \
+    "A missing env file must fail the refresh unit."
+assert_contains "$(unit_values TimeoutStartSec)" " 5min " \
+    "The refresh unit must bound how long it holds Nginx back."
+assert_contains "$(unit_values WantedBy)" " multi-user.target " \
+    "The refresh unit must run at every boot."
+
+# No other unit may turn the ordering into a requirement.
+for other_unit in "$SCRIPT_DIRECTORY"/*.service "$SCRIPT_DIRECTORY"/*.timer; do
+    [[ "$other_unit" == "$REFRESH_UNIT" ]] && continue
+    if grep -qE '^(Requires|Requisite|BindsTo)=.*ec-portfolio-origin-tls-refresh' "$other_unit"; then
+        fail "${other_unit##*/} must not require the refresh unit."
+    fi
+done
+
+# Both belong to the On-Demand host only. A Spot host starts from an empty disk
+# and restores; its bundle carries neither.
+for spot_file in "$SCRIPT_DIRECTORY/bootstrap-spot-host.sh" \
+    "$SCRIPT_DIRECTORY/../../terraform/demo/runtime_artifacts.tf"; do
+    for od_only in ec-portfolio-origin-tls-refresh refresh-origin-tls; do
+        assert_absent "$(cat "$spot_file")" "$od_only" \
+            "${spot_file##*/} must not carry the On-Demand $od_only."
+    done
+done
 
 printf '[origin-tls-test] PASS\n'
