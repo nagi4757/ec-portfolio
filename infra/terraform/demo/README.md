@@ -441,6 +441,8 @@ Three non-secret `String` parameters carry the deployment state. Terraform creat
 
 Each parameter also carries an `allowed_pattern`, so Parameter Store itself rejects a malformed value: `^[0-9a-f]{40}$` for the two convergence parameters and `^([0-9a-f]{40}|none)$` for the pending marker. The seed is the image SHA the Demo host is verified to be running today; the tag exists in ECR and the running `ec-portfolio-demo-api` container uses it. Both convergence parameters therefore start consistent with reality, so no later stage can converge the host onto an unverified image. None of these values is a secret, so `String` is correct and no KMS permission is introduced.
 
+Since Phase 6C-5c D3 the CI workflow is build-only: no job writes `desired-image-sha` or sends a command to the host, and GitHub Actions writes only `pending-migration-image-sha` (through the migration gate). The API release is the Terraform-pinned `ecs_api_image_sha`, and `od-standby` sets `desired-image-sha` from the live task definition. The role's `RecordDeploymentState` grant on `desired-image-sha` and its `runtime-deploy-command` policy stay until a follow-up removes them.
+
 ### Publication workflow
 
 The existing CI workflow adds `build-and-push-api` with `needs = [backend, docker]`. It runs only for a push to `main`, uses the `demo-backend` GitHub Environment, serialises on its own concurrency group, and obtains a 15-minute AWS session through GitHub OIDC. It checks that its queued commit is still `origin/main`, runs the publication contract test, and validates the exact account and role inputs before requesting AWS credentials. The existing `backend`, `frontend`, `docker`, and `deploy-frontends` jobs are unchanged.

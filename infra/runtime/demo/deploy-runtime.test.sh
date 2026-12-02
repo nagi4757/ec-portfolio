@@ -226,14 +226,14 @@ assert_absent "$script_contents" "CONVERGED_READINESS_INTERVAL_SECONDS=5" \
     "CI must not override the wrapper's default readiness interval."
 
 # --- the deployment timeout contract -----------------------------------------
-# Four budgets have to stay ordered:
+# The poll budget has to stay above the configured waits:
 #
-#   configured waits  <  CI poll budget  <  OIDC credential  <  job timeout
+#   configured waits  <  poll budget
 #
-# If the poll budget is too short, CI reports a timeout for a deployment that
-# then goes on to succeed, and the recorded state stops matching the host. If
-# the job timeout is not the largest, the job is cut off before the credential
-# expires and the deployment ends with no verdict at all.
+# If the poll budget is too short, the script reports a timeout for a deployment
+# that then goes on to succeed, and the recorded state stops matching the host.
+# CI is build-only (Phase 6C-5c D3) and no longer runs this script, so there is
+# no workflow credential or job timeout left to order above it.
 #
 # The first figure is the sum of the waits deploy-api.sh explicitly configures,
 # read from that script rather than restated here. It is not an upper bound on a
@@ -243,10 +243,9 @@ assert_absent "$script_contents" "CONVERGED_READINESS_INTERVAL_SECONDS=5" \
 # asserted as a minimum rather than left to chance.
 readonly DEPLOY_API_SCRIPT_FILE="$SCRIPT_DIRECTORY/deploy-api.sh"
 readonly WORKFLOW_FILE="$SCRIPT_DIRECTORY/../../../.github/workflows/ci.yml"
-readonly BACKEND_ROLE_FILE="$SCRIPT_DIRECTORY/../../terraform/demo/github_actions_backend_deploy.tf"
 
 # Policy value owned by this test: how much room the unbounded work must have
-# above the configured waits, and the credential above the poll budget.
+# above the configured waits.
 readonly MIN_OPERATIONAL_HEADROOM_SECONDS=180
 
 read_constant() {
@@ -256,49 +255,6 @@ read_constant() {
 
     value="$(sed -n "s/^readonly ${name}=\\([0-9]\\{1,\\}\\)$/\\1/p" "$file")"
     [[ -n "$value" ]] || fail "Could not read the $name constant from $file"
-    printf '%s' "$value"
-}
-
-# Reads a numeric key from the deploy-api job block of the workflow.
-read_deploy_job_value() {
-    local key="$1"
-    local value
-
-    value="$(
-        awk -v key="$key" '
-            /^  deploy-api:/ { inside = 1; next }
-            inside && /^  [a-z]/ { exit }
-            inside && $0 ~ "^[[:space:]]+" key ":[[:space:]]*[0-9]+[[:space:]]*$" {
-                sub(/^.*:[[:space:]]*/, "")
-                sub(/[[:space:]]*$/, "")
-                print
-                exit
-            }
-        ' "$WORKFLOW_FILE"
-    )"
-    [[ -n "$value" ]] || fail "Could not read $key from the deploy-api job in $WORKFLOW_FILE"
-    printf '%s' "$value"
-}
-
-# Reads max_session_duration from the backend deploy role, so the credential the
-# workflow asks for cannot silently exceed what the role is allowed to issue.
-read_role_max_session_duration() {
-    local value
-
-    value="$(
-        awk '
-            /resource "aws_iam_role" "github_backend_deploy"/ { inside = 1 }
-            inside && /^[[:space:]]*max_session_duration[[:space:]]*=/ {
-                sub(/^.*=[[:space:]]*/, "")
-                sub(/[[:space:]]*$/, "")
-                print
-                exit
-            }
-            inside && /^}/ { exit }
-        ' "$BACKEND_ROLE_FILE"
-    )"
-    [[ "$value" =~ ^[0-9]+$ ]] ||
-        fail "Could not read max_session_duration from $BACKEND_ROLE_FILE"
     printf '%s' "$value"
 }
 
@@ -317,22 +273,10 @@ configured_wait_budget=$((
     $(read_constant "$DEPLOY_API_SCRIPT_FILE" "API_STOP_GRACE_SECONDS")
 ))
 
-oidc_credential_seconds="$(read_deploy_job_value "role-duration-seconds")"
-job_timeout_seconds=$(($(read_deploy_job_value "timeout-minutes") * 60))
-role_max_session_seconds="$(read_role_max_session_duration)"
-
 ((poll_budget > configured_wait_budget)) ||
-    fail "The CI poll budget (${poll_budget}s) must exceed the configured deploy-api.sh waits (${configured_wait_budget}s)."
+    fail "The poll budget (${poll_budget}s) must exceed the configured deploy-api.sh waits (${configured_wait_budget}s)."
 (((poll_budget - configured_wait_budget) >= MIN_OPERATIONAL_HEADROOM_SECONDS)) ||
-    fail "The CI poll budget (${poll_budget}s) must leave at least ${MIN_OPERATIONAL_HEADROOM_SECONDS}s above the configured waits (${configured_wait_budget}s) for docker pull and the AWS calls."
-((poll_budget < oidc_credential_seconds)) ||
-    fail "The CI poll budget (${poll_budget}s) must stay inside the OIDC credential duration (${oidc_credential_seconds}s)."
-(((oidc_credential_seconds - poll_budget) >= MIN_OPERATIONAL_HEADROOM_SECONDS)) ||
-    fail "The OIDC credential duration (${oidc_credential_seconds}s) must leave at least ${MIN_OPERATIONAL_HEADROOM_SECONDS}s above the poll budget (${poll_budget}s)."
-((job_timeout_seconds > oidc_credential_seconds)) ||
-    fail "The deploy job timeout (${job_timeout_seconds}s) must exceed the OIDC credential duration (${oidc_credential_seconds}s)."
-((oidc_credential_seconds <= role_max_session_seconds)) ||
-    fail "The requested OIDC credential duration (${oidc_credential_seconds}s) exceeds max_session_duration on the backend deploy role (${role_max_session_seconds}s)."
+    fail "The poll budget (${poll_budget}s) must leave at least ${MIN_OPERATIONAL_HEADROOM_SECONDS}s above the configured waits (${configured_wait_budget}s) for docker pull and the AWS calls."
 
 # The ordering assertions above cannot catch a formula that leaves a wait out:
 # under-counting shrinks the budget, which only makes the ordering easier to
@@ -352,27 +296,38 @@ while read -r timing_constant; do
         fail "The configured wait budget must account for $timing_constant, which deploy-api.sh defines."
 done <<<"$deploy_api_timing_constants"
 
-# --- the deploy job must run every deployment contract suite -----------------
+# Prints one job block of the workflow, its header line included.
+job_block() {
+    awk -v job="  ${1}:" '
+        $0 == job { inside = 1; print; next }
+        inside && /^  [a-z]/ { exit }
+        inside { print }
+    ' "$WORKFLOW_FILE"
+}
+
+# --- every pull request runs every host runtime contract suite ---------------
 # The wrapper suite carries the IAM/wrapper parameter contract, the flock
 # fail-closed behaviour and the reconcile/readiness rules; the deploy-api suite
-# carries the signal-path rollback. Running only the orchestrator suite in CI
-# would leave all of that unverified before a deployment.
-workflow_contents="$(cat "$WORKFLOW_FILE")"
+# carries the signal-path rollback. The On-Demand host still runs these scripts
+# at boot, and no deploy job checks them any more, so runtime-tests must.
+runtime_tests_job="$(job_block runtime-tests)"
+[[ -n "$runtime_tests_job" ]] || fail "Could not read the runtime-tests job from $WORKFLOW_FILE"
 for required_suite in "infra/runtime/demo/deploy-api.test.sh" \
     "infra/runtime/demo/deploy-api-from-ssm.test.sh" \
     "infra/runtime/demo/install-api-convergence.test.sh" \
-    "infra/runtime/demo/deploy-runtime.test.sh"; do
-    assert_contains "$workflow_contents" "$required_suite" \
-        "The deploy-api job must run $required_suite"
+    "infra/runtime/demo/deploy-runtime.test.sh" \
+    "infra/runtime/demo/publish-api-image.test.sh"; do
+    assert_contains "$runtime_tests_job" "$required_suite" \
+        "runtime-tests must run $required_suite on every pull request"
 done
 
-# --- the frontend must not ship a release the API did not take ----------------
-# A Flyway migration change fails the guard inside build-and-push-api, which skips
-# deploy-api. While deploy-frontends depended only on the build jobs it went out
-# regardless, so the storefront began calling endpoints the running backend did not
-# have. The bdc3828 release did exactly that. The job's own needs block is read
-# rather than grepping the whole file, so a mention of deploy-api anywhere else
-# cannot satisfy this.
+# --- the frontend must not ship a release the migration guard blocked ---------
+# A Flyway migration change fails the guard inside build-and-push-api. While
+# deploy-frontends depended only on the build jobs it went out regardless, so the
+# storefront began calling endpoints the running backend did not have. The bdc3828
+# release did exactly that. The job's own needs block is read rather than grepping
+# the whole file, so a mention of build-and-push-api anywhere else cannot satisfy
+# this.
 read_job_needs() {
     awk -v job="  ${1}:" '
         $0 == job { inside = 1; next }
@@ -386,13 +341,8 @@ read_job_needs() {
 frontend_deploy_needs="$(read_job_needs deploy-frontends)"
 [[ -n "$frontend_deploy_needs" ]] ||
     fail "Could not read the needs of deploy-frontends in $WORKFLOW_FILE"
-assert_contains "$frontend_deploy_needs" "deploy-api" \
-    "deploy-frontends must depend on deploy-api so a blocked API release cannot ship its frontend alone."
-
-# deploy-api must itself stay downstream of the guard, or the dependency above
-# proves nothing.
-assert_contains "$(read_job_needs deploy-api)" "build-and-push-api" \
-    "deploy-api must depend on build-and-push-api, which is where the migration guard runs."
+printf '%s\n' "$frontend_deploy_needs" | grep -qx -- "build-and-push-api" ||
+    fail "deploy-frontends must depend on build-and-push-api, where the migration guard runs, so a blocked API release cannot ship its frontend alone."
 
 # --- the checksum gate is verified by running the generated remote payload ---
 # A static grep proves the text is present, not that the gate actually stops a
@@ -1146,24 +1096,19 @@ assert_absent "$output" "Another deployment is already running" "The deploy payl
 [[ "$(cat "$(release_record "$sandbox")")" == "$TEST_RUN_NUMBER $TEST_SHA" ]] ||
     fail "The deploy payload must record its release once the installed copies are verified."
 
-# --- the workflow wires the scope through without skipping deploy-api --------
-job_block() {
-    awk -v job="  ${1}:" '
-        $0 == job { inside = 1; print; next }
-        inside && /^  [a-z]/ { exit }
-        inside { print }
-    ' "$WORKFLOW_FILE"
-}
+# --- CI is build-only: it publishes the API image and nothing else -----------
+# Phase 6C-5c D3. The desired image SHA belongs to od-standby, which sets it from
+# the live task definition, and the release to the Terraform-pinned
+# ecs_api_image_sha. A job that recorded the desired image or delivered a release
+# to the On-Demand host would break the alignment cold standby requires: live
+# desired == last known good == ecs_api_image_sha.
 publish_job="$(job_block build-and-push-api)"
-deploy_job="$(job_block deploy-api)"
 frontend_job="$(job_block deploy-frontends)"
-[[ -n "$publish_job" && -n "$deploy_job" && -n "$frontend_job" ]] || fail "Could not read the deployment jobs from $WORKFLOW_FILE"
+[[ -n "$publish_job" && -n "$frontend_job" ]] || fail "Could not read the release jobs from $WORKFLOW_FILE"
+[[ -z "$(job_block deploy-api)" ]] || fail "CI is build-only: the deploy-api job must not come back."
 
 assert_contains "$publish_job" "run: infra/runtime/demo/publish-api-image.sh release-scope" \
     "build-and-push-api must decide the release scope."
-assert_contains "$publish_job" "api_changed: \${{ steps.scope.outputs.api_changed }}" "build-and-push-api must export api_changed."
-assert_contains "$publish_job" "api_converge: \${{ steps.scope.outputs.api_converge }}" "build-and-push-api must export api_converge."
-assert_contains "$publish_job" "runtime_pending: \${{ steps.scope.outputs.runtime_pending }}" "build-and-push-api must export runtime_pending."
 scope_line="$(printf '%s\n' "$publish_job" | grep -n "publish-api-image.sh release-scope" | cut -d: -f1)"
 for gated_mode in ensure-image migration-guard assert-rollback-image; do
     mode_line="$(printf '%s\n' "$publish_job" | grep -n "run: infra/runtime/demo/publish-api-image.sh $gated_mode\$" | cut -d: -f1)"
@@ -1172,61 +1117,45 @@ for gated_mode in ensure-image migration-guard assert-rollback-image; do
     [[ "$(printf '%s\n' "$publish_job" | sed -n "$((mode_line - 1))p")" == "        if: steps.scope.outputs.api_changed == 'true'" ]] ||
         fail "$gated_mode must run only when the API build context changed."
 done
-# The desired image SHA is recorded by deploy-api alone, after the runtime gate
-# and under the same approval as the delivery.
-assert_absent "$publish_job" "record-desired" "build-and-push-api must never record the desired image SHA."
-assert_absent "$publish_job" "deploy-runtime.sh" "build-and-push-api must never reach the host."
 
-for scope_name in api_changed api_converge runtime_pending; do
-    scope_variable="RELEASE_$(printf '%s' "$scope_name" | tr '[:lower:]' '[:upper:]')"
-    assert_contains "$deploy_job" "$scope_variable: \${{ needs.build-and-push-api.outputs.$scope_name }}" \
-        "deploy-api must receive $scope_name."
-    assert_contains "$deploy_job" "[[ \"\$$scope_variable\" =~ ^(true|false)\$ ]]" \
-        "deploy-api must refuse an undecided $scope_name before any step it gates."
+# Every workflow, not only ci.yml. The publication modes are the only
+# publish-api-image.sh modes a job may run: record-desired, read-desired and
+# restore-desired are what deploy-api ran, and publish-api-image.test.sh shows
+# that the four allowed modes never write the desired image SHA. Nothing may
+# reach the host or write a parameter by itself either.
+all_workflow_contents=""
+for workflow in "$(dirname -- "$WORKFLOW_FILE")"/*.yml "$(dirname -- "$WORKFLOW_FILE")"/*.yaml; do
+    [[ -e "$workflow" ]] || continue
+    workflow_name="$(basename -- "$workflow")"
+    workflow_contents="$(cat "$workflow")"
+    all_workflow_contents+="$workflow_contents"$'\n'
+    while IFS= read -r publish_mode; do
+        [[ -n "$publish_mode" ]] || continue
+        case "$publish_mode" in
+            release-scope | ensure-image | migration-guard | assert-rollback-image) ;;
+            *) fail "CI is build-only: $workflow_name must not run publish-api-image.sh $publish_mode." ;;
+        esac
+    done < <(grep -oE 'publish-api-image\.sh [a-z-]+' <<<"$workflow_contents" | sed 's/^publish-api-image\.sh //')
+    for forbidden in "deploy-runtime.sh" "put-parameter" "send-command" "EC2_INSTANCE_ID"; do
+        assert_absent "$workflow_contents" "$forbidden" "CI is build-only: $workflow_name must not reference"
+    done
 done
-assert_contains "$deploy_job" "run: infra/runtime/demo/deploy-runtime.sh release" "deploy-api must run the scoped release."
-assert_absent "$deploy_job" "run: infra/runtime/demo/deploy-runtime.sh deploy" "deploy-api must not bypass the scope."
-assert_contains "$deploy_job" "infra/runtime/demo/publish-api-image.test.sh" \
-    "deploy-api must test the publication contract it records the desired image with."
 
-deploy_step_line() {
-    local line
-    line="$(printf '%s\n' "$deploy_job" | grep -nxF -- "$1" | cut -d: -f1)"
-    [[ "$line" =~ ^[0-9]+$ ]] || fail "deploy-api must contain exactly: $1"
-    printf '%s' "$line"
-}
-validate_line="$(deploy_step_line "      - name: Validate deployment environment")"
-credential_line="$(deploy_step_line "      - name: Configure short-lived AWS credentials")"
-install_line="$(deploy_step_line "        run: infra/runtime/demo/deploy-runtime.sh install-runtime")"
-previous_line="$(deploy_step_line "        run: infra/runtime/demo/publish-api-image.sh read-desired")"
-record_line="$(deploy_step_line "        run: infra/runtime/demo/publish-api-image.sh record-desired")"
-release_line="$(deploy_step_line "        run: infra/runtime/demo/deploy-runtime.sh release")"
-restore_line="$(deploy_step_line "        run: infra/runtime/demo/publish-api-image.sh restore-desired")"
-((validate_line < credential_line && credential_line < install_line && install_line < previous_line &&
-    previous_line < record_line && record_line < release_line && release_line < restore_line)) ||
-    fail "deploy-api must validate the scope, install the runtime, remember and record the desired image, release, and restore last, in that order."
-[[ "$(printf '%s\n' "$deploy_job" | sed -n "$((previous_line - 2)),$((previous_line - 1))p")" == \
-    "        id: previous"$'\n'"        if: env.RELEASE_API_CHANGED == 'true'" ]] ||
-    fail "The previous desired image must be read, as step previous, exactly when a new API image is recorded."
-restore_step="$(printf '%s\n' "$deploy_job" | sed -n "$((restore_line - 5)),${restore_line}p")"
-assert_contains "$restore_step" "      - name: Restore the desired API image after a failed release" "The restore step must directly follow its name."
-assert_contains "$restore_step" "        if: (failure() || cancelled()) && steps.previous.outcome == 'success'" \
-    "The restore must run on failure or cancellation, and only once the previous values were read."
-assert_contains "$restore_step" "PREVIOUS_DESIRED_IMAGE_SHA: \${{ steps.previous.outputs.previous_desired }}" \
-    "The restore must put back the desired image SHA read before recording."
-assert_contains "$restore_step" "PREVIOUS_PENDING_MIGRATION_IMAGE_SHA: \${{ steps.previous.outputs.previous_pending }}" \
-    "The restore must put back the pending migration image SHA read before recording."
-[[ "$(printf '%s\n' "$deploy_job" | sed -n "$((install_line - 1))p")" == \
-    "        if: env.RELEASE_API_CHANGED == 'true' && env.RELEASE_RUNTIME_PENDING == 'true'" ]] ||
-    fail "The runtime gate must run exactly for a new API image whose runtime changed."
-[[ "$(printf '%s\n' "$deploy_job" | sed -n "$((record_line - 1))p")" == "        if: env.RELEASE_API_CHANGED == 'true'" ]] ||
-    fail "The desired image must be recorded exactly for a new API image."
-[[ "$(printf '%s\n' "$deploy_job" | sed -n "$((release_line - 1))p")" == "      - name: Release to the EC2 host when online" ]] ||
-    fail "The release step must run unconditionally."
-assert_count "$deploy_job" "continue-on-error" 0 "No deploy-api step may let a failed gate fall through to the record step."
+# The backend deploy role keeps its Phase 5F grants (PutParameter on the desired
+# image SHA, SendCommand to the On-Demand host) until a follow-up removes them.
+# Only a job in the demo-backend environment can assume it, so that environment
+# stays on the publish job alone, behind its approval.
+assert_count "$all_workflow_contents" "environment: demo-backend" 1 \
+    "Only build-and-push-api may use the demo-backend environment."
+assert_contains "$publish_job" "    environment: demo-backend" "build-and-push-api must stay behind the demo-backend approval."
 
-# A release that installs the runtime and then deploys spends both budgets
-# inside one credential.
+# deploy-frontends is skipped only by its own frontend scope
+# (frontend-release-scope.test.sh), never by the API release scope.
+for api_scope_reference in "needs.build-and-push-api" "api_changed" "api_converge" "runtime_pending"; do
+    assert_absent "$(printf '%s\n' "$frontend_job" | grep '^    if:')" "$api_scope_reference" "deploy-frontends must not read the API release scope."
+done
+
+# The runtime install has to outlast its own delivery timeout.
 runtime_install_delivery_timeout="$(read_constant "$DEPLOY_SCRIPT" "RUNTIME_INSTALL_DELIVERY_TIMEOUT_SECONDS")"
 runtime_install_budget=$(($(read_constant "$DEPLOY_SCRIPT" "RUNTIME_INSTALL_POLL_ATTEMPTS") *
     $(read_constant "$DEPLOY_SCRIPT" "RUNTIME_INSTALL_POLL_INTERVAL_SECONDS")))
@@ -1234,27 +1163,10 @@ runtime_install_budget=$(($(read_constant "$DEPLOY_SCRIPT" "RUNTIME_INSTALL_POLL
     fail "SendCommand rejects a delivery timeout below 30s."
 (((runtime_install_budget - runtime_install_delivery_timeout) >= 60)) ||
     fail "The runtime install budget (${runtime_install_budget}s) must outlast its delivery timeout (${runtime_install_delivery_timeout}s) by the installer's own systemctl bounds."
-(((oidc_credential_seconds - runtime_install_budget - poll_budget) >= MIN_OPERATIONAL_HEADROOM_SECONDS)) ||
-    fail "The OIDC credential (${oidc_credential_seconds}s) must leave ${MIN_OPERATIONAL_HEADROOM_SECONDS}s above the runtime install (${runtime_install_budget}s) and deployment (${poll_budget}s) budgets."
-# The job itself must never be skipped by the scope, or deploy-frontends, which
-# needs it, would be skipped too for every push that does not touch the API.
-[[ "$(printf '%s\n' "$deploy_job" | grep -c '^    if:')" == 1 ]] || fail "deploy-api must keep exactly one job-level if."
-assert_contains "$deploy_job" "    if: github.event_name == 'push' && github.ref == 'refs/heads/main'" \
-    "deploy-api's job-level if must stay the push condition alone."
-assert_absent "$(printf '%s\n' "$deploy_job" | grep '^    if:')" "outputs" "deploy-api's job-level if must not read the scope."
-# deploy-frontends is skipped only by its own frontend scope
-# (frontend-release-scope.test.sh), never by this one.
-for api_scope_reference in "needs.build-and-push-api" "needs.deploy-api" "api_changed" "api_converge" "runtime_pending"; do
-    assert_absent "$(printf '%s\n' "$frontend_job" | grep '^    if:')" "$api_scope_reference" "deploy-frontends must not read the API release scope."
-done
 
-# Run numbers order installs only within one workflow. ci.yml must therefore be
-# the one workflow that runs this script, and the one the script accepts.
-for workflow in "$(dirname -- "$WORKFLOW_FILE")"/*.yml "$(dirname -- "$WORKFLOW_FILE")"/*.yaml; do
-    [[ -e "$workflow" && "$workflow" != "$WORKFLOW_FILE" ]] || continue
-    assert_absent "$(cat "$workflow")" "deploy-runtime.sh" "Only ci.yml may run deploy-runtime.sh, not $(basename -- "$workflow")."
-done
-[[ "$(basename -- "$WORKFLOW_FILE")" == "ci.yml" ]] || fail "The workflow that runs deploy-runtime.sh must be ci.yml."
+# deploy-runtime.sh still refuses any run but the CI workflow on main, and no
+# workflow runs it (above), so nothing can deliver a release to the host
+# through it.
 assert_contains "$(cat "$DEPLOY_SCRIPT")" "workflows/ci\\.yml@refs/heads/main\$'" \
     "deploy-runtime.sh must accept only the CI workflow on main."
 
