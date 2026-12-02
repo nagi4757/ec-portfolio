@@ -563,8 +563,21 @@ for owner_kind in foreign-uid foreign-gid; do
     owner_archive="$work_directory/owner-$owner_kind.tar.gz"
     craft_owner_mode_archive "$owner_archive" "$owner_kind" ||
         fail "Could not build the $owner_kind fixture."
-    tar -tvzf "$owner_archive" 2>/dev/null | grep -q "1000\|ec2-user" ||
-        fail "The $owner_kind fixture does not actually carry a foreign owner."
+    python3 - "$owner_archive" "$owner_kind" "$HOSTNAME_UNDER_TEST" <<'PY'
+import sys
+import tarfile
+
+archive, kind, hostname = sys.argv[1:]
+expected = {"foreign-uid": (1000, 1000), "foreign-gid": (0, 1000)}[kind]
+name = f"letsencrypt/archive/{hostname}/privkey1.pem"
+with tarfile.open(archive, "r:gz") as tf:
+    member = tf.getmember(name)
+    if not member.isfile():
+        sys.exit(f"{kind}: expected a regular file at {name}")
+    owner = (member.uid, member.gid)
+    if owner != expected:
+        sys.exit(f"{kind}: expected UID/GID {expected} for {name}, got {owner}")
+PY
 done
 
 for mode_kind in key-group-readable account-key-readable world-writable group-writable; do
