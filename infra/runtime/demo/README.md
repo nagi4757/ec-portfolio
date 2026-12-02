@@ -204,7 +204,9 @@ unitは`KillMode=control-group`、`KillSignal=SIGTERM`、`SendSIGKILL=yes`、`Fi
 
 ## CI駆動deployment（Phase 5F-2b）
 
-`main`へのpush時、GitHub Actionsの`deploy-api` jobが`deploy-runtime.sh`を実行します。checkout済みのwrapper、deploy script、convergence installer、systemd unitの4 artifactをbase64で送り、host側で4つすべてのSHA256を検証します。検証はtemporary directoryの作成より前に行い、1つでも不一致ならinstallerもwrapperも実行せず、hostへfileを作成・installしません。
+> **Phase 6C-5c D3 以降、CI は build-only です。** `deploy-api` job は削除され、どの workflow も`deploy-runtime.sh`を実行せず、desired image SHA も記録しません（`deploy-runtime.test.sh`が検証します）。API の release は Terraform の`ecs_api_image_sha`で行い、desired image SHA は cold standby の`od-standby`が live の task definition から設定します。この節は`deploy-runtime.sh`自体の契約として残しています。`deploy-runtime.sh`、`publish-api-image.sh`の`read-desired` / `record-desired` / `restore-desired`、backend deploy role の対応する grant は後続で整理します。
+
+`main`へのpush時、GitHub Actionsの`deploy-api` jobが`deploy-runtime.sh`を実行していました。checkout済みのwrapper、deploy script、convergence installer、systemd unitの4 artifactをbase64で送り、host側で4つすべてのSHA256を検証します。検証はtemporary directoryの作成より前に行い、1つでも不一致ならinstallerもwrapperも実行せず、hostへfileを作成・installしません。
 
 4 artifactが一致した場合だけtemporary bundleを作成してinstallerを実行し、installer成功後にinstall済みwrapperを実行します。EC2がSSM managed instanceとして`Online`でなければ従来どおりzero `SendCommand`、zero auto-startで成功終了し、installationとdeploymentは次のOnline機会までdeferします。
 
@@ -227,9 +229,8 @@ CI側は`concurrency` groupでもjobの重複を抑止しますが、hostのlock
 
 `main`へのpushは、変更した範囲だけをリリースします。
 
-- `build-and-push-api`は`publish-api-image.sh release-scope`で`api_changed`、`api_converge`、`runtime_pending`を判定します。`apps/api`が変わらないpushでは、imageを公開しません。
-- desired image SHAは`deploy-api`が記録します。runtime 4 artifactも変わるreleaseでは、`deploy-runtime.sh install-runtime`がOnlineのhostへruntimeを導入し、digestを検証してから記録します。offlineなら記録せずにjobが失敗します。
-- 記録後にreleaseが失敗・取消された場合は、`restore-desired`が元の値へ戻し、読み戻して確認します。ただし強制取消やrunnerの消失ではこのstepが実行されないため、best-effortです。`RESTORE NOT CONFIRMED`が出た場合や、record後にrunが異常終了した場合は、次回のhost起動と次の`main` pushの前に、desiredを元のSHA（`Remember the desired API image this release replaces`のlogに出力）へ戻してください。
+- `build-and-push-api`は`publish-api-image.sh release-scope`で`api_changed`、`api_converge`、`runtime_pending`を判定します。`apps/api`が変わらないpushでは、imageを公開しません。CI build-only 以降、job が使うのは`api_changed`だけです。
+- CI は desired image SHA を記録せず、host へ runtime を導入しません（Phase 6C-5c D3）。以前は`deploy-api`が、runtime を`deploy-runtime.sh install-runtime`で導入してから desired を記録し、失敗時は`restore-desired`で戻していました。
 
 hostへのruntime導入（`install-runtime`、runtimeのみのrelease、deploy commandのinstaller）は、すべて上記のlockの下で行い、次の順序を守ります。
 
@@ -279,16 +280,10 @@ recordが読めない、またはrun numberとSHAが食い違ってすべての�
 #### 契約の順序
 
 ```
-configured waits 666秒 < CI polling 900秒 < OIDC credential 1200秒 < job timeout 1800秒
+configured waits 666秒 < polling 900秒
 ```
 
-`deploy-runtime.test.sh`がこの順序と最低 180秒の headroom を検証します。値はすべて source of truth から読み取ります。
-
-- 各 budget は `deploy-api.sh` と `deploy-runtime.sh` の定数から
-- `role-duration-seconds` と `timeout-minutes` は `ci.yml` の `deploy-api` job から
-- 要求する credential duration が role の `max_session_duration` を超えていないかは `github_actions_backend_deploy.tf` から
-
-なお job timeout と credential duration は **clock の起点が異なります**。job timeout は job 開始時点から、credential duration は credential 発行時点から数えます。したがって `1800 > 1200` は運用上の余裕であって、credential が必ず先に失効することの証明ではありません。
+`deploy-runtime.test.sh`がこの順序と最低 180秒の headroom を検証します。値は `deploy-api.sh` と `deploy-runtime.sh` の定数から読み取ります。`deploy-api` job がなくなったため（CI build-only）、以前の OIDC credential（1200秒）と job timeout（1800秒）との順序は検証対象から外しました。
 
 `deploy-api.sh`の readiness 設定や stop grace を変更する場合は、polling budget も合わせて見直してください。
 

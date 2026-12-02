@@ -326,6 +326,7 @@ assert_contains "$calls" "docker build --tag 000000000000.dkr.ecr.ap-northeast-1
 assert_contains "$calls" "docker push 000000000000.dkr.ecr.ap-northeast-1.amazonaws.com/ec-portfolio-demo-api:$code_sha" \
     "The immutable tag must be pushed."
 assert_contains "$calls" "docker logout" "The runner must log out of ECR."
+assert_absent "$calls" "put-parameter" "Publishing an image must never write deployment state."
 assert_contains "$calls" "docker image inspect --format {{.Config.User}}" \
     "The pushed artifact must be checked for the non-root runtime user."
 assert_contains "$calls" "docker image inspect --format {{json .Config.Entrypoint}}" \
