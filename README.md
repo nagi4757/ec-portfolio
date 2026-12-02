@@ -159,20 +159,20 @@ flowchart TD
     DK --> PUB
     PUB --> GUARD{Flyway migration<br/>changed?}
     GUARD -->|yes| STOP[fail-closed<br/>record pending SHA<br/>manual release required]
-    GUARD -->|no| REC[record desired SHA]
-    REC --> DAPI[Deploy API]
-    DAPI --> DFE[Deploy Store / Admin]
+    GUARD -->|no| IMG[immutable image in ECR<br/>build-only]
+    IMG --> DFE[Deploy Store / Admin]
     BE --> DFE
     FE --> DFE
     DK --> DFE
-    STOP -.-> SKIP[Deploy jobs skipped]
+    STOP -.-> SKIP[Frontend deploy skipped]
+    IMG -.-> PIN[API release:<br/>Terraform ecs_api_image_sha pin]
 ```
 
 - **Production image の検証** — 実行イメージに JAR 以外のビルド成果物が残っていないこと、RDS の CA bundle が正しい権限で存在すること、環境変数やレイヤー履歴に secret が含まれないことを CI が確認します。
-- **Migration guard** — 最後に正常稼働した release と今回の commit の間に Flyway の migration ファイルまたは設定の差分があれば、自動デプロイを停止します。対象 SHA は「保留中の migration release」として Parameter Store に記録され、手動 release の入力になります。
+- **Migration guard** — 最後に正常稼働した release と今回の commit の間に Flyway の migration ファイルまたは設定の差分があれば、publish job を fail-closed で止めます。対象 SHA は「保留中の migration release」として Parameter Store に記録され、手動 release の入力になります。
 - **3 つの release state** — 「デプロイすべき SHA」「最後に正常稼働した SHA」「migration 待ちの SHA」を Parameter Store で管理します。ロールバック先が存在しない release は publish 時点で拒否します。
-- **desired state への収束** — EC2 が停止中でもデプロイ job は失敗せず、対象 SHA を記録して終了します。起動時に systemd unit がその SHA へ収束させます。
-- **frontend / backend の順序** — frontend のデプロイは API のデプロイ成功を前提とします。migration guard で止まった release や online な host へのデプロイが失敗した release で frontend だけが先行すると、稼働中の backend に存在しない endpoint を呼び出すためです。ただし host が offline の場合、API のデプロイは desired SHA を記録して正常終了するため frontend が先に出ます。この場合は host の起動後に backend が収束するまでの一時的な window が生じます。
+- **build-only CI** — CI は API image を publish するだけで、desired SHA の記録や host へのデプロイは行いません（Phase 6C-5c D3）。API の release は Terraform の `ecs_api_image_sha` を pin する PR と、承認済みの plan / apply で行います。
+- **frontend / backend の順序** — frontend のデプロイは API image の publish 成功を前提とします。migration guard で止まった release で frontend だけが先行すると、稼働中の backend に存在しない endpoint を呼び出すためです。CI は API をデプロイしないため、新しい endpoint を必要とする frontend は、対応する `ecs_api_image_sha` の apply 後に `demo-frontend` の承認を行います。
 - **short-lived credential** — GitHub Actions は OIDC で AWS role を assume します。static な access key は保存していません。
 
 ## Security

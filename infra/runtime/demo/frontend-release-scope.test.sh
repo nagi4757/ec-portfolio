@@ -350,7 +350,7 @@ for forbidden in "environment:" "id-token" "aws-actions" "secrets." "write"; do
 done
 
 frontend_needs="$(read_job_needs deploy-frontends)"
-for required_need in backend frontend docker deploy-api frontend-release-scope; do
+for required_need in backend frontend docker build-and-push-api frontend-release-scope; do
     printf '%s\n' "$frontend_needs" | grep -qx -- "$required_need" ||
         fail "deploy-frontends must keep needing $required_need."
 done
