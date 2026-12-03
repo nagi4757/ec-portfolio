@@ -2,11 +2,11 @@
 
 # Tests for the Phase 6C-5c cold standby runtime policies.
 #
-# README.md carries five reviewed documents under "Phase 6C-5c cold standby
+# README.md carries four reviewed documents under "Phase 6C-5c cold standby
 # runtime permissions", the customer managed policies an administrator creates
 # from it (ECPortfolioTerraformApplyRuntimeOrchestration,
 # ECPortfolioTerraformApplyColdStandby, ECPortfolioColdStandbyOperator,
-# ECPortfolioColdStandbyRehearsal, ECPortfolioTerraformPlanRuntimeOrchestration).
+# ECPortfolioTerraformPlanRuntimeOrchestration).
 # This suite reads them from the README, so what it checks is what gets pasted,
 # and:
 #   - pins the canonical SHA-256 of each (policy-gate.sh canonical) and checks
@@ -16,7 +16,7 @@
 #     read-only Plan apart from the definition check the provider makes while
 #     it plans, the exact redrive denial, no wildcard, the size limit;
 #   - checks that ECPortfolioAccessAdmin's CustomerManagedPolicyRead lists the
-#     five policies by exact ARN;
+#     four policies by exact ARN;
 #   - mutates the documents and requires the gate to reject every mutant, so the
 #     gate is shown to catch what it claims to.
 #
@@ -33,7 +33,6 @@ readonly GATE_SCRIPT="$SCRIPT_DIRECTORY/policy-gate.sh"
 readonly APPLY_SHA="326e60d18d480c759f259c330aed3ce83e76d09a57c7c10c9afaabbe17d632f7"
 readonly STANDBY_SHA="01f97613658bd6bfefd6ddf605c1dd1766f905f1eeb168ecfa20745c86ee569d"
 readonly OPERATOR_SHA="740d96e849a4708c68940e9255e7e53e609db3e120cf5d3c660676b4655938fe"
-readonly REHEARSAL_SHA="cfb235207f62cf0e969781bc919f9fea62852cf079929e12356bb16b76ac4405"
 readonly PLAN_SHA="0cddfdab77886feef085f7382ab373ff4812ea2f7553cd37729dba482cfda8fd"
 # The Plan document before the definition check, kept in IAM as the rollback version.
 readonly PLAN_PREVIOUS_SHA="f885a264c5798030da5c918b21b594579f5202417cf89a4be8d4134ba8afc84b"
@@ -41,14 +40,13 @@ readonly PLAN_PREVIOUS_SHA="f885a264c5798030da5c918b21b594579f5202417cf89a4be8d4
 readonly APPLY_HEADING='### `ECPortfolioTerraformApplyRuntimeOrchestration`'
 readonly STANDBY_HEADING='### `ECPortfolioTerraformApplyColdStandby`'
 readonly OPERATOR_HEADING='### `ECPortfolioColdStandbyOperator`'
-readonly REHEARSAL_HEADING='### `ECPortfolioColdStandbyRehearsal`'
 readonly PLAN_HEADING='### `ECPortfolioTerraformPlanRuntimeOrchestration`'
 readonly ACCESS_ADMIN_HEADING='### `ECPortfolioAccessAdmin` inline policy'
 readonly PLAN_CHANGE_HEADING='### Adding the definition check to the Plan policy'
 
 # The shape gate. Input: one policy document. Argument: $kind (apply, standby,
-# operator, rehearsal or plan). Output: one line per violation; none means the
-# document passes.
+# operator or plan). Output: one line per violation; none means the document
+# passes.
 readonly SHAPE_GATE='
 def as_list: if type == "array" then . else [.] end;
 def glob_regex: "^" + (gsub("(?<c>[\\\\.+^$(){}|\\[\\]])"; "\\\(.c)") | gsub("\\*"; ".*") | gsub("\\?"; ".")) + "$";
@@ -76,7 +74,6 @@ def legacy_schedule_arns: [("rds-start", "ec2-start", "ec2-stop", "rds-stop")
 def document_arns: [("od-readiness", "spot-smoke") | region_arn("ssm"; "document/ec-portfolio-demo-\(.)")];
 def group_arn: region_arn("autoscaling"; "autoScalingGroup:*:autoScalingGroupName/ec-portfolio-demo-ecs-spot");
 def standby_instance_arn: region_arn("ec2"; "instance/i-01aab176822e4e38c");
-def standby_interface_arn: region_arn("ec2"; "network-interface/eni-082890a259bcbe151");
 def database_arn: region_arn("rds"; "db:ec-portfolio-demo-mariadb");
 
 # Every action a document may grant, with the exact resources it may name.
@@ -116,9 +113,6 @@ def action_table: {
     "rds:StartDBInstance": [database_arn], "rds:StopDBInstance": [database_arn],
     "dynamodb:GetItem": [table_arn], "dynamodb:PutItem": [table_arn], "dynamodb:DeleteItem": [table_arn]
   },
-  rehearsal: {
-    "ec2:ModifyNetworkInterfaceAttribute": [standby_interface_arn, standby_instance_arn]
-  },
   plan: (
     ([("states:DescribeStateMachine", "states:ListStateMachineVersions", "states:ListTagsForResource",
        "states:ListExecutions")
@@ -143,8 +137,6 @@ def required_condition($kind; $actions; $resources):
   if ($actions == ["iam:PassRole"]) then {StringEquals: {"iam:PassedToService": role_services[$resources[0]]}}
   elif $actions == ["autoscaling:PutScheduledUpdateGroupAction"] then
     {NumericEquals: {"autoscaling:MinSize": "0"}, NumericLessThanEquals: {"autoscaling:MaxSize": "2"}}
-  elif $actions == ["ec2:ModifyNetworkInterfaceAttribute"] then
-    {StringEquals: {"ec2:Attribute/AssociatePublicIpAddress": ["false", "true"]}}
   elif $kind == "operator" and ($actions | any(startswith("dynamodb:"))) then
     {"ForAllValues:StringEquals": {"dynamodb:LeadingKeys": leading_keys}, Null: {"dynamodb:LeadingKeys": "false"}}
   else null end;
@@ -158,7 +150,7 @@ def plan_definition_check: ["states:ValidateStateMachineDefinition"];
 
 # Actions that must stay sole occupants of their statement, so a condition meant
 # for them cannot be widened to another action.
-def solitary: ["iam:PassRole", "autoscaling:PutScheduledUpdateGroupAction", "ec2:ModifyNetworkInterfaceAttribute"];
+def solitary: ["iam:PassRole", "autoscaling:PutScheduledUpdateGroupAction"];
 
 def forbidden_actions: [
   "states:RedriveExecution", "ec2:AssociateAddress", "ec2:DisassociateAddress", "ec2:TerminateInstances",
@@ -214,7 +206,7 @@ def statement_violations($kind):
           (if $kind == "plan" and (($a | test(":(Describe|List|Get)[A-Za-z]*$")) | not)
               and (plan_definition_check | index($a) | not)
            then "\($sid): non-read action \($a) in the Plan document" else empty end)),
-      (if ($actions | map(select(. as $a | solitary | index($a))) | length) > 0 and (($actions | length) != 1 or ($resources | length) != 1 and $actions != ["ec2:ModifyNetworkInterfaceAttribute"])
+      (if ($actions | map(select(. as $a | solitary | index($a))) | length) > 0 and (($actions | length) != 1 or ($resources | length) != 1)
        then "\($sid): \($actions | join(",")) must stand alone on one resource" else empty end),
       (required_condition($kind; $actions; $resources) as $want
         | ($s.Condition // null | normalized_condition) as $got
@@ -231,7 +223,6 @@ def coverage($kind):
             "events:PutRule": rule_arns, "scheduler:CreateSchedule": new_schedule_arns},
     standby: {"ssm:CreateDocument": document_arns, "scheduler:UpdateSchedule": legacy_schedule_arns},
     operator: {"ec2:StopInstances": [standby_instance_arn], "rds:StopDBInstance": [database_arn]},
-    rehearsal: {"ec2:ModifyNetworkInterfaceAttribute": [standby_interface_arn]},
     plan: {"states:DescribeStateMachine": machine_arns, "states:DescribeExecution": execution_arns,
            "iam:ListRolePolicies": role_arns, "events:DescribeRule": rule_arns, "ssm:GetDocument": document_arns}
   }[$kind];
@@ -266,18 +257,18 @@ def policy_violations($kind):
 policy_violations($kind)
 '
 
-# The AccessAdmin read list: exactly the five new ARNs among the references, no
+# The AccessAdmin read list: exactly the four new ARNs among the references, no
 # pattern, no duplicate. Input: the AccessAdmin inline policy. Output: violations.
 readonly ACCESS_ADMIN_GATE='
 def new_policies: ["ECPortfolioTerraformPlanRuntimeOrchestration", "ECPortfolioTerraformApplyRuntimeOrchestration",
-  "ECPortfolioTerraformApplyColdStandby", "ECPortfolioColdStandbyOperator", "ECPortfolioColdStandbyRehearsal"];
+  "ECPortfolioTerraformApplyColdStandby", "ECPortfolioColdStandbyOperator"];
 [.Statement[] | select(.Sid == "CustomerManagedPolicyRead")] as $s
 | if ($s | length) != 1 then "CustomerManagedPolicyRead appears \($s | length) times"
   else ($s[0].Resource | if type == "array" then . else [.] end) as $r
     | (new_policies[] as $p | if ($r | index("arn:aws:iam::<ACCOUNT_ID>:policy/\($p)")) == null then "missing \($p)" else empty end),
       ($r[] | select(test("[*?]")) | "pattern \(.)"),
       (if ($r | length) != ($r | unique | length) then "duplicate ARN" else empty end),
-      (if ($r | length) != 25 then "expected 25 ARNs, found \($r | length)" else empty end)
+      (if ($r | length) != 24 then "expected 24 ARNs, found \($r | length)" else empty end)
   end
 '
 
@@ -336,13 +327,13 @@ run_gate() {
 
 work_directory="$(mktemp -d /tmp/ec-portfolio-cold-standby-policy-test.XXXXXX)"
 
-kinds=(apply standby operator rehearsal plan)
-headings=("$APPLY_HEADING" "$STANDBY_HEADING" "$OPERATOR_HEADING" "$REHEARSAL_HEADING" "$PLAN_HEADING")
-digests=("$APPLY_SHA" "$STANDBY_SHA" "$OPERATOR_SHA" "$REHEARSAL_SHA" "$PLAN_SHA")
+kinds=(apply standby operator plan)
+headings=("$APPLY_HEADING" "$STANDBY_HEADING" "$OPERATOR_HEADING" "$PLAN_HEADING")
+digests=("$APPLY_SHA" "$STANDBY_SHA" "$OPERATOR_SHA" "$PLAN_SHA")
 
 # --- 1. the documents as written: pinned digests and a clean shape gate -------
 
-for index in 0 1 2 3 4; do
+for index in 0 1 2 3; do
     kind="${kinds[$index]}"
     document="$work_directory/$kind.json"
     extract_block "$README" "${headings[$index]}" "$document"
@@ -499,22 +490,6 @@ expect_rejected operator "AssociateAddress added" \
 expect_rejected operator "a condition on the instance statement" \
     'st("StartStopExactOnDemandStandby").Condition = {"StringEquals": {"aws:RequestedRegion": "ap-northeast-1"}}'
 
-expect_rejected rehearsal "interface attribute without its condition" 'st("ToggleOnDemandPublicIpv4Assignment") |= del(.Condition)'
-expect_rejected rehearsal "source/destination check instead" \
-    'st("ToggleOnDemandPublicIpv4Assignment").Condition = {"StringEquals": {"ec2:Attribute/SourceDestCheck": ["true", "false"]}}'
-expect_rejected rehearsal "any attribute through ec2:Attribute" \
-    'st("ToggleOnDemandPublicIpv4Assignment").Condition = {"StringLike": {"ec2:Attribute": "*"}}'
-expect_rejected rehearsal "any interface" \
-    'st("ToggleOnDemandPublicIpv4Assignment").Resource = "arn:aws:ec2:ap-northeast-1:<ACCOUNT_ID>:network-interface/*"'
-expect_rejected rehearsal "a security group among the resources" \
-    'st("ToggleOnDemandPublicIpv4Assignment").Resource += ["arn:aws:ec2:ap-northeast-1:<ACCOUNT_ID>:security-group/*"]'
-expect_rejected rehearsal "ModifyInstanceAttribute added" 'st("ToggleOnDemandPublicIpv4Assignment").Action = ["ec2:ModifyNetworkInterfaceAttribute", "ec2:ModifyInstanceAttribute"]'
-expect_rejected rehearsal "TestState back on *" '.Statement += [{"Sid": "TestRuntimeStates", "Effect": "Allow", "Action": "states:TestState", "Resource": "*"}]'
-expect_rejected rehearsal "TestState next to the interface attribute" 'st("ToggleOnDemandPublicIpv4Assignment").Action = ["ec2:ModifyNetworkInterfaceAttribute", "states:TestState"]'
-expect_rejected rehearsal "StartExecution through the rehearsal" 'st("ToggleOnDemandPublicIpv4Assignment").Action = ["ec2:ModifyNetworkInterfaceAttribute", "states:StartExecution"]'
-expect_rejected rehearsal "any instance instead of the On-Demand host" 'st("ToggleOnDemandPublicIpv4Assignment").Resource = ["arn:aws:ec2:ap-northeast-1:<ACCOUNT_ID>:network-interface/eni-082890a259bcbe151"] | st("ToggleOnDemandPublicIpv4Assignment").Resource |= . + ["arn:aws:ec2:ap-northeast-1:<ACCOUNT_ID>:instance/*"]'
-expect_rejected rehearsal "a third attribute value" 'st("ToggleOnDemandPublicIpv4Assignment").Condition.StringEquals["ec2:Attribute/AssociatePublicIpAddress"] += ["*"]'
-
 expect_rejected plan "a write action" 'st("ReadExactRuntimeStateMachines").Action += ["states:StartExecution"]'
 expect_rejected plan "control item writes" 'st("ReadExactRuntimeControlTable").Action += ["dynamodb:PutItem"]'
 expect_rejected plan "redrive Deny removed" 'del(.Statement[] | select(.Sid == "DenyRuntimeExecutionRedrive"))'
@@ -546,8 +521,8 @@ access_admin_rejects() {
     [[ -n "$output" ]] || fail "AccessAdmin mutant survived: $name"
     mutants=$((mutants + 1))
 }
-access_admin_rejects "rehearsal policy unread" \
-    '(.Statement[] | select(.Sid == "CustomerManagedPolicyRead") | .Resource) |= map(select(test("Rehearsal") | not))'
+access_admin_rejects "operator policy unread" \
+    '(.Statement[] | select(.Sid == "CustomerManagedPolicyRead") | .Resource) |= map(select(test("ColdStandbyOperator") | not))'
 access_admin_rejects "a policy pattern" \
     '(.Statement[] | select(.Sid == "CustomerManagedPolicyRead") | .Resource) += ["arn:aws:iam::<ACCOUNT_ID>:policy/ECPortfolio*"]'
 access_admin_rejects "a duplicate reference" \
@@ -560,4 +535,4 @@ missing="$( (extract_block "$work_directory/empty.md" "$APPLY_HEADING" "$work_di
 [[ "$missing" == *"expected the heading exactly once, found 0"* ]] ||
     fail "a README without the section must fail the extraction: $missing"
 
-printf '[cold-standby-policy-test] PASS (5 documents pinned and gated, AccessAdmin read list checked, %d mutants rejected)\n' "$mutants"
+printf '[cold-standby-policy-test] PASS (4 documents pinned and gated, AccessAdmin read list checked, %d mutants rejected)\n' "$mutants"

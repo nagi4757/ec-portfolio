@@ -231,8 +231,7 @@ step 2.
         "arn:aws:iam::<ACCOUNT_ID>:policy/ECPortfolioTerraformPlanRuntimeOrchestration",
         "arn:aws:iam::<ACCOUNT_ID>:policy/ECPortfolioTerraformApplyRuntimeOrchestration",
         "arn:aws:iam::<ACCOUNT_ID>:policy/ECPortfolioTerraformApplyColdStandby",
-        "arn:aws:iam::<ACCOUNT_ID>:policy/ECPortfolioColdStandbyOperator",
-        "arn:aws:iam::<ACCOUNT_ID>:policy/ECPortfolioColdStandbyRehearsal"
+        "arn:aws:iam::<ACCOUNT_ID>:policy/ECPortfolioColdStandbyOperator"
       ]
     },
     {
@@ -300,9 +299,11 @@ The thirteenth, `ECPortfolioOriginEipAssociation`, follows the same rule (see
 So do the sixth Plan policy, `ECPortfolioTerraformPlanMeasurementStack`, and the
 fourteenth Apply policy, `ECPortfolioTerraformApplyMeasurementStack` (see
 [Phase 6C-5c measurement stack permissions](#phase-6c-5c-measurement-stack-permissions)),
-and the five cold standby policies: the seventh Plan policy and the fifteenth to
-eighteenth Apply policies (see
+and the cold standby policies: the seventh Plan policy and the fifteenth to
+seventeenth Apply policies (see
 [Phase 6C-5c cold standby runtime permissions](#phase-6c-5c-cold-standby-runtime-permissions)).
+The eighteenth Apply policy, the rehearsal policy, was removed after the
+rehearsal (see [Removing the rehearsal policy](#removing-the-rehearsal-policy)).
 
 `OriginTlsPolicyVersionWrite`: rotating the `X-Origin-Verify` token ends with
 CloudFront sending the new token (step `OR4` in the runtime README). That needs
@@ -381,7 +382,7 @@ rendering of it from merged `main`.
 4. Verify read-only, as `ec-portfolio-access-admin`: the step 5 checks of the
    bootstrap, the reserved role reads (`iam:GetRole`, `iam:ListRolePolicies`,
    `iam:GetRolePolicy`, `iam:ListAttachedRolePolicies`), `iam:GetPolicy` and
-   `iam:ListPolicyVersions` on each of the 25 customer managed policies, and
+   `iam:ListPolicyVersions` on each of the 24 customer managed policies, and
    an AccessDenied from `iam:GetPolicy` on an AWS managed policy outside the
    list (for example `arn:aws:iam::aws:policy/ReadOnlyAccess`).
 5. Run the discovery again; its baseline must equal the previous one.
@@ -514,7 +515,8 @@ profile or retry:
   DynamoDB or EventBridge action, an EventBridge Scheduler action outside the
   exact list it already has, or any of the actions the cold standby customer
   managed policies own: starting or stopping an instance or a database,
-  changing a network interface attribute, managing a Systems Manager document,
+  changing a network interface attribute (owned by the rehearsal policy until
+  it was removed), managing a Systems Manager document,
   or putting or deleting an Auto Scaling scheduled action. A `*`, a service
   wildcard, a pattern that matches one of those actions, an action name with
   characters outside an IAM action name and Allow with NotAction all count as a
@@ -2659,77 +2661,6 @@ Canonical SHA-256: `740d96e849a4708c68940e9255e7e53e609db3e120cf5d3c660676b46559
   vacuously. Run records, instance records and promotion history stay the state
   machines' alone.
 
-### `ECPortfolioColdStandbyRehearsal`
-
-Maintained by hand; this root does not manage it. Temporary: attached for the
-pre-cutover rehearsal of the On-Demand public IPv4, and removed afterwards (see
-[Removing the rehearsal policy](#removing-the-rehearsal-policy)). Nothing in the
-production runbook depends on it: a manual failover moves the Elastic IP first
-and needs no public IPv4 on the On-Demand host.
-
-It grants one action. The rehearsal needs it for the dry runs that prove the
-attachment and for putting the attribute back by hand if a failover fails; the
-state machines change the attribute with their own role. `states:TestState` is
-no longer in it (see
-[Removing `states:TestState` from the rehearsal policy](#removing-statestestate-from-the-rehearsal-policy)).
-
-```json
-{
-  "Version": "2012-10-17",
-  "Statement": [
-    {
-      "Sid": "ToggleOnDemandPublicIpv4Assignment",
-      "Effect": "Allow",
-      "Action": "ec2:ModifyNetworkInterfaceAttribute",
-      "Resource": [
-        "arn:aws:ec2:ap-northeast-1:<ACCOUNT_ID>:network-interface/eni-082890a259bcbe151",
-        "arn:aws:ec2:ap-northeast-1:<ACCOUNT_ID>:instance/i-01aab176822e4e38c"
-      ],
-      "Condition": {
-        "StringEquals": {
-          "ec2:Attribute/AssociatePublicIpAddress": [
-            "true",
-            "false"
-          ]
-        }
-      }
-    }
-  ]
-}
-```
-
-Canonical SHA-256: `cfb235207f62cf0e969781bc919f9fea62852cf079929e12356bb16b76ac4405`. 402 of 6,144 characters.
-
-#### Scope of `ec2:ModifyNetworkInterfaceAttribute`
-
-The action changes one attribute of a network interface per call: its security
-groups, source/destination check, description, delete-on-termination, ENA
-Express, connection tracking, associated subnets, primary IPv6 or public IPv4
-assignment. Granted bare on the On-Demand host's primary network interface, it
-would let the operator replace the host's security groups or turn off its
-source/destination check. The statement narrows it three ways:
-
-1. **Resource:** the On-Demand primary network interface and the On-Demand
-   instance, by ID. No other interface or instance.
-2. **Attribute:** `ec2:Attribute/AssociatePublicIpAddress` must be present with
-   the value `true` or `false`. A call that changes any other attribute does not
-   carry that key, so `StringEquals` fails and the request is denied. The API
-   takes one attribute per call, so a call cannot add a second attribute to an
-   allowed one.
-3. **Security groups:** `security-group` is not among the resources, so a call
-   that names security groups is not authorized for them even if the condition
-   were satisfied.
-
-The service reference lists `ec2:Attribute/${AttributeName}` for this action,
-but not the exact value it carries for `AssociatePublicIpAddress`. The
-condition therefore fails closed: if the value is spelled differently, the
-legitimate call is denied, never a different one allowed. The dry-run matrix in
-[Verification](#verification-of-the-cold-standby-policies) decides before the rehearsal: both values of
-the public IPv4 assignment must return `DryRunOperation`, and source/destination
-check, description, delete-on-termination and security groups must return
-`UnauthorizedOperation`. Any other outcome is a STOP and a change to this
-document, not a wider grant.
-
 ### `ECPortfolioTerraformPlanRuntimeOrchestration`
 
 Maintained by hand; this root does not manage it. The Plan permission set's reads
@@ -2868,39 +2799,22 @@ Canonical SHA-256: `0cddfdab77886feef085f7382ab373ff4812ea2f7553cd37729dba482cfd
 ### Verification of the cold standby policies
 
 Offline, on every pull request: `scripts/cold-standby-policy.test.sh` reads the
-five documents from this README, checks their recorded digests, runs a shape
+four documents from this README, checks their recorded digests, runs a shape
 gate (exact resources, exact conditions, read-only Plan apart from the definition
 check, no forbidden action, the exact redrive denial, sizes) and requires the gate
 to reject a set of mutants.
-It also checks that `CustomerManagedPolicyRead` lists the five policies.
+It also checks that `CustomerManagedPolicyRead` lists the four policies.
 
 After the policies are attached, read-only, each separately approved:
 
-1. Discovery: Plan lists 7 references and Apply 18; nothing else changed.
-2. The five policies read back as AccessAdmin: one version, the default
+1. Discovery: Plan lists 7 references and Apply 17; nothing else changed.
+2. The four policies read back as AccessAdmin: one version, the default
    (two for the Plan policy once the definition check below is applied),
    attached once, and documents whose canonical SHA-256 (account ID replaced by
    `<ACCOUNT_ID>`) is the one recorded here.
-3. The dry-run matrix, as Apply, with `--dry-run` only (no attribute is changed):
-
-   | Call on the On-Demand primary network interface | Expected |
-   | --- | --- |
-   | `--associate-public-ip-address` | `DryRunOperation` |
-   | `--no-associate-public-ip-address` | `DryRunOperation` |
-   | `--source-dest-check` / `--no-source-dest-check` | `UnauthorizedOperation` |
-   | `--description Value=x` | `UnauthorizedOperation` |
-   | `--groups <the current security group>` | `UnauthorizedOperation` |
-   | `--attachment AttachmentId=<id>,DeleteOnTermination=true` | `UnauthorizedOperation` |
-   | `--associate-public-ip-address` on any other interface | `UnauthorizedOperation` |
-
-   `StartInstances`, `StopInstances`, `StartDBInstance` and `StopDBInstance`
-   with `--dry-run` where the API offers it (EC2), on the exact resources
-   (`DryRunOperation`) and on another instance (`UnauthorizedOperation`).
-
-A dry run proves the authorization and that EC2 accepts the request; it does not
-prove that a public IPv4 is assigned, that the host reaches ECR or Systems
-Manager, or that the address is released afterwards. That is the rehearsal's
-job, approved separately.
+3. `StartInstances`, `StopInstances`, `StartDBInstance` and `StopDBInstance`,
+   as Apply, with `--dry-run` where the API offers it (EC2), on the exact
+   resources (`DryRunOperation`) and on another instance (`UnauthorizedOperation`).
 
 ### Order after merge
 
@@ -2931,34 +2845,36 @@ Each step is approved separately; any AccessDenied or unexpected plan is a STOP.
 
 ### Removing the rehearsal policy
 
-After the rehearsal, the administrator detaches
-`ECPortfolioColdStandbyRehearsal` from `ECPortfolioTerraformApply`, provisions,
-and deletes it; a change to this README then removes it from
-`CustomerManagedPolicyRead` (25 → 24) and from the test. Discovery shows 17
-Apply references. Keeping it attached longer is a separate, recorded decision.
+`ECPortfolioColdStandbyRehearsal` was the eighteenth Apply policy, maintained by
+hand and attached only for the pre-cutover rehearsal of the On-Demand public
+IPv4. It granted `ec2:ModifyNetworkInterfaceAttribute` on the On-Demand primary
+network interface and instance, for `ec2:Attribute/AssociatePublicIpAddress`
+`true` or `false` only. The state machines change that attribute with their own
+role, and nothing in the production runbook depends on the policy. Its first
+version also allowed `states:TestState` on `*`, removed before the rehearsal
+(PR #94). Its last reviewed document had the canonical SHA-256
+`cfb235207f62cf0e969781bc919f9fea62852cf079929e12356bb16b76ac4405`; that
+document and its review stay in the Git history of this README (PR #78, PR #94).
 
-### Removing `states:TestState` from the rehearsal policy
+Each step is approved separately; any AccessDenied or difference is a STOP.
 
-The first version of `ECPortfolioColdStandbyRehearsal` also allowed
-`states:TestState` on `*`, for single-state checks of the state machine tasks.
-Those checks were dropped and nothing in the rehearsal calls the action. Kept,
-it would let an Apply session run any state of a definition with a role
-`ECPortfolioTerraformApplyRuntimeOrchestration` may pass (the orchestrator or
-the EIP writer), outside the state machines' arming, lease and write-window
-checks. The document above is the first version without that statement and
-nothing else changed.
+1. After the rehearsal, the administrator detaches the policy from
+   `ECPortfolioTerraformApply` and provisions. Done on 2026-12-02: the discovery
+   showed Apply 17 and Plan 7 references, none of them the rehearsal policy.
+2. The administrator deletes the policy; AccessAdmin has no `iam:DeletePolicy`.
+   AccessAdmin, whose `CustomerManagedPolicyRead` still names it, then gets
+   `NoSuchEntity` from `iam:GetPolicy` on its ARN.
+3. This change, merged only after step 2, removes the policy from
+   `CustomerManagedPolicyRead` (25 → 24), from this README and from
+   `scripts/cold-standby-policy.test.sh`.
+4. `ECPortfolioAccessAdmin` update from merged `main`, as in
+   [Changing the `ECPortfolioAccessAdmin` policy](#changing-the-ecportfolioaccessadmin-policy),
+   now with 24 customer managed policies.
+5. Discovery: Apply 17 and Plan 7 references, and the baseline equals the
+   previous one.
 
-The policy is not attached outside a rehearsal. Each step is approved
-separately:
-
-1. The administrator creates the new document as a new default version,
-   checking its canonical SHA-256 first, and deletes the previous version so
-   that no version with `states:TestState` can be made the default again. The
-   policy then has one version.
-2. `ECPortfolioAccessAdmin` reads it back: one version, the default one, and
-   the canonical SHA-256 recorded above.
-3. The rehearsal tools that pin this document are re-pinned to it before the
-   rehearsal is approved.
+A later rehearsal that needs the grant again starts from a new reviewed
+document.
 
 ### Adding the definition check to the Plan policy
 
