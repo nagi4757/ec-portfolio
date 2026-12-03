@@ -37,8 +37,10 @@ CloudFrontからEC2 originへの通信はHTTPS `443`だけを使用します。N
 | `configure-acme.sh` | Certbot/Route 53 DNS-01によるorigin certificate発行とrenewal timer設定 |
 | `renew-origin-cert.sh` | 対象certificateだけを更新し、変更時にNginxを安全にreload |
 | `sync-origin-tls.sh` | Certbot durable state（package所有の`cli.ini`を除く`/etc/letsencrypt`）をS3へtar退避・復元するorigin TLS state永続化（Phase 6B） |
+| `refresh-origin-tls.sh` | On-Demand host専用。`sync-origin-tls.sh`をlibraryとしてsourceし、既存stateを同じlineageのより新しいarchiveへ置き換える |
 | `ec-portfolio-certbot-renew.service` | bounded certificate renewalを実行するsystemd oneshot unit |
 | `ec-portfolio-certbot-renew.timer` | missed runを補完する永続systemd timer |
+| `ec-portfolio-origin-tls-refresh.service` | On-Demand hostの起動時、Nginx・API convergence・renewalより前に`refresh-origin-tls.sh`を実行するsystemd oneshot unit（依存はorderingのみ） |
 | `ecs-memory-probe.sh` | 別の計測用 ECS cluster の計測 task で使う非必須 sidecar。host / task のメモリ指標を読み取り専用で 1 行ずつ log へ出す（Phase 6C-5c S0。本番 task definition には含めない） |
 | `ecs-measurement-load.sh` | 同じ計測 task の非必須 sidecar。同一 host の API（`127.0.0.1:8080`）へ公開 read-only GET だけを毎秒上限付きで送り、件数だけを log へ出す（Phase 6C-5c。本番 task definition・runtime bundle には含めない） |
 
@@ -418,6 +420,119 @@ certbot は `renewal-hooks/` の script と、renewal 設定内の `pre_hook` / 
 - SSE-S3（AES256）を明示、versioning 有効、noncurrent version は 90 日で失効
 - bucket policy は **insecure transport の拒否のみ**。「instance role 以外を全 Deny」のような広範な Deny は Terraform や管理者の正当な access まで遮断し復旧が困難になるため使用しません。access の絞り込みは identity 側で行います
 - instance role には固定 object 1 件に対する `s3:GetObject` と `s3:PutObject` のみ。`s3:ListBucket` は object path が固定で探索不要なため付与しません。`s3:DeleteObject` も付与しないため、host は archive を置き換えられても履歴を破壊できません
+
+### On-Demand host の起動時 TLS refresh
+
+On-Demand host（以下 OD）は disk 上の certbot state を boot 間で保持します。cold standby では普段 Spot host が certificate を更新して archive へ書き戻すため、停止していた OD の certificate は古いまま残ります。`od-readiness` は served certificate の残りが 14 日以上であることを要求するため（`infra/terraform/demo/scripts/ssm/ssm-contract.md`）、古い certificate のままでは failover が止まります。`restore` は既存 tree を上書きしないため、OD では使えません。そこで OD は boot ごとに `refresh-origin-tls.sh` で archive に追いつきます。
+
+#### refresh の契約
+
+- `refresh-origin-tls.sh` は install 済みの helper（`/usr/local/sbin/ec-portfolio-sync-origin-tls`）を library として source し、archive の取得と検証に `restore` と同じ関数（`verify_archive`、`unpack_archive`、`verify_staged_tree_safety`、`verify_restored_tree`）を使います。helper がこれらを提供しない場合は何も読まずに失敗します。`sync-origin-tls.sh` 自体は変更しません。
+- 置き換えるのは、archive が検証を通り、local と archive の両方が `origin-demo.yoonec.dev` の lineage（`live/` と `renewal/` の名前、SAN が `DNS:origin-demo.yoonec.dev` だけ）であり、archive の notAfter が local より**厳密に後**の場合だけです。同じか古い場合は何も変えずに exit 0 です。
+- staging は `/etc/.ec-portfolio-origin-tls-refresh.XXXXXX`（`/etc/letsencrypt` と同じ filesystem、root 0700）に作ります。別 filesystem なら失敗します。差し替えは 2 回の rename で、旧 tree は commit まで staging 内に残します。
+- 差し替え後に tree を再検証し、`nginx -t` を通してから、Nginx が active な場合だけ `systemctl reload nginx` します。boot 時は Nginx がこの unit の後に起動するため reload はしません。
+- 差し替え後の失敗（再検証、`nginx -t`、reload、rename、SIGTERM/timeout）では、旧 tree を戻して non-zero で終了します。rollback は exit status ではなく disk 上の状態から判断します。rollback 自体が失敗した場合は staging を削除せず、旧 tree の場所を log に出します。
+- 取得・検証・lineage・期限の判定で失敗した場合は、既存 tree に一切触れず non-zero で終了します。certbot は実行せず、archive へは書きません（S3 への呼び出しは download 1 回だけです）。
+- **local tree が無い場合は helper の `restore` に fallback** します。守る state が無く、Nginx が配信する certificate も無いためです。Spot boot と同じ read-only・検証付きの経路で、SIGKILL や電源断で 2 回の rename の間に止まった場合の回復経路にもなります。
+- 前回の refresh が残した staging directory は警告だけ出し、削除しません。旧 tree の唯一の copy である可能性があるためです。
+
+#### unit と起動順序
+
+`ec-portfolio-origin-tls-refresh.service`（`Type=oneshot`、`TimeoutStartSec=5min`）は `multi-user.target` に enable され、次の順序で動きます。
+
+```text
+network-online.target
+  -> ec-portfolio-origin-tls-refresh.service   (After=/Wants= network-online.target)
+       -> nginx.service                         (Before=, ordering only)
+       -> ec-portfolio-api-converge.service     (Before=, ordering only)
+       -> ec-portfolio-certbot-renew.service    (Before=, ordering only)
+```
+
+- `Requires=` / `RequiredBy=` などの依存は持ちません。refresh が失敗しても Nginx は既存 certificate で起動します。certificate が十分かどうかの判定は `od-readiness`（残り 14 日以上）が fail-closed で行います。
+- `ec-portfolio-api-converge.service` より前: `od-readiness` は converge がこの boot で完了したことを最初に確認するため、その時点で refresh も終わっています。待ち時間は `NOT_READY convergence-start-queued` の再確認で吸収されます。上限は `TimeoutStartSec=5min`（download は 120 秒 + 5 秒で打ち切り）で、OD boot deadline 20 分の内側です。
+- `ec-portfolio-certbot-renew.service` より前: timer は `Persistent=true` のため、停止期間をまたぐと boot 後（最大 1 時間の random delay 内）に catch-up renewal が走ります。refresh より先に走ると、古い lineage を更新して不要な発行と archive の上書きが起きるため、必ず refresh の後にします。
+
+#### install 経路
+
+- 新しく OD を構築する場合は `configure-acme.sh` が helper・env file・renewal unit と一緒に refresh script と unit を install し、enable します（`--now` なし。発行・検証直後に refresh する意味がないため）。
+- **稼働中の OD に `configure-acme.sh` を再実行してはいけません。** `certbot certonly --keep-until-expiring` は期限 30 日以内なら古い lineage を更新し、最後の `back_up_origin_tls_state` は local state を無条件に archive へ上書きします。
+- CI の `deploy-api` / `deploy-runtime.sh` / `install-api-convergence.sh` には依存しません。稼働中 OD への導入は下記の一回限りの operator 手順で行います。
+- `refresh-origin-tls.sh` と unit は Spot runtime bundle に含めず、Terraform の input でもありません。Spot bundle が含む `sync-origin-tls.sh` は変更しないため、Spot bundle、Launch Template、Auto Scaling group に差分は生じません。
+
+#### 稼働中 OD への導入手順（operator、一回限り）
+
+前提:
+
+- PR が `main` に merge 済みで、`SOURCE_SHA` が `origin/main` と一致すること。artifact は `deploy-origin-runtime.sh` と同様に `git show "$SOURCE_SHA:infra/runtime/demo/<file>"` から作り、working tree は使いません。
+- legacy schedule が OD を起動している平日 10:00-17:00 JST に行います。renewal timer（02:00 UTC = 11:00 JST、random delay 最大 1 時間）と重ならないよう 13:00-16:30 JST を推奨します。
+- identity は OD instance と `AWS-RunShellScript` に対する `ssm:SendCommand`、`ssm:GetCommandInvocation`、`ssm:DescribeInstanceInformation` を持つ既存の operator identity です（`deploy-origin-runtime.sh` と同じ要件）。IAM の変更はありません。OD の instance role は既に archive の `s3:GetObject` を持ちます。
+- 各 step は `AWS-RunShellScript` 1 回で、出力に certificate・key の内容は含めません。`/etc/letsencrypt` の内容は読みません。
+
+1. 事前確認（read-only）。結果を記録します。
+
+   ```bash
+   test -s /etc/ec-portfolio/origin-tls.env && echo env-ok
+   systemctl is-active ec-portfolio-certbot-renew.service || true   # inactive であること
+   systemctl is-enabled ec-portfolio-certbot-renew.timer
+   sha256sum /usr/local/sbin/ec-portfolio-sync-origin-tls           # SOURCE_SHA の sync-origin-tls.sh と比較
+   openssl s_client -connect 127.0.0.1:443 -servername origin-demo.yoonec.dev </dev/null 2>/dev/null |
+     openssl x509 -noout -enddate
+   ```
+
+2. helper の sha256 が `SOURCE_SHA` の `sync-origin-tls.sh` と異なる場合だけ、先に helper を入れ替えます（1 回の `AWS-RunShellScript`）。手順は step 3 と同じ形で、対象は `sync-origin-tls.sh` → `/usr/local/sbin/ec-portfolio-sync-origin-tls` の 1 file、事前に `cp -p` で `/usr/local/sbin/ec-portfolio-sync-origin-tls.pre-refresh` を残します。これで OD の helper は Spot bundle と同じ reviewed version になります。`renew-origin-cert.sh` の write-back もこの helper の `backup` を使います。
+
+3. 導入（1 回の `AWS-RunShellScript`）。payload は `refresh-origin-tls.sh` と `ec-portfolio-origin-tls-refresh.service` の base64 と SHA-256 です（約 21 KB）。host は何かを書く前に両方を検証します。
+
+   ```bash
+   set -euo pipefail
+   umask 077
+   script_b64='<base64 of refresh-origin-tls.sh at SOURCE_SHA>'
+   unit_b64='<base64 of ec-portfolio-origin-tls-refresh.service at SOURCE_SHA>'
+   [ "$(printf '%s' "$script_b64" | base64 -d | sha256sum | awk '{print $1}')" = '<script sha256>' ] || { echo 'script checksum mismatch; nothing installed' >&2; exit 1; }
+   [ "$(printf '%s' "$unit_b64" | base64 -d | sha256sum | awk '{print $1}')" = '<unit sha256>' ] || { echo 'unit checksum mismatch; nothing installed' >&2; exit 1; }
+   [ "$(sha256sum /usr/local/sbin/ec-portfolio-sync-origin-tls | awk '{print $1}')" = '<sync-origin-tls.sh sha256 at SOURCE_SHA>' ] || { echo 'helper is not the reviewed version; run step 2 first' >&2; exit 1; }
+   test -s /etc/ec-portfolio/origin-tls.env
+   if systemctl is-active --quiet ec-portfolio-certbot-renew.service; then echo 'renewal is running; retry later' >&2; exit 1; fi
+   staged="$(mktemp -d)"; trap 'rm -rf -- "$staged"' EXIT
+   printf '%s' "$script_b64" | base64 -d >"$staged/script"
+   printf '%s' "$unit_b64" | base64 -d >"$staged/unit"
+   install -o root -g root -m 0755 "$staged/script" /usr/local/sbin/ec-portfolio-refresh-origin-tls
+   install -o root -g root -m 0644 "$staged/unit" /etc/systemd/system/ec-portfolio-origin-tls-refresh.service
+   systemctl daemon-reload
+   systemctl enable ec-portfolio-origin-tls-refresh.service
+   sha256sum /usr/local/sbin/ec-portfolio-refresh-origin-tls /etc/systemd/system/ec-portfolio-origin-tls-refresh.service
+   ```
+
+   `enable` は `multi-user.target.wants/` に symlink を作るだけで、`start` はしません。稼働中の Nginx を reload しうるためです。
+
+4. 導入直後の確認（read-only）。
+
+   ```bash
+   systemctl is-enabled ec-portfolio-origin-tls-refresh.service            # enabled
+   systemctl show ec-portfolio-origin-tls-refresh.service -p FragmentPath -p Before -p After -p Wants -p Requires
+   systemctl show nginx.service -p Requires -p Requisite -p BindsTo        # refresh unit を含まないこと
+   ```
+
+5. 次回 OD boot 後（翌平日 10:00 JST の legacy 起動）の確認（read-only）。
+
+   ```bash
+   systemctl show ec-portfolio-origin-tls-refresh.service -p Result -p ExecMainStatus -p ExecMainStartTimestamp
+   journalctl -b -u ec-portfolio-origin-tls-refresh.service --no-pager      # [origin-tls] の行だけ
+   openssl s_client -connect 127.0.0.1:443 -servername origin-demo.yoonec.dev </dev/null 2>/dev/null |
+     openssl x509 -noout -enddate                                           # 残り 14 日以上
+   ls -d /etc/.ec-portfolio-origin-tls-refresh.* 2>/dev/null || echo no-leftover
+   ```
+
+   期待値は `Result=success` と、`already the newest` または `Origin TLS state refreshed.` の log です。稼働中に `systemctl start ec-portfolio-origin-tls-refresh.service` で即時確認する場合は、Nginx reload を伴いうるため別途承認を得てください。
+
+#### rollback
+
+1. `systemctl disable ec-portfolio-origin-tls-refresh.service`
+2. `rm -f /etc/systemd/system/ec-portfolio-origin-tls-refresh.service /usr/local/sbin/ec-portfolio-refresh-origin-tls && systemctl daemon-reload`
+3. step 2 を実行した場合だけ、`install -o root -g root -m 0755 /usr/local/sbin/ec-portfolio-sync-origin-tls.pre-refresh /usr/local/sbin/ec-portfolio-sync-origin-tls` を実行し、`sha256sum` が事前確認の値と一致することを確認します。
+4. certificate state の rollback は不要です。commit された refresh は同じ lineage のより新しい certificate を入れるだけです。`/etc/.ec-portfolio-origin-tls-refresh.*` が残っている場合は、`/etc/letsencrypt` が存在し `nginx -t` が通ることを確認してから削除します。`/etc/letsencrypt` が無い場合は、その directory 内の `previous` を `/etc/letsencrypt` へ戻します。どちらも中身は表示しません。
+
+Live host 上の動作（systemd の順序、`Persistent=true` の catch-up 時刻、payload の上限、operator identity の権限）は NOT VERIFIED です。オフラインで確認しているのは `sync-origin-tls.test.sh`（section 10-11）と `origin-tls-writeback.test.sh`（section 12b）までです。
 
 ## ECS EC2 Spot host の AMI pin（Phase 6C）
 
