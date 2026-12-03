@@ -25,6 +25,9 @@ NEW_FILES = ("runtime_orchestration.tf", "runtime_iam.tf", "runtime_documents.tf
 # rendered from their real HCL with the same provider-free console.
 GRANT_RESOURCES = {"scheduler.tf": ("aws_iam_role_policy.scheduler_runtime_control",), "alerts.tf": ("aws_sns_topic_policy.alerts",)}
 GRANT_LOCALS = ("alerts.tf",)
+# P3-c: the legacy schedules and the night Spot backstop, rendered the same way.
+CUTOVER_RESOURCES = {"scheduler.tf": ("aws_scheduler_schedule.runtime",), "compute_spot.tf": ("aws_autoscaling_schedule.ecs_spot_backstop",)}
+CUTOVER_LOCALS = ("scheduler.tf",)
 REF = re.compile(r'(?:data\.[A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_][A-Za-z0-9_]*|aws_[A-Za-z0-9_]+\.[A-Za-z_][A-Za-z0-9_]*|local\.[A-Za-z_][A-Za-z0-9_]*|each\.(?:value|key)|path\.module)(?:\[(?:"[^"\n]+"|[0-9]+)\]|\.[A-Za-z_][A-Za-z0-9_]*)*')
 
 
@@ -135,14 +138,16 @@ def source():
     return locals_list, resources
 
 
-def grant_source():
-    """The P3-c0 resources and the locals of their own files, nothing else from those files."""
+def grant_source(selected=None, locals_files=None):
+    """Selected resources of existing files and the locals of the listed files, nothing else from them."""
+    selected = GRANT_RESOURCES if selected is None else selected
+    locals_files = GRANT_LOCALS if locals_files is None else locals_files
     locals_list, resources = [], []
-    for name, wanted in GRANT_RESOURCES.items():
+    for name, wanted in selected.items():
         _, blocks = body((DEMO / name).read_text())
         found = []
         for kind, labels, contents in blocks:
-            if kind == "locals" and not labels and name in GRANT_LOCALS:
+            if kind == "locals" and not labels and name in locals_files:
                 if contents[1]:
                     raise ValueError("nested locals blocks")
                 locals_list.append(contents[0])
@@ -150,7 +155,7 @@ def grant_source():
                 found.append(labels[0] + "." + labels[1])
                 resources.append((labels[0] + "." + labels[1], contents))
         if sorted(found) != sorted(wanted):
-            raise ValueError("missing grant resource in " + name)
+            raise ValueError("missing selected resource in " + name)
     return locals_list, resources
 
 
@@ -254,6 +259,15 @@ def export_grants(context, terraform=TF_DEFAULT):
     runtime_locals, _ = source()
     grant_locals, resources = grant_source()
     return render(context, runtime_locals + grant_locals, resources, terraform)
+
+
+def export_cutover(context, terraform=TF_DEFAULT, backstop=True):
+    """P3-c: the four legacy schedules and the Spot backstop, with the runtime and scheduler locals.
+    A rollback source (P3-r) has no backstop: backstop=False renders the schedules alone."""
+    runtime_locals, _ = source()
+    selected = CUTOVER_RESOURCES if backstop else {"scheduler.tf": CUTOVER_RESOURCES["scheduler.tf"]}
+    cutover_locals, resources = grant_source(selected, CUTOVER_LOCALS)
+    return render(context, runtime_locals + cutover_locals, resources, terraform)
 
 
 def render(context, locals_list, resources, terraform=TF_DEFAULT):

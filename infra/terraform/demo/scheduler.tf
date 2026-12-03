@@ -6,6 +6,7 @@ locals {
     rds_start = {
       name                = "${local.name_prefix}-rds-start"
       schedule_expression = "cron(50 9 ? * MON-FRI *)"
+      state               = "DISABLED" # P3-c: day-open starts RDS; the cron stays for P3-r
       target_arn          = "arn:aws:scheduler:::aws-sdk:rds:startDBInstance"
       input = jsonencode({
         DbInstanceIdentifier = aws_db_instance.demo.identifier
@@ -14,22 +15,27 @@ locals {
     ec2_start = {
       name                = "${local.name_prefix}-ec2-start"
       schedule_expression = "cron(0 10 ? * MON-FRI *)"
+      state               = "DISABLED" # P3-c: only od-standby starts the On-Demand host
       target_arn          = "arn:aws:scheduler:::aws-sdk:ec2:startInstances"
       input = jsonencode({
         InstanceIds = [aws_instance.demo.id]
       })
     }
     ec2_stop = {
-      name                = "${local.name_prefix}-ec2-stop"
-      schedule_expression = "cron(0 17 ? * MON-FRI *)"
+      name = "${local.name_prefix}-ec2-stop"
+      # P3-c: every night, hourly 22:15-06:15, a stop the workflows cannot skip.
+      schedule_expression = "cron(15 0-6,22-23 * * ? *)"
+      state               = "ENABLED"
       target_arn          = "arn:aws:scheduler:::aws-sdk:ec2:stopInstances"
       input = jsonencode({
         InstanceIds = [aws_instance.demo.id]
       })
     }
     rds_stop = {
-      name                = "${local.name_prefix}-rds-stop"
-      schedule_expression = "cron(10 17 ? * MON-FRI *)"
+      name = "${local.name_prefix}-rds-stop"
+      # P3-c: the night RDS stop (decision R-a), after day-close.
+      schedule_expression = "cron(30 22 ? * MON-FRI *)"
+      state               = "ENABLED"
       target_arn          = "arn:aws:scheduler:::aws-sdk:rds:stopDBInstance"
       input = jsonencode({
         DbInstanceIdentifier = aws_db_instance.demo.identifier
@@ -125,7 +131,7 @@ resource "aws_scheduler_schedule" "runtime" {
   group_name                   = aws_scheduler_schedule_group.runtime.name
   schedule_expression          = each.value.schedule_expression
   schedule_expression_timezone = "Asia/Tokyo"
-  state                        = "ENABLED"
+  state                        = each.value.state
 
   flexible_time_window {
     mode = "OFF"

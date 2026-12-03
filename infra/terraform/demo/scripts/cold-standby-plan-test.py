@@ -6,6 +6,7 @@ Terraform plan/init/apply, AWS client, backend, credentials or state is used.
 """
 import ast
 import base64
+import contextlib
 import copy
 import hashlib
 import importlib.util
@@ -13,6 +14,8 @@ import io
 import json
 import os
 from pathlib import Path
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -170,7 +173,11 @@ class FixtureTests(unittest.TestCase):
                 self.assertEqual(definition["QueryLanguage"], "JSONata")
                 self.assertNotIn("Draft.NotImplemented", values["definition"])
             if address.startswith(("aws_scheduler_schedule.", "aws_cloudwatch_event_rule.")):
+                # The P3-a..P3-c0 source; since P3-c the real source differs in exactly this one value.
                 self.assertEqual(values["state"], "DISABLED")
+                self.assertEqual(RENDERED_LIVE["resources"][address], {**values, "state": "ENABLED"})
+            else:
+                self.assertEqual(RENDERED_LIVE["resources"][address], values)
 
     def test_pg0_complete_errored_applyable_format_version(self):
         for key, value in (("complete", False), ("errored", True), ("applyable", False), ("format_version", "unknown"), ("terraform_version", "0.0.0")):
@@ -817,8 +824,10 @@ class P3a2FirstRefreshTests(unittest.TestCase):
         self.assertLessEqual(FIRST_REFRESH_ADDRESSES, G.NEW)
         self.assertFalse(FIRST_REFRESH_ADDRESSES & set(G.DRIFT))
         self.assertFalse(FIRST_REFRESH_ADDRESSES & set(G.ADDRESSES["MEASUREMENT_DRIFT_RULES"]))
-        self.assertEqual(len(G.DRIFT), 8)
+        self.assertEqual(len(G.DRIFT), 9)
         self.assertEqual(len(G.ADDRESSES["MEASUREMENT_DRIFT_RULES"]), 5)
+        self.assertEqual(set(G.ADDRESSES["CUTOVER_DRIFT_RULES"]), {"aws_autoscaling_schedule.ecs_spot_backstop"})
+        self.assertFalse(FIRST_REFRESH_ADDRESSES & set(G.ADDRESSES["CUTOVER_DRIFT_RULES"]))
         for address, rule in G.P3A2_DRIFT_RULES.items():
             self.assertEqual(rule["fields"], ["inline_policy" if ".runtime_" in address and "iam_role" in address else "permissions"])
 
@@ -1030,10 +1039,19 @@ class EntryTests(unittest.TestCase):
         self.assertFalse(any(key.startswith("AWS_") for key in keywords["env"]))
         return types.SimpleNamespace(returncode=self.show_exit, stdout=json.dumps(self.show_plan).encode(), stderr=b"")
 
-    def call(self, *argv):
+    def call(self, *argv, demo=None):
+        """Every mode except p3c is judged against the source it was planned from: before the cutover the new
+        schedules and rules are DISABLED there. demo= runs the gate on another source tree instead."""
         stdout, stderr = io.StringIO(), io.StringIO()
-        with mock.patch.object(G.subprocess, "run", side_effect=self.fake_run), \
-                mock.patch.object(sys, "stdout", stdout), mock.patch.object(sys, "stderr", stderr):
+        live_export = G.exporter.export
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(G.subprocess, "run", side_effect=self.fake_run))
+            stack.enter_context(mock.patch.object(sys, "stdout", stdout))
+            stack.enter_context(mock.patch.object(sys, "stderr", stderr))
+            if demo is not None:
+                stack.enter_context(mock.patch.object(G.exporter, "DEMO", demo))
+            elif argv[:1] != ("p3c",):
+                stack.enter_context(mock.patch.object(G.exporter, "export", side_effect=lambda *a, **k: inert(live_export(*a, **k))))
             code = G.main(["cold-standby-plan-gate.py", *argv])
         return code, stdout.getvalue(), stderr.getvalue()
 
@@ -1179,7 +1197,7 @@ class EntryTests(unittest.TestCase):
             self.assertEqual(self.call("verify", str(saved), digest, self.COMMIT)[0], 1)
 
     def test_usage_and_extra_arguments_rejected(self):
-        for argv in ([], ["p3a"], ["p3a", "saved", "plan.json"], ["p3c", "saved", "plan.json", ACCOUNT_SHA],
+        for argv in ([], ["p3a"], ["p3a", "saved", "plan.json"], ["p3d", "saved", "plan.json", ACCOUNT_SHA],
                      ["p3a", "saved", "plan.json", ACCOUNT_SHA, "--allow"], ["verify", "saved", "a" * 64]):
             self.assertEqual(self.call(*argv)[0], 2)
 
@@ -2617,6 +2635,9 @@ def suite():
                                unittest.defaultTestLoader.loadTestsFromTestCase(P3a7Tests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(P3a7MirrorTests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(P3a8Tests),
+                               unittest.defaultTestLoader.loadTestsFromTestCase(P3cTests),
+                               unittest.defaultTestLoader.loadTestsFromTestCase(P3rTests),
+                               unittest.defaultTestLoader.loadTestsFromTestCase(CutoverDriftTests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(EntryTests)])
 
 
@@ -2861,6 +2882,655 @@ class P3a8Tests(unittest.TestCase):
             self.assertEqual(code, 1); self.assertIn("REJECT P3A8 exact updates", err)
 
 
+# P3-c and its rollback P3-r. The fixture constants are written out here, not read from the gate, so a gate
+# that misreads the day-open interlock or the source cannot agree with them by construction.
+OPEN = 'aws_sfn_state_machine.runtime["day_open"]'
+GUARD = 'aws_sfn_state_machine.runtime["origin_guard"]'
+BACKSTOP = "aws_autoscaling_schedule.ecs_spot_backstop"
+GROUP = "aws_autoscaling_group.ecs_spot"
+LEGACY_TODAY = {'aws_scheduler_schedule.runtime["rds_start"]': ("ENABLED", "cron(50 9 ? * MON-FRI *)"),
+                'aws_scheduler_schedule.runtime["ec2_start"]': ("ENABLED", "cron(0 10 ? * MON-FRI *)"),
+                'aws_scheduler_schedule.runtime["ec2_stop"]': ("ENABLED", "cron(0 17 ? * MON-FRI *)"),
+                'aws_scheduler_schedule.runtime["rds_stop"]': ("ENABLED", "cron(10 17 ? * MON-FRI *)")}
+LEGACY_CUTOVER = {'aws_scheduler_schedule.runtime["rds_start"]': ("DISABLED", "cron(50 9 ? * MON-FRI *)"),
+                  'aws_scheduler_schedule.runtime["ec2_start"]': ("DISABLED", "cron(0 10 ? * MON-FRI *)"),
+                  'aws_scheduler_schedule.runtime["ec2_stop"]': ("ENABLED", "cron(15 0-6,22-23 * * ? *)"),
+                  'aws_scheduler_schedule.runtime["rds_stop"]': ("ENABLED", "cron(30 22 ? * MON-FRI *)")}
+BACKSTOP_SOURCE = {"scheduled_action_name": "ec-portfolio-demo-ecs-spot-backstop", "autoscaling_group_name": "ec-portfolio-demo-ecs-spot",
+                   "recurrence": "15 0-6,22-23 * * *", "time_zone": "Asia/Tokyo", "min_size": 0, "max_size": 2, "desired_capacity": 0}
+# 2026-10-21T00:00:01Z is 09:00:01 in Tokyo: the last backstop ran at 06:15, the next runs at 22:15.
+BACKSTOP_LAST, BACKSTOP_NEXT = "2026-10-20T21:15:00Z", "2026-10-21T13:15:00Z"
+RENDERED_LIVE = None
+CUTOVER = None
+ROLLBACK = None
+
+
+def inert(rendered):
+    """The P3-c0 source. Since P3-c the reviewed source switches the new schedules and rules on; every mode
+    before the cutover is judged against the source it was planned from, where they are DISABLED."""
+    result = copy.deepcopy(rendered)
+    for address, values in result["resources"].items():
+        if address.split(".")[0] in ORIGINAL.INERT_TYPES:
+            values["state"] = "DISABLED"
+    return result
+
+
+def rollback_source(cutover):
+    """The P3-r source: the legacy four as they run before the cutover, and no backstop."""
+    result = copy.deepcopy(cutover)
+    result["resources"].pop(BACKSTOP, None)
+    result["expressions"].pop(BACKSTOP, None)
+    for address, (state, expression) in LEGACY_TODAY.items():
+        result["resources"][address].update(state=state, schedule_expression=expression)
+    result["expressions"]["aws_scheduler_schedule.runtime"]["state"] = {"refs": []}  # one literal state again
+    return result
+
+
+def reverted_source(directory):
+    """A copy of the real Demo root as P3-r makes it, by exact text edits of today's source: the legacy
+    schedules as before the cutover, the new schedules and rules DISABLED, no backstop, no ignore_changes."""
+    demo = Path(directory) / "demo"
+    demo.mkdir()
+    for path in ORIGINAL.exporter.DEMO.glob("*.tf"):
+        shutil.copy2(path, demo / path.name)
+    for asset in ("state-machines", "ssm-documents"):
+        shutil.copytree(ORIGINAL.exporter.DEMO / asset, demo / asset)
+    def edit(name, *replacements):
+        text = (demo / name).read_text()
+        for pattern, replacement, count in replacements:
+            text, done = re.subn(pattern, replacement, text)
+            if done != count:
+                raise AssertionError("reverted source: %s matched %d times in %s" % (pattern, done, name))
+        (demo / name).write_text(text)
+    edit("scheduler.tf", (r'\n      state               = "(ENABLED|DISABLED)"[^\n]*', "", 4),
+         (r"state                        = each\.value\.state", 'state                        = "ENABLED"', 1),
+         (re.escape('"cron(15 0-6,22-23 * * ? *)"'), '"cron(0 17 ? * MON-FRI *)"', 1),
+         (re.escape('"cron(30 22 ? * MON-FRI *)"'), '"cron(10 17 ? * MON-FRI *)"', 1))
+    edit("runtime_orchestration.tf", (r'\n(  state +)= "ENABLED"', r'\n\1= "DISABLED"', 4))
+    edit("compute_spot.tf", (r"\n  lifecycle \{\n    ignore_changes = \[desired_capacity\]\n  \}\n", "\n", 1),
+         (r'(?s)\nresource "aws_autoscaling_schedule" "ecs_spot_backstop" \{.*?\n\}\n', "\n", 1))
+    return demo
+
+
+def noop(plan, address):
+    change = resource(plan, address)["change"]
+    change.update(actions=["no-op"], after=copy.deepcopy(change["before"]), after_unknown={})
+
+
+def prior_entry(plan, address):
+    return next(r for r in plan["prior_state"]["values"]["root_module"]["resources"] if r["address"] == address)
+
+
+def p3c_plan():
+    """P3-c on the converged state after P3-c0: the grants are in place, the legacy four move to the production
+    interlock values, the four schedules and three rules are switched on, and the backstop is created."""
+    plan = p3c0_plan()
+    account = "000000000000"
+    for address in ORIGINAL.P3C0_POLICIES:
+        bind_refreshed(plan, address, after(plan, address))
+        resource(plan, address)["change"].update(actions=["no-op"], after_unknown={})
+    for address, (state, expression) in LEGACY_TODAY.items():
+        name = CUTOVER["resources"][address]["name"]
+        stored = {**copy.deepcopy(CUTOVER["resources"][address]), "state": state, "schedule_expression": expression,
+                  "arn": "arn:aws:scheduler:ap-northeast-1:" + account + ":schedule/ec-portfolio-demo-runtime/" + name, "id": "ec-portfolio-demo-runtime/" + name,
+                  "description": "", "kms_key_arn": "", "start_date": "", "end_date": "", "action_after_completion": "NONE", "name_prefix": ""}
+        bind_refreshed(plan, address, stored)
+        moved_state, moved_expression = LEGACY_CUTOVER[address]
+        resource(plan, address)["change"].update(actions=["update"], after={**copy.deepcopy(stored), "state": moved_state, "schedule_expression": moved_expression}, after_unknown={})
+    for address in ORIGINAL.P3C_NEW:
+        resource(plan, address)["change"].update(actions=["update"], after={**copy.deepcopy(after(plan, address)), "state": "ENABLED"}, after_unknown={})
+    for base in ORIGINAL.P3C_ORDERED:
+        configuration(plan, base)["depends_on"] = ["aws_scheduler_schedule.runtime"]
+    bind_refreshed(plan, GROUP, {**after(plan, GROUP), "name": "ec-portfolio-demo-ecs-spot", "min_size": 0, "desired_capacity": 0, "max_size": 2})
+    values = copy.deepcopy(CUTOVER["resources"][BACKSTOP])
+    plan["resource_changes"].append({"address": BACKSTOP, "mode": "managed", "type": "aws_autoscaling_schedule", "change": {
+        "actions": ["create"], "before": None, "after": values, "after_unknown": {"arn": True, "id": True, "start_time": True, "end_time": True}}})
+    plan["configuration"]["root_module"]["resources"].append({"address": BACKSTOP, "mode": "managed", "provider_config_key": "aws",
+                                                              "expressions": cfg(CUTOVER["expressions"][BACKSTOP], values)})
+    p3a3_sync(plan)
+    return plan
+
+
+def p3c_converged():
+    """A plan on the state P3-c leaves: every value applied, the backstop created at its next start, all no-op."""
+    plan = p3c_plan()
+    plan["resource_drift"] = []
+    for address in ORIGINAL.P3C_UPDATES:
+        bind_refreshed(plan, address, after(plan, address))
+        resource(plan, address)["change"].update(actions=["no-op"], after_unknown={})
+    stored = {**copy.deepcopy(CUTOVER["resources"][BACKSTOP]), "arn": "arn:aws:autoscaling:ap-northeast-1:000000000000:scheduledUpdateGroupAction:MOCK",
+              "id": "ec-portfolio-demo-ecs-spot-backstop", "start_time": BACKSTOP_NEXT, "end_time": None}
+    plan["prior_state"]["values"]["root_module"]["resources"].append({"address": BACKSTOP, "mode": "managed", "type": "aws_autoscaling_schedule", "values": copy.deepcopy(stored)})
+    resource(plan, BACKSTOP)["change"].update(actions=["no-op"], before=copy.deepcopy(stored), after=copy.deepcopy(stored), after_unknown={})
+    p3a3_sync(plan)
+    return plan
+
+
+def backstop_drift(plan, last=BACKSTOP_LAST):
+    """The hourly observation: AWS moved start_time from the last run to the next one."""
+    values = prior_entry(plan, BACKSTOP)["values"]
+    return {"address": BACKSTOP, "mode": "managed", "type": "aws_autoscaling_schedule",
+            "change": {"actions": ["update"], "before": {**copy.deepcopy(values), "start_time": last}, "after": copy.deepcopy(values), "after_unknown": {}}}
+
+
+def p3r_sync(plan):
+    """Planned values hold no deleted resource (p3a2_sync already leaves them out)."""
+    p3a3_sync(plan)
+
+
+def p3r_plan():
+    """P3-r on the converged P3-c state: the same eleven updates back, and the backstop destroyed."""
+    plan = p3c_converged()
+    for address, (state, expression) in LEGACY_TODAY.items():
+        resource(plan, address)["change"].update(actions=["update"], after={**copy.deepcopy(after(plan, address)), "state": state, "schedule_expression": expression})
+    for address in ORIGINAL.P3C_NEW:
+        resource(plan, address)["change"].update(actions=["update"], after={**copy.deepcopy(after(plan, address)), "state": "DISABLED"})
+    entry = resource(plan, BACKSTOP)
+    entry["change"].update(actions=["delete"], after=None, after_unknown={})
+    entry["action_reason"] = "delete_because_no_resource_config"
+    plan["configuration"]["root_module"]["resources"] = [r for r in plan["configuration"]["root_module"]["resources"] if r["address"] != BACKSTOP]
+    p3r_sync(plan)
+    return plan
+
+
+def edited_source(source, address, **values):
+    result = copy.deepcopy(source)
+    result["resources"][address].update(values)
+    return result
+
+
+def with_definition(rendered, address, definition):
+    result = copy.deepcopy(rendered)
+    result["resources"][address]["definition"] = definition
+    return result
+
+
+def bind_definition(plan, address, definition):
+    bind_refreshed(plan, address, {**after(plan, address), "definition": definition})
+
+
+def arming_item(plan, actions=("no-op",)):
+    values = {"table_name": "ec-portfolio-demo-runtime-control", "hash_key": "pk", "item": '{"pk":{"S":"mode"},"scope":{"S":"production"}}'}
+    plan["resource_changes"].append({"address": "aws_dynamodb_table_item.mode", "mode": "managed", "type": "aws_dynamodb_table_item",
+                                     "change": {"actions": list(actions), "before": values if actions == ("no-op",) else None, "after": values, "after_unknown": {}}})
+    if actions == ("no-op",):
+        plan["prior_state"]["values"]["root_module"]["resources"].append({"address": "aws_dynamodb_table_item.mode", "mode": "managed", "type": "aws_dynamodb_table_item", "values": values})
+
+
+class CutoverCase(unittest.TestCase):
+    def judge(self, call, prefix):
+        """Only a gate rejection with the expected code counts. Any other exception means a mutant let the
+        input reach a later parser, which is a failure here, not a kill by accident."""
+        global FIXTURE_CHECKS
+        FIXTURE_CHECKS += 1
+        try:
+            call()
+        except G.Rejected as error:
+            self.assertTrue(str(error).startswith(prefix), str(error))
+        except Exception as error:  # noqa: BLE001 - see the docstring
+            self.fail("not a gate rejection: %r" % (error,))
+        else:
+            self.fail("invalid offline fixture accepted")
+
+    def change(self, plan, address):
+        return resource(plan, address)["change"]
+
+
+class P3cTests(CutoverCase):
+    """validate_p3c on the exact 1 / 11 / 0 plan over the converged state after P3-c0."""
+
+    def reject(self, mutate, prefix, rendered=None, cutover=None, ignores=None, sync=True):
+        plan = p3c_plan()
+        mutate(plan)
+        if sync:
+            p3a3_sync(plan)
+        self.judge(lambda: G.validate_p3c(plan, rendered or RENDERED_LIVE, GRANTS, cutover or CUTOVER, ignores), prefix)
+
+    def test_exact_plan_passes(self):
+        result = G.validate_p3c(p3c_plan(), RENDERED_LIVE, GRANTS, CUTOVER)
+        self.assertEqual((result["mode"], result["creates"], result["changes"], result["destroys"]), ("p3c", 1, 11, 0))
+        actions = [r["change"]["actions"] for r in p3c_plan()["resource_changes"]]
+        self.assertEqual((actions.count(["create"]), actions.count(["update"]), sum(a not in (["create"], ["update"], ["no-op"]) for a in actions)), (1, 11, 0))
+
+    def test_real_source_is_the_reviewed_cutover(self):
+        self.assertEqual(G.legacy_interlock(RENDERED_LIVE["resources"][OPEN]["definition"]), {"production": LEGACY_CUTOVER, "rehearsal": LEGACY_TODAY})
+        for address, (state, expression) in LEGACY_CUTOVER.items():
+            values = CUTOVER["resources"][address]
+            self.assertEqual((values["state"], values["schedule_expression"], values["schedule_expression_timezone"], values["flexible_time_window"]),
+                             (state, expression, "Asia/Tokyo", [{"mode": "OFF"}]))
+        self.assertEqual(CUTOVER["resources"][BACKSTOP], BACKSTOP_SOURCE)
+        self.assertEqual(G.group_ignores(), ["[desired_capacity]"])
+        self.assertEqual(inert(RENDERED_LIVE), RENDERED)
+        self.assertEqual(sorted(a for a, v in RENDERED_LIVE["resources"].items() if v.get("state") == "ENABLED"), sorted(ORIGINAL.P3C_NEW))
+        self.assertEqual([a for a in ORIGINAL.P3C0_MACHINES if G.eip_writer(RENDERED_LIVE["resources"][a]["definition"])], [GUARD])
+        schedules_only = ORIGINAL.exporter.export_cutover(ORIGINAL.exporter.fixture_context(), backstop=False)
+        self.assertEqual(schedules_only, {"resources": {a: v for a, v in CUTOVER["resources"].items() if a != BACKSTOP},
+                                          "expressions": {a: v for a, v in CUTOVER["expressions"].items() if a != BACKSTOP}})
+
+    def test_interlock_must_be_readable(self):
+        definition = RENDERED_LIVE["resources"][OPEN]["definition"]
+        self.judge(lambda: G.legacy_interlock(definition.replace("$legacyEc2Stop.ScheduleExpression", "$legacyEc2Stop.Expression")), "P3C legacy interlock unreadable")
+        self.judge(lambda: G.legacy_interlock("{}"), "P3C legacy interlock unreadable")
+
+    def test_partial_cutover_rejected(self):
+        def legacy_only(plan):
+            for address in ORIGINAL.P3C_NEW:
+                noop(plan, address)
+        def new_only(plan):
+            for address in LEGACY_TODAY:
+                noop(plan, address)
+        self.reject(legacy_only, "P3C exact changes")
+        self.reject(new_only, "P3C exact changes")
+        for address in sorted(ORIGINAL.P3C_UPDATES):
+            self.reject(lambda plan, a=address: noop(plan, a), "P3C exact changes")
+        def no_backstop(plan):
+            plan["resource_changes"].remove(resource(plan, BACKSTOP))
+            plan["configuration"]["root_module"]["resources"].remove(configuration(plan, BACKSTOP))
+        self.reject(no_backstop, "P3C exact changes")
+        def group_written(plan):
+            self.change(plan, GROUP).update(actions=["update"], after={**after(plan, GROUP), "desired_capacity": 1})
+        self.reject(group_written, "P3C exact changes")
+        def grants_again(plan):
+            self.change(plan, "aws_sns_topic_policy.alerts").update(actions=["update"])
+        self.reject(grants_again, "P3C exact changes")
+
+    def test_exact_actions(self):
+        self.reject(lambda plan: self.change(plan, BACKSTOP).update(actions=["create", "delete"]), "P3C exact actions")
+        for address in ('aws_scheduler_schedule.runtime["ec2_start"]', 'aws_scheduler_schedule.runtime_orchestration["day_open"]'):
+            self.reject(lambda plan, a=address: self.change(plan, a).update(actions=["delete", "create"]), "P3C exact actions")
+        def exists(plan):
+            plan["prior_state"]["values"]["root_module"]["resources"].append({"address": BACKSTOP, "mode": "managed", "type": "aws_autoscaling_schedule", "values": BACKSTOP_SOURCE})
+        self.reject(exists, "P3C all prior resources represented")
+
+    def test_legacy_moves_exactly_to_the_production_interlock(self):
+        start, stop, rds_stop = ('aws_scheduler_schedule.runtime["ec2_start"]', 'aws_scheduler_schedule.runtime["ec2_stop"]', 'aws_scheduler_schedule.runtime["rds_stop"]')
+        # A source that disagrees with day-open, applied consistently: only the interlock binding can refuse it.
+        for address, values in ((start, {"state": "ENABLED"}), (stop, {"schedule_expression": "cron(0 22 * * ? *)"}), (rds_stop, {"schedule_expression": "cron(10 17 ? * MON-FRI *)"})):
+            self.reject(lambda plan, a=address, v=values: self.change(plan, a)["after"].update(v), "P3C legacy after " + address, cutover=edited_source(CUTOVER, address, **values))
+        def not_today(plan):
+            bind_refreshed(plan, stop, {**self.change(plan, stop)["before"], "schedule_expression": "cron(5 17 ? * MON-FRI *)"})
+            self.change(plan, stop).update(actions=["update"], after={**self.change(plan, stop)["before"], "schedule_expression": LEGACY_CUTOVER[stop][1]})
+        self.reject(not_today, "P3C legacy before " + stop)
+        target = [{**CUTOVER["resources"][stop]["target"][0], "input": '{"InstanceIds":["i-00000000000000009"]}'}]
+        self.reject(lambda plan: self.change(plan, stop)["after"].update(target=copy.deepcopy(target)), "P3C legacy changed fields", cutover=edited_source(CUTOVER, stop, target=target))
+        self.reject(lambda plan: self.change(plan, stop)["after"].update(schedule_expression_timezone="UTC"), "P3C legacy changed fields",
+                    cutover=edited_source(CUTOVER, stop, schedule_expression_timezone="UTC"))
+        self.reject(lambda plan: None, "PG5 reviewed", cutover=edited_source(CUTOVER, stop, target=target))
+        self.reject(lambda plan: self.change(plan, stop).update(after_unknown={"state": True}), "P3A3 update unknown")
+        self.reject(lambda plan: self.change(plan, stop)["before"].update(state="DISABLED"), "P3A3 update not bound")
+
+    def test_no_second_start_owner(self):
+        # day-open itself would accept a legacy start left on: only the start-owner check refuses it.
+        for start, variable in (('aws_scheduler_schedule.runtime["rds_start"]', "legacyRdsStart"), ('aws_scheduler_schedule.runtime["ec2_start"]', "legacyEc2Start")):
+            old = "'production' ? ($" + variable + ".State = 'DISABLED'"
+            definition = RENDERED_LIVE["resources"][OPEN]["definition"]
+            self.assertEqual(definition.count(old), 1)
+            definition = definition.replace(old, "'production' ? ($" + variable + ".State = 'ENABLED'")
+            def mutate(plan, a=start, d=definition):
+                bind_definition(plan, OPEN, d)
+                self.change(plan, a)["after"]["state"] = "ENABLED"
+            self.reject(mutate, "P3C legacy start owner", rendered=with_definition(RENDERED_LIVE, OPEN, definition), cutover=edited_source(CUTOVER, start, state="ENABLED"))
+
+    def test_new_schedules_and_rules_only_switch_on(self):
+        for address in ORIGINAL.P3C_NEW:
+            self.reject(lambda plan, a=address: self.change(plan, a)["after"].update(state="DISABLED"), "P3C new state " + address,
+                        rendered=edited_source(RENDERED_LIVE, address, state="DISABLED"))
+        day_open = 'aws_scheduler_schedule.runtime_orchestration["day_open"]'
+        def already_on(plan):
+            bind_refreshed(plan, day_open, {**self.change(plan, day_open)["before"], "state": "ENABLED"})
+            self.change(plan, day_open).update(actions=["update"], after={**self.change(plan, day_open)["before"]})
+        self.reject(already_on, "P3C new state " + day_open)
+        moved = "cron(0 7 ? * MON-FRI *)"
+        self.reject(lambda plan: self.change(plan, day_open)["after"].update(schedule_expression=moved), "P3C new state " + day_open,
+                    rendered=edited_source(RENDERED_LIVE, day_open, schedule_expression=moved))
+        self.reject(lambda plan: None, "PG5 reviewed", rendered=edited_source(RENDERED_LIVE, day_open, schedule_expression=moved))
+        self.reject(lambda plan: self.change(plan, day_open).update(after_unknown={"target": True}), "P3A3 update unknown")
+
+    def test_new_switch_on_only_after_the_legacy_schedules(self):
+        for base in ORIGINAL.P3C_ORDERED:
+            self.reject(lambda plan, b=base: configuration(plan, b).pop("depends_on"), "P3C apply order " + base)
+            self.reject(lambda plan, b=base: configuration(plan, b).update(depends_on=["aws_iam_role.scheduler"]), "P3C apply order " + base)
+
+    def test_backstop_is_exactly_the_reviewed_night_action(self):
+        self.reject(lambda plan: resource(plan, BACKSTOP).update(previous_address="aws_autoscaling_schedule.old"), "P3C backstop create")
+        self.reject(lambda plan: self.change(plan, BACKSTOP).update(importing={"id": "x"}), "P3C backstop create")
+        def unknown(plan):
+            self.change(plan, BACKSTOP)["after_unknown"]["recurrence"] = True
+            del self.change(plan, BACKSTOP)["after"]["recurrence"]
+        self.reject(unknown, "P3C backstop unknown")
+        self.reject(lambda plan: self.change(plan, BACKSTOP)["after"].update(MOCK="extra"), "P3C backstop computed values")
+        def configured_time(plan):
+            self.change(plan, BACKSTOP)["after"]["start_time"] = "2026-10-21T13:15:00Z"
+            self.change(plan, BACKSTOP)["after_unknown"].pop("start_time")
+        self.reject(configured_time, "P3C backstop computed values")
+        self.reject(lambda plan: None, "PG5 reviewed", cutover=edited_source(CUTOVER, BACKSTOP, scheduled_action_name="ec-portfolio-demo-ecs-spot-other"))
+        for key, value in (("max_size", 1), ("max_size", 3), ("min_size", 1), ("desired_capacity", 1), ("time_zone", "UTC"), ("recurrence", "15 0-5,22-23 * * *")):
+            self.reject(lambda plan, k=key, v=value: self.change(plan, BACKSTOP)["after"].update({k: v}), "P3C backstop values", cutover=edited_source(CUTOVER, BACKSTOP, **{key: value}))
+        def other_group(plan):
+            bind_refreshed(plan, GROUP, {**after(plan, GROUP), "name": "ec-portfolio-demo-ecs-other"})
+        self.reject(other_group, "P3C backstop values")
+        self.reject(lambda plan: configuration(plan, BACKSTOP)["expressions"].update(start_time={"constant_value": "2026-10-21T13:15:00Z"}), "P3C backstop drift rule")
+        self.reject(lambda plan: configuration(plan, BACKSTOP)["expressions"].update(end_time={"constant_value": "2027-01-01T00:00:00Z"}), "P3C backstop drift rule")
+
+    def test_backstop_contract_cannot_be_widened(self):
+        rule = G.ADDRESSES["CUTOVER_DRIFT_RULES"][BACKSTOP]
+        for patch, edit, prefix in ((G.ADDRESSES["DRIFT_ALLOWLIST"], {BACKSTOP: ["start_time", "desired_capacity"]}, "P3C backstop drift rule"),
+                                    (G.ADDRESSES["CUTOVER_DRIFT_RULES"], {BACKSTOP: {**rule, "sizes": [0, 3, 0]}}, "P3C backstop values"),
+                                    (G.ADDRESSES["CUTOVER_DRIFT_RULES"], {BACKSTOP: {**rule, "time_zone": "UTC"}}, "P3C backstop values"),
+                                    (G.ADDRESSES["CUTOVER_DRIFT_RULES"], {BACKSTOP: {**rule, "recurrence": "15 0-7,22-23 * * *"}}, "P3C backstop in service hours"),
+                                    (G.ADDRESSES["CUTOVER_DRIFT_RULES"], {BACKSTOP: {**rule, "recurrence": "15 21-23 * * *"}}, "P3C backstop in service hours"),
+                                    (G.ADDRESSES["CUTOVER_DRIFT_RULES"], {BACKSTOP: {**rule, "recurrence": "15 * * * *"}}, "PG4 backstop recurrence shape")):
+            changed = edit[BACKSTOP]
+            source = edited_source(CUTOVER, BACKSTOP, **{k: changed[k] for k in ("recurrence", "time_zone") if k in changed})
+            if "sizes" in changed:
+                source = edited_source(source, BACKSTOP, min_size=changed["sizes"][0], max_size=changed["sizes"][1], desired_capacity=changed["sizes"][2])
+            def mutate(plan, s=source):
+                self.change(plan, BACKSTOP)["after"].update(copy.deepcopy(s["resources"][BACKSTOP]))
+                configuration(plan, BACKSTOP)["expressions"] = cfg(CUTOVER["expressions"][BACKSTOP], s["resources"][BACKSTOP])
+            with mock.patch.dict(patch, edit):
+                self.reject(mutate, prefix, cutover=source)
+
+    def test_group_is_at_rest_and_given_to_the_workflows(self):
+        for key, value in (("desired_capacity", 1), ("max_size", 3), ("min_size", 1)):
+            self.reject(lambda plan, k=key, v=value: bind_refreshed(plan, GROUP, {**after(plan, GROUP), k: v}), "P3C group at rest")
+        for ignores in ([], ["[desired_capacity,max_size]"], ["[desired_capacity]", "[desired_capacity]"], ["[min_size]"]):
+            self.reject(lambda plan: None, "P3C group desired owner", ignores=ignores)
+
+    def test_group_source_is_read_from_the_one_group_block(self):
+        text = (ORIGINAL.exporter.DEMO / "compute_spot.tf").read_text()
+        start = text.index('resource "aws_autoscaling_group" "ecs_spot" {')
+        end = text.index("\n}\n", start) + 3
+        block = text[start:end]
+        self.assertEqual(block.count("ignore_changes = [desired_capacity]"), 1)
+        with tempfile.TemporaryDirectory(prefix="p3c-MOCK-source-") as temporary:
+            for name, content, expected in (("twice", text + "\n" + block, None), ("none", text.replace(block, ""), None),
+                                            ("no-lifecycle", text.replace("  lifecycle {\n    ignore_changes = [desired_capacity]\n  }\n", ""), [])):
+                directory = Path(temporary) / name
+                directory.mkdir()
+                (directory / "compute_spot.tf").write_text(content)
+                with mock.patch.object(G.exporter, "DEMO", directory):
+                    if expected is None:
+                        self.judge(G.group_ignores, "P3C group source")
+                    else:
+                        self.assertEqual(G.group_ignores(), expected)
+
+    def test_starting_state_is_p3c0_converged_with_one_eip_writer(self):
+        self.reject(lambda plan: bind_refreshed(plan, "aws_sns_topic_policy.alerts", {**after(plan, "aws_sns_topic_policy.alerts"), "policy": json.dumps({"Version": "2012-10-17", "Statement": []})}),
+                    "P3C P3-c0 grant not applied aws_sns_topic_policy.alerts")
+        def returned(plan):
+            values = {"name": "origin-eip-promotion", "role": "ec-portfolio-demo-ecs-spot", "policy": "{}"}
+            plan["prior_state"]["values"]["root_module"]["resources"].append({"address": ORIGINAL.P3A2_POLICY, "mode": "managed", "type": "aws_iam_role_policy", "values": values})
+            plan["resource_changes"].append({"address": ORIGINAL.P3A2_POLICY, "mode": "managed", "type": "aws_iam_role_policy", "change": {"actions": ["no-op"], "before": values, "after": values, "after_unknown": {}}})
+        self.reject(returned, "P3C promotion policy returned")
+        self.reject(lambda plan: bind_definition(plan, OPEN, after(plan, OPEN)["definition"].replace("P3-a real", "P3-a old")), "P3C machine definition " + OPEN)
+        document = "aws_ssm_document.spot_smoke"
+        self.reject(lambda plan: bind_refreshed(plan, document, {**after(plan, document), "default_version": "1"}), "P3C document " + document)
+        self.reject(lambda plan: bind_refreshed(plan, document, {**after(plan, document), "content": "OTHER"}), "P3C document " + document)
+        # A second EIP writer, or none: the reviewed source changed consistently, only the writer check refuses it.
+        writer = json.loads(RENDERED_LIVE["resources"][OPEN]["definition"])
+        writer["States"]["MOCK associate"] = {"Type": "Task", "Resource": "arn:aws:states:::aws-sdk:ec2:associateAddress", "End": True}
+        writer = json.dumps(writer)
+        self.reject(lambda plan: bind_definition(plan, OPEN, writer), "P3C EIP writer " + OPEN, rendered=with_definition(RENDERED_LIVE, OPEN, writer))
+        guard = RENDERED_LIVE["resources"][GUARD]["definition"]
+        self.assertTrue(G.eip_writer(guard))
+        silent = guard.replace("ec2:associateAddress", "ec2:describeAddresses").replace("ec2:disassociateAddress", "ec2:describeAddresses")
+        self.reject(lambda plan: bind_definition(plan, GUARD, silent), "P3C EIP writer " + GUARD, rendered=with_definition(RENDERED_LIVE, GUARD, silent))
+        self.reject(lambda plan: arming_item(plan), "P3C arming item in Terraform")
+        self.reject(lambda plan: arming_item(plan, ("create",)), "P3C arming item in Terraform")
+        def no_instance(plan):
+            plan["prior_state"]["values"]["root_module"]["resources"].remove(prior_entry(plan, "aws_instance.demo"))
+        self.reject(no_instance, "P3C wrong/incomplete root")
+
+    def test_everything_else_unchanged(self):
+        self.reject(lambda plan: self.change(plan, "aws_instance.demo")["after"].update(MOCK="changed"), "P3C existing changed aws_instance.demo")
+        self.reject(lambda plan: self.change(plan, "aws_instance.demo").update(after_unknown={"MOCK": True}), "P3C existing unknown/moved")
+        self.reject(lambda plan: resource(plan, "aws_instance.demo").update(previous_address="aws_instance.old"), "P3C existing unknown/moved")
+        self.reject(lambda plan: self.change(plan, "aws_instance.demo").update(importing={"id": "i-1"}), "P3C existing unknown/moved")
+        self.reject(lambda plan: plan["resource_changes"].append({"address": "aws_x.unknown", "mode": "managed", "type": "aws_x", "change": {"actions": ["no-op"], "before": {}, "after": {}, "after_unknown": {}}}),
+                    "P3C all prior resources represented")
+        self.reject(lambda plan: plan["resource_changes"].remove(resource(plan, "aws_instance.demo")), "P3C all prior resources represented")
+        def remove_planned(plan):
+            plan["planned_values"]["root_module"]["resources"] = [r for r in plan["planned_values"]["root_module"]["resources"] if r["address"] != BACKSTOP]
+        self.reject(remove_planned, "P3C planned resource coverage", sync=False)
+        def inconsistent(plan):
+            entry = next(r for r in plan["planned_values"]["root_module"]["resources"] if r["address"] == BACKSTOP)
+            entry["values"] = {**entry["values"], "max_size": 1}
+        self.reject(inconsistent, "P3C planned value inconsistency", sync=False)
+        def output(plan):
+            plan["output_changes"]["ecs_spot_launch_template_version"] = {"actions": ["update"], "before": 5, "after": 6, "after_unknown": False}
+        self.reject(output, "P3C output changed")
+        def snapshot(plan):
+            plan["planned_values"]["outputs"] = {"MOCK": {"value": 1}}
+        self.reject(snapshot, "P3C output snapshot changed", sync=False)
+        # Any drift beyond the allow-list: a role, the separate P3-c0 grants, the deploy parameter a run wrote.
+        for address in ("aws_iam_role.runtime_orchestrator", "aws_iam_role_policy.scheduler_runtime_control", "aws_sns_topic_policy.alerts", "aws_ssm_parameter.deploy_desired_image_sha"):
+            def drift(plan, a=address):
+                values = after(plan, a)
+                plan["resource_drift"].insert(0, {"address": a, "mode": "managed", "type": a.split(".")[0], "change": {"actions": ["update"], "before": {**values, "description": "x"}, "after": values, "after_unknown": {}}})
+            self.reject(drift, "PG4 unexpected drift")
+        # The P3-c0 grant mirrors: the P3-a7 apply stored them, and only p3a7 ever accepted them.
+        self.reject(p3a7_mirrors, "PG4 unexpected drift")
+        self.reject(lambda plan: p3a7_mirrors(plan, (P3A7_TOPIC,)), "PG4 unexpected drift")
+        self.reject(lambda plan: plan.update(complete=False), "PG0 incomplete plan")
+
+    def test_allowed_refresh_passes_and_is_not_widened(self):
+        # As in the real plans since P3-c0: the measurement backstop, the database and the host beside the cutover.
+        plan = p3c_plan()
+        add_approved_refresh(plan)
+        p3a3_sync(plan)
+        self.assertEqual(G.validate_p3c(plan, RENDERED_LIVE, GRANTS, CUTOVER)["result"], "PASS")
+        def database(plan, key, old, new):
+            add_approved_refresh(plan)
+            row = next(d for d in plan["resource_drift"] if d["address"] == "aws_db_instance.demo")
+            row["change"]["before"][key], row["change"]["after"][key] = old, new
+            bind_refreshed(plan, "aws_db_instance.demo", row["change"]["after"])
+        self.reject(lambda plan: database(plan, "allocated_storage", 20, 30), "PG4 unexpected drift fields")
+        def backstop(plan):
+            add_approved_refresh(plan)
+            row = next(d for d in plan["resource_drift"] if d["address"] == "aws_autoscaling_schedule.ecs_spot_measurement_backstop[0]")
+            row["change"]["before"]["max_size"] = 2
+        self.reject(backstop, "PG4 unexpected drift fields")
+
+    def test_modes_stay_separate(self):
+        self.judge(lambda: G.validate_p3c0(p3c_plan(), RENDERED, GRANTS), "P3C0 exact updates")
+        self.judge(lambda: G.validate_p3a6(p3c_plan(), RENDERED), "P3A6 exact updates")
+        self.judge(lambda: G.validate_p3c(p3c0_plan(), RENDERED_LIVE, GRANTS, CUTOVER), "P3C P3-c0 grant not applied")
+        self.judge(lambda: G.validate_p3c(p3c_converged(), RENDERED_LIVE, GRANTS, CUTOVER), "P3C exact changes")
+        self.judge(lambda: G.validate_p3c(p3r_plan(), RENDERED_LIVE, GRANTS, CUTOVER), "P3C exact actions")
+        self.judge(lambda: G.validate_p3a8(p3c_plan(), RENDERED, GRANTS), "P3A8 exact updates")
+        self.judge(lambda: G.validate_p3r(p3c_plan(), RENDERED, GRANTS, ROLLBACK, []), "P3R exact actions")
+
+    def test_entry_point(self):
+        entry = EntryTests("test_p3a3_mode_runs_its_own_validation")
+        entry.setUp()
+        with tempfile.TemporaryDirectory() as temporary:
+            plan = p3c_plan()
+            entry.show_plan = plan
+            saved, path = entry.files(temporary, plan)
+            code, out, err = entry.call("p3c", str(saved), str(path), ACCOUNT_SHA)
+            self.assertEqual(code, 0, err)
+            self.assertEqual({k: json.loads(out)[k] for k in ("mode", "creates", "changes", "destroys")}, {"mode": "p3c", "creates": 1, "changes": 11, "destroys": 0})
+            # The four-argument form only.
+            self.assertEqual(entry.call("p3c", str(saved), str(path), ACCOUNT_SHA, str(path))[0], 2)
+            for other, message in (("p3c0", "REJECT P3C0 exact updates"), ("p3a6", "REJECT P3A6 exact updates"), ("p3a8", "REJECT P3A8 exact updates"), ("p3r", "REJECT P3R exact actions")):
+                code, out, err = entry.call(other, str(saved), str(path), ACCOUNT_SHA)
+                self.assertEqual(code, 1)
+                self.assertIn(message, err)
+        with tempfile.TemporaryDirectory() as temporary:
+            plan = p3c0_plan()
+            entry.show_plan = plan
+            saved, path = entry.files(temporary, plan)
+            code, out, err = entry.call("p3c", str(saved), str(path), ACCOUNT_SHA)
+            self.assertEqual(code, 1)
+            self.assertIn("REJECT P3C P3-c0 grant not applied", err)
+
+
+class P3rTests(CutoverCase):
+    """validate_p3r on the exact 0 / 11 / 1 plan over the converged P3-c state, from the reverted source."""
+
+    def reject(self, mutate, prefix, rendered=None, cutover=None, ignores=(), sync=True):
+        plan = p3r_plan()
+        mutate(plan)
+        if sync:
+            p3r_sync(plan)
+        self.judge(lambda: G.validate_p3r(plan, rendered or RENDERED, GRANTS, cutover or ROLLBACK, None if ignores is None else list(ignores)), prefix)
+
+    def test_exact_plan_passes_with_and_without_the_backstop_observation(self):
+        result = G.validate_p3r(p3r_plan(), RENDERED, GRANTS, ROLLBACK, [])
+        self.assertEqual((result["mode"], result["creates"], result["changes"], result["destroys"]), ("p3r", 0, 11, 1))
+        plan = p3r_plan()
+        plan["resource_drift"] = [backstop_drift(plan)]
+        self.assertEqual(G.validate_p3r(plan, RENDERED, GRANTS, ROLLBACK, [])["result"], "PASS")
+
+    def test_partial_rollback_rejected(self):
+        for address in sorted(ORIGINAL.P3C_UPDATES) + [BACKSTOP]:
+            def keep(plan, a=address):
+                if a == BACKSTOP:
+                    resource(plan, a).pop("action_reason")
+                noop(plan, a)
+            self.reject(keep, "P3R exact changes")
+        self.reject(lambda plan: self.change(plan, "aws_sns_topic_policy.alerts").update(actions=["update"]), "P3R exact changes")
+        def backstop_updated(plan):
+            self.change(plan, BACKSTOP).update(actions=["update"], after={**self.change(plan, BACKSTOP)["before"], "max_size": 1})
+        self.reject(backstop_updated, "P3R exact actions")
+        self.reject(lambda plan: self.change(plan, 'aws_scheduler_schedule.runtime["ec2_start"]').update(actions=["delete", "create"]), "P3R exact actions")
+        def never_created(plan):
+            plan["prior_state"]["values"]["root_module"]["resources"].remove(prior_entry(plan, BACKSTOP))
+        self.reject(never_created, "P3R all prior resources represented")
+
+    def test_legacy_back_to_today_exactly(self):
+        stop, start = 'aws_scheduler_schedule.runtime["ec2_stop"]', 'aws_scheduler_schedule.runtime["ec2_start"]'
+        for address, values in ((stop, {"schedule_expression": LEGACY_CUTOVER[stop][1]}), (start, {"state": "DISABLED"})):
+            self.reject(lambda plan, a=address, v=values: self.change(plan, a)["after"].update(v), "P3R legacy after " + address, cutover=edited_source(ROLLBACK, address, **values))
+        def not_cut_over(plan):
+            bind_refreshed(plan, stop, {**self.change(plan, stop)["before"], "schedule_expression": "cron(5 22 * * ? *)"})
+            self.change(plan, stop).update(actions=["update"], after={**self.change(plan, stop)["before"], "schedule_expression": LEGACY_TODAY[stop][1]})
+        self.reject(not_cut_over, "P3R legacy before " + stop)
+        target = [{**ROLLBACK["resources"][stop]["target"][0], "input": '{"InstanceIds":["i-00000000000000009"]}'}]
+        self.reject(lambda plan: self.change(plan, stop)["after"].update(target=copy.deepcopy(target)), "P3R legacy changed fields", cutover=edited_source(ROLLBACK, stop, target=target))
+        self.reject(lambda plan: None, "PG5 reviewed", cutover=edited_source(ROLLBACK, stop, target=target))
+
+    def test_new_schedules_and_rules_switch_off(self):
+        for address in ORIGINAL.P3C_NEW:
+            self.reject(lambda plan, a=address: self.change(plan, a)["after"].update(state="ENABLED"), "P3R new state " + address, rendered=edited_source(RENDERED, address, state="ENABLED"))
+        day_open = 'aws_scheduler_schedule.runtime_orchestration["day_open"]'
+        self.reject(lambda plan: None, "PG5 reviewed", rendered=edited_source(RENDERED, day_open, schedule_expression="cron(0 7 ? * MON-FRI *)"))
+
+    def test_backstop_is_destroyed_because_the_source_dropped_it(self):
+        self.reject(lambda plan: resource(plan, BACKSTOP).update(action_reason="delete_because_count_index"), "P3R backstop destroy")
+        self.reject(lambda plan: self.change(plan, BACKSTOP)["before"].update(max_size=1), "P3R backstop destroy")
+        def configured(plan):
+            plan["configuration"]["root_module"]["resources"].append({"address": BACKSTOP, "mode": "managed", "provider_config_key": "aws", "expressions": cfg(CUTOVER["expressions"][BACKSTOP], BACKSTOP_SOURCE)})
+        self.reject(configured, "P3R backstop still in source")
+        kept = rollback_source(CUTOVER)
+        kept["resources"][BACKSTOP], kept["expressions"][BACKSTOP] = copy.deepcopy(BACKSTOP_SOURCE), copy.deepcopy(CUTOVER["expressions"][BACKSTOP])
+        self.reject(lambda plan: None, "P3R backstop still in source", cutover=kept)
+
+    def test_group_at_rest_and_owned_by_terraform_again(self):
+        self.reject(lambda plan: bind_refreshed(plan, GROUP, {**after(plan, GROUP), "desired_capacity": 1}), "P3R group at rest")
+        for ignores in (["[desired_capacity]"], [""], None):
+            self.reject(lambda plan: None, "P3R group desired owner", ignores=ignores)
+
+    def test_backstop_observation_is_judged_here(self):
+        def drift(plan, edit=None, count=1, actions=("update",)):
+            item = backstop_drift(plan)
+            item["change"]["actions"] = list(actions)
+            if edit:
+                edit(item["change"])
+            plan["resource_drift"] = [copy.deepcopy(item) for _ in range(count)]
+        self.reject(lambda plan: drift(plan, lambda c: c["before"].update(min_size=1)), "P3R backstop drift")
+        self.reject(lambda plan: drift(plan, lambda c: c["after"].update(start_time="2026-10-22T13:15:00Z")), "P3R backstop drift")
+        self.reject(lambda plan: drift(plan, actions=("create",)), "P3R backstop drift")
+        self.reject(lambda plan: drift(plan, count=2), "P3R backstop drift duplicate")
+        def other(plan):
+            drift(plan)
+            values = after(plan, "aws_iam_role.scheduler")
+            plan["resource_drift"].append({"address": "aws_iam_role.scheduler", "mode": "managed", "type": "aws_iam_role", "change": {"actions": ["update"], "before": {**values, "description": "x"}, "after": values, "after_unknown": {}}})
+        self.reject(other, "PG4 unexpected drift")
+        # The P3-c0 grant mirrors: only p3a7 ever accepted them.
+        self.reject(p3a7_mirrors, "PG4 unexpected drift")
+
+    def test_starting_state_and_everything_else(self):
+        self.reject(lambda plan: arming_item(plan), "P3R arming item in Terraform")
+        self.reject(lambda plan: bind_refreshed(plan, "aws_iam_role_policy.scheduler_runtime_control", {**after(plan, "aws_iam_role_policy.scheduler_runtime_control"), "policy": "{}"}),
+                    "P3R P3-c0 grant not applied")
+        self.reject(lambda plan: self.change(plan, "aws_instance.demo")["after"].update(MOCK="changed"), "P3R existing changed aws_instance.demo")
+        self.reject(lambda plan: self.change(plan, "aws_instance.demo").update(after_unknown={"MOCK": True}), "P3R existing unknown/moved")
+        def deleted_still_planned(plan):
+            p3r_sync(plan)
+            plan["planned_values"]["root_module"]["resources"].append({"address": BACKSTOP, "mode": "managed", "type": "aws_autoscaling_schedule", "values": copy.deepcopy(prior_entry(plan, BACKSTOP)["values"])})
+        self.reject(deleted_still_planned, "P3R planned resource coverage", sync=False)
+        def output(plan):
+            plan["output_changes"]["ecs_spot_launch_template_version"] = {"actions": ["update"], "before": 5, "after": 6, "after_unknown": False}
+        self.reject(output, "P3R output changed")
+
+    def test_reverted_source_renders_as_the_rollback_fixtures(self):
+        with tempfile.TemporaryDirectory(prefix="p3r-MOCK-source-") as temporary:
+            demo = reverted_source(temporary)
+            with mock.patch.object(ORIGINAL.exporter, "DEMO", demo):
+                context = ORIGINAL.exporter.fixture_context()
+                self.assertEqual(ORIGINAL.exporter.export(context), RENDERED)
+                self.assertEqual(ORIGINAL.exporter.export_cutover(context, backstop=False), ROLLBACK)
+                self.assertRaises(ValueError, ORIGINAL.exporter.export_cutover, context)
+                self.assertEqual(ORIGINAL.group_ignores(), [])
+
+    def test_entry_point_needs_the_reverted_source(self):
+        entry = EntryTests("test_p3a3_mode_runs_its_own_validation")
+        entry.setUp()
+        with tempfile.TemporaryDirectory() as temporary:
+            plan = p3r_plan()
+            entry.show_plan = plan
+            saved, path = entry.files(temporary, plan)
+            code, out, err = entry.call("p3r", str(saved), str(path), ACCOUNT_SHA, demo=reverted_source(temporary))
+            self.assertEqual(code, 0, err)
+            self.assertEqual({k: json.loads(out)[k] for k in ("mode", "creates", "changes", "destroys")}, {"mode": "p3r", "creates": 0, "changes": 11, "destroys": 1})
+            # Today's source is the cutover: a rollback plan cannot pass against it.
+            code, out, err = entry.call("p3r", str(saved), str(path), ACCOUNT_SHA)
+            self.assertEqual(code, 1)
+            self.assertIn("REJECT ", err)
+            code, out, err = entry.call("p3c", str(saved), str(path), ACCOUNT_SHA)
+            self.assertEqual(code, 1)
+            self.assertIn("REJECT P3C exact actions", err)
+
+
+class CutoverDriftTests(CutoverCase):
+    """After P3-c the backstop's start_time moves every night hour; any later plan accepts exactly that."""
+
+    def plan(self, edit=None, last=BACKSTOP_LAST):
+        plan = p3c_converged()
+        item = backstop_drift(plan, last)
+        if edit:
+            edit(plan, item["change"])
+            bind_refreshed(plan, BACKSTOP, item["change"]["after"])
+        plan["resource_drift"] = [item]
+        return plan
+
+    def test_rules_are_separate_and_exact(self):
+        self.assertEqual(G.ADDRESSES["CUTOVER_DRIFT_RULES"], {BACKSTOP: {"next_occurrence": "/start_time", "recurrence": "15 0-6,22-23 * * *", "time_zone": "Asia/Tokyo", "sizes": [0, 2, 0]}})
+        self.assertEqual(G.DRIFT[BACKSTOP], ["start_time"])
+        self.assertEqual(G.ADDRESSES["MEASUREMENT_DRIFT_RULES"]["aws_autoscaling_schedule.ecs_spot_measurement_backstop[0]"]["sizes"], [0, 1, 0])
+        self.assertNotIn(BACKSTOP, G.NEW)
+
+    def test_hourly_observation_passes(self):
+        G.drift_check(self.plan(), {})
+        G.drift_check(self.plan(last="2026-10-20T14:15:00Z"), {})
+
+    def test_anything_else_is_refused(self):
+        for last in ("2026-10-21T00:15:00Z", "2026-10-20T21:30:00Z", "2026-10-20T12:15:00Z"):
+            self.judge(lambda l=last: G.drift_check(self.plan(last=l), {}), "PG4 backstop next occurrence")
+        for value in ("2026-10-21T14:15:00Z", "2026-10-21T12:15:00Z"):
+            self.judge(lambda v=value: G.drift_check(self.plan(lambda p, c: c["after"].update(start_time=v)), {}), "PG4 backstop next occurrence")
+        for key, value in (("desired_capacity", 1), ("max_size", 1), ("recurrence", "15 * * * *"), ("time_zone", "UTC")):
+            def both(plan, change, k=key, v=value):
+                change["before"][k] = v
+                change["after"][k] = v
+            self.judge(lambda b=both: G.drift_check(self.plan(b), {}), "PG4 backstop schedule contract")
+        self.judge(lambda: G.drift_check(self.plan(lambda p, c: c["before"].update(max_size=1)), {}), "PG4 unexpected drift fields")
+        def configured(plan, change):
+            configuration(plan, BACKSTOP)["expressions"]["start_time"] = {"constant_value": BACKSTOP_NEXT}
+        self.judge(lambda: G.drift_check(self.plan(configured), {}), "PG4 backstop unconfigured time")
+
+
 SCOPE_MUTATIONS = [
     ("the p3a2 mode ignores the rules", 'drift_check(plan, P3A2_DRIFT_RULES)', 'drift_check(plan)'),
     ("the p3a mode uses the rules", '    drift_check(plan)\n', '    drift_check(plan, P3A2_DRIFT_RULES)\n'),
@@ -2898,6 +3568,35 @@ SCOPE_MUTATIONS = [
     ("p3c0: the signals rule notifies", 'P3C0_NOTIFYING_RULES = ("aws_cloudwatch_event_rule.spot_capacity_unavailable", "aws_cloudwatch_event_rule.runtime_orchestration_failed")', 'P3C0_NOTIFYING_RULES = ("aws_cloudwatch_event_rule.spot_capacity_unavailable", "aws_cloudwatch_event_rule.runtime_orchestration_failed", "aws_cloudwatch_event_rule.origin_guard_signals")'),
     ("p3c0: the legacy stop cron not pinned", '\'aws_scheduler_schedule.runtime["ec2_stop"]\': "cron(0 17 ? * MON-FRI *)"', '\'aws_scheduler_schedule.runtime["ec2_stop"]\': "cron(15 22-23 ? * * *)"'),
     ("p3c0: the mode accepts drift", '    drift_check(plan, {})\n    return {"result": "PASS", "mode": "p3c0"', '    return {"result": "PASS", "mode": "p3c0"'),
+    ("the p3c entry runs the p3c0 check", 'result = validate_p3c(plan, exporter.export(context), exporter.export_grants(context), exporter.export_cutover(context))',
+     'result = validate_p3c0(plan, exporter.export(context), exporter.export_grants(context))'),
+    ("the p3c mode has no entry", 'elif mode == "p3c":', 'elif mode == "never":'),
+    ("the p3r entry reads the backstop as source", 'exporter.export_cutover(context, backstop=False))', 'exporter.export_cutover(context))'),
+    ("the p3r mode has no entry", 'elif mode == "p3r":', 'elif mode == "never":'),
+    ("p3c: the drift check skipped", '    cutover_tail(plan, managed, "P3C")\n    # The P3-a7 apply stored the two P3-c0 grant mirrors (State serial 56 on); no first-refresh rule applies.\n    drift_check(plan, {})\n', '    cutover_tail(plan, managed, "P3C")\n'),
+    ("p3c: the mode accepts the mirrors", '    drift_check(plan, {})\n    return {"result": "PASS", "mode": "p3c"', '    drift_check(plan, P3A7_DRIFT_RULES)\n    return {"result": "PASS", "mode": "p3c"'),
+    ("p3r: the mode accepts the mirrors", 'if d.get("address") != P3C_BACKSTOP]}, {})', 'if d.get("address") != P3C_BACKSTOP]}, P3A7_DRIFT_RULES)'),
+    ("p3r: the drift check skipped", '    drift_check({**plan, "resource_drift": [d for d in plan.get("resource_drift", []) if d.get("address") != P3C_BACKSTOP]}, {})\n', ''),
+    ("p3r: every drift removed before the check", 'if d.get("address") != P3C_BACKSTOP]}, {})', 'if False]}, {})'),
+    ("p3c: one legacy start may stay on", 'P3C_STARTS = (\'aws_scheduler_schedule.runtime["rds_start"]\', \'aws_scheduler_schedule.runtime["ec2_start"]\')', 'P3C_STARTS = (\'aws_scheduler_schedule.runtime["rds_start"]\',)'),
+    ("p3c: the new schedules not ordered", 'P3C_ORDERED = ("aws_scheduler_schedule.runtime_orchestration", ', 'P3C_ORDERED = ('),
+    ("p3c: the group at rest by desired alone", '[group.get("min_size"), group.get("desired_capacity"), group.get("max_size")] == [0, 0, 2], "P3C group at rest"', 'group.get("desired_capacity") == 0, "P3C group at rest"'),
+    ("p3c: backstop sizes from the rule alone", '== rule.get("sizes") == [0, 2, 0]', '== rule.get("sizes")'),
+    ("p3c: backstop time zone from the rule alone", 'after.get("time_zone") == rule.get("time_zone") == "Asia/Tokyo"', 'after.get("time_zone") == rule.get("time_zone")'),
+    ("p3c: the backstop allow-list may widen", 'ADDRESSES["DRIFT_ALLOWLIST"].get(P3C_BACKSTOP) == ["start_time"]', 'set(ADDRESSES["DRIFT_ALLOWLIST"].get(P3C_BACKSTOP, [])) >= {"start_time"}'),
+    ("p3c: the backstop on any group", '\n          and after.get("autoscaling_group_name") == prior_managed[P3C_GROUP].get("values", {}).get("name"), "P3C backstop values")', ', "P3C backstop values")'),
+    ("p3c: the backstop in the opening hour", 'P3C_SERVICE_HOURS = range(7, 22)', 'P3C_SERVICE_HOURS = range(8, 22)'),
+    ("p3c: the backstop at day-close", 'P3C_SERVICE_HOURS = range(7, 22)', 'P3C_SERVICE_HOURS = range(7, 21)'),
+    ("p3c: the legacy not compared with the source", '        reviewed(cutover, address, managed[address]["change"], "P3C legacy reviewed")\n', ''),
+    ("p3c: the new not compared with the source", '        reviewed(rendered, address, managed[address]["change"], "P3C new reviewed")\n', ''),
+    ("p3c: the backstop not compared with the source", '    reviewed(cutover, P3C_BACKSTOP, change, "P3C backstop reviewed")\n', ''),
+    ("p3r: the legacy not compared with the source", '        reviewed(cutover, address, managed[address]["change"], "P3R legacy reviewed")\n', ''),
+    ("p3r: the new not compared with the source", '        reviewed(rendered, address, managed[address]["change"], "P3R new reviewed")\n', ''),
+    ("p3r: the destroy for any reason", '\n          and entry.get("action_reason") == "delete_because_no_resource_config", "P3R backstop destroy")', ', "P3R backstop destroy")'),
+    ("p3r: the observation may change more", 'p3a2_changed_keys(before, after) == {"start_time"} and after == prior_managed', 'after == prior_managed'),
+    ("p3r: the observation any action", 'drift.get("change", {}).get("actions") == ["update"] and p3a2', 'p3a2'),
+    ("cutover: interlock scopes swapped", 'result["production"][address], result["rehearsal"][address] = (match[1], match[2]), (match[3], match[4])', 'result["rehearsal"][address], result["production"][address] = (match[1], match[2]), (match[3], match[4])'),
+    ("cutover: EIP writer is only associate", 'r"(?i)(dis)?associateAddress"', 'r"(?i)disassociateAddress"'),
     ("the p3a6 mode lets day_close send a command", "P3A6_COMMANDLESS = {'aws_sfn_state_machine.runtime[\"day_close\"]'}", "P3A6_COMMANDLESS = set()"),
     ("the p3a5 mode omits day_close", 'P3A5_COMMANDLESS = P3A4_COMMANDLESS | {\'aws_sfn_state_machine.runtime["day_close"]\'}', 'P3A5_COMMANDLESS = P3A4_COMMANDLESS'),
     ("the p3a5 mode omits the guard", 'return validate_p3a3(plan, rendered, P3A5_COMMANDLESS, "p3a5")', 'return validate_p3a3(plan, rendered, P3A5_COMMANDLESS - P3A4_COMMANDLESS, "p3a5")'),
@@ -2967,6 +3666,20 @@ SCOPE_MUTATIONS = [
 ]
 
 
+def message_code(message):
+    """The fixed text of a check code: a constant, a constant followed by values, or the shared cutover
+    checks' `label + " text" ...`, which read as "<label> text"."""
+    parts = []
+    while isinstance(message, ast.BinOp):
+        parts.append(message.right)
+        message = message.left
+    if isinstance(message, ast.Constant):
+        return message.value
+    if isinstance(message, ast.Name) and message.id == "label" and parts and isinstance(parts[-1], ast.Constant):
+        return "<label>" + parts[-1].value
+    return None
+
+
 def mutations():
     global G
     source = (HERE / "cold-standby-plan-gate.py").read_text()
@@ -2982,7 +3695,7 @@ def mutations():
                 "PG5 new schedule/rule not DISABLED",
                 "PG4 drift action/unknown", "PG4 drift refreshed no-op binding", "PG4 exact null-to-empty normalization", "PG4 inline observation shape",
                 "PG4 inline separate-policy binding", "PG4 inline policy content", "PG4 configured inline policy", "PG4 backstop schedule contract", "PG4 backstop unconfigured time", "PG4 backstop next occurrence",
-                "PG0 plan format/version", "PG0 incomplete plan", "PG0 errored plan", "PG0 non-applyable plan",
+                "PG4 backstop recurrence shape", "PG0 plan format/version", "PG0 incomplete plan", "PG0 errored plan", "PG0 non-applyable plan",
                 "PG1 replace/delete/update", "PG1 import/move", "PG2 wrong/incomplete root", "PG2 all prior resources represented",
                 "PG2 planned resource coverage", "PG2 planned value inconsistency", "PG3 output changed", "PG3 output snapshot changed",
                 "PG4 unexpected drift", "PG4 document permissions", "PG4 configured document permissions",
@@ -3004,9 +3717,8 @@ def mutations():
     for call in ast.walk(tree):
         if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name) or call.func.id != "check" or len(call.args) != 2:
             continue
-        message = call.args[1]
-        code = message.value if isinstance(message, ast.Constant) else message.left.value if isinstance(message, ast.BinOp) and isinstance(message.left, ast.Constant) else None
-        if code in selected or code in prefixes or (code or "").startswith(("P3A2 ", "P3A3 ", "P3A6 ", "P3C0 ", "P3A7 ", "P3A8 ", "PG4 removed inline")):
+        code = message_code(call.args[1])
+        if code in selected or code in prefixes or (code or "").startswith(("P3A2 ", "P3A3 ", "P3A6 ", "P3C0 ", "P3A7 ", "P3A8 ", "P3C ", "P3R ", "<label> ", "PG4 removed inline")):
             chosen.append((call, code))
     revision_codes = {"PG0 refreshed caller account mismatch", "PG0 caller provider binding", "PG0 provider credential override",
                       "PG4 unexpected drift", "PG4 document permissions", "PG4 configured document permissions",
@@ -3061,8 +3773,11 @@ if __name__ == "__main__":
     sys.addaudithook(offline_process_audit)
     # Actual HCL is evaluated once; behavioural cases reuse the independent
     # console result. It is not a policy implementation copied into fixtures.
-    RENDERED = ORIGINAL.exporter.export(ORIGINAL.exporter.fixture_context())
+    RENDERED_LIVE = ORIGINAL.exporter.export(ORIGINAL.exporter.fixture_context())
+    RENDERED = inert(RENDERED_LIVE)
     GRANTS = ORIGINAL.exporter.export_grants(ORIGINAL.exporter.fixture_context())
+    CUTOVER = ORIGINAL.exporter.export_cutover(ORIGINAL.exporter.fixture_context())
+    ROLLBACK = rollback_source(CUTOVER)
     PLAN = json.loads(json.dumps(make_plan(RENDERED)))
     REVISION_NEGATIVES = 0
     result = unittest.TextTestRunner(verbosity=2).run(suite())
