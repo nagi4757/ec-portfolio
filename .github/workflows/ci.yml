@@ -261,6 +261,11 @@ jobs:
           python3 -B infra/terraform/demo/scripts/ssm/ssm_test.py
           python3 -B infra/terraform/demo/scripts/runtime-iam.test.py
 
+      # Every schedule that starts or stops Demo capacity, read from the HCL:
+      # one start owner, nothing stops the service day, the night is held hourly.
+      - name: Test runtime schedules
+        run: python3 -I -B infra/terraform/demo/scripts/runtime-schedule.test.py --mutation
+
       # The gate the P3-a saved plan must pass before apply: exactly the 25
       # inert creates, reviewed values, every existing resource no-op.
       - name: Test cold standby plan gate

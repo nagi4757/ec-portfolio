@@ -92,6 +92,7 @@
   "DRIFT_ALLOWLIST": {
     "aws_autoscaling_group.ecs_spot_measurement[0]": ["enabled_metrics", "suspended_processes", "termination_policies"],
     "aws_autoscaling_schedule.ecs_spot_measurement_backstop[0]": ["start_time"],
+    "aws_autoscaling_schedule.ecs_spot_backstop": ["start_time"],
     "aws_iam_role.ecs_spot_measurement[0]": ["inline_policy"],
     "aws_iam_role.ecs_task_execution_measurement[0]": ["inline_policy"],
     "aws_launch_template.ecs_spot_measurement[0]": ["network_interfaces", "security_group_names", "vpc_security_group_ids"],
@@ -131,7 +132,8 @@
     "aws_autoscaling_schedule.ecs_spot_measurement_backstop[0]": {
       "next_occurrence": "/start_time",
       "recurrence": "30 0-11,16-23 * * *",
-      "time_zone": "Asia/Tokyo"
+      "time_zone": "Asia/Tokyo",
+      "sizes": [0, 1, 0]
     },
     "aws_iam_role.ecs_spot_measurement[0]": {
       "observed_inline_policy": "aws_iam_role_policy.ecs_spot_measurement[0]",
@@ -140,6 +142,14 @@
     "aws_iam_role.ecs_task_execution_measurement[0]": {
       "observed_inline_policy": "aws_iam_role_policy.ecs_task_execution_measurement[0]",
       "policy_name": "measurement-task-execution"
+    }
+  },
+  "CUTOVER_DRIFT_RULES": {
+    "aws_autoscaling_schedule.ecs_spot_backstop": {
+      "next_occurrence": "/start_time",
+      "recurrence": "15 0-6,22-23 * * *",
+      "time_zone": "Asia/Tokyo",
+      "sizes": [0, 2, 0]
     }
   },
   "P3A2_DRIFT_RULES": {

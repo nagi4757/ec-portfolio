@@ -159,10 +159,9 @@ resource "aws_autoscaling_group" "ecs_spot" {
   desired_capacity = 0
   max_size         = 2
 
-  # desired_capacity is deliberately NOT in an ignore_changes list. Until the
-  # Phase 6C-5 scheduler owns this value, Terraform managing it is the only
-  # thing that makes an out-of-band change to it visible in a plan. The
-  # ignore_changes comes with the cutover, not before it.
+  # Since P3-c the workflows own desired_capacity (day-open 1, day-close 0) and
+  # the night backstop below returns it to 0; Terraform no longer writes it, so
+  # a plan or apply during the service day cannot scale the origin away.
 
   # Off since Phase 6C-5c P3-a2. With one instance type in one Availability Zone
   # a rebalance replacement comes from the pool that asked to be left, and the
@@ -224,6 +223,10 @@ resource "aws_autoscaling_group" "ecs_spot" {
       propagate_at_launch = true
     }
   }
+
+  lifecycle {
+    ignore_changes = [desired_capacity]
+  }
 }
 
 # The gate that makes a failed bootstrap a replaced host rather than a host
@@ -267,4 +270,18 @@ resource "aws_autoscaling_lifecycle_hook" "ecs_spot_launching" {
   lifecycle_transition   = "autoscaling:EC2_INSTANCE_LAUNCHING"
   default_result         = "ABANDON"
   heartbeat_timeout      = 3600
+}
+
+# P3-c: the production Spot group returns to zero every night hour, 22:15-06:15,
+# whatever a workflow left. min and max are written as they are (the Apply role
+# may only set MinSize 0 and MaxSize up to 2 here), so the action never shows as
+# drift beyond its next start time.
+resource "aws_autoscaling_schedule" "ecs_spot_backstop" {
+  scheduled_action_name  = "${local.ecs_spot_name}-backstop"
+  autoscaling_group_name = aws_autoscaling_group.ecs_spot.name
+  recurrence             = "15 0-6,22-23 * * *"
+  time_zone              = "Asia/Tokyo"
+  min_size               = 0
+  max_size               = 2
+  desired_capacity       = 0
 }

@@ -240,14 +240,14 @@ Sources: [Terraform sensitive data boundaries](https://developer.hashicorp.com/t
 
 ## Runtime schedule contract
 
-All four schedules belong to `ec-portfolio-demo-runtime`, use the `Asia/Tokyo` timezone, are `ENABLED`, and disable the flexible time window. The RDS lead/lag reduces application connection failures during startup and shutdown.
+All four schedules belong to `ec-portfolio-demo-runtime`, use the `Asia/Tokyo` timezone, and disable the flexible time window. Up to P3-c0 all four are `ENABLED` with the "Up to P3-c0" expression and the On-Demand origin runs 10:00-17:00; the RDS lead/lag reduces application connection failures during startup and shutdown. Since P3-c (below) each entry carries its own `state`: the workflows start the day, the two starts are `DISABLED` with their cron kept for P3-r, and the two stops hold the night.
 
-| Operation | Scheduler expression | Universal target | Input shape |
-|---|---|---|---|
-| RDS start | `cron(50 9 ? * MON-FRI *)` | `arn:aws:scheduler:::aws-sdk:rds:startDBInstance` | `DbInstanceIdentifier = aws_db_instance.demo.identifier` |
-| EC2 start | `cron(0 10 ? * MON-FRI *)` | `arn:aws:scheduler:::aws-sdk:ec2:startInstances` | `InstanceIds = [aws_instance.demo.id]` |
-| EC2 stop | `cron(0 17 ? * MON-FRI *)` | `arn:aws:scheduler:::aws-sdk:ec2:stopInstances` | `InstanceIds = [aws_instance.demo.id]` |
-| RDS stop | `cron(10 17 ? * MON-FRI *)` | `arn:aws:scheduler:::aws-sdk:rds:stopDBInstance` | `DbInstanceIdentifier = aws_db_instance.demo.identifier` |
+| Operation | Up to P3-c0 | Since P3-c | Universal target | Input shape |
+|---|---|---|---|---|
+| RDS start | `cron(50 9 ? * MON-FRI *)` | `DISABLED`, same cron | `arn:aws:scheduler:::aws-sdk:rds:startDBInstance` | `DbInstanceIdentifier = aws_db_instance.demo.identifier` |
+| EC2 start | `cron(0 10 ? * MON-FRI *)` | `DISABLED`, same cron | `arn:aws:scheduler:::aws-sdk:ec2:startInstances` | `InstanceIds = [aws_instance.demo.id]` |
+| EC2 stop | `cron(0 17 ? * MON-FRI *)` | `cron(15 0-6,22-23 * * ? *)` | `arn:aws:scheduler:::aws-sdk:ec2:stopInstances` | `InstanceIds = [aws_instance.demo.id]` |
+| RDS stop | `cron(10 17 ? * MON-FRI *)` | `cron(30 22 ? * MON-FRI *)` | `arn:aws:scheduler:::aws-sdk:rds:stopDBInstance` | `DbInstanceIdentifier = aws_db_instance.demo.identifier` |
 
 The target inputs are generated with `jsonencode`. RDS Query/API documentation names the request field `DBInstanceIdentifier`, while EventBridge Scheduler Universal AWS SDK target validation requires the SDK request JSON casing `DbInstanceIdentifier`. Scheduler targets therefore use `DbInstanceIdentifier`; exact request-shape casing and an actual invocation remain mandatory post-apply checks. Lambda is not used.
 
@@ -1445,6 +1445,50 @@ scripts/cold-standby-plan-gate.sh verify "$PRIVATE_DIR/p3a7.tfplan" <saved_plan_
 ### Rollback
 
 A revert and an apply of the one definition. Nothing is stored by the change.
+
+## Phase 6C-5c P3-c: cutover to the scheduled Spot origin
+
+P3-c hands the weekday origin from the legacy schedules (On-Demand host 10:00-17:00) to the workflows (Spot origin 07:15-22:00, the stopped On-Demand host as its cold standby). It changes schedules and one lifecycle setting only; every workflow still stops at `ArmGate` until a separately approved production `mode` item exists, so after the apply and before arming nothing writes, and the night stops alone run.
+
+| Resource | Change |
+|---|---|
+| `aws_scheduler_schedule.runtime` (4) | `rds_start` and `ec2_start` `DISABLED` (cron kept); `ec2_stop` `cron(15 0-6,22-23 * * ? *)` and `rds_stop` `cron(30 22 ? * MON-FRI *)`. Exactly the values day-open's `LegacyInterlock` accepts in production scope; in rehearsal scope it accepts only the values up to P3-c0 |
+| `aws_scheduler_schedule.runtime_orchestration` (4), `aws_cloudwatch_event_rule` `origin_guard_signals`, `spot_capacity_unavailable`, `runtime_orchestration_failed` | `DISABLED` to `ENABLED`, each with `depends_on = [aws_scheduler_schedule.runtime]` so a failed legacy change enables nothing |
+| `aws_autoscaling_schedule.ecs_spot_backstop` (new) | the Spot group back to 0/0/2 every night hour 22:15-06:15 `Asia/Tokyo` (`15 0-6,22-23 * * *`), whatever a workflow left. min and max are written as they are, because the Apply role may only set `MinSize` 0 and `MaxSize` up to 2 |
+| `aws_autoscaling_group.ecs_spot` | `lifecycle { ignore_changes = [desired_capacity] }`: the workflows own desired capacity, so a plan or apply during the service day cannot scale the origin away. No change to the group itself |
+
+`scripts/runtime-schedule.test.py` reads every schedule, rule, the backstop and the lifecycle setting from the HCL and simulates a week: one start owner, nothing stops capacity during 07:15-22:00 except day-close, an On-Demand and a Spot stop in every night hour, the last night stop at least 30 minutes before day-open and none inside day-close's 15-minute budget, ready-check at least 45 minutes after day-open, the RDS stop after day-close, nothing starting on a weekend, and the legacy values equal to the production interlock. It also checks the state up to P3-c0 (which P3-r restores) the same way, and the partial states a failed apply can leave. The rehearsal of 2026-12-02 measured day-open at 9 minutes 28 seconds and day-close at 2 minutes 56 seconds, inside both budgets. Production day-close leaves the database to the legacy `rds_stop` at 22:30 (`rdsStop = "schedule"`).
+
+### Plan delta
+
+`Plan: 1 to add, 11 to change, 0 to destroy.` with no output change is the expected delta after the last definition change has converged. The rehearsal on 2026-12-02 remains INCOMPLETE. On the same day the operator accepted the observed AWS results in place of the P3-b PASS prerequisite for P3-c. Gate mode `p3c` requires:
+
+- exactly the 11 updates and the one create, and every other resource a no-op with no unknown, move or import;
+- the starting state: all five definitions and both documents the reviewed source (documents at version 2), no promotion policy, both P3-c0 grants applied, origin-guard the only definition that can associate or disassociate the EIP, and no `aws_dynamodb_table_item` anywhere (arming is never Terraform's);
+- each legacy schedule from its value up to P3-c0 to exactly its production interlock value read from the reviewed day-open definition, `state` and `schedule_expression` only, both starts `DISABLED`;
+- each new schedule and rule `DISABLED` to `ENABLED` and nothing else, and each depending on the legacy schedules in the configuration;
+- the backstop exactly the reviewed source: 0/2/0, `Asia/Tokyo`, the recurrence of `CUTOVER_DRIFT_RULES`, no hour between 07:00 and 21:59, on the Spot group, `start_time` and `end_time` unconfigured and computed;
+- the Spot group at rest (0/0/2) in the refreshed state and `ignore_changes = [desired_capacity]` in the reviewed source;
+- planned values consistent, outputs unchanged, and no drift beyond the allow-list.
+
+The two P3-c0 grant mirrors (`inline_policy` of `aws_iam_role.scheduler`, `policy` of `aws_sns_topic.alerts`) were stored by the P3-a7 apply and have not drifted in any plan since; `p3c` rejects them like every mode but `p3a7`. Any other drift is a rejection too, for example the `version` of `aws_ssm_parameter.deploy_desired_image_sha` after a run or a deploy wrote the parameter.
+
+```shell
+scripts/cold-standby-plan-gate.sh p3c "$PRIVATE_DIR/p3c.tfplan" "$PRIVATE_DIR/p3c.plan.json" <sha256 of the 12-digit account id>
+scripts/cold-standby-plan-gate.sh verify "$PRIVATE_DIR/p3c.tfplan" <saved_plan_sha256> <source_commit>
+```
+
+After the cutover the backstop's `start_time` moves every night hour. Every later gate accepts exactly that as drift (`DRIFT_ALLOWLIST` and `CUTOVER_DRIFT_RULES`, the same rule as the measurement backstop): the next occurrence of the recurrence after the plan time, nothing else.
+
+### When to apply
+
+Apply over a weekend, and finish it. A partial apply can only leave the legacy schedules changed with the new ones still `DISABLED` (the order above): then nothing starts the origin on the next weekday, so complete the apply or roll back before Monday 07:15. Production arming is a separate approved step after the apply.
+
+### Rollback (P3-r)
+
+Revert this change. `Plan: 0 to add, 11 to change, 1 to destroy.`, from a new saved plan (a P3-c plan is never reused). Gate mode `p3r` requires the same 11 updates the other way (the legacy four back to the values up to P3-c0, the new seven `DISABLED`), the backstop destroyed because the source no longer has it, `ignore_changes` gone so Terraform owns `desired_capacity` again, the Spot group at rest, and the P3-c0 grants kept. The backstop's own `start_time` observation is checked by `p3r`, because the allow-list rule only applies to a resource that stays.
+
+Terraform re-enables the legacy schedules before it disables the new ones, so for a moment both can start the origin. Set the `maintenance` item first, and apply outside 07:15-08:00 and 09:50-10:00. A day-open that runs in between is refused by its interlock without a write.
 
 ## Local validation
 

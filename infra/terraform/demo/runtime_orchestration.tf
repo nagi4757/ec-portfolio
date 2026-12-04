@@ -5,10 +5,13 @@
 # This file creates them, their roles, the control table, the EventBridge rules
 # and the new schedules. Execution stays inert until separately approved arming:
 #
-#   - every new schedule and every new rule is DISABLED. Since P3-c0 the
+#   - since P3-c the four new schedules and the three rules are ENABLED, each
+#     only after the legacy schedules (depends_on): the legacy starts are
+#     DISABLED and the legacy stops moved to the night (scheduler.tf), exactly
+#     what day-open's LegacyInterlock accepts in production. Since P3-c0 the
 #     scheduler role may start exactly the four scheduled workflows and the
-#     alert topic accepts the two notification rules (scheduler.tf, alerts.tf);
-#     nothing uses either grant until P3-c enables the schedules and rules;
+#     alert topic accepts the two notification rules (scheduler.tf, alerts.tf).
+#     Up to P3-c0 every new schedule and rule was DISABLED; P3-r returns there;
 #   - every definition starts at ArmGate: it reads the control table's `mode`
 #     and `maintenance` items and fails NotArmed unless an operator armed the
 #     runtime (mode.enabled, scope, approvalRef, armedUntil for a rehearsal) and
@@ -19,9 +22,11 @@
 #     in runtime_iam.tf; only origin-guard can associate the EIP.
 #
 # Existing resources are not changed: the On-Demand host, the database, the
-# origin EIP, the Spot group and template and the four legacy schedules. P3-c0
-# adds one statement each to the scheduler role policy and the alert topic
-# policy and keeps their existing statements as they are.
+# origin EIP and the Spot template. P3-c0 adds one statement each to the
+# scheduler role policy and the alert topic policy and keeps their existing
+# statements as they are. P3-c changes the four legacy schedules as above, gives
+# the Spot group's desired_capacity to the workflows and adds its night backstop
+# (compute_spot.tf).
 #
 # The names are the ones the Access IaC grants (Phase 6C-5c cold standby runtime
 # permissions in infra/terraform/access/README.md). A different name fails
@@ -331,7 +336,10 @@ resource "aws_iam_role_policy" "runtime_events" {
 resource "aws_cloudwatch_event_rule" "origin_guard_signals" {
   name        = local.runtime_signals_rule_name
   description = "Spot interruption, rebalance, production group, API task and On-Demand host signals for the cold standby"
-  state       = "DISABLED"
+  state       = "ENABLED"
+
+  # P3-c: Terraform finishes the legacy schedules before it enables this.
+  depends_on = [aws_scheduler_schedule.runtime]
 
   event_pattern = jsonencode({
     "$or" = [
@@ -417,7 +425,10 @@ resource "aws_cloudwatch_event_target" "origin_guard_signals_od_standby" {
 resource "aws_cloudwatch_event_rule" "spot_capacity_unavailable" {
   name        = "${local.name_prefix}-spot-capacity-unavailable"
   description = "A production Spot launch failed"
-  state       = "DISABLED"
+  state       = "ENABLED"
+
+  # P3-c: Terraform finishes the legacy schedules before it enables this.
+  depends_on = [aws_scheduler_schedule.runtime]
 
   event_pattern = jsonencode({
     source        = ["aws.autoscaling"]
@@ -452,7 +463,10 @@ resource "aws_cloudwatch_event_target" "spot_capacity_unavailable" {
 resource "aws_cloudwatch_event_rule" "runtime_orchestration_failed" {
   name        = "${local.name_prefix}-runtime-orchestration-failed"
   description = "A Demo cold standby workflow did not succeed"
-  state       = "DISABLED"
+  state       = "ENABLED"
+
+  # P3-c: Terraform finishes the legacy schedules before it enables this.
+  depends_on = [aws_scheduler_schedule.runtime]
 
   event_pattern = jsonencode({
     source        = ["aws.states"]
@@ -484,9 +498,9 @@ resource "aws_cloudwatch_event_target" "runtime_orchestration_failed" {
 
 # Created DISABLED, with the existing scheduler role: its trust names the
 # schedule group, which these share with the legacy schedules. Since P3-c0 that
-# role may start exactly these four schedules' workflows; until P3-c they stay
-# DISABLED and every workflow still stops at ArmGate. The scheduled time is the
-# run's identity.
+# role may start exactly these four schedules' workflows; since P3-c they are
+# ENABLED, and every workflow still stops at ArmGate until production arming.
+# The scheduled time is the run's identity.
 resource "aws_scheduler_schedule" "runtime_orchestration" {
   for_each = local.runtime_orchestration_schedules
 
@@ -494,7 +508,7 @@ resource "aws_scheduler_schedule" "runtime_orchestration" {
   group_name                   = aws_scheduler_schedule_group.runtime.name
   schedule_expression          = each.value.schedule_expression
   schedule_expression_timezone = "Asia/Tokyo"
-  state                        = "DISABLED"
+  state                        = "ENABLED"
 
   flexible_time_window {
     mode = "OFF"
@@ -513,4 +527,8 @@ resource "aws_scheduler_schedule" "runtime_orchestration" {
       maximum_retry_attempts       = 3
     }
   }
+
+  # P3-c: the legacy start schedules are DISABLED and the stops moved to the
+  # night before any of these is enabled; a failed legacy change enables nothing.
+  depends_on = [aws_scheduler_schedule.runtime]
 }
