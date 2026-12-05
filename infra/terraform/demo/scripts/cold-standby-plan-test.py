@@ -19,6 +19,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import traceback
 import types
 import unittest
 from unittest import mock
@@ -3694,8 +3695,80 @@ def message_code(message):
     return None
 
 
-def mutations():
+# How one isolated mutant run ended. Any other exit status (an exception
+# outside the suite, a signal) means the run itself broke.
+RUN_PASSED, RUN_KILLED, RUN_ERRORED = 10, 11, 12
+
+
+class FirstFailureResult(unittest.TextTestResult):
+    """Ends a run as soon as result.failures is not empty.
+
+    The kill verdict is whether the run has an assertion failure, a failing
+    subTest included, and it cannot change after the first one. An error alone
+    neither ends the run (unittest's failfast would) nor kills."""
+
+    def stopTest(self, test):
+        super().stopTest(test)
+        if self.failures:
+            self.stop()
+
+
+def mutant_run(mutated):
     global G
+    subject = types.ModuleType("p3a_gate_mutant")
+    subject.__file__ = str(HERE / "cold-standby-plan-gate.py")
+    exec(compile(mutated, "<syntactically-valid-offline-mutant>", "exec"), subject.__dict__)
+    G = subject
+    result = unittest.TextTestRunner(stream=io.StringIO(), verbosity=0, resultclass=FirstFailureResult).run(suite())
+    # A killed guard must allow an invalid fixture through (an assertion
+    # failure). A mere malformed-shape exception is not a meaningful kill.
+    if result.failures:
+        return RUN_KILLED
+    return RUN_PASSED if result.wasSuccessful() else RUN_ERRORED
+
+
+def available_cpus():
+    """The CPUs this process may run on (its affinity where the OS has one), not the host's count."""
+    if hasattr(os, "process_cpu_count"):
+        return os.process_cpu_count() or 1
+    if hasattr(os, "sched_getaffinity"):
+        return len(os.sched_getaffinity(0)) or 1
+    return os.cpu_count() or 1
+
+
+def isolated_runs(sources, workers):
+    """mutant_run of every source, each in a fresh fork of this process, at most
+    `workers` at a time, so no run sees what another one changed. Returns the
+    exit statuses in order, None for a run that never reported."""
+    statuses = [None] * len(sources)
+    pending = list(enumerate(sources))[::-1]
+    running = {}
+    sys.stdout.flush()
+    sys.stderr.flush()
+    while pending or running:
+        while pending and len(running) < workers:
+            index, mutated = pending.pop()
+            pid = os.fork()
+            if pid == 0:
+                status = os.EX_SOFTWARE
+                try:
+                    status = mutant_run(mutated)
+                except BaseException:
+                    traceback.print_exc()
+                finally:
+                    try:
+                        sys.stdout.flush()
+                        sys.stderr.flush()
+                    finally:
+                        os._exit(status)
+            running[pid] = index
+        pid, wait_status = os.wait()
+        if pid in running:
+            statuses[running.pop(pid)] = os.waitstatus_to_exitcode(wait_status)
+    return statuses
+
+
+def mutations():
     source = (HERE / "cold-standby-plan-gate.py").read_text()
     tree = ast.parse(source)
     # Select every check guard that the behavioural fixtures exercise. A few
@@ -3738,34 +3811,35 @@ def mutations():
                       "PG4 unexpected drift", "PG4 document permissions", "PG4 configured document permissions",
                       "PG4 drift action/unknown", "PG4 drift refreshed no-op binding", "PG4 exact null-to-empty normalization", "PG4 inline observation shape",
                       "PG4 inline separate-policy binding", "PG4 inline policy content", "PG4 configured inline policy", "PG4 backstop schedule contract", "PG4 backstop unconfigured time", "PG4 backstop next occurrence"}
-    killed, survived = [], []
+    killed, scope_killed, survived = [], [], []
     lines = source.splitlines(keepends=True)
-    def run(mutated, code, collection):
-        global G
-        subject = types.ModuleType("p3a_gate_mutant")
-        subject.__file__ = str(HERE / "cold-standby-plan-gate.py")
-        exec(compile(mutated, "<syntactically-valid-offline-mutant>", "exec"), subject.__dict__)
-        G = subject
-        result = unittest.TextTestRunner(stream=io.StringIO(), verbosity=0).run(suite())
-        # A killed guard must allow an invalid fixture through (an assertion
-        # failure). A mere malformed-shape exception is not a meaningful kill.
-        (collection if result.failures else survived).append(code)
+    runs = []
     for call, code in chosen:
         condition = call.args[0]
         start = sum(map(len, lines[:condition.lineno - 1])) + condition.col_offset
         end = sum(map(len, lines[:condition.end_lineno - 1])) + condition.end_col_offset
-        run(source[:start] + "True" + source[end:], code, killed)
+        runs.append((killed, code, source[:start] + "True" + source[end:]))
     # The scope of the first-refresh rules and each condition inside their guards,
-    # which replacing a whole guard cannot tell apart.
-    scope_killed = []
+    # which replacing a whole guard cannot tell apart. Every one must match
+    # before any mutant runs.
     for label, old, new in SCOPE_MUTATIONS:
         if source.count(old) != 1:
             raise AssertionError("scope mutation does not match once: " + label)
-        run(source.replace(old, new), label, scope_killed)
-    G = ORIGINAL
-    control = unittest.TextTestRunner(stream=io.StringIO(), verbosity=0).run(suite())
-    if not control.wasSuccessful():
-        raise AssertionError("post-mutation unmodified control failed")
+        runs.append((scope_killed, label, source.replace(old, new)))
+    # Each mutant runs in its own fork of this process, as many at a time as
+    # this process has CPUs. The unmodified source runs the same way as the
+    # control: the runner itself must not fail the suite, or no kill would mean
+    # anything.
+    workers = available_cpus()
+    print("Mutation runs: %d mutants and the unmodified control, %d at a time" % (len(runs), workers))
+    *statuses, control = isolated_runs([mutated for _, _, mutated in runs] + [source], workers)
+    unfinished = [code for (_, code, _), status in zip(runs, statuses) if status not in (RUN_PASSED, RUN_KILLED, RUN_ERRORED)]
+    if unfinished:
+        raise AssertionError("mutant runs did not finish: " + ", ".join(unfinished))
+    if control != RUN_PASSED:
+        raise AssertionError("unmodified control failed in the mutant runner")
+    for (collection, code, _), status in zip(runs, statuses):
+        (collection if status == RUN_KILLED else survived).append(code)
     print("Plan gate mutation: %d/%d killed" % (len(killed), len(chosen)))
     print("First-refresh scope mutation: %d/%d killed" % (len(scope_killed), len(SCOPE_MUTATIONS)))
     print("Original guards: %d/%d; R1 guards: %d/%d" % (
