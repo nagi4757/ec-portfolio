@@ -2983,6 +2983,7 @@ def p3c_plan():
         configuration(plan, base)["depends_on"] = ["aws_scheduler_schedule.runtime"]
     bind_refreshed(plan, GROUP, {**after(plan, GROUP), "name": "ec-portfolio-demo-ecs-spot", "min_size": 0, "desired_capacity": 0, "max_size": 2})
     values = copy.deepcopy(CUTOVER["resources"][BACKSTOP])
+    values["region"] = "ap-northeast-1"
     plan["resource_changes"].append({"address": BACKSTOP, "mode": "managed", "type": "aws_autoscaling_schedule", "change": {
         "actions": ["create"], "before": None, "after": values, "after_unknown": {"arn": True, "id": True, "start_time": True, "end_time": True}}})
     plan["configuration"]["root_module"]["resources"].append({"address": BACKSTOP, "mode": "managed", "provider_config_key": "aws",
@@ -2998,7 +2999,7 @@ def p3c_converged():
     for address in ORIGINAL.P3C_UPDATES:
         bind_refreshed(plan, address, after(plan, address))
         resource(plan, address)["change"].update(actions=["no-op"], after_unknown={})
-    stored = {**copy.deepcopy(CUTOVER["resources"][BACKSTOP]), "arn": "arn:aws:autoscaling:ap-northeast-1:000000000000:scheduledUpdateGroupAction:MOCK",
+    stored = {**copy.deepcopy(after(plan, BACKSTOP)), "arn": "arn:aws:autoscaling:ap-northeast-1:000000000000:scheduledUpdateGroupAction:MOCK",
               "id": "ec-portfolio-demo-ecs-spot-backstop", "start_time": BACKSTOP_NEXT, "end_time": None}
     plan["prior_state"]["values"]["root_module"]["resources"].append({"address": BACKSTOP, "mode": "managed", "type": "aws_autoscaling_schedule", "values": copy.deepcopy(stored)})
     resource(plan, BACKSTOP)["change"].update(actions=["no-op"], before=copy.deepcopy(stored), after=copy.deepcopy(stored), after_unknown={})
@@ -3087,9 +3088,11 @@ class P3cTests(CutoverCase):
         self.judge(lambda: G.validate_p3c(plan, rendered or RENDERED_LIVE, GRANTS, cutover or CUTOVER, ignores), prefix)
 
     def test_exact_plan_passes(self):
-        result = G.validate_p3c(p3c_plan(), RENDERED_LIVE, GRANTS, CUTOVER)
+        plan = p3c_plan()
+        self.assertEqual(after(plan, BACKSTOP)["region"], "ap-northeast-1")
+        result = G.validate_p3c(plan, RENDERED_LIVE, GRANTS, CUTOVER)
         self.assertEqual((result["mode"], result["creates"], result["changes"], result["destroys"]), ("p3c", 1, 11, 0))
-        actions = [r["change"]["actions"] for r in p3c_plan()["resource_changes"]]
+        actions = [r["change"]["actions"] for r in plan["resource_changes"]]
         self.assertEqual((actions.count(["create"]), actions.count(["update"]), sum(a not in (["create"], ["update"], ["no-op"]) for a in actions)), (1, 11, 0))
 
     def test_real_source_is_the_reviewed_cutover(self):
@@ -3211,6 +3214,17 @@ class P3cTests(CutoverCase):
         self.reject(other_group, "P3C backstop values")
         self.reject(lambda plan: configuration(plan, BACKSTOP)["expressions"].update(start_time={"constant_value": "2026-10-21T13:15:00Z"}), "P3C backstop drift rule")
         self.reject(lambda plan: configuration(plan, BACKSTOP)["expressions"].update(end_time={"constant_value": "2027-01-01T00:00:00Z"}), "P3C backstop drift rule")
+
+    def test_backstop_requires_known_tokyo_region(self):
+        for region in ("us-east-1", None):
+            with self.subTest(region=region):
+                self.reject(lambda plan: after(plan, BACKSTOP).update(region=region), "P3C backstop region")
+        self.reject(lambda plan: after(plan, BACKSTOP).pop("region"), "P3C backstop region")
+
+        def unknown_region(plan):
+            after(plan, BACKSTOP).pop("region")
+            self.change(plan, BACKSTOP)["after_unknown"]["region"] = True
+        self.reject(unknown_region, "P3C backstop unknown")
 
     def test_backstop_contract_cannot_be_widened(self):
         rule = G.ADDRESSES["CUTOVER_DRIFT_RULES"][BACKSTOP]

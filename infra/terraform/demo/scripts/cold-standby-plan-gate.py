@@ -1134,7 +1134,10 @@ def validate_p3c(plan, rendered, grants, cutover, ignores=None):
     after = change.get("after") or {}
     check(not managed[P3C_BACKSTOP].get("previous_address") and not change.get("importing") and change.get("before") is None, "P3C backstop create")
     check(set(unknown_leaves(change.get("after_unknown"))) <= P3C_BACKSTOP_UNKNOWN, "P3C backstop unknown")
-    check(set(after) <= set(cutover["resources"][P3C_BACKSTOP]) | set(P3C_BACKSTOP_COMPUTED) and all(after.get(k) is None for k in P3C_BACKSTOP_COMPUTED), "P3C backstop computed values")
+    # The AWS provider includes its resolved region in the planned values.
+    check(after.get("region") == "ap-northeast-1", "P3C backstop region")
+    allowed_fields = set(cutover["resources"][P3C_BACKSTOP]) | {"region"} | set(P3C_BACKSTOP_COMPUTED)
+    check(set(after) <= allowed_fields and all(after.get(k) is None for k in P3C_BACKSTOP_COMPUTED), "P3C backstop computed values")
     reviewed(cutover, P3C_BACKSTOP, change, "P3C backstop reviewed")
     rule = ADDRESSES["CUTOVER_DRIFT_RULES"].get(P3C_BACKSTOP, {})
     check(after.get("recurrence") == rule.get("recurrence")
