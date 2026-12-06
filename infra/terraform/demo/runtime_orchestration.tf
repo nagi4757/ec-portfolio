@@ -517,10 +517,13 @@ resource "aws_scheduler_schedule" "runtime_orchestration" {
   target {
     arn      = aws_sfn_state_machine.runtime[each.value.workflow].arn
     role_arn = aws_iam_role.scheduler.arn
-    input = jsonencode(merge({
+    # Scheduler substitutes only the literal <aws.scheduler.scheduled-time>.
+    # jsonencode writes < and > as \u003c and \u003e, which Scheduler passes on
+    # unchanged and every workflow then refuses as BadInput, so both go back.
+    input = replace(replace(jsonencode(merge({
       trigger       = "scheduler"
       scheduledTime = "<aws.scheduler.scheduled-time>"
-    }, each.key == "day_close" ? { rdsStop = "schedule", parkEip = "od" } : {}))
+    }, each.key == "day_close" ? { rdsStop = "schedule", parkEip = "od" } : {})), "\\u003c", "<"), "\\u003e", ">")
 
     retry_policy {
       maximum_event_age_in_seconds = 900

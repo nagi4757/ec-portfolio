@@ -96,6 +96,20 @@ def verify_grants(resources,grants,context):
     require(sorted(events['Condition']['ArnEquals']['aws:SourceArn'])==notifying,'Events statement accepts a rule that does not notify the topic')
     return {'scheduler_start':targets,'topic_sources':notifying,'legacy_statements_unchanged':True}
 
+SCHEDULED_TIME='<aws.scheduler.scheduled-time>'
+SCHEDULE_INPUTS={key:'{"scheduledTime":"'+SCHEDULED_TIME+'","trigger":"scheduler"}' for key in ('day_open','ready_check','origin_guard_tick')}
+SCHEDULE_INPUTS['day_close']='{"parkEip":"od","rdsStop":"schedule","scheduledTime":"'+SCHEDULED_TIME+'","trigger":"scheduler"}'
+
+def verify_schedule_inputs(resources):
+    """The raw target input of each schedule, exactly as Terraform renders it. Scheduler substitutes only the
+    literal placeholder: an input that decodes to the same JSON with < or > escaped fails every run as BadInput."""
+    prefix='aws_scheduler_schedule.runtime_orchestration['
+    inputs={json.loads(k[len(prefix):-1]):v['target'][0]['input'] for k,v in resources.items() if k.startswith(prefix)}
+    require(set(inputs)==set(SCHEDULE_INPUTS),'Scheduled workflow inputs')
+    for key,raw in SCHEDULE_INPUTS.items():
+        require(inputs[key]==raw,'Schedule input is not the exact raw input with the literal placeholder: '+key)
+    return sorted(inputs)
+
 if __name__=='__main__':
     spec=importlib.util.spec_from_file_location('source_export',DEMO/'scripts/cold-standby-plan-export.py')
     module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
@@ -120,4 +134,22 @@ if __name__=='__main__':
         except (ValueError,KeyError,TypeError):refused+=1
     require(refused==len(negatives),'A widened grant passed the contract')
     report['p3c0_grants']['widening_refused']=str(refused)+'/'+str(len(negatives))
+    report['schedule_inputs']={'raw_literal_placeholder':verify_schedule_inputs(resources)}
+    # Each changed input must be refused, the escaped one too although it decodes to the same JSON.
+    def changed(key,edit):
+        copy=json.loads(json.dumps(resources));target=copy['aws_scheduler_schedule.runtime_orchestration["'+key+'"]']['target'][0];target['input']=edit(target['input']);return copy
+    escaped=lambda s:s.replace('<','\\u003c').replace('>','\\u003e')
+    require(json.loads(escaped(SCHEDULE_INPUTS['day_open']))==json.loads(SCHEDULE_INPUTS['day_open']),'The escaped input no longer decodes to the same JSON')
+    inputs=[changed('day_open',escaped),changed('day_close',escaped),changed('ready_check',lambda s:s.replace('<','\\u003c')),
+            changed('origin_guard_tick',lambda s:s.replace(SCHEDULED_TIME,'2026-12-07T23:00:00Z')),
+            changed('day_close',lambda s:s.replace('"parkEip":"od",','')),changed('day_close',lambda s:s.replace('"rdsStop":"schedule"','"rdsStop":"none"')),
+            changed('day_open',lambda s:'{"rdsStop":"schedule",'+s[1:]),changed('ready_check',lambda s:s.replace('"scheduler"','"manual"')),
+            changed('origin_guard_tick',lambda s:json.dumps(json.loads(s))),
+            {k:v for k,v in resources.items() if k!='aws_scheduler_schedule.runtime_orchestration["ready_check"]'}]
+    refused=0
+    for case in inputs:
+        try:verify_schedule_inputs(case)
+        except (ValueError,KeyError,TypeError):refused+=1
+    require(refused==len(inputs),'A changed schedule input passed the contract')
+    report['schedule_inputs']['changed_input_refused']=str(refused)+'/'+str(len(inputs))
     print(json.dumps(report,indent=2))
