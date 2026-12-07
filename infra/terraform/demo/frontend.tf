@@ -162,7 +162,7 @@ resource "aws_cloudfront_distribution" "frontend" {
   comment             = "Demo ${each.key} static frontend"
   price_class         = "PriceClass_200"
   default_root_object = "index.html"
-  aliases             = []
+  aliases             = [local.custom_domain_hostnames[each.key]]
 
   origin {
     domain_name              = aws_s3_bucket.frontend[each.key].bucket_regional_domain_name
@@ -211,8 +211,11 @@ resource "aws_cloudfront_distribution" "frontend" {
     }
   }
 
+  # SNI only, as on the API distribution (cloudfront.tf).
   viewer_certificate {
-    cloudfront_default_certificate = true
+    acm_certificate_arn      = aws_acm_certificate_validation.custom_domain[each.key].certificate_arn
+    ssl_support_method       = "sni-only"
+    minimum_protocol_version = "TLSv1.2_2021"
   }
 
   tags = {
