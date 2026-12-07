@@ -307,11 +307,12 @@ npm run build --workspace=store-web
 - ECS on EC2 Spot 과 Valkey sidecar, origin TLS state 의 S3 영속화
 - On-Demand cold standby 와 Step Functions / DynamoDB 기반 runtime 제어(5 workflow)의 운영 적용
 - 자동 failover: 리허설에서 Spot 에서 On-Demand 로의 전환을 확인. 2026-12-07 운영에서는 Spot 을 기다릴 수 없는 시각의 기동에서 od-standby 가 On-Demand host 를 자동으로 기동해 origin 으로 삼고 API 응답(HTTP 200)을 확인
+- 자동 failback: 2026-12-07 운영에서, On-Demand host 가동 1 시간 후인 11:00 origin-guard tick 을 기점으로 수동 조작 없이 Spot 으로 복귀함을 확인(mode `spot-active`, EIP holder 가 Spot, On-Demand host 정지, ECS task 1/1, API HTTP 200, runtime lock 해제). 다만 failback 을 시작한 부모 workflow 는 자식의 정지 처리가 먼저 lease 를 잡아 lease 를 다시 얻지 못하고 `FAILED` 로 끝났습니다. 상태는 정상이며, 종료 판정 개선이 과제로 남아 있습니다
 - plan gate mutation test 병렬화로 CI 단축(260.1 분 → 23.8 분)
 
 **In Progress**
 
-- 정시 운영의 운영 환경 검증: 평일 07:15 자동 기동, 22:00 자동 정지, On-Demand 에서 Spot 으로의 자동 failback. 첫 정시 기동(2026-12-07)은 Scheduler 입력의 escape 결함을 workflow 입력 검증이 거부해 아무것도 바꾸지 않고 멈췄고, 수정은 적용을 마쳤습니다
+- 정시 운영의 운영 환경 검증: 평일 07:15 자동 기동, 22:00 자동 정지. 첫 정시 기동(2026-12-07)은 Scheduler 입력의 escape 결함을 workflow 입력 검증이 거부해 아무것도 바꾸지 않고 멈췄고, 수정은 적용을 마쳤습니다
 - 사용자 도메인(`demo.yoonec.dev` / `admin.yoonec.dev` / `api.yoonec.dev`). 공개 전까지는 위의 CloudFront URL 을 사용합니다
 
 **Planned**

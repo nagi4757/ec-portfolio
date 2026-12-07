@@ -307,11 +307,12 @@ npm run build --workspace=store-web
 - ECS on EC2 Spot with a Valkey sidecar, and origin TLS state persisted in S3
 - On-Demand cold standby and runtime control with Step Functions and DynamoDB (five workflows) in production
 - Automatic failover: the Spot-to-On-Demand switch was confirmed in a rehearsal. In production on 2026-12-07, a start too late to wait for Spot made od-standby start the On-Demand host on its own and make it the origin, and the API answered (HTTP 200)
+- Automatic failback: in production on 2026-12-07, the 11:00 origin-guard tick, one hour after the On-Demand host started, returned the origin to Spot with no manual step (mode `spot-active`, the EIP on the Spot host, the On-Demand host stopped, ECS task 1/1, API HTTP 200, the runtime lock released). The parent workflow that started the failback still ended `FAILED`: its child's stop run had taken the lease first, so it could not take the lease back. The state is correct; improving that end-of-run decision remains open
 - CI shortened by parallelising the plan gate's mutation tests (260.1 → 23.8 minutes)
 
 **In Progress**
 
-- Verifying the scheduled operation in production: the weekday 07:15 automatic start, the 22:00 automatic stop, and the automatic failback from On-Demand to Spot. The first scheduled start (2026-12-07) stopped without changing anything: the workflow's input validation refused input that a Scheduler escaping defect had broken. The fix is applied
+- Verifying the scheduled operation in production: the weekday 07:15 automatic start and the 22:00 automatic stop. The first scheduled start (2026-12-07) stopped without changing anything: the workflow's input validation refused input that a Scheduler escaping defect had broken. The fix is applied
 - Custom domains (`demo.yoonec.dev` / `admin.yoonec.dev` / `api.yoonec.dev`). Until they are live, the CloudFront URLs above stay in use
 
 **Planned**

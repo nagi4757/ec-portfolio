@@ -307,11 +307,12 @@ npm run build --workspace=store-web
 - ECS on EC2 Spot と Valkey sidecar、origin TLS state の S3 永続化
 - On-Demand cold standby と、Step Functions / DynamoDB による runtime 制御（5 workflow）の本番適用
 - 自動 failover: リハーサルで Spot から On-Demand への切り替えを確認。2026-12-07 の本番では、Spot を待てない時刻の起動で od-standby が On-Demand host を自動で起動して origin とし、API の応答（HTTP 200）を確認
+- 自動 failback: 2026-12-07 の本番で、On-Demand host の稼働から 1 時間後の 11:00 の origin-guard tick を起点に、手動の操作なしで Spot へ戻ることを確認（mode `spot-active`、EIP holder が Spot、On-Demand host 停止、ECS task 1/1、API HTTP 200、runtime lock 解放）。ただし、failback を開始した親 workflow は、子の停止処理が先に lease を取得したため lease を再取得できず `FAILED` で終了しました。状態は正しく、終了判定の改善が課題として残っています
 - plan gate の mutation test 並列化による CI の短縮（260.1 分 → 23.8 分）
 
 **In Progress**
 
-- 定時運用の本番検証: 平日 07:15 の自動起動、22:00 の自動停止、On-Demand から Spot への自動 failback。初回（2026-12-07）の定時起動は、Scheduler 入力の escape 不具合を workflow の入力検証が拒否して何も変更せずに停止しました。修正は適用済みです
+- 定時運用の本番検証: 平日 07:15 の自動起動、22:00 の自動停止。初回（2026-12-07）の定時起動は、Scheduler 入力の escape 不具合を workflow の入力検証が拒否して何も変更せずに停止しました。修正は適用済みです
 - 独自ドメイン（`demo.yoonec.dev` / `admin.yoonec.dev` / `api.yoonec.dev`）。公開までは上記の CloudFront URL を使用します
 
 **Planned**
