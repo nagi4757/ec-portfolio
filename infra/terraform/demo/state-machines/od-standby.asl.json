@@ -903,6 +903,10 @@
         {
           "Condition": "{% ($hold=false and $db.DbInstanceStatus='available' and $mode.state.S in ['spot-active','degraded'] and $instances[InstanceId='${od_instance_id}'][0].State.Name='stopped' and ($not($exists($day.starts.N)) or $number($day.starts.N)<3) and ($mode.scope.S='rehearsal' or ($number($fromMillis($millis(),'[F1]','+0900'))<=5 and $fromMillis($millis(),'[H01]:[m01]','+0900')>='07:00' and $fromMillis($millis(),'[H01]:[m01]','+0900')<'21:40'))) and ($request.trigger!='event' or ($event.source='aws.ec2' and $event.\"detail-type\"='EC2 Spot Instance Interruption Warning' and $event.detail.\"instance-id\"=$holder and $holder in $group.Instances.InstanceId) or ($event.source='aws.autoscaling' and $event.\"detail-type\"='EC2 Instance-terminate Lifecycle Action' and $event.detail.AutoScalingGroupName='${asg_name}' and $event.detail.EC2InstanceId=$holder and $holder in $group.Instances.InstanceId)) %}",
           "Next": "PreparePath"
+        },
+        {
+          "Condition": "{% $request.trigger='event' and (($event.source='aws.ec2' and $event.\"detail-type\" in ['EC2 Spot Instance Interruption Warning','EC2 Instance Rebalance Recommendation']) or ($event.source='aws.autoscaling' and $event.\"detail-type\" in ['EC2 Instance-terminate Lifecycle Action','EC2 Instance Launch Successful','EC2 Instance Launch Unsuccessful'] and $event.detail.AutoScalingGroupName='${asg_name}') or ($event.source='aws.ecs' and $event.\"detail-type\"='ECS Task State Change' and $event.detail.clusterArn='${ecs_cluster_arn}' and $event.detail.group='service:${ecs_service_name}' and $event.detail.lastStatus='STOPPED') or ($event.source='aws.ec2' and $event.\"detail-type\"='EC2 Instance State-change Notification' and $event.detail.\"instance-id\"='${od_instance_id}')) and ($not(($event.source='aws.ec2' and $event.\"detail-type\"='EC2 Spot Instance Interruption Warning' and $event.detail.\"instance-id\"=$holder and $holder in $group.Instances.InstanceId) or ($event.source='aws.autoscaling' and $event.\"detail-type\"='EC2 Instance-terminate Lifecycle Action' and $event.detail.AutoScalingGroupName='${asg_name}' and $event.detail.EC2InstanceId=$holder and $holder in $group.Instances.InstanceId)) or $mode.state.S='day-close') %}",
+          "Next": "EventIgnored"
         }
       ],
       "Default": "Failed"
@@ -10472,6 +10476,13 @@
         }
       ],
       "TimeoutSeconds": 60
+    },
+    "EventIgnored": {
+      "Type": "Succeed",
+      "Comment": "A delivered event od-standby does not act on. No lease, no write.",
+      "Output": {
+        "outcome": "event-ignored"
+      }
     },
     "ReacquireEarlyLeaseRead": {
       "Type": "Task",

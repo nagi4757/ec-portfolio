@@ -57,6 +57,15 @@ LEASE_HANDOFF_WAITS = 6
 LEASE_HANDOFF_WAIT_SECONDS = 20
 # A refused transaction. Every other error, an access error included, keeps the re-acquire's own failure path.
 LEASE_HANDOFF_ERRORS = ['DynamoDb.TransactionCanceledException']
+# The two events that mean the production holder is going away: its Spot interruption notice and its Auto Scaling
+# terminate hook. od-standby prepares on these alone (PrepareGate).
+HOLDER_LOSS_EVENT=("($event.source='aws.ec2' and $event.\"detail-type\"='EC2 Spot Instance Interruption Warning' and $event.detail.\"instance-id\"=$holder and $holder in $group.Instances.InstanceId)"
+                   " or ($event.source='aws.autoscaling' and $event.\"detail-type\"='EC2 Instance-terminate Lifecycle Action' and $event.detail.AutoScalingGroupName='${asg_name}' and $event.detail.EC2InstanceId=$holder and $holder in $group.Instances.InstanceId)")
+# Every event the signals rule (runtime_orchestration.tf) delivers, each as narrowly as the rule matches it.
+DELIVERED_EVENT=("($event.source='aws.ec2' and $event.\"detail-type\" in ['EC2 Spot Instance Interruption Warning','EC2 Instance Rebalance Recommendation'])"
+                 " or ($event.source='aws.autoscaling' and $event.\"detail-type\" in ['EC2 Instance-terminate Lifecycle Action','EC2 Instance Launch Successful','EC2 Instance Launch Unsuccessful'] and $event.detail.AutoScalingGroupName='${asg_name}')"
+                 " or ($event.source='aws.ecs' and $event.\"detail-type\"='ECS Task State Change' and $event.detail.clusterArn='${ecs_cluster_arn}' and $event.detail.group='service:${ecs_service_name}' and $event.detail.lastStatus='STOPPED')"
+                 " or ($event.source='aws.ec2' and $event.\"detail-type\"='EC2 Instance State-change Notification' and $event.detail.\"instance-id\"='${od_instance_id}')")
 class Build:
  def __init__(self,name):
   self.name=name; self.s={}
@@ -253,7 +262,7 @@ def harden(b):
  if b.name=='od-standby':
   # Direct service events can prepare only the current production holder, never rebalance or arbitrary hosts.
   before=s['PrepareGate']['Choices'][0]['Condition'][3:-3]
-  event="($request.trigger!='event' or ($event.source='aws.ec2' and $event.\"detail-type\"='EC2 Spot Instance Interruption Warning' and $event.detail.\"instance-id\"=$holder and $holder in $group.Instances.InstanceId) or ($event.source='aws.autoscaling' and $event.\"detail-type\"='EC2 Instance-terminate Lifecycle Action' and $event.detail.AutoScalingGroupName='${asg_name}' and $event.detail.EC2InstanceId=$holder and $holder in $group.Instances.InstanceId))"
+  event="($request.trigger!='event' or "+HOLDER_LOSS_EVENT+")"
   s['PrepareGate']['Choices'][0]['Condition']=E('('+before+') and '+event)
   s['Supervision']['Choices'].insert(0,{'Condition':E("$mode.state.S='spot-active' and $holder in $group.Instances[LifecycleState='InService' and HealthStatus='Healthy'].InstanceId and $instances[InstanceId=$holder][0].InstanceLifecycle='spot' and $instances[InstanceId=$holder][0].IamInstanceProfile.Arn='${spot_instance_profile_arn}' and $instances[InstanceId=$holder][0].State.Name='running'"),'Next':'RefreshSpotPath'})
   b.add('RefreshSpotPath',{'Type':'Pass','Assign':{'path':'refresh','target':E('$holder')},'Next':'BootstrapGate'})
@@ -497,6 +506,22 @@ def harden(b):
     for catch in state.get('Catch',[]):
      if catch['Next']=='Failed':catch['Next']='Failure'
   for n in LEASE_HELD_GATES.get(b.name,[]):s[n]['Default']='Failure'
+ # Events the signals rule delivers that no run acts on end SUCCEEDED with no write, so the failed-execution alert is
+ # left to real failures. A holder-loss event in a mode that can prepare, an event the rule cannot deliver, and every
+ # other failure keep their path to Failed.
+ if b.name=='od-standby':
+  # Every delivered event that is not a holder loss (OD state changes, launches, task stops, rebalance, another host's
+  # notice), and a holder loss during day-close, whose scale-in terminates the holder by design. Only these reach
+  # EventIgnored; the prepare conditions above are unchanged.
+  ignored="$request.trigger='event' and ("+DELIVERED_EVENT+") and ($not("+HOLDER_LOSS_EVENT+") or $mode.state.S='day-close')"
+  s['PrepareGate']['Choices'].append({'Condition':E(ignored),'Next':'EventIgnored'})
+  b.add('EventIgnored',{'Type':'Succeed','Comment':'A delivered event od-standby does not act on. No lease, no write.','Output':{'outcome':'event-ignored'}})
+ if b.name=='origin-guard':
+  # day-close holds the lease from its scale-in to the address parking, so a Spot notice for the hosts it is terminating
+  # could only wait at BootstrapBusy and fail. The close owns those hosts; nothing reads their records again. Not in off:
+  # a notice during day-open's launch is still recorded for PromotionPolicy.
+  signal=next(c for c in s['SignalChoice']['Choices'] if c['Next']=='SetSignal')
+  s['SignalChoice']['Choices'].insert(s['SignalChoice']['Choices'].index(signal),{'Condition':E("$mode.state.S='day-close' and ("+signal['Condition'][3:-3]+")"),'Next':'Done'})
  # Last, so that no rewrite above changes where these new states fail to.
  lease_handoff(b)
 

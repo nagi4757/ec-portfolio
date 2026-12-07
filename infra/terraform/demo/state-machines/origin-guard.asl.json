@@ -2592,6 +2592,10 @@
           "Next": "LaunchSignal"
         },
         {
+          "Condition": "{% $mode.state.S='day-close' and ($request.trigger='event' and (($event.source='aws.ec2' and $event.\"detail-type\" in ['EC2 Spot Instance Interruption Warning','EC2 Instance Rebalance Recommendation'] and $event.detail.\"instance-id\" in $group.Instances.InstanceId) or ($event.source='aws.autoscaling' and $event.\"detail-type\"='EC2 Instance-terminate Lifecycle Action' and $event.detail.AutoScalingGroupName='${asg_name}' and $event.detail.EC2InstanceId in $group.Instances.InstanceId))) %}",
+          "Next": "Done"
+        },
+        {
           "Condition": "{% $request.trigger='event' and (($event.source='aws.ec2' and $event.\"detail-type\" in ['EC2 Spot Instance Interruption Warning','EC2 Instance Rebalance Recommendation'] and $event.detail.\"instance-id\" in $group.Instances.InstanceId) or ($event.source='aws.autoscaling' and $event.\"detail-type\"='EC2 Instance-terminate Lifecycle Action' and $event.detail.AutoScalingGroupName='${asg_name}' and $event.detail.EC2InstanceId in $group.Instances.InstanceId)) %}",
           "Next": "SetSignal"
         },

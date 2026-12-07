@@ -280,4 +280,23 @@ await behavioral('approval-reset-no-write','origin-guard',()=>fixture({mode:md()
  await behavioral('rds-start-late-available','day-open',()=>rdsStart(['configuring-enhanced-monitoring','available'],{onPoll:async(n,m)=>{if(n===2)m.now+=1200001}}),open,d=>cut(go(d),LATE),async(r,m,mut)=>assert.equal(m.trace.includes('OpenMode'),mut));
  await behavioral('rds-start-twice','day-open',()=>rdsStart([...observed,'available']),open,d=>{wait(d).Next='FenceStartRds'},async(r,m,mut)=>assert.equal(m.writes.filter(x=>x.operation==='startDBInstance').length>1,mut));
 }
+// Delivered events no run acts on (A-1, A-2). Each part of the two decisions, removed or made true alone, must change a real replay:
+// an ignored event fails again, or a holder loss, an undeliverable event or a notice outside day-close is ignored.
+{
+ const prod=(state='spot-active')=>{const m=md(state);m.scope.S='production';delete m.armedUntil;return m};
+ const event=(source,type,detail)=>({trigger:'event',scheduledTime:new Date(fixed).toISOString(),event:{id:'MOCK-'+type.replace(/ /g,'-'),source,'detail-type':type,detail}});
+ const terminate=event('aws.autoscaling','EC2 Instance-terminate Lifecycle Action',{AutoScalingGroupName:vars.asg_name,EC2InstanceId:SPOT});
+ const odChange=event('aws.ec2','EC2 Instance State-change Notification',{'instance-id':vars.od_instance_id,state:'running'});
+ const ignore=d=>d.States.PrepareGate.Choices.find(c=>c.Next==='EventIgnored');
+ const swap=(c,from,to)=>{assert.ok(from.test(c.Condition),String(from));c.Condition=c.Condition.replace(from,to)};
+ const ignoredWhen=async(r,m,mut)=>{assert.equal(r.status==='PASS'&&m.trace.at(-1)==='EventIgnored',mut);assert.equal(m.writes.length,0)};
+ const standby=(state,extra={})=>()=>fixture({mode:prod(state),desired:1,spots:[SPOT],holder:SPOT,...extra});
+ await behavioral('event-ignored-removed','od-standby',standby('spot-active'),odChange,d=>{d.States.PrepareGate.Choices=d.States.PrepareGate.Choices.filter(c=>c.Next!=='EventIgnored')},async(r,m,mut)=>ignoredWhen(r,m,!mut));
+ await behavioral('event-ignored-any-mode','od-standby',standby('failover-prep'),terminate,d=>swap(ignore(d),/\$mode\.state\.S='day-close'/,'true'),ignoredWhen);
+ await behavioral('event-ignored-holder-loss','od-standby',standby('spot-active',{hold:true}),terminate,d=>swap(ignore(d),/\$not\(.*\) or \$mode\.state\.S='day-close'/s,'true'),ignoredWhen);
+ await behavioral('event-ignored-undelivered','od-standby',standby('spot-active'),event('evil','EC2 Instance State-change Notification',{'instance-id':vars.od_instance_id}),d=>swap(ignore(d),/^\{% \$request\.trigger='event' and \(.*?\) and \(\$not\(/s,"{% $request.trigger='event' and (true) and ($not("),ignoredWhen);
+ const closeSignal=d=>d.States.SignalChoice.Choices.find(c=>c.Next==='Done'&&c.Condition.includes("$mode.state.S='day-close'"));
+ await behavioral('close-signal-removed','origin-guard',()=>{const m=fixture({mode:prod('day-close'),desired:0,spots:[SPOT],holder:SPOT});foreignLease(m,3600000);return m},terminate,d=>{d.States.SignalChoice.Choices=d.States.SignalChoice.Choices.filter(c=>c!==closeSignal(d))},async(r,m,mut)=>{assert.equal(r.status,mut?'FAIL':'PASS');assert.equal(m.trace.includes('BootstrapBusy'),mut)});
+ await behavioral('close-signal-any-mode','origin-guard',standby('spot-active'),terminate,d=>swap(closeSignal(d),/\$mode\.state\.S='day-close' and /,''),async(r,m,mut)=>assert.equal(Boolean(m.store.get('instance#'+SPOT)?.terminatingAt),!mut));
+}
 console.log('RESULT: ASL MUTATION PASS '+killed+'/'+killed+' killed; unmutated controls='+controls+'; '+JSON.stringify(byType)+'; real AWS calls=0');
