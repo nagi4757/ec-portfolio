@@ -5,13 +5,22 @@ set -euo pipefail
 # Decides whether this CI run mutates the cold standby plan gate, which is
 # what makes its offline tests slow. One output goes to GITHUB_OUTPUT:
 #
-#   mutation  skip  every changed path is application or documentation source
-#                   (app_only below); the gate's own suite still runs.
+#   mutation  skip  every changed path is known not to be read by the gate
+#                   or its suite (independent below); the suite still runs.
 #             run   anything else.
 #
-# The gate and its suite read only infra/terraform/demo, so a change outside it
-# cannot change what they check. The list below is still a short allowlist,
-# not "everything but infra/": a path it does not name runs every mutant.
+# Every changed path falls in one of three classes, checked in this order:
+#
+#   gate         a file the gate, its exporter or its suite reads, or the
+#                workflow that runs them: runs every mutant.
+#   independent  a path none of them reads: application and documentation
+#                source, the Access root, the host runtime, the other Demo
+#                Terraform files and the other Demo scripts.
+#   unknown      anything else, a new kind of path included: runs every
+#                mutant.
+#
+# The gate list is the exporter's and the gate's reads; the scope test fails
+# when either of them names a Demo file this list does not hold.
 #
 # The change is read exactly or not at all:
 #   pull_request  the checked-out merge commit (refs/pull/N/merge) against its
@@ -22,6 +31,8 @@ set -euo pipefail
 #   anything else (schedule, workflow_dispatch, ...) runs every mutant.
 # A rename counts as its old and its new path, a deletion as its path. No
 # comparison, an empty change or a git failure runs every mutant.
+
+readonly DEMO_DIRECTORY="infra/terraform/demo"
 
 log() {
     printf '[plan-gate-scope] %s\n' "$*"
@@ -38,16 +49,52 @@ decide() {
     exit 0
 }
 
-# Application and documentation source, and the root files only the
-# applications read. git quotes a path with special characters, so such a path
-# never matches.
-app_only() {
+# The Demo root files the exporter renders or the gate reads.
+gate_terraform_file() {
     case "$1" in
-        apps/* | packages/* | docs/*) return 0 ;;
-        README.md | package.json | package-lock.json | tsconfig.base.json) return 0 ;;
-        docker-compose.yml | docker-compose.backend.yml) return 0 ;;
+        runtime_orchestration.tf | runtime_iam.tf | runtime_documents.tf) return 0 ;;
+        scheduler.tf | alerts.tf | compute_spot.tf | locals.tf | ecs_application.tf) return 0 ;;
     esac
     return 1
+}
+
+# Prints gate, independent or unknown for one repository path. git quotes a
+# path with special characters, so such a path is unknown.
+classify() {
+    local path="$1"
+    local demo_path
+
+    if [[ "$path" == "$DEMO_DIRECTORY"/* ]]; then
+        demo_path="${path#"$DEMO_DIRECTORY"/}"
+        case "$demo_path" in
+            state-machines/* | ssm-documents/* | scripts/cold-standby-plan-* | scripts/fixtures/*)
+                printf 'gate'
+                return 0
+                ;;
+        esac
+        if [[ "$demo_path" != */* ]] && gate_terraform_file "$demo_path"; then
+            printf 'gate'
+            return 0
+        fi
+    fi
+    if [[ "$path" == .github/workflows/ci.yml ]]; then
+        printf 'gate'
+        return 0
+    fi
+
+    case "$path" in
+        apps/* | packages/* | docs/* | README.md | package.json | package-lock.json | tsconfig.base.json | \
+            docker-compose.yml | docker-compose.backend.yml | infra/terraform/access/* | infra/runtime/* | \
+            "$DEMO_DIRECTORY"/scripts/* | *.md)
+            printf 'independent'
+            return 0
+            ;;
+    esac
+    if [[ "$path" == "$DEMO_DIRECTORY"/*.tf && "${path#"$DEMO_DIRECTORY"/}" != */* ]]; then
+        printf 'independent'
+        return 0
+    fi
+    printf 'unknown'
 }
 
 # Prints the commit the change of this run is measured from, or nothing when it
@@ -76,6 +123,7 @@ main() {
     local base
     local changed
     local path
+    local class
     local count=0
 
     (( $# == 0 )) || fail "Usage: cold-standby-plan-gate.scope.sh"
@@ -88,10 +136,14 @@ main() {
     while IFS= read -r path; do
         [[ -n "$path" ]] || continue
         count=$((count + 1))
-        app_only "$path" || decide run "$path is not application or documentation source"
+        class="$(classify "$path")"
+        [[ "$class" == independent ]] || decide run "$path is a $class path"
     done <<<"$changed"
     (( count > 0 )) || decide run "no changed path against $base"
-    decide skip "$count changed paths against $base, all application or documentation source"
+    decide skip "$count changed paths against $base, none read by the plan gate"
 }
 
-main "$@"
+# The scope test sources this file for classify; CI runs it.
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main "$@"
+fi

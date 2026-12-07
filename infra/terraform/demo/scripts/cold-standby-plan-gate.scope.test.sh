@@ -84,14 +84,14 @@ git config user.name "plan gate scope test"
 git config user.email "plan-gate-scope-test@example.invalid"
 write apps/api/Api.java docs/adr/0001.md packages/contracts/index.ts README.md package.json \
     package-lock.json tsconfig.base.json docker-compose.yml docker-compose.backend.yml \
-    infra/terraform/demo/main.tf infra/terraform/demo/scripts/cold-standby-plan-gate.scope.sh \
-    .github/workflows/ci.yml
+    infra/terraform/demo/scheduler.tf infra/terraform/demo/network.tf \
+    infra/terraform/demo/scripts/cold-standby-plan-gate.scope.sh .github/workflows/ci.yml
 commit base
 base="$(git rev-parse HEAD)"
-# The base branch moves on with an infrastructure change of its own: it is not
-# part of any pull request below.
-write infra/terraform/access/main.tf
-commit "base branch infrastructure change"
+# The base branch moves on with a gate change of its own: it is not part of any
+# pull request below.
+write infra/terraform/demo/ssm-documents/od-readiness.yaml
+commit "base branch gate change"
 base_tip="$(git rev-parse HEAD)"
 
 # --- pull requests ---------------------------------------------------------------
@@ -99,15 +99,37 @@ pull_request skip "an API change" write apps/api/Api.java
 pull_request skip "every application and documentation path" write apps/store-web/src/App.tsx \
     docs/adr/0002.md packages/contracts/index.ts README.md package.json package-lock.json \
     tsconfig.base.json docker-compose.yml docker-compose.backend.yml
-pull_request run "a Demo Terraform change" write infra/terraform/demo/main.tf
-pull_request run "an API and a Demo Terraform change" write apps/api/Api.java infra/terraform/demo/main.tf
+pull_request skip "every independent infrastructure and documentation path" write \
+    infra/terraform/access/main.tf infra/runtime/demo/deploy-api.sh infra/terraform/demo/network.tf \
+    infra/terraform/demo/README.md infra/terraform/demo/scripts/runtime-asl.test.mjs \
+    infra/terraform/demo/scripts/ssm/ssm_test.py infra/README.md apps.md docs-old/a.md
+# gate: what the exporter, the gate and its suite read, and the workflow.
+for gate_path in runtime_orchestration.tf runtime_iam.tf runtime_documents.tf scheduler.tf alerts.tf \
+    compute_spot.tf locals.tf ecs_application.tf state-machines/day-open.asl.json \
+    ssm-documents/spot-smoke.yaml scripts/cold-standby-plan-gate.py scripts/cold-standby-plan-addresses.json \
+    scripts/cold-standby-plan-gate.shards.py scripts/fixtures/terraform116-measurement-drift.json \
+    state-machines/notes.md; do
+    pull_request run "a gate path: $gate_path" write "infra/terraform/demo/$gate_path"
+done
+pull_request run "an API and a gate change" write apps/api/Api.java infra/terraform/demo/scheduler.tf
 pull_request run "a workflow change" write .github/workflows/ci.yml
 pull_request run "a change to this scope" write infra/terraform/demo/scripts/cold-standby-plan-gate.scope.sh
-pull_request run "a deleted Demo Terraform file" git rm -q infra/terraform/demo/main.tf
-pull_request run "an application file renamed into infra" move apps/api/Api.java infra/runtime/Api.java
-pull_request run "an infra file renamed into apps" move infra/terraform/demo/main.tf apps/api/main.tf
-for lookalike in apps.md docs-old/a.md packages-old/a.ts README.md.orig infra/README.md \
-    infra/apps/a.java app/a.java docker-compose.override.yml .env.example 'apps/quote"d.md'; do
+# unknown: anything not named either way.
+for unknown_path in infra/terraform/demo/templates/user-data.sh.tftpl infra/terraform/demo/functions/a.js \
+    infra/terraform/demo/.terraform.lock.hcl infra/terraform/demo/terraform.tfvars.example \
+    infra/terraform/demo/nested/main.tf .github/workflows/other.yml .github/dependabot.yml infra/other/main.tf; do
+    pull_request run "an unknown path: $unknown_path" write "$unknown_path"
+done
+pull_request run "an independent and an unknown change" write infra/terraform/access/main.tf infra/terraform/demo/functions/a.js
+pull_request run "a deleted gate Terraform file" git rm -q infra/terraform/demo/scheduler.tf
+pull_request skip "a deleted independent Terraform file" git rm -q infra/terraform/demo/network.tf
+pull_request run "an application file renamed into a gate directory" move apps/api/Api.java infra/terraform/demo/state-machines/Api.java
+pull_request run "a gate file renamed into apps" move infra/terraform/demo/scheduler.tf apps/api/scheduler.tf
+pull_request run "an application file renamed to an unknown path" move apps/api/Api.java infra/other/Api.java
+pull_request skip "an application file renamed into the host runtime" move apps/api/Api.java infra/runtime/Api.java
+for lookalike in packages-old/a.ts README.md.orig infra/apps/a.java app/a.java docker-compose.override.yml \
+    .env.example 'apps/quote"d.md' infra/terraform/demo-old/network.tf infra/terraform/access-old/main.tf \
+    infra/runtime-old/a.sh .github/workflows/ci.yml.orig; do
     pull_request run "a path only resembling an allowed one: $lookalike" write "$lookalike"
 done
 pull_request run "no changed path" true
@@ -127,7 +149,7 @@ git checkout -q --detach "$base_tip"
 write apps/api/Api.java
 commit "push of an API change"
 expect skip "push: an API change against its parent" push "$base_tip"
-expect run "push: an API change against an older commit with infra changes in between" push "$base"
+expect run "push: an API change against an older commit with a gate change in between" push "$base"
 expect run "push: a new branch (zero before)" push "$ZERO_SHA"
 expect run "push: no before" push ""
 expect run "push: a malformed before" push "HEAD~1"
@@ -164,5 +186,36 @@ fi
 if EVENT_NAME=push PUSH_BEFORE="$base_tip" GITHUB_OUTPUT="$work_directory/missing" "$SCOPE_SCRIPT" >/dev/null 2>&1; then
     fail "a missing GITHUB_OUTPUT must be refused"
 fi
+
+# --- the gate list against the exporter, the gate and the suite -------------------
+# Every Demo file or directory one of them names must be a gate path, the Demo
+# Terraform files of the gate list must be exactly the ones the exporter and the
+# gate name, and every call that reads a whole directory must be a reviewed one.
+# A new read therefore fails here until the scope names it.
+# The class of one path, from the scope script sourced in a subshell so that its
+# functions do not replace this test's.
+scope_class() {
+    (
+        # shellcheck source=cold-standby-plan-gate.scope.sh
+        source "$SCOPE_SCRIPT"
+        classify "$1"
+    )
+}
+demo_directory="$(cd -- "$SCRIPT_DIRECTORY/.." && pwd)"
+references="$(python3 -I -B "$SCRIPT_DIRECTORY/cold-standby-plan-gate.scope.references.py")" ||
+    fail "the reference scan failed"
+[[ -n "$references" ]] || fail "the reference scan found nothing"
+if grep -q '^UNREVIEWED ' <<<"$references"; then
+    fail "unreviewed directory reads: $(grep '^UNREVIEWED ' <<<"$references" | tr '\n' ';')"
+fi
+while IFS= read -r path; do
+    [[ "$(scope_class "$path")" == gate ]] || fail "the gate tools read $path, which the scope does not class as gate"
+done < <(sed -n 's/^PATH //p' <<<"$references" | sort -u)
+named="$(sed -n 's/^TERRAFORM //p' <<<"$references" | sort -u)"
+listed="$(cd "$demo_directory" && for file in *.tf; do
+    [[ "$(scope_class "infra/terraform/demo/$file")" != gate ]] || printf '%s\n' "$file"
+done | sort -u)"
+[[ -n "$named" && "$named" == "$listed" ]] ||
+    fail "gate Terraform files differ: named by the exporter and the gate [$(tr '\n' ' ' <<<"$named")], listed [$(tr '\n' ' ' <<<"$listed")]"
 
 printf '[plan-gate-scope-test] PASS\n'
