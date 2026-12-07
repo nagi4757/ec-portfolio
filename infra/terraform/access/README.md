@@ -2942,10 +2942,14 @@ holds four of the five versions IAM keeps.
 
 ### `ECPortfolioTerraformApplyCustomDomain`
 
-Maintained by hand; this root does not manage it. Canonical SHA-256
-(`scripts/policy-gate.sh canonical`, with `<ACCOUNT_ID>` unfilled):
-`995a49427bbd6fdcafed4ffc83adbef0e84f55de34d4c7dcfe41f1c32435324e`.
-2,440 of the 6,144 non-whitespace characters a managed policy allows.
+Maintained by hand; this root does not manage it. The document carries no
+live identifier: the hosted zone ID and the distribution IDs are placeholders,
+filled only when the policy is created (step 2 of the order below).
+
+`scripts/policy-gate.sh canonical` of this block as written (placeholders
+included): `0539f40eeeac303b83af0d1bf9bc5a0c8df5ff63113ba93c4b4afc00bc5ea98a`.
+7 statements, 9 actions, 2,440 of the 6,144 non-whitespace characters a
+managed policy allows (filled).
 
 ```json
 {
@@ -3015,7 +3019,7 @@ Maintained by hand; this root does not manage it. Canonical SHA-256
       "Sid": "ManageExactCustomDomainAliasRecords",
       "Effect": "Allow",
       "Action": "route53:ChangeResourceRecordSets",
-      "Resource": "arn:aws:route53:::hostedzone/Z04824291CGNXBGU98Q85",
+      "Resource": "arn:aws:route53:::hostedzone/<HOSTED_ZONE_ID>",
       "Condition": {
         "ForAllValues:StringEquals": {
           "route53:ChangeResourceRecordSetsNormalizedRecordNames": [
@@ -3039,7 +3043,7 @@ Maintained by hand; this root does not manage it. Canonical SHA-256
       "Sid": "ManageCustomDomainValidationRecords",
       "Effect": "Allow",
       "Action": "route53:ChangeResourceRecordSets",
-      "Resource": "arn:aws:route53:::hostedzone/Z04824291CGNXBGU98Q85",
+      "Resource": "arn:aws:route53:::hostedzone/<HOSTED_ZONE_ID>",
       "Condition": {
         "ForAllValues:StringLike": {
           "route53:ChangeResourceRecordSetsNormalizedRecordNames": [
@@ -3065,9 +3069,9 @@ Maintained by hand; this root does not manage it. Canonical SHA-256
       "Effect": "Allow",
       "Action": "cloudfront:UpdateDistribution",
       "Resource": [
-        "arn:aws:cloudfront::<ACCOUNT_ID>:distribution/E1QFACQGF6VHFI",
-        "arn:aws:cloudfront::<ACCOUNT_ID>:distribution/E3GMV98RBOG3MO",
-        "arn:aws:cloudfront::<ACCOUNT_ID>:distribution/E1PAO1JFLRFDSN"
+        "arn:aws:cloudfront::<ACCOUNT_ID>:distribution/<STORE_DISTRIBUTION_ID>",
+        "arn:aws:cloudfront::<ACCOUNT_ID>:distribution/<ADMIN_DISTRIBUTION_ID>",
+        "arn:aws:cloudfront::<ACCOUNT_ID>:distribution/<API_DISTRIBUTION_ID>"
       ]
     }
   ]
@@ -3136,9 +3140,21 @@ a STOP.
 1. `ECPortfolioAccessAdmin`: replace its inline policy with the rendering of the
    document above from merged `main` (see
    [Changing the `ECPortfolioAccessAdmin` policy](#changing-the-ecportfolioaccessadmin-policy)).
-2. An administrator creates `ECPortfolioTerraformApplyCustomDomain` from the
-   document above, filled from merged `main` with its canonical SHA-256
-   checked, and attaches it to `ECPortfolioTerraformApply`. Discovery: Apply
+2. An administrator renders `ECPortfolioTerraformApplyCustomDomain` from
+   merged `main` and checks its canonical SHA-256 against the one recorded
+   here. The placeholders are filled only in that rendering, at run time:
+   - `<ACCOUNT_ID>`
+   - `<HOSTED_ZONE_ID>`: the value the Demo root takes at run time as
+     `route53_public_hosted_zone_id`, the public zone of `yoonec.dev` found by
+     its exact name
+   - `<STORE_DISTRIBUTION_ID>`, `<ADMIN_DISTRIBUTION_ID>` and
+     `<API_DISTRIBUTION_ID>`: the Demo outputs
+     `store_cloudfront_distribution_id`, `admin_cloudfront_distribution_id`
+     and `cloudfront_distribution_id`
+
+   No filled value is written back to this README, a log or a pull request.
+   The administrator creates the policy from the rendering and attaches it to
+   `ECPortfolioTerraformApply`. Discovery: Apply
    carries 18 customer managed policy references and Plan 7. Apart from the new
    reference, the baseline equals the previous one.
 3. This root: a plan that changes only
