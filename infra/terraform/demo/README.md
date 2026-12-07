@@ -1532,8 +1532,15 @@ registers a new revision of the API task definition. The DAEMON service would
 replace a running task, and every readiness record names the task definition
 it proved, so the apply runs while the runtime is off (after the 22:30 RDS stop
 and before the 07:15 day-open, or on a weekend). The next day-open then starts
-the new revision and the On-Demand host reads the new allowlist when it next
-deploys.
+the new revision on the Spot host.
+
+The On-Demand host does not pick the allowlist up at its next boot. Its boot
+convergence (`deploy-api-from-ssm.sh`) leaves a host that already runs the
+desired image as it is, and Docker restarts the container with the allowlist
+it was created with. The host reads the new allowlist only when it next deploys
+a different image. Until then, while the On-Demand host holds the origin, a
+browser on `demo.yoonec.dev` or `admin.yoonec.dev` gets no CORS grant from the
+API, and the `*.cloudfront.net` names keep working.
 
 Expected plan: 17 to add, 6 to change, 2 to destroy.
 
