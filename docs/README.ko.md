@@ -6,16 +6,18 @@
 
 Kotlin / Spring Boot 와 React / TypeScript 로 만든 이커머스 포트폴리오입니다. 상품·장바구니·주문 CRUD 를 넘어, **결제와 환불처럼 실패할 수 있는 외부 호출을 어떻게 안전하게 설계하는가**를 주제로 삼았습니다. 결제 gateway 의 응답이 유실되면, 같은 요청이 두 번 도착하면, DB migration 이 포함된 릴리스를 자동 배포해도 되는가 — 이런 판단을 transaction 경계, idempotency, row lock, release guard 로 구현했습니다.
 
-인프라는 Terraform 으로 관리하고 GitHub Actions 에서 OIDC 로 AWS 에 배포합니다. 개인 포트폴리오인 만큼 월 비용을 억제하기 위해 ALB 와 NAT Gateway 를 쓰지 않는 구성을 선택했습니다.
+인프라는 Terraform 으로 관리하고 GitHub Actions 에서 OIDC 로 AWS 를 조작합니다. API origin 은 **ECS on EC2 Spot** 을 주 계통, **정지 상태의 On-Demand EC2 를 cold standby** 로 두고, Step Functions 와 DynamoDB 가 평일 08:00~22:00 JST 의 기동·감시·전환·정지를 자동으로 수행합니다. 개인 포트폴리오인 만큼 월 비용을 억제하기 위해 ALB 와 NAT Gateway 는 쓰지 않습니다.
 
 ## Highlights
 
 - **Transaction 경계를 분리한 checkout** — 외부 gateway 호출을 DB transaction 밖에 두고, 예약·결과 기록·확정을 독립된 transaction 으로 분리
 - **환불 orchestration 과 복구** — 주문 행 lock 아래에서 "지금 유효한 refund attempt" 를 확인해, 오래된 attempt 의 replay 가 새 환불을 망가뜨리지 않도록 보호
 - **Idempotency 와 동시성 제어** — idempotency key, request fingerprint, `SELECT ... FOR UPDATE`, 조건부 상태 전이로 재고 복원 중복 방지
-- **Migration guard 기반 fail-closed 릴리스** — Flyway migration 이 포함된 변경은 자동 배포를 멈추고 수동 릴리스를 요구
-- **frontend 선행 배포 방지** — migration guard 또는 online API 배포가 실패한 릴리스에서 frontend 만 backend 보다 먼저 나가는 것을 차단
-- **Terraform 으로 구성한 AWS Demo 환경** — VPC, CloudFront, S3/OAC, EC2, RDS, ECR, Parameter Store, Scheduler 를 IaC 로 관리
+- **Migration guard 기반 fail-closed 릴리스** — Flyway migration 이 포함된 변경은 자동 릴리스를 멈추고 수동 릴리스를 요구
+- **ECS on EC2 Spot 과 Valkey sidecar** — Spot host 위의 ECS service 에서 Spring Boot 와 Valkey 를 하나의 task 로 실행하고, ALB·NAT Gateway 없이 origin 을 구성
+- **On-Demand cold standby 와 자동 failover / failback** — Spot 을 확보하지 못하거나 중단되면 정지 중인 On-Demand host 를 자동으로 기동하고, Elastic IP 를 옮겨 origin 을 전환. 건강한 Spot 이 돌아오면 Spot 으로 복귀
+- **Step Functions 와 DynamoDB 기반 운영 자동화** — 기동·감시·전환·정지를 5 개의 state machine 으로 구현. DynamoDB lease(token·만료·fencing 조건부 쓰기)로 runtime 을 바꿀 수 있는 workflow 를 항상 하나로 제한
+- **build-only CI 와 Terraform 기반 릴리스** — CI 는 immutable image publish 까지. API 릴리스는 Terraform 의 image SHA pin 으로 수행. plan gate mutation test 를 병렬화해 CI 를 260.1 분에서 23.8 분으로 단축(실측)
 
 ## Demo
 
@@ -25,7 +27,7 @@ Kotlin / Spring Boot 와 React / TypeScript 로 만든 이커머스 포트폴리
 | Admin | <https://d1ap338mlg8v7d.cloudfront.net> |
 | API | <https://d1q0vfmnxby7vo.cloudfront.net> |
 
-> **운영 시간**: 비용 최적화를 위해 Demo runtime 은 평일에만 기동합니다. RDS 는 09:50 기동 / 17:10 정지, EC2 는 10:00 기동 / 17:00 정지입니다(JST, `infra/terraform/demo/scheduler.tf`). API 를 쓸 수 있는 시간은 대략 평일 10:00~17:00 JST 이며 기동과 readiness 상황에 따라 다소 앞뒤로 움직입니다. Store / Admin 은 S3 + CloudFront 이므로 상시 조회할 수 있습니다.
+> **운영 시간**: API 는 평일 08:00~22:00 JST 에 가동합니다. 07:15 에 day-open 이 RDS 와 Spot host 를 기동하고, 22:00 에 day-close 가 runtime 을 정지, 22:30 에 RDS 를 정지합니다(`infra/terraform/demo/runtime_orchestration.tf`, `scheduler.tf`). 야간과 주말에는 API 가 정지되어 있습니다. Store / Admin 은 S3 + CloudFront 이므로 상시 조회할 수 있습니다.
 >
 > **릴리스 반영**: DB migration 이 포함된 릴리스는 안전 확인을 위해 수동 릴리스 대상이 되며, Demo 반영이 main 보다 늦어질 수 있습니다.
 
@@ -40,56 +42,97 @@ flowchart TD
     U[Browser<br/>JP / KR only]
     U --> SCF[CloudFront<br/>Store]
     U --> ACF[CloudFront<br/>Admin]
-    U --> API[CloudFront<br/>API]
-    SCF -->|OAC signed| SS3[(S3 private<br/>Store)]
-    ACF -->|OAC signed| AS3[(S3 private<br/>Admin)]
-    API -->|HTTPS + X-Origin-Verify| NGINX
-    subgraph EC2 [EC2 t3a.medium / public subnet / EIP]
-        NGINX[Nginx<br/>origin verification] --> APP[Spring Boot<br/>Docker]
-        APP --> VK[(Valkey<br/>Docker)]
+    U --> ACF2[CloudFront<br/>API]
+    SCF -->|OAC| SS3[(S3 private<br/>Store)]
+    ACF -->|OAC| AS3[(S3 private<br/>Admin)]
+    ACF2 -->|HTTPS + X-Origin-Verify<br/>origin-demo.yoonec.dev| EIP((Elastic IP))
+    EIP -->|primary| NG1
+    EIP -.->|failover| NG2
+    subgraph SPOT [ECS on EC2 Spot / t3a.medium / Auto Scaling 0-2]
+        NG1[Nginx<br/>TLS / origin verify] --> T1[ECS task<br/>Spring Boot]
+        T1 --> V1[(Valkey sidecar)]
     end
-    APP --> RDS[(RDS MariaDB<br/>private subnet)]
-    ECR[ECR<br/>immutable image] -.-> APP
-    SSM[SSM Parameter Store<br/>config / secrets] -.-> APP
-    SCH[EventBridge Scheduler<br/>weekday start / stop] -.-> EC2
-    SCH -.-> RDS
-    DIRECT[Direct EIP access] -. blocked by SG .-> NGINX
+    subgraph OD [On-Demand EC2 / cold standby / normally stopped]
+        NG2[Nginx<br/>TLS / origin verify] --> A2[Spring Boot<br/>Docker]
+        A2 --> V2[(Valkey<br/>Docker)]
+    end
+    T1 --> RDS[(RDS MariaDB<br/>private subnet)]
+    A2 --> RDS
+    TLS[(S3 private<br/>origin TLS state)] -.->|restore at boot| NG1
+    ECR[ECR<br/>immutable image] -.-> T1
+    ECR -.-> A2
 ```
 
 | Component | 역할 |
 |---|---|
-| CloudFront | Store / Admin / API 를 별도 distribution 으로 배포. TLS 종단, JP/KR geo restriction, API 는 `Idempotency-Key` 를 포함한 필요한 header 만 origin 으로 전달 |
-| S3 | Store / Admin 정적 산출물을 private bucket 에 보관. public access 는 차단하고, 이용자에게 나가는 배포 경로는 CloudFront OAC 로 한정 |
-| EC2 | 단일 인스턴스. Nginx 가 `X-Origin-Verify` 를 검증해 CloudFront 이외의 직접 접근을 차단. Spring Boot 와 Valkey 는 private Docker network 상의 컨테이너 |
-| RDS | MariaDB 10.11, private subnet, 암호화, public access 비활성. 애플리케이션은 `sslMode=verify-full` 로 접속 |
-| ECR | API 이미지를 full Git SHA 의 immutable tag 로 보관. `latest` 는 사용하지 않음 |
-| Parameter Store | runtime 설정과 DB password / JWT secret 같은 SecureString. EC2 instance role 로 조회 |
-| EventBridge Scheduler | 평일에만 EC2 / RDS 를 기동·정지해 유휴 시간의 compute 비용을 절감 |
+| CloudFront | Store / Admin / API 를 별도 distribution 으로 배포. TLS 종단, JP/KR geo restriction. API 는 필요한 header 만 origin 으로 전달하고 `X-Origin-Verify` 를 부여 |
+| S3 | Store / Admin 정적 산출물(private bucket + OAC)과 origin TLS state(Let's Encrypt 인증서와 ACME account 의 tar, versioning 이 켜진 private bucket) |
+| Elastic IP / Route 53 | `origin-demo.yoonec.dev` 는 고정 Elastic IP 를 가리킴. origin 전환은 EIP 연결만 바꿔서 수행하고 DNS 와 CloudFront 는 바꾸지 않음 |
+| ECS on EC2 Spot | Auto Scaling group(t3a.medium, 0~2 대)의 Spot host 에서 ECS service(DAEMON)를 실행. Spring Boot API 와 Valkey 를 하나의 task(host network, Valkey 는 127.0.0.1 만)로 돌리고, host 의 Nginx 가 TLS 종단과 `X-Origin-Verify` 검증을 담당 |
+| On-Demand EC2 | cold standby. 평소에는 정지해 있고, Spot 을 쓸 수 없을 때만 workflow 가 기동해 같은 API 를 제공 |
+| RDS | MariaDB 10.11, private subnet, 암호화, public access 비활성. 앱은 `sslMode=verify-full` 로 접속. 야간과 주말에는 정지 |
+| ECR | API 이미지를 full Git SHA 의 immutable tag 로 보관. 가동하는 image 는 Terraform 의 `ecs_api_image_sha` 로 고정 |
+| Parameter Store | runtime 설정과 DB password / JWT secret 등의 SecureString |
+
+### Runtime Orchestration
+
+```mermaid
+flowchart LR
+    SCH[EventBridge Scheduler<br/>weekdays JST] --> DO[day-open<br/>07:15]
+    SCH --> RC[ready-check<br/>08:00]
+    SCH --> OG[origin-guard<br/>every 30 min 08:00-21:30]
+    SCH --> DC[day-close<br/>22:00]
+    EV[EventBridge rules<br/>Spot interruption / rebalance<br/>ASG / ECS task / OD state] --> OG
+    DO --> ODS[od-standby]
+    OG --> ODS
+    DDB[(DynamoDB<br/>mode / lease / readiness)]
+    DO <--> DDB
+    RC <--> DDB
+    OG <--> DDB
+    DC <--> DDB
+    ODS <--> DDB
+    OG -->|EIP association| EIP((Elastic IP))
+    DO -. failure .-> SNS[SNS alert]
+    OG -. failure .-> SNS
+    BK[Backstop schedules<br/>22:15-06:15 hourly] -.->|Spot ASG 0 / OD stop| CAP[Spot / On-Demand]
+```
+
+| Workflow | 기동 | 역할 |
+|---|---|---|
+| day-open | 평일 07:15 | RDS 를 기동하고 Spot 을 1 대로 scale out. Spot 이 늦으면 od-standby 로 On-Demand host 를 기동 |
+| ready-check | 평일 08:00 | 개점 시각의 origin 과 readiness 를 대조 |
+| origin-guard | 평일 08:00~21:30 30 분마다, EventBridge signal | Spot 중단 경고·rebalance·ASG·ECS task·On-Demand host 상태 변화를 받아 origin 을 대조하고, 필요하면 failover / failback 을 시작 |
+| od-standby | day-open / origin-guard 에서 | On-Demand host 를 기동하고 end-to-end 확인 후 EIP 를 옮김(failover). OD 가동 1 시간 후 건강한 Spot 이 1 대 있으면 Spot 으로 복귀(failback, 하루 2 회까지) |
+| day-close | 평일 22:00 | ECS 를 0 대로 줄이고 On-Demand host 를 정지한 뒤 EIP 를 대기 위치로 되돌림. RDS 는 22:30 에 정지 |
+
+DynamoDB 제어 테이블이 runtime 의 유일한 상태입니다.
+
+- **`mode`** — production / rehearsal scope 와 상태(`off`, `spot-active`, `failover-prep`, `od-active`, `failback`, `degraded` 등). 운영 실행에는 승인 참조가 붙은 arming 이 필요합니다.
+- **`lock#runtime`** — 실행 중인 workflow 가 가진 lease(owner, token, 만료). runtime 을 바꾸는 조작 직전에 `Fence*` 조건부 쓰기로 token 을 확인하므로, lease 를 잃은 실행은 아무것도 바꿀 수 없습니다.
+- **`ready#<instance>`** — host 별 readiness 증명(instance, image SHA, task definition, 유효 기한). failover / failback 은 유효한 증명이 있는 host 로만 수행합니다.
+- **`day#<date>`** — 하루 기동·failback 횟수 등의 상한.
+
+입력·arming·사전 snapshot 이 예상과 다르면 workflow 는 아무것도 쓰지 않고 `Failed` 로 끝납니다. 도중에 실패해도 추측으로 처리를 이어가지 않고 멈추며 SNS 로 알립니다(fail-closed). workflow 가 실패해도 야간에 비용이 계속 나가지 않도록, Spot ASG 를 0 대로 만드는 schedule 과 On-Demand host 정지 schedule 을 22:15~06:15 에 매시 독립적으로 실행합니다.
 
 ### Why this architecture
 
-- **ALB 와 NAT Gateway 를 쓰지 않음** — 트래픽이 낮은 Demo 에서는 고정비가 가치를 넘어서므로, EC2 를 public subnet 에 두고 EIP 와 Security Group 으로 통제하며 RDS 는 private subnet 에 유지합니다.
-- **CloudFront 를 앞단에 배치** — TLS 종단, geo restriction, origin 은닉을 관리형으로 얻고, EC2 SG 는 CloudFront prefix list 만 허용합니다. SG 만으로는 경로를 강제할 수 없어 Nginx 가 공유 secret header 를 검증합니다.
-- **immutable 릴리스 산출물** — image tag 는 full Git SHA 이며 `latest` 를 금지해, 실행 중인 이미지와 커밋이 항상 1:1 로 대응합니다.
-- **secret 을 image 에 넣지 않음** — 설정은 runtime 환경변수로 주입하고 값은 Parameter Store 의 SecureString 에서 instance role 로 가져옵니다. CI 가 image 안에 secret 이 없음을 검증합니다.
-- **desired state 기반 수렴** — 배포 대상 SHA 를 Parameter Store 에 기록하므로 EC2 가 정지 중이어도 배포가 실패하지 않고, 기동 시 systemd unit 이 수렴시킵니다.
+- **ALB 와 NAT Gateway 를 쓰지 않음** — 트래픽이 적은 Demo 에서는 고정비가 가치를 넘기 때문에 host 를 public subnet 에 두고, Security Group 은 CloudFront prefix list 만 허용합니다. SG 만으로는 경로를 강제할 수 없으므로 Nginx 가 공유 secret header 를 검증합니다. RDS 는 private subnet 에 둡니다.
+- **Spot 을 주 계통, On-Demand 를 cold standby 로** — Spot 으로 compute 비용을 낮추면서, Spot 을 못 구하거나 중단될 때의 대비로 정지 중에는 EBS 비용만 드는 On-Demand host 를 남깁니다.
+- **origin 전환은 Elastic IP 로** — CloudFront origin 이름과 DNS 는 고정한 채 EIP 연결만 움직입니다. DNS TTL 대기도 distribution 갱신도 필요 없습니다.
+- **운영을 state machine 과 lease 로 표현** — 기동·전환·정지를 cron script 가 아니라 Step Functions 로 구현해, 판단 조건과 실패 상태를 정의로 남깁니다. 여러 workflow 가 동시에 돌아도 DynamoDB lease 와 fencing 으로 쓸 수 있는 것은 하나뿐입니다.
+- **origin TLS state 영속화** — Spot host 는 교체되는 것이 전제이므로 Let's Encrypt 인증서와 ACME account 를 private S3 에 저장하고 기동 시 복원합니다. 기동할 때마다 발급하면 duplicate certificate rate limit 에 걸리기 때문입니다.
+- **immutable 한 릴리스 산출물** — image tag 는 full Git SHA 이고 `latest` 를 금지해, 실행 중인 이미지와 커밋이 항상 일대일로 대응합니다.
+- **secret 을 image 에 넣지 않음** — 설정은 runtime 환경 변수로 주입하고 값은 Parameter Store 의 SecureString 에서 가져옵니다. CI 가 image 안에 secret 이 없음을 검증합니다.
 
-### Planned Next Demo Architecture
+### Cost Optimization
 
-다음 목표는 origin host 를 **교체 가능하고 정지 가능한 구성으로 만드는 것**입니다.
+- Spot(t3a.medium)을 주 계통으로 하고 On-Demand host 는 정지 상태로 대기
+- 평일 08:00~22:00 JST 외에는 ECS·On-Demand host·RDS 를 정지
+- ALB·NAT Gateway·WAF·Multi-AZ·ElastiCache 를 쓰지 않고 Valkey 는 sidecar
+- ECS 로그는 CloudWatch Logs 에 7 일 보관
+- 월 Budget(세금 포함 30.30 USD)으로 70 / 90 / 100% 알림
 
-```
-CloudFront → HTTPS origin (EIP) → ECS on EC2 Spot
-                                    ├─ Spring Boot
-                                    └─ Valkey sidecar
-                                  → RDS (private)
-```
-
-NAT Gateway 를 쓰지 않는 비용 방침은 유지하면서, 단일 장수명 EC2 인스턴스에서 정지·교체를 전제로 한 task 기반 구성으로 옮기는 것이 목표입니다.
-
-그 전제로 **origin TLS state 영속화**를 준비하고 있습니다. Let's Encrypt 인증서와 ACME account 를 private S3 에 tar 로 보관해, host 가 교체돼도 재발급 없이 복원하는 구조입니다. 부팅마다 발급하면 duplicate certificate rate limit 에 도달하기 때문입니다.
-
-> ECS / Spot 의 Terraform 구현은 아직 저장소에 존재하지 않으며, 위 내용은 설계 방향입니다. ALB + ECS/Fargate + Multi-AZ 를 포함한 장기 production 참조 설계는 [aws-production.md](architecture/aws-production.md) 에 있습니다.
+ALB + ECS/Fargate + Multi-AZ 를 포함한 프로덕션 상정 참조 설계는 [aws-production.md](architecture/aws-production.md) 에 있습니다.
 
 ## Core Features
 
@@ -159,20 +202,21 @@ flowchart TD
     DK --> PUB
     PUB --> GUARD{Flyway migration<br/>changed?}
     GUARD -->|yes| STOP[fail-closed<br/>record pending SHA<br/>manual release required]
-    GUARD -->|no| REC[record desired SHA]
-    REC --> DAPI[Deploy API]
-    DAPI --> DFE[Deploy Store / Admin]
+    GUARD -->|no| IMG[immutable image in ECR<br/>build-only]
+    IMG --> DFE[Deploy Store / Admin]
     BE --> DFE
     FE --> DFE
     DK --> DFE
-    STOP -.-> SKIP[Deploy jobs skipped]
+    STOP -.-> SKIP[Frontend deploy skipped]
+    IMG -.-> PIN[API release:<br/>Terraform ecs_api_image_sha pin]
 ```
 
-- **Production image 검증** — 실행 이미지에 JAR 외의 빌드 산출물이 남아 있지 않은지, RDS CA bundle 이 올바른 권한으로 존재하는지, 환경변수와 레이어 이력에 secret 이 없는지를 CI 가 확인합니다.
-- **Migration guard** — 마지막으로 정상 가동한 릴리스와 이번 커밋 사이에 Flyway migration 파일이나 설정의 차이가 있으면 자동 배포를 멈춥니다. 해당 SHA 는 "보류 중인 migration 릴리스" 로 Parameter Store 에 기록되어 수동 릴리스의 입력이 됩니다.
-- **3 개의 release state** — "배포해야 할 SHA", "마지막으로 정상 가동한 SHA", "migration 대기 SHA" 를 Parameter Store 로 관리합니다. 롤백 대상이 없는 릴리스는 publish 시점에 거부합니다.
-- **desired state 로의 수렴** — EC2 가 정지 중이어도 배포 job 은 실패하지 않고 대상 SHA 를 기록하고 끝냅니다. 기동 시 systemd unit 이 그 SHA 로 수렴시킵니다.
-- **frontend / backend 순서** — frontend 배포는 API 배포 성공을 전제로 합니다. migration guard 로 멈춘 릴리스나 online host 배포가 실패한 릴리스에서 frontend 만 앞서 나가면, 가동 중인 backend 에 없는 endpoint 를 호출하기 때문입니다. 다만 host 가 offline 이면 API 배포는 desired SHA 를 기록하고 정상 종료하므로 frontend 가 먼저 나갑니다. 이 경우 host 기동 후 backend 가 수렴할 때까지 일시적인 window 가 생깁니다.
+- **Production image 검증** — 실행 이미지에 JAR 외의 빌드 산출물이 남지 않았는지, RDS CA bundle 이 올바른 권한으로 존재하는지, 환경 변수나 레이어 이력에 secret 이 없는지를 CI 가 확인합니다.
+- **Migration guard** — 마지막으로 정상 가동한 릴리스와 이번 commit 사이에 Flyway migration 파일이나 설정 차이가 있으면 publish job 을 fail-closed 로 멈춥니다. 해당 SHA 는 "대기 중인 migration 릴리스" 로 Parameter Store 에 기록되어 수동 릴리스의 입력이 됩니다.
+- **3 개의 release state** — "배포해야 할 SHA", "마지막으로 정상 가동한 SHA", "migration 대기 SHA" 를 Parameter Store 로 관리합니다. 롤백할 이미지가 없는 릴리스는 publish 시점에 거부합니다.
+- **build-only CI** — CI 는 API image 를 publish 할 뿐, desired SHA 기록이나 host 배포는 하지 않습니다(Phase 6C-5c D3). API 릴리스는 Terraform 의 `ecs_api_image_sha` 를 pin 하는 PR 과 승인된 plan / apply 로 수행합니다.
+- **CI 고속화** — runtime plan gate 는 397 개의 mutant 로 테스트 자체의 검출력을 확인합니다. mutant 마다 fork 해 병렬로 실행하고 첫 assertion failure 에서 중단하도록 한 뒤, 애플리케이션만 바뀐 변경에서는 mutation 을 생략했습니다. 검증 강도는 그대로 두고 CI 전체를 260.1 분에서 23.8 분으로 단축했습니다(실측).
+- **frontend / backend 순서** — frontend 배포는 API image publish 성공을 전제로 합니다. migration guard 로 멈춘 릴리스에서 frontend 만 앞서 나가면 가동 중인 backend 에 없는 endpoint 를 호출하기 때문입니다. CI 는 API 를 배포하지 않으므로, 새 endpoint 가 필요한 frontend 는 해당 `ecs_api_image_sha` 를 apply 한 뒤에 `demo-frontend` 승인을 합니다.
 - **short-lived credential** — GitHub Actions 는 OIDC 로 AWS role 을 assume 합니다. static access key 는 저장하지 않습니다.
 
 ## Security
@@ -182,12 +226,13 @@ flowchart TD
 | 인증 / 인가 | JWT. `/api/admin/**` 는 `ROLE_ADMIN`, 사용자는 자기 주문만 조작 가능 |
 | 정보 노출 억제 | 타인 주문에 대한 조작은 "권한 없음" 이 아니라 "존재하지 않음" 으로 응답해 ID 실재를 추측하지 못하게 함 |
 | DB 접속 | `sslMode=verify-full` 과 RDS Tokyo CA bundle. system trust store fallback 비활성 |
-| Cache 접속 | Demo 에서는 Valkey 를 host 에 노출하지 않고 Spring Boot 와 같은 host 의 private Docker network 안에서만 접근합니다. 이 구성에서는 TLS 와 인증을 쓰지 않는 Demo 한정의 명시적 예외를 둡니다. production profile 에서는 Valkey TLS 와 username / password 를 강제합니다 |
-| Secret | image 에 넣지 않고 Parameter Store 의 SecureString 에서 instance role 로 취득 |
+| Cache 접속 | Demo 에서는 Valkey 를 외부에 노출하지 않고 Spring Boot 와 같은 host 안에서만 접근합니다(ECS host 에서는 127.0.0.1 에 bind, On-Demand host 에서는 private Docker network). 이 구성에서는 TLS 와 인증을 쓰지 않는 Demo 한정의 명시적 예외를 둡니다. production profile 에서는 Valkey TLS 와 username / password 를 강제합니다 |
+| Secret | image 에 넣지 않고 Parameter Store 의 SecureString 에서 취득 |
+| IMDS | host network container 가 instance role 자격증명을 가져가지 못하도록, ECS host 에서는 root 외 프로세스의 IMDS 통신을 차단 |
 | Container | multi-stage build, non-root 실행 |
 | API 문서 | OpenAPI UI 는 production profile 에서 기본 비활성 |
-| 네트워크 | RDS 는 private. EC2 직접 접근은 SG 로 차단하고 Nginx 가 origin header 검증 |
-| AWS 인증 | GitHub OIDC 기반 단기 자격증명만 사용 |
+| 네트워크 | RDS 는 private. host 직접 접근은 SG 로 차단하고 Nginx 가 origin header 검증 |
+| AWS 인증 | GitHub OIDC 기반 단기 자격증명만 사용. 운영 workflow 의 role 은 대상 resource 를 ARN 으로 한정 |
 
 ## Tech Stack
 
@@ -197,9 +242,9 @@ flowchart TD
 | Persistence | MariaDB 10.11, MyBatis, Flyway |
 | Cache / Session | Valkey (Redis protocol) |
 | Frontend | React 19, TypeScript, Vite, React Router, i18next |
-| Infrastructure | AWS (CloudFront, S3, EC2, RDS, ECR, SSM, EventBridge), Terraform |
+| Infrastructure | AWS (CloudFront, S3, ECS on EC2 Spot, EC2, RDS, ECR, Step Functions, DynamoDB, EventBridge, SSM, SNS), Terraform |
 | CI/CD | GitHub Actions, GitHub OIDC |
-| Runtime | Docker, Nginx |
+| Runtime | Amazon ECS, Docker, Nginx |
 | Testing | JUnit 5, Testcontainers, Vitest |
 
 ## Repository Structure
@@ -209,7 +254,7 @@ apps/api          Kotlin / Spring Boot API(domain / application / infra / presen
 apps/store-web    Store frontend(React + TypeScript)
 apps/admin-web    Admin frontend(React + TypeScript)
 packages          workspace 공유 패키지(contracts / i18n / ui / config)
-infra/terraform   AWS Demo 환경의 Terraform
+infra/terraform   AWS Demo 환경(Step Functions 정의 포함)과 IAM 권한의 Terraform
 infra/runtime     배포·수렴·호스트 설정 스크립트와 검증 스위트
 docs              아키텍처 설계와 ADR
 ```
@@ -251,22 +296,33 @@ npm run lint  --workspace=store-web
 npm run build --workspace=store-web
 ```
 
-`integrationTest` 에는 checkout / refund orchestration, 동시성, DB 제약, migration upgrade 검증이 포함됩니다. 배포 스크립트는 `infra/runtime/demo/*.test.sh` 에 자체 검증 스위트를 갖고 있으며 CI 에서 실행됩니다.
+`integrationTest` 에는 checkout / refund orchestration, 동시성, DB 제약, migration upgrade 검증이 포함됩니다. 배포 스크립트는 `infra/runtime/demo/*.test.sh` 에, Step Functions 정의와 Terraform plan gate 는 `infra/terraform/demo/scripts` 에 자체 검증 스위트(mutation test 포함)를 갖고 있으며 CI 에서 실행됩니다.
 
 ## Status & Roadmap
 
-**Completed** — 인증·상품·카테고리·검색·장바구니·주문, Checkout 과 결제 orchestration, Refund orchestration 과 server-side reconcile, AWS Demo 환경의 Terraform 화, GitHub OIDC 기반 자동 배포, migration guard 와 release state 관리, 기동 시 수렴
+**Completed**
 
-**In Progress** — 교체 가능한 origin host 의 전제가 되는 origin TLS state 영속화 준비
+- 인증·상품·카테고리·검색·장바구니·주문, Checkout 과 결제 orchestration, Refund orchestration 과 server-side reconcile
+- AWS Demo 환경의 Terraform 화, GitHub OIDC, build-only CI, migration guard 와 release state 관리
+- ECS on EC2 Spot 과 Valkey sidecar, origin TLS state 의 S3 영속화
+- On-Demand cold standby 와 Step Functions / DynamoDB 기반 runtime 제어(5 workflow)의 운영 적용
+- 자동 failover: 리허설에서 Spot 에서 On-Demand 로의 전환을 확인. 2026-12-07 운영에서는 Spot 을 기다릴 수 없는 시각의 기동에서 od-standby 가 On-Demand host 를 자동으로 기동해 origin 으로 삼고 API 응답(HTTP 200)을 확인
+- plan gate mutation test 병렬화로 CI 단축(260.1 분 → 23.8 분)
+
+**In Progress**
+
+- 정시 운영의 운영 환경 검증: 평일 07:15 자동 기동, 22:00 자동 정지, On-Demand 에서 Spot 으로의 자동 failback. 첫 정시 기동(2026-12-07)은 Scheduler 입력의 escape 결함을 workflow 입력 검증이 거부해 아무것도 바꾸지 않고 멈췄고, 수정은 적용을 마쳤습니다
+- 사용자 도메인(`demo.yoonec.dev` / `admin.yoonec.dev` / `api.yoonec.dev`). 공개 전까지는 위의 CloudFront URL 을 사용합니다
 
 **Planned**
 
-- ECS on EC2 Spot 과 Valkey sidecar 로의 이행
 - 실제 결제 provider adapter 도입. 현재는 mock gateway 이며, 동일 idempotency key replay 보장 또는 provider status lookup 중 하나를 도입 전에 확인해야 합니다
+- Valkey 영속화 방침 재검토. 현재 sidecar 는 영속화하지 않으므로 host 교체와 야간 정지 시 장바구니 내용이 사라집니다(Demo 로서 허용한 제약)
 
 ## Documentation
 
 - [Demo AWS Architecture](architecture/aws-demo.md) — Demo 환경의 설계 의도, 네트워크 경계, 비용 산정
 - [Production AWS Architecture](architecture/aws-production.md) — 프로덕션 상정 참조 설계
-- [ADR-001](adr/ADR-001-cost-optimized-demo-aws.md) — Demo 에서 ALB / ECS / NAT Gateway 를 채택하지 않은 판단
+- [ADR-001](adr/ADR-001-cost-optimized-demo-aws.md) — 초기 단일 EC2 구성에서 ALB / ECS / NAT Gateway 를 채택하지 않은 판단(ECS 는 이후 EC2 Spot 위에서 채택)
+- [Access Terraform](../infra/terraform/access/README.md) — Terraform Plan / Apply 권한과 guardrail
 - [Runtime deployment](../infra/runtime/demo/README.md) / [Terraform](../infra/terraform/demo/README.md) — 운영 절차와 인프라 구성
