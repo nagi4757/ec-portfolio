@@ -38,7 +38,7 @@ resource "aws_cloudfront_distribution" "api" {
   is_ipv6_enabled = true
   comment         = "Demo API HTTPS distribution"
   price_class     = "PriceClass_200"
-  aliases         = []
+  aliases         = [local.custom_domain_hostnames.api]
 
   origin {
     domain_name = local.origin_hostname
@@ -85,8 +85,12 @@ resource "aws_cloudfront_distribution" "api" {
     }
   }
 
+  # SNI only: a dedicated IP certificate costs 600 USD a month. The default
+  # *.cloudfront.net name keeps being served with CloudFront's own certificate.
   viewer_certificate {
-    cloudfront_default_certificate = true
+    acm_certificate_arn      = aws_acm_certificate_validation.custom_domain["api"].certificate_arn
+    ssl_support_method       = "sni-only"
+    minimum_protocol_version = "TLSv1.2_2021"
   }
 
   tags = {
