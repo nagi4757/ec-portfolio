@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Offline mutations execute real generated JSONata and the strict fixture's atomic DynamoDB condition interpreter.
 import assert from 'node:assert/strict';
-import {readDoc,fixture,transform,evaluate,contract,vars,replay,caughtResponseLossFixture,notReady,readyResult,hostFailure,prepareFixture,prepareInput,sent,afterFirstRead,raceSpot,raceFixture,guardSignal,guardPromote,foreignLease,QUIESCE,orphanFixture,reconcile,awsWrites,crossedClose,failingRun,racingPrepares,closeFixture,closeInput,runClose,closing,lostResponse,handoff,odHeldClose,closeHandoff,handoffDecisions,LEASE_HANDOFF,RDS_START_PENDING,rdsStart,rdsPolls,recoveredPromotion,spotRecovered} from './runtime-asl.test.mjs';
+import {bootingOd,odRunningEvent,proofRequested,failbackChild,failbackInput,odStopRequested,readDoc,fixture,transform,evaluate,contract,vars,replay,caughtResponseLossFixture,notReady,readyResult,hostFailure,prepareFixture,prepareInput,sent,afterFirstRead,raceSpot,raceFixture,guardSignal,guardPromote,foreignLease,QUIESCE,orphanFixture,reconcile,awsWrites,crossedClose,failingRun,racingPrepares,closeFixture,closeInput,runClose,closing,lostResponse,handoff,odHeldClose,closeHandoff,handoffDecisions,LEASE_HANDOFF,RDS_START_PENDING,rdsStart,rdsPolls,recoveredPromotion,spotRecovered} from './runtime-asl.test.mjs';
 const fixed=Date.parse('2026-10-21T09:00:00.000Z'),SPOT='i-00000000000000002';
 const owner='arn:aws:states:ap-northeast-1:111111111111:execution:MOCK:test',token='MOCK-token',until=fixed+8880000;
 const names=['day-open','ready-check','day-close','origin-guard','od-standby'];
@@ -298,5 +298,19 @@ await behavioral('approval-reset-no-write','origin-guard',()=>fixture({mode:md()
  const closeSignal=d=>d.States.SignalChoice.Choices.find(c=>c.Next==='Done'&&c.Condition.includes("$mode.state.S='day-close'"));
  await behavioral('close-signal-removed','origin-guard',()=>{const m=fixture({mode:prod('day-close'),desired:0,spots:[SPOT],holder:SPOT});foreignLease(m,3600000);return m},terminate,d=>{d.States.SignalChoice.Choices=d.States.SignalChoice.Choices.filter(c=>c!==closeSignal(d))},async(r,m,mut)=>{assert.equal(r.status,mut?'FAIL':'PASS');assert.equal(m.trace.includes('BootstrapBusy'),mut)});
  await behavioral('close-signal-any-mode','origin-guard',standby('spot-active'),terminate,d=>swap(closeSignal(d),/\$mode\.state\.S='day-close' and /,''),async(r,m,mut)=>assert.equal(Boolean(m.store.get('instance#'+SPOT)?.terminatingAt),!mut));
+}
+// A-4 and A-3. Each part of the two new conditions, removed or made true alone, must change a real replay.
+{
+ const swap=(c,from,to)=>{assert.ok(from.test(c.Condition),String(from));c.Condition=c.Condition.replace(from,to)};
+ const owns=d=>d.States.Reconcile.Choices.find(c=>c.Next==='PrepareOwnsOd');
+ const deferred=async(r,m,mut)=>{assert.equal(m.trace.at(-1)==='PrepareOwnsOd',mut);assert.equal(proofRequested(m),!mut)};
+ await behavioral('prepare-owns-od-removed','origin-guard',()=>bootingOd(),odRunningEvent(),d=>{d.States.Reconcile.Choices=d.States.Reconcile.Choices.filter(c=>c.Next!=='PrepareOwnsOd')},async(r,m,mut)=>deferred(r,m,!mut));
+ await behavioral('prepare-owns-od-any-mode','origin-guard',()=>bootingOd({state:'failback'}),odRunningEvent(),d=>swap(owns(d),/^\{% \$mode\.state\.S='failover-prep'/,'{% true'),deferred);
+ await behavioral('prepare-owns-od-no-window','origin-guard',()=>bootingOd({ago:QUIESCE}),odRunningEvent(),d=>swap(owns(d),/\$millis\(\)<\$number\(\$tickDay\.odStartedAt\.N\)\+4800000/,'true'),deferred);
+ await behavioral('prepare-owns-od-ignores-proof','origin-guard',()=>bootingOd({ago:1500000,readyAt:fixed-1200000}),odRunningEvent(),d=>swap(owns(d),/\$not\(\$exists\(\$tickReady\.readyAt\.N\).*\) %\}$/s,'true %}'),deferred);
+ await behavioral('prepare-owns-od-any-proof','origin-guard',()=>bootingOd({readyAt:fixed-180000}),odRunningEvent(),d=>swap(owns(d),/>=\$number\(\$tickDay\.odStartedAt\.N\)/,'>=0'),async(r,m,mut)=>{assert.equal(m.trace.at(-1)==='PrepareOwnsOd',!mut);assert.equal(m.trace.includes('RecoverObserved'),mut)});
+ const cleanup=d=>d.States.CleanupOdChoice.Choices[0];
+ await behavioral('failback-cleanup','origin-guard',failbackChild,failbackInput(),d=>swap(cleanup(d),/ and \$not\(\$request\.intent='failback'\)/,''),async(r,m,mut)=>{assert.equal(r.status,'PASS');assert.equal(odStopRequested(m),mut)});
+ await behavioral('failback-cleanup-all','origin-guard',failbackChild,{trigger:'manual',scheduledTime:'manual-promote-spot',intent:'promote-spot',target:SPOT},d=>swap(cleanup(d),/\$not\(\$request\.intent='failback'\)/,'false'),async(r,m,mut)=>{assert.equal(r.status,'PASS');assert.equal(odStopRequested(m),!mut)});
 }
 console.log('RESULT: ASL MUTATION PASS '+killed+'/'+killed+' killed; unmutated controls='+controls+'; '+JSON.stringify(byType)+'; real AWS calls=0');

@@ -257,7 +257,10 @@ def harden(b):
   tx.append({'ConditionCheck':{'TableName':TABLE,'Key':{'pk':S('promotion')},'ConditionExpression':'(attribute_not_exists(pk) AND :expected = :absent) OR #at = :expectedAt','ExpressionAttributeNames':{'#at':'at'},'ExpressionAttributeValues':{':expected':{'BOOL':E('$exists($promotion.pk)')},':absent':{'BOOL':False},':expectedAt':N('$exists($promotion.at.N) ? $number($promotion.at.N) : -1')}}})
   tx.append({'ConditionCheck':{'TableName':TABLE,'Key':{'pk':S(E("'instance#' & $target"))},'ConditionExpression':'(attribute_not_exists(interruptionAt) AND attribute_not_exists(terminatingAt) AND (attribute_not_exists(rebalanceAt) OR rebalanceAt < :rebalanceBefore)) OR :target = :od','ExpressionAttributeValues':{':target':S(E('$target')),':od':S('${od_instance_id}'),':rebalanceBefore':N('$millis()-1800000')}}})
   s['SpotActive']['Next']='CleanupOdChoice'
-  b.choice('CleanupOdChoice',[("$instances[InstanceId='${od_instance_id}'][0].State.Name='running'",'StopPreparedOd')],'Release')
+  # A failback child leaves the OD to its parent, which stops it only after the Spot end-to-end smoke and otherwise restores to
+  # it (RestoreRequest); a parent that ends early leaves a running OD in spot-active, which Reconcile stops (BootstrapStop).
+  # Every other move to Spot, a recovered failback (promote-spot) included, still stops a running OD here.
+  b.choice('CleanupOdChoice',[("$instances[InstanceId='${od_instance_id}'][0].State.Name='running' and $not($request.intent='failback')",'StopPreparedOd')],'Release')
   # A1 early-target is stopped OD, with a proved nonserving previous holder and a dedicated current-mode fence.
  if b.name=='od-standby':
   # Direct service events can prepare only the current production holder, never rebalance or arbitrary hosts.
@@ -493,6 +496,18 @@ def harden(b):
   s['RecoveryProofChoice']['Choices'][0]['Condition']=E("($mode.state.S in ['failover-prep','failback'] or ("+bounded+")) and $exists($day.odDeadline.N) and $number($day.odDeadline.N)>$millis()")
   op=next(x['ConditionCheck'] for x in s['FenceCommitRecoveredHolder']['Arguments']['TransactItems'] if x.get('ConditionCheck',{}).get('Key',{}).get('pk')==S('mode'))
   op['ConditionExpression']=op['ConditionExpression'].replace('#state IN (:s0, :s1)','#state IN (:s0, :s1, :s2)');op['ExpressionAttributeValues'][':s2']=S('degraded')
+ if b.name=='origin-guard':
+  # A prepare releases the lease while its OD boots (ReleaseBoot to ReacquireReadiness). The OD is running by then and, when the
+  # address was parked on it, already the holder, so a tick would ask the booting host for a recovery proof (12-07: SSM
+  # InvalidInstanceId) or, past that choice, recover it on an older proof (RecoverObserved). In failover-prep the OD holder is
+  # recovered only once a proof of this start exists (readyAt at or after odStartedAt) or no write can come from the prepare or
+  # its children any more (the orphan window); until then the tick ends with no lease and no write.
+  od="'${od_instance_id}'"
+  attested=f"$exists($tickReady.readyAt.N) and $tickReady.instanceId.S={od} and $number($tickReady.readyAt.N)>=$number($tickDay.odStartedAt.N)"
+  hold=f"$mode.state.S='failover-prep' and $holder={od} and $exists($tickDay.odStartedAt.N) and $millis()<$number($tickDay.odStartedAt.N)+{ORPHAN_QUIESCE_MS} and $not({attested})"
+  i=next(i for i,c in enumerate(s['Reconcile']['Choices']) if c['Next']=='RecoverNeedsProof')
+  s['Reconcile']['Choices'].insert(i,{'Condition':E(hold),'Next':'PrepareOwnsOd'})
+  b.add('PrepareOwnsOd',{'Type':'Succeed','Comment':'A prepare that has not proved the On-Demand host it started may still write. No lease, no write.','Output':{'outcome':'prepare-owns-od'}})
  if b.name=='origin-guard':orphan_cleanup(b)
  if b.name=='day-close':close_ownership(b)
  # Failure ownership. The variables exist from Init, so every failure path can read them.

@@ -733,6 +733,10 @@
           "Next": "BootstrapOrphan"
         },
         {
+          "Condition": "{% $mode.state.S='failover-prep' and $holder='${od_instance_id}' and $exists($tickDay.odStartedAt.N) and $millis()<$number($tickDay.odStartedAt.N)+4800000 and $not($exists($tickReady.readyAt.N) and $tickReady.instanceId.S='${od_instance_id}' and $number($tickReady.readyAt.N)>=$number($tickDay.odStartedAt.N)) %}",
+          "Next": "PrepareOwnsOd"
+        },
+        {
           "Condition": "{% $holder='${od_instance_id}' and $instances[InstanceId='${od_instance_id}'][0].State.Name='running' and $exists($tickDay.odDeadline.N) and $number($tickDay.odDeadline.N)>$millis() and $db.DbInstanceStatus='available' and $mode.state.S in ['failover-prep','failback','degraded'] and ($not($exists($tickReady.validUntil.N)) or $number($tickReady.validUntil.N)<=$millis() or $tickReady.sha.S!=$liveSha or $tickReady.taskDefinition.S!=$tdArn or ($mode.state.S='degraded' and ($not($exists($tickReady.proofKind.S)) or $tickReady.proofKind.S!='recovery-endToEnd'))) %}",
           "Next": "RecoverNeedsProof"
         },
@@ -3688,7 +3692,7 @@
       "Type": "Choice",
       "Choices": [
         {
-          "Condition": "{% $instances[InstanceId='${od_instance_id}'][0].State.Name='running' %}",
+          "Condition": "{% $instances[InstanceId='${od_instance_id}'][0].State.Name='running' and $not($request.intent='failback') %}",
           "Next": "FenceStopPreparedOd"
         }
       ],
@@ -4679,6 +4683,13 @@
         }
       ],
       "TimeoutSeconds": 60
+    },
+    "PrepareOwnsOd": {
+      "Type": "Succeed",
+      "Comment": "A prepare that has not proved the On-Demand host it started may still write. No lease, no write.",
+      "Output": {
+        "outcome": "prepare-owns-od"
+      }
     },
     "ManualRecoveryRequired": {
       "Type": "Fail",
