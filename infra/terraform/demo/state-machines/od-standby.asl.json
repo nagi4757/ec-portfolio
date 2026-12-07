@@ -817,6 +817,10 @@
       "Type": "Choice",
       "Choices": [
         {
+          "Condition": "{% $mode.state.S='spot-active' and $instances[InstanceId='${od_instance_id}'][0].State.Name='running' and $exists($day.failbackUntil.N) and $millis()<$number($day.failbackUntil.N) %}",
+          "Next": "FailbackOwnsOd"
+        },
+        {
           "Condition": "{% $mode.state.S='spot-active' and $holder in $group.Instances[LifecycleState='InService' and HealthStatus='Healthy'].InstanceId and $instances[InstanceId=$holder][0].InstanceLifecycle='spot' and $instances[InstanceId=$holder][0].IamInstanceProfile.Arn='${spot_instance_profile_arn}' and $instances[InstanceId=$holder][0].State.Name='running' %}",
           "Next": "RefreshSpotPath"
         },
@@ -5394,7 +5398,7 @@
                   "S": "{% $dayKey %}"
                 }
               },
-              "UpdateExpression": "ADD failbacks :one",
+              "UpdateExpression": "SET failbackUntil = :until ADD failbacks :one",
               "ConditionExpression": "attribute_not_exists(failbacks) OR failbacks < :max",
               "ExpressionAttributeValues": {
                 ":one": {
@@ -5402,6 +5406,9 @@
                 },
                 ":max": {
                   "N": "2"
+                },
+                ":until": {
+                  "N": "{% $string($writeUntil) %}"
                 }
               }
             }
@@ -10476,6 +10483,13 @@
         }
       ],
       "TimeoutSeconds": 60
+    },
+    "FailbackOwnsOd": {
+      "Type": "Succeed",
+      "Comment": "A failback parent may still stop the On-Demand host or restore to it. No lease, no write.",
+      "Output": {
+        "outcome": "failback-owns-od"
+      }
     },
     "EventIgnored": {
       "Type": "Succeed",

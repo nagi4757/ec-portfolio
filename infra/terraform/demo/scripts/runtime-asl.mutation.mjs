@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Offline mutations execute real generated JSONata and the strict fixture's atomic DynamoDB condition interpreter.
 import assert from 'node:assert/strict';
-import {bootingOd,odRunningEvent,proofRequested,failbackChild,failbackInput,odStopRequested,readDoc,fixture,transform,evaluate,contract,vars,replay,caughtResponseLossFixture,notReady,readyResult,hostFailure,prepareFixture,prepareInput,sent,afterFirstRead,raceSpot,raceFixture,guardSignal,guardPromote,foreignLease,QUIESCE,orphanFixture,reconcile,awsWrites,crossedClose,failingRun,racingPrepares,closeFixture,closeInput,runClose,closing,lostResponse,handoff,odHeldClose,closeHandoff,handoffDecisions,LEASE_HANDOFF,RDS_START_PENDING,rdsStart,rdsPolls,recoveredPromotion,spotRecovered} from './runtime-asl.test.mjs';
+import {bootingOd,odRunningEvent,proofRequested,failbackChild,failbackInput,odStopRequested,failbackParent,failbackParentInput,readDoc,fixture,transform,evaluate,contract,vars,replay,caughtResponseLossFixture,notReady,readyResult,hostFailure,prepareFixture,prepareInput,sent,afterFirstRead,raceSpot,raceFixture,guardSignal,guardPromote,foreignLease,QUIESCE,orphanFixture,reconcile,awsWrites,crossedClose,failingRun,racingPrepares,closeFixture,closeInput,runClose,closing,lostResponse,handoff,odHeldClose,closeHandoff,handoffDecisions,LEASE_HANDOFF,RDS_START_PENDING,rdsStart,rdsPolls,recoveredPromotion,spotRecovered} from './runtime-asl.test.mjs';
 const fixed=Date.parse('2026-10-21T09:00:00.000Z'),SPOT='i-00000000000000002';
 const owner='arn:aws:states:ap-northeast-1:111111111111:execution:MOCK:test',token='MOCK-token',until=fixed+8880000;
 const names=['day-open','ready-check','day-close','origin-guard','od-standby'];
@@ -308,9 +308,26 @@ await behavioral('approval-reset-no-write','origin-guard',()=>fixture({mode:md()
  await behavioral('prepare-owns-od-any-mode','origin-guard',()=>bootingOd({state:'failback'}),odRunningEvent(),d=>swap(owns(d),/^\{% \$mode\.state\.S='failover-prep'/,'{% true'),deferred);
  await behavioral('prepare-owns-od-no-window','origin-guard',()=>bootingOd({ago:QUIESCE}),odRunningEvent(),d=>swap(owns(d),/\$millis\(\)<\$number\(\$tickDay\.odStartedAt\.N\)\+4800000/,'true'),deferred);
  await behavioral('prepare-owns-od-ignores-proof','origin-guard',()=>bootingOd({ago:1500000,readyAt:fixed-1200000}),odRunningEvent(),d=>swap(owns(d),/\$not\(\$exists\(\$tickReady\.readyAt\.N\).*\) %\}$/s,'true %}'),deferred);
+ await behavioral('od-holder-no-start-recovers','origin-guard',()=>{const m=bootingOd({readyAt:fixed-120000});m.store.delete('day#2026-10-21');return m},odRunningEvent(),d=>{d.States.Reconcile.Choices=d.States.Reconcile.Choices.filter(c=>!(c.Next==='ManualRecoveryRequired'&&c.Condition.includes("$holder='")))},async(r,m,mut)=>{assert.equal(r.error==='Runtime.ManualRecovery',!mut);assert.equal(m.store.get('mode').state.S,mut?'od-active':'failover-prep')});
  await behavioral('prepare-owns-od-any-proof','origin-guard',()=>bootingOd({readyAt:fixed-180000}),odRunningEvent(),d=>swap(owns(d),/>=\$number\(\$tickDay\.odStartedAt\.N\)/,'>=0'),async(r,m,mut)=>{assert.equal(m.trace.at(-1)==='PrepareOwnsOd',!mut);assert.equal(m.trace.includes('RecoverObserved'),mut)});
  const cleanup=d=>d.States.CleanupOdChoice.Choices[0];
  await behavioral('failback-cleanup','origin-guard',failbackChild,failbackInput(),d=>swap(cleanup(d),/ and \$not\(\$request\.intent='failback'\)/,''),async(r,m,mut)=>{assert.equal(r.status,'PASS');assert.equal(odStopRequested(m),mut)});
+ // FailbackOwnsOd: a tick in the gap between the child's release and the parent's re-acquire, against the parent's real run.
+ // Without the choice, or without the parent's failbackUntil, the tick starts a stop of the OD before the end-to-end smoke.
+ const gapTick=async(guard,standby)=>{const p=failbackParent('ReadFailbackAddress',guard);await replay(standby,p.m,failbackParentInput(),3000,'parent');return p.tick};
+ {const t=await gapTick(readDoc('origin-guard'),readDoc('od-standby'));assert.equal(t.last,'FailbackOwnsOd');assert.equal(t.stop,false);controls++}
+ for(const [label,guard,standby] of [
+  ['failback-owns-od-removed',(d=>{d.States.Reconcile.Choices=d.States.Reconcile.Choices.filter(c=>c.Next!=='FailbackOwnsOd');return d})(readDoc('origin-guard')),readDoc('od-standby')],
+  ['failback-until-unrecorded',readDoc('origin-guard'),(d=>{const u=d.States.RecordFailback.Arguments.TransactItems.find(x=>x.Update?.UpdateExpression?.includes('failbacks')).Update;assert.ok(u.UpdateExpression.startsWith('SET failbackUntil = :until '));u.UpdateExpression=u.UpdateExpression.replace('SET failbackUntil = :until ','');delete u.ExpressionAttributeValues[':until'];return d})(readDoc('od-standby'))]]){
+  const t=await gapTick(guard,standby);assert.equal(t.stop,true,label);assert.notEqual(t.last,'FailbackOwnsOd',label);killed++;byType['behavioral-'+label]=1}
+ const ownsOd=d=>d.States.Reconcile.Choices.find(c=>c.Next==='FailbackOwnsOd');
+ const tick=(until,state='spot-active',od='running')=>()=>{const m=failbackChild({until});m.store.get('mode').state.S=state;m.o.holder=SPOT;m.o.odState=od;return m};
+ const owned=async(r,m,mut)=>assert.equal(m.trace.at(-1)==='FailbackOwnsOd',mut);
+ const reconcileTick={trigger:'manual',scheduledTime:'manual-owns-tick',intent:'reconcile'};
+ await behavioral('failback-owns-od-no-window','origin-guard',tick(fixed-1),reconcileTick,d=>swap(ownsOd(d),/\$millis\(\)<\$number\(\$tickDay\.failbackUntil\.N\)/,'true'),owned);
+ await behavioral('failback-owns-od-any-mode','origin-guard',tick(fixed+1800000,'od-active'),reconcileTick,d=>swap(ownsOd(d),/^\{% \$mode\.state\.S='spot-active'/,'{% true'),owned);
+ await behavioral('failback-owns-od-od-stopped','origin-guard',tick(fixed+1800000,'spot-active','stopped'),reconcileTick,d=>swap(ownsOd(d),/\$instances\[InstanceId='i-[0-9a-f]+'\]\[0\]\.State\.Name='running'/,'true'),owned);
+ await behavioral('failback-owns-od-supervise-removed','od-standby',tick(fixed+1800000),{trigger:'manual',scheduledTime:'manual-owns-supervise',action:'supervise'},d=>{d.States.Supervision.Choices=d.States.Supervision.Choices.filter(c=>c.Next!=='FailbackOwnsOd')},async(r,m,mut)=>assert.equal(m.trace.at(-1)==='FailbackOwnsOd',!mut));
  await behavioral('failback-cleanup-all','origin-guard',failbackChild,{trigger:'manual',scheduledTime:'manual-promote-spot',intent:'promote-spot',target:SPOT},d=>swap(cleanup(d),/\$not\(\$request\.intent='failback'\)/,'false'),async(r,m,mut)=>{assert.equal(r.status,'PASS');assert.equal(odStopRequested(m),!mut)});
 }
 console.log('RESULT: ASL MUTATION PASS '+killed+'/'+killed+' killed; unmutated controls='+controls+'; '+JSON.stringify(byType)+'; real AWS calls=0');
