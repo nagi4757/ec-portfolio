@@ -183,6 +183,10 @@ case "${1-}" in
             printf 'tag invalid: ImageTagAlreadyExistsException\n' >&2
             exit 1
         fi
+        if [[ -n "${MOCK_PUSH_ERROR_FILE-}" ]]; then
+            cat -- "$MOCK_PUSH_ERROR_FILE" >&2
+            exit 1
+        fi
         ;;
     image)
         case "${4-}" in
@@ -376,6 +380,41 @@ output="$(run_publish "$repository" ensure-image IMAGE_TAG="$code_sha" \
     MOCK_IMAGE_PRESENT=false MOCK_PUSH_RACE=true 2>&1)" &&
     fail "A push race must not succeed while describe-images still reports the tag missing."
 assert_contains "$output" "not present" "A lost race with no resulting tag must fail closed."
+
+# --- ensure-image: a failed push shows its error, filtered, and fails closed -
+push_error_file="$work_directory/push-error.txt"
+{
+    for line_number in $(seq 1 15); do
+        printf 'early progress line %02d\n' "$line_number"
+    done
+    printf 'Authorization: Basic c3VwZXJzZWNyZXQ=\n'
+    printf 'login token: tok-should-not-appear\n'
+    printf 'password=pw-should-not-appear\n'
+    printf '\033[31mcolored\033[0m output\n'
+    printf '%0500d\n' 0 | tr 0 x
+    printf 'unexpected status from HEAD request to https://123456789012.dkr.ecr.ap-northeast-1.amazonaws.com/v2/ec-portfolio-demo-api/manifests/sha256:abc: 403 Forbidden\n'
+    printf 'denied: User: arn:aws:sts::123456789012:assumed-role/publish/run is not authorized to perform: ecr:BatchGetImage\n'
+} >"$push_error_file"
+output="$(run_publish "$repository" ensure-image IMAGE_TAG="$code_sha" \
+    MOCK_IMAGE_PRESENT=false MOCK_PUSH_ERROR_FILE="$push_error_file" 2>&1)" &&
+    fail "A failed push must fail the publication."
+assert_contains "$output" "Immutable image push failed for tag $code_sha" "A failed push must still fail closed."
+assert_contains "$output" "docker push error output" "A failed push must show its error output."
+assert_contains "$output" "manifests/sha256:abc: 403 Forbidden" "The refused registry call must be visible."
+assert_contains "$output" "is not authorized to perform: ecr:BatchGetImage" "The refused action must be visible."
+assert_contains "$output" "https://<account>.dkr.ecr" "An account ID in the error must be masked."
+assert_absent "$output" "123456789012" "No account ID may reach the log."
+assert_absent "$output" "c3VwZXJzZWNyZXQ=" "An authorization header must be withheld."
+assert_absent "$output" "tok-should-not-appear" "A token value must be withheld."
+assert_absent "$output" "pw-should-not-appear" "A password value must be withheld."
+assert_contains "$output" "[line withheld]" "A withheld line must be marked."
+assert_absent "$output" "$(printf '\033')" "Control characters must not reach the log."
+assert_absent "$output" "early progress line 02" "Only the last 20 lines may be shown."
+assert_contains "$output" "early progress line 03" "The last 20 lines must be shown."
+assert_contains "$output" "$(printf '%0300d' 0 | tr 0 x)" "A long line must keep its first 300 characters."
+assert_absent "$output" "$(printf '%0301d' 0 | tr 0 x)" "A long line must be cut to 300 characters."
+calls="$(cat "$work_directory/calls.log")"
+assert_absent "$calls" "put-parameter" "A failed push must not record deployment state."
 
 # --- ensure-image: an unexpected describe error fails closed ----------------
 output="$(run_publish "$repository" ensure-image IMAGE_TAG="$code_sha" \

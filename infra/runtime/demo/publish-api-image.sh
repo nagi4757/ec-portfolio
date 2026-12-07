@@ -12,6 +12,10 @@ readonly EXPECTED_IMAGE_ENTRYPOINT='["java","-jar","/app/app.jar"]'
 readonly EXPECTED_IMAGE_PORTS='{"8080/tcp":{}}'
 readonly RDS_CA_BUNDLE_PATH="/etc/ssl/certs/aws-rds-ap-northeast-1-bundle.pem"
 readonly SECRET_CONFIGURATION_PATTERN='DB_PASSWORD|REDIS_PASSWORD|APP_AUTH_JWT_SECRET'
+# How much of a failed docker push the log shows: its last lines, each cut to
+# a bounded length (report_push_error).
+readonly PUSH_ERROR_MAX_LINES=20
+readonly PUSH_ERROR_MAX_LINE_LENGTH=300
 readonly FLYWAY_PROPERTIES_PATH="apps/api/src/main/resources/application.properties"
 readonly FLYWAY_RESOURCES_PATH="apps/api/src/main/resources"
 readonly FLYWAY_BUILD_FILE="apps/api/build.gradle.kts"
@@ -130,6 +134,40 @@ login_to_ecr() {
     ecr_login_succeeded="true"
 }
 
+# Shows why a docker push failed, which the publication otherwise only reports
+# as a failure. A registry error names the repository, a digest and the call
+# that was refused, not a credential, but the output is filtered before it
+# reaches the log all the same:
+#   - only the last PUSH_ERROR_MAX_LINES lines, each cut to
+#     PUSH_ERROR_MAX_LINE_LENGTH characters, with control characters removed;
+#   - every run of 12 digits, the form of an AWS account ID, masked;
+#   - a line that carries an authorization header, a bearer value, or a token,
+#     password, secret or credential followed by ':' or '=' withheld whole.
+report_push_error() {
+    local error_file="$1"
+
+    if [[ ! -s "$error_file" ]]; then
+        printf '[api-publish] docker push wrote no error output.\n' >&2
+        return 0
+    fi
+
+    printf '[api-publish] docker push error output (last %s lines, filtered):\n' "$PUSH_ERROR_MAX_LINES" >&2
+    tail -n "$PUSH_ERROR_MAX_LINES" -- "$error_file" |
+        LC_ALL=C tr -d '\000-\010\013-\037\177' |
+        LC_ALL=C awk -v max_length="$PUSH_ERROR_MAX_LINE_LENGTH" '
+            {
+                lowered = tolower($0)
+                if (lowered ~ /authorization|bearer[ \t]/ ||
+                    lowered ~ /(token|password|passwd|secret|credential)[^a-z0-9]*[:=]/) {
+                    print "[api-publish]   [line withheld]"
+                    next
+                }
+                line = $0
+                gsub(/[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]/, "<account>", line)
+                print "[api-publish]   " substr(line, 1, max_length)
+            }' >&2
+}
+
 build_and_push_image() {
     local error_file="$runtime_directory/push.error"
 
@@ -150,6 +188,8 @@ build_and_push_image() {
     fi
 
     if ! grep -Eq 'ImageTagAlreadyExistsException|cannot be overwritten' "$error_file"; then
+        # The report is diagnosis only: whatever it does, the push stays failed.
+        report_push_error "$error_file" || true
         fail "Immutable image push failed for tag $IMAGE_TAG."
     fi
 

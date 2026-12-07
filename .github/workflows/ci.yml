@@ -467,6 +467,8 @@ jobs:
       ECR_REPOSITORY_NAME: ec-portfolio-demo-api
       BUILD_CONTEXT: apps/api
       MIGRATION_PATH: apps/api/src/main/resources/db/migration
+      # Read only, by release-scope: od-standby owns the value (Phase 6C-5c D3).
+      DESIRED_IMAGE_SHA_PARAMETER: /ec-portfolio/demo/deploy/desired-image-sha
       LAST_KNOWN_GOOD_IMAGE_SHA_PARAMETER: /ec-portfolio/demo/deploy/last-known-good-image-sha
       PENDING_MIGRATION_IMAGE_SHA_PARAMETER: /ec-portfolio/demo/deploy/pending-migration-image-sha
       IMAGE_TAG: ${{ github.sha }}
