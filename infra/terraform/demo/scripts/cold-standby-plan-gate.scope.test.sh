@@ -117,12 +117,16 @@ pull_request run "a change to this scope" write infra/terraform/demo/scripts/col
 # unknown: anything not named either way.
 for unknown_path in infra/terraform/demo/templates/user-data.sh.tftpl infra/terraform/demo/functions/a.js \
     infra/terraform/demo/.terraform.lock.hcl infra/terraform/demo/terraform.tfvars.example \
-    infra/terraform/demo/nested/main.tf .github/workflows/other.yml .github/dependabot.yml infra/other/main.tf; do
+    infra/terraform/demo/nested/main.tf .github/workflows/other.yml .github/dependabot.yml infra/other/main.tf \
+    infra/terraform/demo/new_feature.tf infra/terraform/demo/scripts/new-tool.sh \
+    infra/terraform/demo/scripts/ssm/ssm_new.py infra/terraform/demo/scripts/vendor/other.min.js \
+    infra/terraform/demo/scripts/nested/a.py; do
     pull_request run "an unknown path: $unknown_path" write "$unknown_path"
 done
 pull_request run "an independent and an unknown change" write infra/terraform/access/main.tf infra/terraform/demo/functions/a.js
 pull_request run "a deleted gate Terraform file" git rm -q infra/terraform/demo/scheduler.tf
 pull_request skip "a deleted independent Terraform file" git rm -q infra/terraform/demo/network.tf
+pull_request run "an independent Terraform file renamed to a new name" move infra/terraform/demo/network.tf infra/terraform/demo/network_v2.tf
 pull_request run "an application file renamed into a gate directory" move apps/api/Api.java infra/terraform/demo/state-machines/Api.java
 pull_request run "a gate file renamed into apps" move infra/terraform/demo/scheduler.tf apps/api/scheduler.tf
 pull_request run "an application file renamed to an unknown path" move apps/api/Api.java infra/other/Api.java

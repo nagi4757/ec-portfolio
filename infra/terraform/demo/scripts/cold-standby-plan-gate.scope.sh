@@ -14,10 +14,10 @@ set -euo pipefail
 #   gate         a file the gate, its exporter or its suite reads, or the
 #                workflow that runs them: runs every mutant.
 #   independent  a path none of them reads: application and documentation
-#                source, the Access root, the host runtime, the other Demo
-#                Terraform files and the other Demo scripts.
-#   unknown      anything else, a new kind of path included: runs every
-#                mutant.
+#                source, the Access root, the host runtime, and the Demo
+#                Terraform files and scripts reviewed one by one below.
+#   unknown      anything else, a new Demo file or a new kind of path
+#                included: runs every mutant.
 #
 # The gate list is the exporter's and the gate's reads; the scope test fails
 # when either of them names a Demo file this list does not hold.
@@ -58,6 +58,25 @@ gate_terraform_file() {
     return 1
 }
 
+# The Demo files, relative to the Demo directory, that the gate, its exporter
+# and its suite do not read, reviewed one by one. A Demo file named neither here
+# nor in the gate lists, a new one included, is unknown.
+independent_demo_file() {
+    case "$1" in
+        cloudfront.tf | compute.tf | database.tf | deployment_state.tf | ecr.tf | ecs.tf) return 0 ;;
+        ecs_measurement.tf | frontend.tf | github_actions_backend_deploy.tf) return 0 ;;
+        github_actions_frontend_deploy.tf | iam.tf | iam_ecs_measurement.tf | iam_ecs_spot.tf) return 0 ;;
+        network.tf | origin.tf | origin_tls_backup.tf | outputs.tf | parameters.tf | providers.tf) return 0 ;;
+        runtime_artifacts.tf | runtime_parameters.tf | security.tf | variables.tf | versions.tf) return 0 ;;
+        scripts/measurement-plan-gate.sh | scripts/measurement-plan-gate.test.sh) return 0 ;;
+        scripts/runtime-asl-build.py | scripts/runtime-asl.mutation.mjs | scripts/runtime-asl.test.mjs) return 0 ;;
+        scripts/runtime-iam.test.py | scripts/runtime-schedule.test.py) return 0 ;;
+        scripts/ssm/ssm_documents.py | scripts/ssm/ssm_runtime.py | scripts/ssm/ssm_test.py) return 0 ;;
+        scripts/vendor/JSONATA-LICENSE | scripts/vendor/JSONATA-SOURCE.json | scripts/vendor/jsonata.min.js) return 0 ;;
+    esac
+    return 1
+}
+
 # Prints gate, independent or unknown for one repository path. git quotes a
 # path with special characters, so such a path is unknown.
 classify() {
@@ -76,6 +95,10 @@ classify() {
             printf 'gate'
             return 0
         fi
+        if independent_demo_file "$demo_path"; then
+            printf 'independent'
+            return 0
+        fi
     fi
     if [[ "$path" == .github/workflows/ci.yml ]]; then
         printf 'gate'
@@ -84,16 +107,11 @@ classify() {
 
     case "$path" in
         apps/* | packages/* | docs/* | README.md | package.json | package-lock.json | tsconfig.base.json | \
-            docker-compose.yml | docker-compose.backend.yml | infra/terraform/access/* | infra/runtime/* | \
-            "$DEMO_DIRECTORY"/scripts/* | *.md)
+            docker-compose.yml | docker-compose.backend.yml | infra/terraform/access/* | infra/runtime/* | *.md)
             printf 'independent'
             return 0
             ;;
     esac
-    if [[ "$path" == "$DEMO_DIRECTORY"/*.tf && "${path#"$DEMO_DIRECTORY"/}" != */* ]]; then
-        printf 'independent'
-        return 0
-    fi
     printf 'unknown'
 }
 
