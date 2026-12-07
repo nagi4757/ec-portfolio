@@ -36,6 +36,7 @@ def module(name, path):
 
 
 ORIGINAL = module("p3a_gate_test_subject", HERE / "cold-standby-plan-gate.py")
+SHARDS = module("p3a_gate_mutation_shards", HERE / "cold-standby-plan-gate.shards.py")
 G = ORIGINAL
 RENDERED = None
 GRANTS = None
@@ -3768,8 +3769,16 @@ def isolated_runs(sources, workers):
     return statuses
 
 
-def mutations():
-    source = (HERE / "cold-standby-plan-gate.py").read_text()
+# Guards added by the drift revision (R1); reported separately.
+REVISION_CODES = {"PG0 refreshed caller account mismatch", "PG0 caller provider binding", "PG0 provider credential override",
+                  "PG4 unexpected drift", "PG4 document permissions", "PG4 configured document permissions",
+                  "PG4 drift action/unknown", "PG4 drift refreshed no-op binding", "PG4 exact null-to-empty normalization", "PG4 inline observation shape",
+                  "PG4 inline separate-policy binding", "PG4 inline policy content", "PG4 configured inline policy", "PG4 backstop schedule contract", "PG4 backstop unconfigured time", "PG4 backstop next occurrence"}
+
+
+def mutation_runs(source):
+    """Every mutant of the gate source in a fixed order: (id, kind, code, mutated source). The order and
+    so the ids follow the source alone, which is what lets each shard pick its part of the same list."""
     tree = ast.parse(source)
     # Select every check guard that the behavioural fixtures exercise. A few
     # generic input-shape/duplicate guards are covered by negative fixtures but
@@ -3807,48 +3816,77 @@ def mutations():
         code = message_code(call.args[1])
         if code in selected or code in prefixes or (code or "").startswith(("P3A2 ", "P3A3 ", "P3A6 ", "P3C0 ", "P3A7 ", "P3A8 ", "P3C ", "P3R ", "<label> ", "PG4 removed inline")):
             chosen.append((call, code))
-    revision_codes = {"PG0 refreshed caller account mismatch", "PG0 caller provider binding", "PG0 provider credential override",
-                      "PG4 unexpected drift", "PG4 document permissions", "PG4 configured document permissions",
-                      "PG4 drift action/unknown", "PG4 drift refreshed no-op binding", "PG4 exact null-to-empty normalization", "PG4 inline observation shape",
-                      "PG4 inline separate-policy binding", "PG4 inline policy content", "PG4 configured inline policy", "PG4 backstop schedule contract", "PG4 backstop unconfigured time", "PG4 backstop next occurrence"}
-    killed, scope_killed, survived = [], [], []
     lines = source.splitlines(keepends=True)
     runs = []
-    for call, code in chosen:
+    for index, (call, code) in enumerate(chosen):
         condition = call.args[0]
         start = sum(map(len, lines[:condition.lineno - 1])) + condition.col_offset
         end = sum(map(len, lines[:condition.end_lineno - 1])) + condition.end_col_offset
-        runs.append((killed, code, source[:start] + "True" + source[end:]))
+        runs.append(("G%03d" % index, "guard", code, source[:start] + "True" + source[end:]))
     # The scope of the first-refresh rules and each condition inside their guards,
     # which replacing a whole guard cannot tell apart. Every one must match
     # before any mutant runs.
-    for label, old, new in SCOPE_MUTATIONS:
+    for index, (label, old, new) in enumerate(SCOPE_MUTATIONS):
         if source.count(old) != 1:
             raise AssertionError("scope mutation does not match once: " + label)
-        runs.append((scope_killed, label, source.replace(old, new)))
-    # Each mutant runs in its own fork of this process, as many at a time as
-    # this process has CPUs. The unmodified source runs the same way as the
-    # control: the runner itself must not fail the suite, or no kill would mean
-    # anything.
+        runs.append(("S%03d" % index, "scope", label, source.replace(old, new)))
+    return runs
+
+
+def run_isolated(runs, source):
+    """Each mutant runs in its own fork of this process, as many at a time as
+    this process has CPUs. The unmodified source runs the same way as the
+    control: the runner itself must not fail the suite, or no kill would mean
+    anything. Returns the status of each run and of the control."""
     workers = available_cpus()
     print("Mutation runs: %d mutants and the unmodified control, %d at a time" % (len(runs), workers))
-    *statuses, control = isolated_runs([mutated for _, _, mutated in runs] + [source], workers)
-    unfinished = [code for (_, code, _), status in zip(runs, statuses) if status not in (RUN_PASSED, RUN_KILLED, RUN_ERRORED)]
+    *statuses, control = isolated_runs([mutated for _, _, _, mutated in runs] + [source], workers)
+    return statuses, control
+
+
+def mutations():
+    source = (HERE / "cold-standby-plan-gate.py").read_text()
+    runs = mutation_runs(source)
+    statuses, control = run_isolated(runs, source)
+    unfinished = [code for (_, _, code, _), status in zip(runs, statuses) if status not in (RUN_PASSED, RUN_KILLED, RUN_ERRORED)]
     if unfinished:
         raise AssertionError("mutant runs did not finish: " + ", ".join(unfinished))
     if control != RUN_PASSED:
         raise AssertionError("unmodified control failed in the mutant runner")
-    for (collection, code, _), status in zip(runs, statuses):
-        (collection if status == RUN_KILLED else survived).append(code)
-    print("Plan gate mutation: %d/%d killed" % (len(killed), len(chosen)))
-    print("First-refresh scope mutation: %d/%d killed" % (len(scope_killed), len(SCOPE_MUTATIONS)))
+    killed = [(kind, code) for (_, kind, code, _), status in zip(runs, statuses) if status == RUN_KILLED]
+    survived = [code for (_, _, code, _), status in zip(runs, statuses) if status != RUN_KILLED]
+    guards = [code for _, kind, code, _ in runs if kind == "guard"]
+    killed_guards = [code for kind, code in killed if kind == "guard"]
+    print("Plan gate mutation: %d/%d killed" % (len(killed_guards), len(guards)))
+    print("First-refresh scope mutation: %d/%d killed" % (sum(kind == "scope" for kind, _ in killed), len(SCOPE_MUTATIONS)))
     print("Original guards: %d/%d; R1 guards: %d/%d" % (
-        sum(c not in revision_codes for c in killed), sum(c not in revision_codes for _, c in chosen),
-        sum(c in revision_codes for c in killed), sum(c in revision_codes for _, c in chosen)))
+        sum(c not in REVISION_CODES for c in killed_guards), sum(c not in REVISION_CODES for c in guards),
+        sum(c in REVISION_CODES for c in killed_guards), sum(c in REVISION_CODES for c in guards)))
     if survived:
         print("SURVIVED: " + ", ".join(survived))
         return 1
     return 0
+
+
+def mutation_shard(shard, shards, report):
+    """Runs the mutants of one shard (see cold-standby-plan-gate.shards.py) and the control, and writes
+    the shard report the aggregation checks. Fails on anything but a passed control and all killed."""
+    source = (HERE / "cold-standby-plan-gate.py").read_text()
+    runs = mutation_runs(source)
+    manifest = [{"id": mutant, "kind": kind, "code": code, "revision": kind == "guard" and code in REVISION_CODES,
+                 "sha256": SHARDS.sha256_text(mutated)} for mutant, kind, code, mutated in runs]
+    selected = [run for position, run in enumerate(runs) if SHARDS.in_shard(position, shard, shards)]
+    print("Mutation shard %d/%d: %d of the %d mutants" % (shard, shards, len(selected), len(runs)))
+    statuses, control = run_isolated(selected, source)
+    names = {RUN_KILLED: SHARDS.KILLED, RUN_PASSED: SHARDS.SURVIVED, RUN_ERRORED: SHARDS.ERRORED}
+    results = {mutant: names.get(status, SHARDS.UNFINISHED) for (mutant, _, _, _), status in zip(selected, statuses)}
+    control_status = SHARDS.CONTROL_PASSED if control == RUN_PASSED else "failed (%r)" % (control,)
+    SHARDS.write_report(report, shard, shards, manifest, control_status, results)
+    failed = ["%s %s (%s)" % (mutant, code, results[mutant]) for mutant, _, code, _ in selected if results[mutant] != SHARDS.KILLED]
+    print("Mutation shard %d/%d: %d/%d killed, control %s" % (shard, shards, len(selected) - len(failed), len(selected), control_status))
+    if failed:
+        print("NOT KILLED: " + ", ".join(failed))
+    return 0 if not failed and control_status == SHARDS.CONTROL_PASSED else 1
 
 
 if __name__ == "__main__":
@@ -3876,5 +3914,7 @@ if __name__ == "__main__":
         sys.exit(1)
     if len(sys.argv) == 2 and sys.argv[1] == "--mutation":
         sys.exit(mutations())
+    if len(sys.argv) == 6 and sys.argv[1] == "--mutation" and sys.argv[2] == "--shard" and sys.argv[4] == "--report":
+        sys.exit(mutation_shard(*SHARDS.parse_shard(sys.argv[3]), sys.argv[5]))
     if len(sys.argv) != 1:
-        raise SystemExit("Only --mutation is accepted; no gate bypass or AWS execution mode")
+        raise SystemExit("Only --mutation [--shard I/N --report FILE] is accepted; no gate bypass or AWS execution mode")
