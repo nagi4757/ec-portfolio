@@ -231,7 +231,8 @@ step 2.
         "arn:aws:iam::<ACCOUNT_ID>:policy/ECPortfolioTerraformPlanRuntimeOrchestration",
         "arn:aws:iam::<ACCOUNT_ID>:policy/ECPortfolioTerraformApplyRuntimeOrchestration",
         "arn:aws:iam::<ACCOUNT_ID>:policy/ECPortfolioTerraformApplyColdStandby",
-        "arn:aws:iam::<ACCOUNT_ID>:policy/ECPortfolioColdStandbyOperator"
+        "arn:aws:iam::<ACCOUNT_ID>:policy/ECPortfolioColdStandbyOperator",
+        "arn:aws:iam::<ACCOUNT_ID>:policy/ECPortfolioTerraformApplyCustomDomain"
       ]
     },
     {
@@ -382,7 +383,7 @@ rendering of it from merged `main`.
 4. Verify read-only, as `ec-portfolio-access-admin`: the step 5 checks of the
    bootstrap, the reserved role reads (`iam:GetRole`, `iam:ListRolePolicies`,
    `iam:GetRolePolicy`, `iam:ListAttachedRolePolicies`), `iam:GetPolicy` and
-   `iam:ListPolicyVersions` on each of the 24 customer managed policies, and
+   `iam:ListPolicyVersions` on each of the 25 customer managed policies, and
    an AccessDenied from `iam:GetPolicy` on an AWS managed policy outside the
    list (for example `arn:aws:iam::aws:policy/ReadOnlyAccess`).
 5. Run the discovery again; its baseline must equal the previous one.
@@ -2916,3 +2917,236 @@ Every policy here is additive and outside this root. Detaching a policy and
 provisioning removes its grants; the Demo resources it manages then fail closed
 with an AccessDenied on the next plan. The inline policies are not touched, so
 this root needs no rollback; reverting the guardrails is an ordinary change.
+
+## Custom viewer domain permissions
+
+The Demo root serves its three CloudFront distributions on `demo.yoonec.dev`
+(Store), `admin.yoonec.dev` (Admin) and `api.yoonec.dev` (API)
+(`infra/terraform/demo/domain.tf`). It requests one public ACM certificate per
+distribution in `us-east-1`, validates it with a CNAME in the existing public
+zone, attaches it with the alias to the distribution, and adds Alias `A`/`AAAA`
+records. This change grants exactly that and nothing else. It creates no
+permission set, no role and no resource, and changes no live resource.
+
+| Permission set | Change | Where |
+| --- | --- | --- |
+| `ECPortfolioTerraformApply` | new customer managed policy `ECPortfolioTerraformApplyCustomDomain`, attached as its eighteenth of the 20 the "Managed policies per role" quota allows | created and attached by an administrator from the document below; this root manages neither |
+| `ECPortfolioTerraformPlan` | one statement, `ReadCustomDomainCertificates`, in the inline policy | `policy_plan_custom_domain.tf` |
+| `ECPortfolioAccessAdmin` | `CustomerManagedPolicyRead` lists the new policy (24 → 25 ARNs) | the document above; no new write |
+
+The Apply inline policy has no room (10,180 of 10,240 non-whitespace
+characters), so the Apply grants go into their own customer managed policy, as
+every Demo phase since Phase 6C-3 does. `ECPortfolioTerraformApplyOriginTls`
+is not extended: its documents are not in this repository, and it already
+holds four of the five versions IAM keeps.
+
+### `ECPortfolioTerraformApplyCustomDomain`
+
+Maintained by hand; this root does not manage it. Canonical SHA-256
+(`scripts/policy-gate.sh canonical`, with `<ACCOUNT_ID>` unfilled):
+`995a49427bbd6fdcafed4ffc83adbef0e84f55de34d4c7dcfe41f1c32435324e`.
+2,440 of the 6,144 non-whitespace characters a managed policy allows.
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "RequestExactCustomDomainCertificates",
+      "Effect": "Allow",
+      "Action": "acm:RequestCertificate",
+      "Resource": "*",
+      "Condition": {
+        "StringEquals": {
+          "aws:RequestedRegion": "us-east-1",
+          "acm:ValidationMethod": "DNS",
+          "aws:RequestTag/Project": "ec-portfolio",
+          "aws:RequestTag/Environment": "demo"
+        },
+        "ForAllValues:StringEquals": {
+          "acm:DomainNames": [
+            "demo.yoonec.dev",
+            "admin.yoonec.dev",
+            "api.yoonec.dev"
+          ]
+        },
+        "Null": {
+          "acm:DomainNames": "false"
+        }
+      }
+    },
+    {
+      "Sid": "TagNewCustomDomainCertificates",
+      "Effect": "Allow",
+      "Action": "acm:AddTagsToCertificate",
+      "Resource": "arn:aws:acm:us-east-1:<ACCOUNT_ID>:certificate/*",
+      "Condition": {
+        "StringEquals": {
+          "aws:RequestTag/Project": "ec-portfolio",
+          "aws:RequestTag/Environment": "demo"
+        }
+      }
+    },
+    {
+      "Sid": "ManageProjectCertificates",
+      "Effect": "Allow",
+      "Action": [
+        "acm:AddTagsToCertificate",
+        "acm:DeleteCertificate"
+      ],
+      "Resource": "arn:aws:acm:us-east-1:<ACCOUNT_ID>:certificate/*",
+      "Condition": {
+        "StringEquals": {
+          "aws:ResourceTag/Project": "ec-portfolio",
+          "aws:ResourceTag/Environment": "demo"
+        }
+      }
+    },
+    {
+      "Sid": "ReadCustomDomainCertificates",
+      "Effect": "Allow",
+      "Action": [
+        "acm:DescribeCertificate",
+        "acm:ListTagsForCertificate"
+      ],
+      "Resource": "arn:aws:acm:us-east-1:<ACCOUNT_ID>:certificate/*"
+    },
+    {
+      "Sid": "ManageExactCustomDomainAliasRecords",
+      "Effect": "Allow",
+      "Action": "route53:ChangeResourceRecordSets",
+      "Resource": "arn:aws:route53:::hostedzone/Z04824291CGNXBGU98Q85",
+      "Condition": {
+        "ForAllValues:StringEquals": {
+          "route53:ChangeResourceRecordSetsNormalizedRecordNames": [
+            "demo.yoonec.dev",
+            "admin.yoonec.dev",
+            "api.yoonec.dev"
+          ],
+          "route53:ChangeResourceRecordSetsRecordTypes": [
+            "A",
+            "AAAA"
+          ],
+          "route53:ChangeResourceRecordSetsActions": [
+            "CREATE",
+            "UPSERT",
+            "DELETE"
+          ]
+        }
+      }
+    },
+    {
+      "Sid": "ManageCustomDomainValidationRecords",
+      "Effect": "Allow",
+      "Action": "route53:ChangeResourceRecordSets",
+      "Resource": "arn:aws:route53:::hostedzone/Z04824291CGNXBGU98Q85",
+      "Condition": {
+        "ForAllValues:StringLike": {
+          "route53:ChangeResourceRecordSetsNormalizedRecordNames": [
+            "_*.demo.yoonec.dev",
+            "_*.admin.yoonec.dev",
+            "_*.api.yoonec.dev"
+          ]
+        },
+        "ForAllValues:StringEquals": {
+          "route53:ChangeResourceRecordSetsRecordTypes": [
+            "CNAME"
+          ],
+          "route53:ChangeResourceRecordSetsActions": [
+            "CREATE",
+            "UPSERT",
+            "DELETE"
+          ]
+        }
+      }
+    },
+    {
+      "Sid": "UpdateExactDemoDistributions",
+      "Effect": "Allow",
+      "Action": "cloudfront:UpdateDistribution",
+      "Resource": [
+        "arn:aws:cloudfront::<ACCOUNT_ID>:distribution/E1QFACQGF6VHFI",
+        "arn:aws:cloudfront::<ACCOUNT_ID>:distribution/E3GMV98RBOG3MO",
+        "arn:aws:cloudfront::<ACCOUNT_ID>:distribution/E1PAO1JFLRFDSN"
+      ]
+    }
+  ]
+}
+```
+
+- ACM, all in `us-east-1`:
+  - `RequestCertificate` has no resource-level permission, so the resource is
+    `*`. The conditions bind it to `us-east-1`, DNS validation, exactly the three
+    names (`acm:DomainNames`, required present) and the project tags the Demo
+    provider sends on create (`default_tags`).
+  - `AddTagsToCertificate` is allowed in two statements. One covers the tags
+    sent with the request, which have to carry the project tags. The other
+    covers a later tag change on a certificate that already carries them.
+  - `DeleteCertificate` (a replacement or a rollback) is only allowed on
+    certificates tagged `Project = ec-portfolio` and `Environment = demo`.
+  - `DescribeCertificate` and `ListTagsForCertificate` are the reads of
+    `aws_acm_certificate` and `aws_acm_certificate_validation`.
+  - Not granted:
+    - `GetCertificate`, `ExportCertificate`, `ImportCertificate`,
+      `RenewCertificate`, `ResendValidationEmail` and
+      `RemoveTagsFromCertificate`
+    - any private CA action
+    - any other region
+- Route 53, on the existing zone only:
+  - The three names may hold only `A` and `AAAA`.
+  - Only names `_*.` under the three may hold a `CNAME`; that is where ACM puts
+    its validation records.
+  - `CREATE`, `UPSERT` and `DELETE` each.
+  - `GetChange`, `GetHostedZone` and `ListResourceRecordSets` are already in the
+    Apply inline policy.
+  - The existing `origin-demo.yoonec.dev` grant is unchanged and outside this
+    policy.
+- CloudFront:
+  - `UpdateDistribution` on the Store, Admin and API distributions by exact
+    ARN.
+  - The API distribution is also in `ECPortfolioTerraformApplyOriginTls`. It
+    is repeated here so that this change does not depend on that policy's
+    version.
+  - The reads and tag calls are already in the Apply inline policy.
+
+Whether CloudFront needs more than `DescribeCertificate` from the caller to
+attach a certificate is not documented as an IAM requirement; a missing action
+fails closed with an AccessDenied on the distribution update, which is one
+atomic call.
+
+### Plan read (`policy_plan_custom_domain.tf`)
+
+One statement, `ReadCustomDomainCertificates`: `acm:DescribeCertificate` and
+`acm:ListTagsForCertificate` on every certificate of the account in
+`us-east-1`, where the Demo has no other. These are the reads of the
+convergence plan after the apply. The certificate content and private key
+(`GetCertificate`, `ExportCertificate`) are not granted. Rendered offline with
+the provider, the Plan inline policy grows from 44 to 45 statements and from
+8,613 to 8,797 of the 10,240 non-whitespace characters. Every existing
+statement and the whole Apply inline policy render unchanged, and the cold
+standby guardrails report no grant. The canonical SHA-256 of the addition
+(`<ACCOUNT_ID>` unfilled) is
+`c82139c995018e41c2d9ee25bae7edfbe27953956d3f59eb6363157a8165ddfb`.
+
+### Order after merge
+
+Each step is approved separately; any AccessDenied or unexpected difference is
+a STOP.
+
+1. `ECPortfolioAccessAdmin`: replace its inline policy with the rendering of the
+   document above from merged `main` (see
+   [Changing the `ECPortfolioAccessAdmin` policy](#changing-the-ecportfolioaccessadmin-policy)).
+2. An administrator creates `ECPortfolioTerraformApplyCustomDomain` from the
+   document above, filled from merged `main` with its canonical SHA-256
+   checked, and attaches it to `ECPortfolioTerraformApply`. Discovery: Apply
+   carries 18 customer managed policy references and Plan 7. Apart from the new
+   reference, the baseline equals the previous one.
+3. This root: a plan that changes only
+   `aws_ssoadmin_permission_set_inline_policy.plan` (one statement added).
+   Then apply, convergence and a discovery.
+4. The Demo root: a credentialed plan of the custom domain change. Its apply
+   runs while the runtime is off (see the Demo README).
+
+Rollback: detach the policy and remove the Plan document. The certificates,
+records and aliases then fail closed with an AccessDenied on the next Demo
+plan; remove them from the Demo root first if they were applied.
