@@ -28,7 +28,7 @@ locals {
   # On-Demand host runs; a data source would let a CI publish change what a new
   # Spot host starts without any plan showing it. A full Git SHA in an
   # IMMUTABLE repository, never a moving tag. Changing it is an explicit PR.
-  ecs_api_image_sha = "868efcc04316de89e73174c48d42619cd4466a14"
+  ecs_api_image_sha = "151f8751a909eb586dc19925a78afb687f1f6774"
 
   # The image the standalone host runs (deploy-api.sh VALKEY_IMAGE,
   # valkey/valkey:8.1.9-alpine), pinned to the linux/amd64 manifest that was

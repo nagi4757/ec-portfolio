@@ -721,7 +721,7 @@ The DAEMON service is what the bootstrap's post phase relies on: every host that
 | Container | Image | User | Listens on | Notes |
 | --- | --- | --- | --- | --- |
 | `valkey` | `valkey/valkey@sha256:16625369f78a3844287f298799bebb7f4e59d0f7f40e789779d60e890f3d4399` (the `8.1.9-alpine` linux/amd64 manifest) | `999:1000` | `127.0.0.1:6379` only | `--bind 127.0.0.1 --protected-mode yes --save '' --appendonly no`; health check `valkey-cli -h 127.0.0.1 -p 6379 ping` |
-| `api` | `<ecr repository>:868efcc04316de89e73174c48d42619cd4466a14` | `10001:10001` | `127.0.0.1:8080` only | starts after `valkey` is `HEALTHY`; `SERVER_ADDRESS=127.0.0.1`, `JAVA_TOOL_OPTIONS=-Djava.net.preferIPv4Stack=true`, `REDIS_HOST=127.0.0.1` |
+| `api` | `<ecr repository>:151f8751a909eb586dc19925a78afb687f1f6774` | `10001:10001` | `127.0.0.1:8080` only | starts after `valkey` is `HEALTHY`; `SERVER_ADDRESS=127.0.0.1`, `JAVA_TOOL_OPTIONS=-Djava.net.preferIPv4Stack=true`, `REDIS_HOST=127.0.0.1` |
 
 - Both containers are essential, unprivileged, run with `no-new-privileges`, and log to the log group with the `awslogs` driver through the execution role (`ECS_ENABLE_AWSLOGS_EXECUTIONROLE_OVERRIDE=true`, Phase 6C-4b).
 - The Valkey user comes from the image itself: its `/etc/passwd` reads `valkey:x:999:1000` (linux/amd64 manifest `sha256:16625369f78a3844287f298799bebb7f4e59d0f7f40e789779d60e890f3d4399`). The task definition pins that digest rather than the tag, because a tag is only resolved when the first task starts, which with the group at desired 0 is long after the apply. Neither user is 0, so the IMDS guard rejects both.
@@ -1541,6 +1541,17 @@ it was created with. The host reads the new allowlist only when it next deploys
 a different image. Until then, while the On-Demand host holds the origin, a
 browser on `demo.yoonec.dev` or `admin.yoonec.dev` gets no CORS grant from the
 API, and the `*.cloudfront.net` names keep working.
+
+The same apply releases the API image `151f8751a909eb586dc19925a78afb687f1f6774`
+(`ecs_api_image_sha`, previously `868efcc04316de89e73174c48d42619cd4466a14`).
+CI published it to the `IMMUTABLE` repository, and its migration guard found no
+Flyway migration, configuration or dependency change between the two. The new
+SHA rides on the task definition replacement the CORS change already makes,
+so the counts below do not change. The state machine definitions do not embed
+the SHA (the workflows read it from the live task definition), so no workflow
+changes. When od-standby next prepares the On-Demand host, it writes that SHA
+to `desired-image-sha`, and the host deploys a different image and reads the
+new allowlist with it. `868efcc0` stays published as the rollback image.
 
 Expected plan: 17 to add, 6 to change, 2 to destroy.
 
