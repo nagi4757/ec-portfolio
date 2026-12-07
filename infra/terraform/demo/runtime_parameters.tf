@@ -4,12 +4,17 @@ locals {
   # Phase 5C CORS contract. The two loopback origins are the Store and Admin Vite
   # dev servers; the two CloudFront origins are derived from the applied Phase 5A
   # distributions so a domain can never drift out of this allowlist. Reducing this
-  # list to the CloudFront origins alone would break the Phase 5C contract.
+  # list to the CloudFront origins alone would break the Phase 5C contract. The
+  # two custom domain origins come from the same map as the distributions'
+  # aliases (domain.tf); the CloudFront origins stay so existing links keep
+  # working.
   runtime_cors_allowed_origins = [
     "http://127.0.0.1:5174",
     "http://127.0.0.1:5173",
     "https://${aws_cloudfront_distribution.frontend["store"].domain_name}",
     "https://${aws_cloudfront_distribution.frontend["admin"].domain_name}",
+    "https://${local.custom_domain_hostnames.store}",
+    "https://${local.custom_domain_hostnames.admin}",
   ]
 }
 
