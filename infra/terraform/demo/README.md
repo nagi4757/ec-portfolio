@@ -423,7 +423,7 @@ The role grants only what publication needs:
 |---|---|---|
 | `GetEcrAuthorizationToken` | `ecr:GetAuthorizationToken` | `*`, because the API supports no resource-level restriction |
 | `InspectExistingApiImage` | `ecr:DescribeImages` | the Demo API repository ARN |
-| `PublishImmutableApiImage` | `ecr:BatchCheckLayerAvailability`, `CompleteLayerUpload`, `InitiateLayerUpload`, `PutImage`, `UploadLayerPart` | the Demo API repository ARN |
+| `PublishImmutableApiImage` | `ecr:BatchCheckLayerAvailability`, `BatchGetImage`, `CompleteLayerUpload`, `InitiateLayerUpload`, `PutImage`, `UploadLayerPart` | the Demo API repository ARN |
 | `ReadDeploymentState` | `ssm:GetParameter` | the three deployment-state parameter ARNs |
 | `RecordDeploymentState` | `ssm:PutParameter` | the desired and pending parameter ARNs only |
 
