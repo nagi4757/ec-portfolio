@@ -64,9 +64,13 @@ locals {
   # measurement task gets it.
   measurement_gc_log_option = "-Xlog:gc,gc+init:stdout:uptime,level,tags"
 
-  # The production container definitions as Terraform last read them back, so
-  # the measurement task runs what production runs.
-  measurement_production_containers = jsondecode(aws_ecs_task_definition.api.container_definitions)
+  # The production containers from the list the production task definition
+  # encodes (ecs_application.tf), so the measurement task runs what production
+  # runs. Not the provider's read-back of that task definition: its JSON
+  # differs from the configured value (ECS adds empty lists), so a plan that
+  # replaced the production task definition saw one measurement definition
+  # and the apply another.
+  measurement_production_containers = local.ecs_api_container_definitions
 
   # Only two things change: every container logs to the measurement log group
   # under a measure- prefix, and the API adds GC logging.
