@@ -17,7 +17,7 @@ The infrastructure is managed with Terraform and operated from GitHub Actions ov
 - **ECS on EC2 Spot with a Valkey sidecar** — an ECS service on Spot hosts runs Spring Boot and Valkey as one task, an origin without an ALB or a NAT Gateway
 - **On-Demand cold standby with automatic failover and failback** — when Spot capacity is unavailable or interrupted, the stopped On-Demand host is started automatically and the Elastic IP moves to it; once a healthy Spot host is back, the origin returns to Spot
 - **Operations automated with Step Functions and DynamoDB** — start, watch, switch and stop are five state machines; a DynamoDB lease (token, expiry and fenced conditional writes) keeps exactly one workflow able to change the runtime
-- **Build-only CI and releases through Terraform** — CI stops at publishing an immutable image; an API release is an image SHA pinned in Terraform. Parallelising the plan gate's mutation tests cut CI from 260.1 to 23.8 minutes (measured)
+- **Build-only CI and releases through Terraform** — CI stops at publishing an immutable image; an API release is an image SHA pinned in Terraform. Parallelising the plan gate's mutation tests (397 mutants) and splitting them into eight shards cut CI from 260.1 to 7.9 minutes (about 97%, measured)
 
 ## Demo
 
@@ -215,7 +215,7 @@ flowchart TD
 - **Migration guard** — if Flyway migration files or configuration differ between the last known good release and the current commit, the publish job stops fail-closed. The SHA is recorded as the pending migration release and becomes the input to a manual one.
 - **Three pieces of release state** — the SHA to deploy, the last one known to run, and the one waiting on a migration, all in Parameter Store. A release with no recoverable rollback image is refused at publish time.
 - **Build-only CI** — CI only publishes the API image; it neither records the desired SHA nor deploys to a host (Phase 6C-5c D3). An API release is a PR that pins Terraform's `ecs_api_image_sha`, followed by an approved plan and apply.
-- **Faster CI** — the runtime plan gate checks its own detection power against 397 mutants. Each mutant now runs in its own fork in parallel and stops at the first assertion failure, and a change to the application alone skips the mutation run. With the same verification, CI went from 260.1 to 23.8 minutes (measured).
+- **Faster CI** — the runtime plan gate checks its own detection power against 397 mutants. Each mutant runs in its own fork in parallel and stops at the first assertion failure. The mutants are split into eight shards that run as parallel jobs, and an aggregate step checks that each of the 397 was killed exactly once. With the same mutants and the same verification, a CI run with the full mutation went from 260.1 to 7.9 minutes, about 97% shorter (measured). A change confirmed not to touch what the gate reads skips the mutation run: an application-only change takes about 3 minutes (measured), and a Terraform change unrelated to the cold standby is expected to take about the same (estimate).
 - **Frontend follows the API** — the frontend deployment depends on the API image being published, so a release stopped by the guard does not ship a storefront calling endpoints the running backend lacks. Because CI does not deploy the API, a frontend that needs a new endpoint is approved in `demo-frontend` only after the matching `ecs_api_image_sha` is applied.
 - **Short-lived credentials** — GitHub Actions assumes AWS roles over OIDC. No static access keys are stored.
 
@@ -308,7 +308,7 @@ npm run build --workspace=store-web
 - On-Demand cold standby and runtime control with Step Functions and DynamoDB (five workflows) in production
 - Automatic failover: the Spot-to-On-Demand switch was confirmed in a rehearsal. In production on 2026-12-07, a start too late to wait for Spot made od-standby start the On-Demand host on its own and make it the origin, and the API answered (HTTP 200)
 - Automatic failback: in production on 2026-12-07, the 11:00 origin-guard tick, one hour after the On-Demand host started, returned the origin to Spot with no manual step (mode `spot-active`, the EIP on the Spot host, the On-Demand host stopped, ECS task 1/1, API HTTP 200, the runtime lock released). The parent workflow that started the failback still ended `FAILED`: its child's stop run had taken the lease first, so it could not take the lease back. The state is correct; improving that end-of-run decision remains open
-- CI shortened by parallelising the plan gate's mutation tests (260.1 → 23.8 minutes)
+- CI shortened by parallelising the plan gate's mutation tests and splitting them into eight shards (260.1 → 7.9 minutes, about 97%, measured; all 397 mutants kept)
 
 **In Progress**
 

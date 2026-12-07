@@ -17,7 +17,7 @@ Kotlin / Spring Boot 와 React / TypeScript 로 만든 이커머스 포트폴리
 - **ECS on EC2 Spot 과 Valkey sidecar** — Spot host 위의 ECS service 에서 Spring Boot 와 Valkey 를 하나의 task 로 실행하고, ALB·NAT Gateway 없이 origin 을 구성
 - **On-Demand cold standby 와 자동 failover / failback** — Spot 을 확보하지 못하거나 중단되면 정지 중인 On-Demand host 를 자동으로 기동하고, Elastic IP 를 옮겨 origin 을 전환. 건강한 Spot 이 돌아오면 Spot 으로 복귀
 - **Step Functions 와 DynamoDB 기반 운영 자동화** — 기동·감시·전환·정지를 5 개의 state machine 으로 구현. DynamoDB lease(token·만료·fencing 조건부 쓰기)로 runtime 을 바꿀 수 있는 workflow 를 항상 하나로 제한
-- **build-only CI 와 Terraform 기반 릴리스** — CI 는 immutable image publish 까지. API 릴리스는 Terraform 의 image SHA pin 으로 수행. plan gate mutation test 를 병렬화해 CI 를 260.1 분에서 23.8 분으로 단축(실측)
+- **build-only CI 와 Terraform 기반 릴리스** — CI 는 immutable image publish 까지. API 릴리스는 Terraform 의 image SHA pin 으로 수행. plan gate mutation test(397 mutant)를 병렬화하고 8 shard 로 나눠 CI 를 260.1 분에서 7.9 분으로 단축(약 97%, 실측)
 
 ## Demo
 
@@ -215,7 +215,7 @@ flowchart TD
 - **Migration guard** — 마지막으로 정상 가동한 릴리스와 이번 commit 사이에 Flyway migration 파일이나 설정 차이가 있으면 publish job 을 fail-closed 로 멈춥니다. 해당 SHA 는 "대기 중인 migration 릴리스" 로 Parameter Store 에 기록되어 수동 릴리스의 입력이 됩니다.
 - **3 개의 release state** — "배포해야 할 SHA", "마지막으로 정상 가동한 SHA", "migration 대기 SHA" 를 Parameter Store 로 관리합니다. 롤백할 이미지가 없는 릴리스는 publish 시점에 거부합니다.
 - **build-only CI** — CI 는 API image 를 publish 할 뿐, desired SHA 기록이나 host 배포는 하지 않습니다(Phase 6C-5c D3). API 릴리스는 Terraform 의 `ecs_api_image_sha` 를 pin 하는 PR 과 승인된 plan / apply 로 수행합니다.
-- **CI 고속화** — runtime plan gate 는 397 개의 mutant 로 테스트 자체의 검출력을 확인합니다. mutant 마다 fork 해 병렬로 실행하고 첫 assertion failure 에서 중단하도록 한 뒤, 애플리케이션만 바뀐 변경에서는 mutation 을 생략했습니다. 검증 강도는 그대로 두고 CI 전체를 260.1 분에서 23.8 분으로 단축했습니다(실측).
+- **CI 고속화** — runtime plan gate 는 397 개의 mutant 로 테스트 자체의 검출력을 확인합니다. mutant 마다 fork 해 병렬로 실행하고 첫 assertion failure 에서 중단합니다. 여기에 mutant 를 8 개 shard 로 나눠 병렬 job 으로 실행하고, 모든 shard 결과를 집계해 397 개가 각각 한 번씩 kill 됐는지 확인합니다. mutant 수와 검증 강도는 그대로 두고 전체 mutation 을 실행하는 CI 를 260.1 분에서 7.9 분으로 단축했습니다(약 97%, 실측). gate 가 읽지 않는다고 확인된 변경에서는 mutation 을 생략하며, 애플리케이션만 바뀐 변경은 약 3 분(실측), cold standby 와 무관한 Terraform 변경도 약 3 분으로 예상합니다(추정).
 - **frontend / backend 순서** — frontend 배포는 API image publish 성공을 전제로 합니다. migration guard 로 멈춘 릴리스에서 frontend 만 앞서 나가면 가동 중인 backend 에 없는 endpoint 를 호출하기 때문입니다. CI 는 API 를 배포하지 않으므로, 새 endpoint 가 필요한 frontend 는 해당 `ecs_api_image_sha` 를 apply 한 뒤에 `demo-frontend` 승인을 합니다.
 - **short-lived credential** — GitHub Actions 는 OIDC 로 AWS role 을 assume 합니다. static access key 는 저장하지 않습니다.
 
@@ -308,7 +308,7 @@ npm run build --workspace=store-web
 - On-Demand cold standby 와 Step Functions / DynamoDB 기반 runtime 제어(5 workflow)의 운영 적용
 - 자동 failover: 리허설에서 Spot 에서 On-Demand 로의 전환을 확인. 2026-12-07 운영에서는 Spot 을 기다릴 수 없는 시각의 기동에서 od-standby 가 On-Demand host 를 자동으로 기동해 origin 으로 삼고 API 응답(HTTP 200)을 확인
 - 자동 failback: 2026-12-07 운영에서, On-Demand host 가동 1 시간 후인 11:00 origin-guard tick 을 기점으로 수동 조작 없이 Spot 으로 복귀함을 확인(mode `spot-active`, EIP holder 가 Spot, On-Demand host 정지, ECS task 1/1, API HTTP 200, runtime lock 해제). 다만 failback 을 시작한 부모 workflow 는 자식의 정지 처리가 먼저 lease 를 잡아 lease 를 다시 얻지 못하고 `FAILED` 로 끝났습니다. 상태는 정상이며, 종료 판정 개선이 과제로 남아 있습니다
-- plan gate mutation test 병렬화로 CI 단축(260.1 분 → 23.8 분)
+- plan gate mutation test 병렬화와 8 shard 분할로 CI 단축(260.1 분 → 7.9 분, 약 97%, 실측. mutant 397 개 유지)
 
 **In Progress**
 

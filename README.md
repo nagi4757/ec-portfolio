@@ -17,7 +17,7 @@ Kotlin / Spring Boot と React / TypeScript で構築した EC サイトのポ�
 - **ECS on EC2 Spot と Valkey sidecar** — Spot host 上の ECS service で Spring Boot と Valkey を 1 つの task として実行し、ALB・NAT Gateway なしで origin を構成
 - **On-Demand cold standby と自動 failover / failback** — Spot が確保できない・中断される場合は、停止中の On-Demand host を自動で起動し、Elastic IP を付け替えて origin を切り替え。健全な Spot が戻れば Spot へ戻す
 - **Step Functions と DynamoDB による運用自動化** — 起動・監視・切り替え・停止を 5 つの state machine で実装。DynamoDB の lease（token・期限・fencing 付き条件書き込み）で、runtime を変更できる workflow を常に 1 つに限定
-- **build-only CI と Terraform による release** — CI は immutable image の publish まで。API の release は Terraform の image SHA pin で行う。plan gate の mutation test を並列化し、CI を 260.1 分から 23.8 分に短縮（実測）
+- **build-only CI と Terraform による release** — CI は immutable image の publish まで。API の release は Terraform の image SHA pin で行う。plan gate の mutation test（397 mutant）を並列化して 8 shard に分割し、CI を 260.1 分から 7.9 分に短縮（約 97%、実測）
 
 ## Demo
 
@@ -215,7 +215,7 @@ flowchart TD
 - **Migration guard** — 最後に正常稼働した release と今回の commit の間に Flyway の migration ファイルまたは設定の差分があれば、publish job を fail-closed で止めます。対象 SHA は「保留中の migration release」として Parameter Store に記録され、手動 release の入力になります。
 - **3 つの release state** — 「デプロイすべき SHA」「最後に正常稼働した SHA」「migration 待ちの SHA」を Parameter Store で管理します。ロールバック先が存在しない release は publish 時点で拒否します。
 - **build-only CI** — CI は API image を publish するだけで、desired SHA の記録や host へのデプロイは行いません（Phase 6C-5c D3）。API の release は Terraform の `ecs_api_image_sha` を pin する PR と、承認済みの plan / apply で行います。
-- **CI の高速化** — runtime の plan gate は 397 個の mutant でテスト自体の検出力を確認しています。mutant ごとに fork して並列に実行し、最初の assertion failure で打ち切るようにしたうえで、アプリケーションだけの変更では mutation を省略しました。検証の強さは変えずに、CI 全体を 260.1 分から 23.8 分に短縮しています（実測）。
+- **CI の高速化** — runtime の plan gate は 397 個の mutant でテスト自体の検出力を確認しています。mutant ごとに fork して並列に実行し、最初の assertion failure で打ち切ります。さらに mutant を 8 つの shard に分けて並列の job で実行し、全 shard の結果を集計して 397 個がそれぞれ一度ずつ kill されたことを確認します。mutant の数と検証の強さは変えずに、全 mutation を実行する CI を 260.1 分から 7.9 分に短縮しました（約 97%、実測）。gate が読まないと確認できた変更では mutation を省略し、アプリケーションだけの変更は約 3 分（実測）、cold standby と無関係な Terraform の変更も約 3 分の見込みです（推定）。
 - **frontend / backend の順序** — frontend のデプロイは API image の publish 成功を前提とします。migration guard で止まった release で frontend だけが先行すると、稼働中の backend に存在しない endpoint を呼び出すためです。CI は API をデプロイしないため、新しい endpoint を必要とする frontend は、対応する `ecs_api_image_sha` の apply 後に `demo-frontend` の承認を行います。
 - **short-lived credential** — GitHub Actions は OIDC で AWS role を assume します。static な access key は保存していません。
 
@@ -308,7 +308,7 @@ npm run build --workspace=store-web
 - On-Demand cold standby と、Step Functions / DynamoDB による runtime 制御（5 workflow）の本番適用
 - 自動 failover: リハーサルで Spot から On-Demand への切り替えを確認。2026-12-07 の本番では、Spot を待てない時刻の起動で od-standby が On-Demand host を自動で起動して origin とし、API の応答（HTTP 200）を確認
 - 自動 failback: 2026-12-07 の本番で、On-Demand host の稼働から 1 時間後の 11:00 の origin-guard tick を起点に、手動の操作なしで Spot へ戻ることを確認（mode `spot-active`、EIP holder が Spot、On-Demand host 停止、ECS task 1/1、API HTTP 200、runtime lock 解放）。ただし、failback を開始した親 workflow は、子の停止処理が先に lease を取得したため lease を再取得できず `FAILED` で終了しました。状態は正しく、終了判定の改善が課題として残っています
-- plan gate の mutation test 並列化による CI の短縮（260.1 分 → 23.8 分）
+- plan gate の mutation test の並列化と 8 shard 分割による CI の短縮（260.1 分 → 7.9 分、約 97%、実測。mutant 397 個は維持）
 
 **In Progress**
 
