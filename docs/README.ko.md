@@ -61,7 +61,15 @@ main branch에 구현된 기능입니다.
 | 주문 | 목록 / 상세, 미결제 legacy 주문 취소 | 목록 / 상세, 서버 측 전이표를 따르는 상태 변경 |
 | Refund | 환불 신청, 미확정 환불 재개(reconcile) | 고객이 시작한 환불을 포함한 처리와 reconcile |
 
-2026-12-08 Store와 공개 API에서 테스트 상품 ID 4가 더 이상 노출되지 않는 것을 확인했습니다. 화면 스크린샷은 Demo에서 번역을 검증한 뒤 추가합니다. [테스트 상품 운영 절차](demo-e2e-catalog.md)
+Demo 화면(2026-12-09 촬영):
+
+| Store(일본어) | Store(한국어) |
+|---|---|
+| ![Store 상품 목록(일본어)](images/demo-store-products-ja.jpg) | ![Store 상품 목록(한국어)](images/demo-store-products-ko.jpg) |
+
+![Admin 상품 관리(일본어)](images/demo-admin-products-ja.jpg)
+
+Admin 화면은 헤더의 계정 표시를 마스킹했습니다. ID 4는 판매 중지된 테스트 상품이며, 2026-12-08부터 Store와 공개 API에는 표시되지 않습니다([테스트 상품 운영 절차](demo-e2e-catalog.md)).
 
 ## 기술적 특징
 
@@ -280,6 +288,7 @@ docs              아키텍처 설계, ADR, 구성도
 - On-Demand cold standby와 Step Functions / DynamoDB에 의한 runtime 제어(5 workflow). 정시 운영, 자동 failover / failback, 운영 중 Spot 중단(2회)으로부터의 복구를 확인([운영 실적](#운영-실적))
 - 독자 도메인(`demo.yoonec.dev` / `admin.yoonec.dev` / `api.yoonec.dev`): 2026-12-07에 적용하고 HTTPS, API 응답, CORS를 확인
 - 계측용 ECS stack의 container 정의를 운영과 공통화(2026-12-08)
+- Store / Admin 일본어·한국어 표시: 2026-12-09 Demo에 배포하고, Store와 Admin 각 7개 화면에서 표시 언어와 다른 문자가 없음을 실제 화면으로 확인([#117](https://github.com/nagi4757/ec-portfolio/issues/117))
 - plan gate mutation test 병렬화와 8 shard 분할로 CI 단축(260.1분 → 7.9~9.9분, 약 96~97%, 실측. mutant 397개 유지)
 
 ### 운영 미확인
@@ -290,7 +299,7 @@ docs              아키텍처 설계, ADR, 구성도
 
 ### 진행 중
 
-- Amazon Cognito 인증: 인증 설계 방침을 Auth0에서 Amazon Cognito로 바꾸고 착수했습니다. 첫 단계로 Terraform이 Cognito user pool을 생성·조회하기 위한 IAM 권한 설계를 Draft PR로 진행하고 있습니다(미 Merge·미적용). 현재 인증은 자체 JWT입니다
+- Amazon Cognito 인증: 인증 설계 방침을 Auth0에서 Amazon Cognito로 바꾸고 착수했습니다. 첫 단계로 Terraform이 Cognito user pool을 생성·조회하기 위한 IAM 권한 설계를 main에 Merge했습니다(AWS 미적용). 현재 인증은 자체 JWT입니다
 
 ### 계획
 
@@ -300,7 +309,7 @@ docs              아키텍처 설계, ADR, 구성도
 
 ### 알려진 문제
 
-- Store / Admin의 일부 문구가 번역되지 않아 일본어 표시에서도 한국어나 영어로 나오는 문제는 main에서 수정되었습니다([#117](https://github.com/nagi4757/ec-portfolio/issues/117)). Demo 환경에는 다음 frontend deploy에서 반영됩니다
+현재 README에 기재할 알려진 결함은 없습니다. 미해결 과제는 [GitHub Issues](https://github.com/nagi4757/ec-portfolio/issues)에서 관리합니다.
 
 ## 상세 기술 문서
 
