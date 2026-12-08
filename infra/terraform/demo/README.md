@@ -859,7 +859,7 @@ The names are fixed by the Access IaC ("Phase 6C-5c measurement stack permission
 | `aws_autoscaling_lifecycle_hook.ecs_spot_measurement_launching[0]` | `ec-portfolio-demo-ecs-spot-measure-launching` | LAUNCHING, ABANDON, 3600 s (the production contract) |
 | `aws_autoscaling_schedule.ecs_spot_measurement_backstop[0]` | `ec-portfolio-demo-ecs-spot-measure-backstop` | `30 0-11,16-23 * * *` Asia/Tokyo to 0/0/1 (see cost control) |
 
-The task definition is derived from `aws_ecs_task_definition.api.container_definitions`, so the measurement runs the production API and Valkey. Only two things change on them: every container logs to the measurement group under a `measure-` prefix, and the API's `JAVA_TOOL_OPTIONS` gains ` -Xlog:gc,gc+init:stdout:uptime,level,tags`. Two non-essential helpers join them, both on the pinned Valkey image as `65534:65534`, read-only, no capability, no new privileges, no port, 16 MiB reserved and 32 MiB hard:
+The task definition is derived from `local.ecs_api_container_definitions`, the container list `aws_ecs_task_definition.api` encodes, so the measurement runs the production API and Valkey. Only two things change on them: every container logs to the measurement group under a `measure-` prefix, and the API's `JAVA_TOOL_OPTIONS` gains ` -Xlog:gc,gc+init:stdout:uptime,level,tags`. Two non-essential helpers join them, both on the pinned Valkey image as `65534:65534`, read-only, no capability, no new privileges, no port, 16 MiB reserved and 32 MiB hard:
 
 - `memory-probe`: `ecs-memory-probe.sh` (Phase 6C-5c S0);
 - `load-driver`: `ecs-measurement-load.sh`, started after the API container starts (runtime README).

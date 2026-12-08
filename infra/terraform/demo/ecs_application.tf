@@ -210,13 +210,14 @@ resource "aws_iam_role_policy" "ecs_task_execution_logs" {
 #
 # no-new-privileges matches the standalone host's --security-opt; no container
 # is privileged, and none runs as root.
-resource "aws_ecs_task_definition" "api" {
-  family                   = local.ecs_api_family
-  network_mode             = "host"
-  requires_compatibilities = ["EC2"]
-  execution_role_arn       = aws_iam_role.ecs_task_execution.arn
-
-  container_definitions = jsonencode([
+locals {
+  # The production containers, defined once. The production task definition
+  # encodes this list, and the measurement task (ecs_measurement.tf) derives
+  # its containers from the same list rather than from the provider's
+  # read-back of the task definition, so a plan that replaces this task
+  # definition computes the same measurement containers before and after the
+  # apply.
+  ecs_api_container_definitions = [
     {
       name                  = "valkey"
       image                 = local.ecs_valkey_image
@@ -314,7 +315,16 @@ resource "aws_ecs_task_definition" "api" {
         }
       }
     },
-  ])
+  ]
+}
+
+resource "aws_ecs_task_definition" "api" {
+  family                   = local.ecs_api_family
+  network_mode             = "host"
+  requires_compatibilities = ["EC2"]
+  execution_role_arn       = aws_iam_role.ecs_task_execution.arn
+
+  container_definitions = jsonencode(local.ecs_api_container_definitions)
 
   tags = {
     Name = local.ecs_api_family
