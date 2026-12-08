@@ -37,23 +37,23 @@ export default function OrderListPage() {
     if (!isLoggedIn) {
         return (
             <div style={{ padding: 24 }}>
-                <h1>주문 내역</h1>
-                <p>로그인 후 이용할 수 있습니다.</p>
-                <button onClick={() => navigate('/login')}>로그인하러 가기</button>
+                <h1>{t('store.order.listTitle')}</h1>
+                <p>{t('store.common.loginRequired')}</p>
+                <button onClick={() => navigate('/login')}>{t('store.common.goToLogin')}</button>
             </div>
         )
     }
 
-    if (loading) return <div style={{ padding: 24 }}>Loading...</div>
-    if (error)   return <div style={{ padding: 24, color: 'crimson' }}>Error: {error}</div>
+    if (loading) return <div style={{ padding: 24 }}>{t('store.common.loading')}</div>
+    if (error)   return <div style={{ padding: 24, color: 'crimson' }}>{t('store.common.error', { message: error })}</div>
 
     return (
         <div style={{ padding: 'clamp(12px, 4vw, 24px)', maxWidth: 800, margin: '0 auto' }}>
-            <h1 style={{ marginTop: 0 }}>주문 내역</h1>
-            <Link to="/" style={{ display: 'inline-block', marginBottom: 16 }}>← 쇼핑 계속하기</Link>
+            <h1 style={{ marginTop: 0 }}>{t('store.order.listTitle')}</h1>
+            <Link to="/" style={{ display: 'inline-block', marginBottom: 16 }}>← {t('store.common.continueShopping')}</Link>
 
             {orders.length === 0 ? (
-                <div>주문 내역이 없습니다.</div>
+                <div>{t('store.order.empty')}</div>
             ) : (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
                     {orders.map((order) => (
@@ -64,7 +64,7 @@ export default function OrderListPage() {
                         >
                             <div style={cardStyle}>
                                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                                    <span style={{ fontWeight: 600 }}>주문 #{order.id}</span>
+                                    <span style={{ fontWeight: 600 }}>{t('store.order.number', { id: order.id })}</span>
                                     <span style={{
                                         ...badgeStyle,
                                         background: statusColor[order.status] ?? '#555',

@@ -168,16 +168,16 @@ export default function OrderDetailPage() {
         }
     }
 
-    if (loading) return <div style={{ padding: 24 }}>Loading...</div>
-    if (error)   return <div style={{ padding: 24, color: 'crimson' }}>Error: {error}</div>
-    if (!order)  return <div style={{ padding: 24 }}>주문을 찾을 수 없습니다.</div>
+    if (loading) return <div style={{ padding: 24 }}>{t('store.common.loading')}</div>
+    if (error)   return <div style={{ padding: 24, color: 'crimson' }}>{t('store.common.error', { message: error })}</div>
+    if (!order)  return <div style={{ padding: 24 }}>{t('store.errors.api.orderNotFound')}</div>
 
     return (
         <div style={{ padding: 'clamp(12px, 4vw, 24px)', maxWidth: 800, margin: '0 auto' }}>
-            <Link to="/orders" style={{ display: 'inline-block', marginBottom: 16 }}>← 주문 내역</Link>
+            <Link to="/orders" style={{ display: 'inline-block', marginBottom: 16 }}>← {t('store.order.listTitle')}</Link>
 
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16, gap: 10, flexWrap: 'wrap' }}>
-                <h1 style={{ margin: 0 }}>주문 #{order.id}</h1>
+                <h1 style={{ margin: 0 }}>{t('store.order.number', { id: order.id })}</h1>
                 <span style={{
                     display: 'inline-block',
                     padding: '4px 14px',
@@ -192,7 +192,7 @@ export default function OrderDetailPage() {
             </div>
 
             <div style={{ color: '#666', fontSize: 13, marginBottom: 20 }}>
-                주문일시: {order.createdAt ?? '-'}
+                {t('store.order.orderedAt', { date: order.createdAt ?? '-' })}
             </div>
 
             <section style={shippingStyle}>
@@ -229,7 +229,7 @@ export default function OrderDetailPage() {
 
             <div style={{ marginTop: 20, borderTop: '1px solid #eee', paddingTop: 16, textAlign: 'right' }}>
                 <span style={{ fontSize: 18, fontWeight: 700 }}>
-                    합계: {t('store.money.amount', { amount: order.totalAmount })}
+                    {t('store.order.total', { amount: t('store.money.amount', { amount: order.totalAmount }) })}
                 </span>
             </div>
 

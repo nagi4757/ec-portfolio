@@ -43,7 +43,7 @@ Kotlin / Spring Boot와 React / TypeScript로 구축한 EC 사이트 포트폴�
 | API | <https://api.yoonec.dev> |
 
 - **가동 시간**: API는 평일 08:00~22:00 JST에 가동합니다. 야간과 주말에는 API를 정지합니다. Store / Admin은 S3 + CloudFront이므로 항상 표시되지만, API가 정지된 동안에는 데이터를 불러올 수 없습니다.
-- **표시 언어**: UI 기본값은 일본어이며, Store / Admin 모두 일본어와 한국어를 전환할 수 있습니다(일부 문구는 미대응입니다. [알려진 문제](#알려진-문제) 참고).
+- **표시 언어**: UI 기본값은 일본어이며, Store / Admin 모두 일본어와 한국어를 전환할 수 있습니다. 화면 문구는 모두 ja / ko 번역 리소스에서 표시하며, 키 일치와 하드코딩 여부를 테스트로 확인합니다.
 - **도메인**: 3개의 CloudFront distribution에 독자 도메인을 설정했습니다. CloudFront 기본 도메인(`*.cloudfront.net`)도 유효하며, frontend의 API 호출과 runtime end-to-end 확인에는 이쪽을 사용합니다.
 - **릴리스 반영**: DB migration을 포함한 release는 안전 확인을 위해 수동 release 대상이 되므로, Demo 반영이 main보다 늦어질 수 있습니다.
 
@@ -300,7 +300,7 @@ docs              아키텍처 설계, ADR, 구성도
 
 ### 알려진 문제
 
-- Store 상품 목록의 일부 문구(제목, 검색란, 정렬, 페이지 이동)가 번역되지 않아 일본어 표시에서도 한국어로 나옵니다
+- Store / Admin의 일부 문구가 번역되지 않아 일본어 표시에서도 한국어나 영어로 나오는 문제는 main에서 수정되었습니다([#117](https://github.com/nagi4757/ec-portfolio/issues/117)). Demo 환경에는 다음 frontend deploy에서 반영됩니다
 - Store 상품 목록에 E2E 테스트용 상품이 공개 상태로 표시됩니다
 
 ## 상세 기술 문서

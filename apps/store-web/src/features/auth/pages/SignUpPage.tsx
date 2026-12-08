@@ -47,22 +47,22 @@ export default function SignUpPage() {
     return (
         <div style={wrap}>
             <div style={card}>
-                <h1 style={title}>회원가입</h1>
+                <h1 style={title}>{t('store.actions.signUp')}</h1>
                 <form onSubmit={handleSubmit} style={formStyle}>
                     <label style={labelStyle}>
-                        <span style={labelText}>이름</span>
+                        <span style={labelText}>{t('store.auth.name')}</span>
                         <input
                             type="text"
                             value={name}
                             onChange={(e) => setName(e.target.value)}
                             required
                             autoFocus
-                            placeholder="홍길동"
+                            placeholder={t('store.auth.namePlaceholder')}
                             style={input}
                         />
                     </label>
                     <label style={labelStyle}>
-                        <span style={labelText}>이메일</span>
+                        <span style={labelText}>{t('store.auth.email')}</span>
                         <input
                             type="email"
                             value={email}
@@ -73,35 +73,35 @@ export default function SignUpPage() {
                         />
                     </label>
                     <label style={labelStyle}>
-                        <span style={labelText}>비밀번호</span>
+                        <span style={labelText}>{t('store.auth.password')}</span>
                         <input
                             type="password"
                             value={password}
                             onChange={(e) => setPassword(e.target.value)}
                             required
-                            placeholder="8자 이상"
+                            placeholder={t('store.auth.passwordPlaceholder')}
                             style={input}
                         />
                     </label>
                     <label style={labelStyle}>
-                        <span style={labelText}>비밀번호 확인</span>
+                        <span style={labelText}>{t('store.auth.passwordConfirm')}</span>
                         <input
                             type="password"
                             value={passwordConfirm}
                             onChange={(e) => setPasswordConfirm(e.target.value)}
                             required
-                            placeholder="비밀번호 재입력"
+                            placeholder={t('store.auth.passwordConfirmPlaceholder')}
                             style={input}
                         />
                     </label>
                     {error && <div role="alert" style={errBox}>{t(error)}</div>}
                     <button type="submit" disabled={loading} style={btn(loading)}>
-                        {loading ? '처리 중...' : '회원가입'}
+                        {loading ? t('store.auth.processing') : t('store.actions.signUp')}
                     </button>
                 </form>
                 <div style={{ marginTop: 16, textAlign: 'center', fontSize: 14, color: '#555' }}>
-                    이미 계정이 있으신가요?{' '}
-                    <Link to="/login" style={{ color: '#2b6cb0', fontWeight: 600 }}>로그인</Link>
+                    {t('store.auth.haveAccount')}{' '}
+                    <Link to="/login" style={{ color: '#2b6cb0', fontWeight: 600 }}>{t('actions.login')}</Link>
                 </div>
             </div>
         </div>

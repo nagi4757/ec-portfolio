@@ -79,11 +79,11 @@ export default function AdminCategoryEditPage() {
         </div>
     )
 
-    if (isEdit && (loading || initial?.id !== categoryId)) return <div style={{ padding: 24 }}>Loading...</div>
+    if (isEdit && (loading || initial?.id !== categoryId)) return <div style={{ padding: 24 }}>{t('admin.common.loading')}</div>
 
     return (
         <div style={{ padding: 24 }}>
-            <h1>{isNew ? '카테고리 등록' : `카테고리 수정 #${id}`}</h1>
+            <h1>{isNew ? t('admin.category.createTitle') : t('admin.category.editTitle', { id })}</h1>
             {saveError && <p role="alert" style={{ color: '#e53e3e' }}>{t(saveError)}</p>}
             <CategoryForm key={id ?? 'new'} initial={isNew ? null : initial} onSubmit={handleSubmit} submitting={saving} />
         </div>

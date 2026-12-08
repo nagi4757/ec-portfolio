@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
+import { useTranslation } from 'react-i18next';
 import { ProductAPI } from '@/features/products/api';
 import type { ProductListResponse, ProductSearchParams } from '@/types/product';
 import { ProductCard } from '../components/ProductCard';
@@ -6,10 +7,11 @@ import { ProductCard } from '../components/ProductCard';
 const PAGE_SIZE = 8;
 
 export default function ProductListPage() {
+    const { t } = useTranslation();
     const [queryResult, setQueryResult] = useState<{
         requestKey: string | null;
         data: ProductListResponse | null;
-        error: string | null;
+        error: { messageKey?: string; message?: string } | null;
     }>({ requestKey: null, data: null, error: null });
 
     const [keywordInput, setKeywordInput] = useState('');
@@ -39,8 +41,13 @@ export default function ProductListPage() {
             })
             .catch((error: unknown) => {
                 if (!active) return;
-                const message = error instanceof Error ? error.message : '상품 조회에 실패했습니다.';
-                setQueryResult({ requestKey, data: null, error: message });
+                setQueryResult({
+                    requestKey,
+                    data: null,
+                    error: error instanceof Error
+                        ? { message: error.message }
+                        : { messageKey: 'store.products.loadFailed' },
+                });
             });
 
         return () => {
@@ -62,22 +69,29 @@ export default function ProductListPage() {
         setPage(1);
     }
 
-    if (queryResult.requestKey !== requestKey) return <div style={{ padding: 24 }}>Loading...</div>;
-    if (queryResult.error) return <div style={{ padding: 24, color: 'crimson' }}>Error: {queryResult.error}</div>;
+    if (queryResult.requestKey !== requestKey) return <div style={{ padding: 24 }}>{t('store.common.loading')}</div>;
+    if (queryResult.error) {
+        const { messageKey, message } = queryResult.error;
+        return (
+            <div style={{ padding: 24, color: 'crimson' }}>
+                {t('store.common.error', { message: messageKey ? t(messageKey) : message })}
+            </div>
+        );
+    }
 
     const data = queryResult.data;
     const products = data?.items ?? [];
 
     return (
         <div style={{ padding: 24 }}>
-            <h1 style={{ margin: '8px 0 16px' }}>상품 목록</h1>
+            <h1 style={{ margin: '8px 0 16px' }}>{t('store.products.title')}</h1>
 
             <section style={filterBox}>
                 <div style={filterGrid}>
                     <input
                         value={keywordInput}
                         onChange={(e) => setKeywordInput(e.target.value)}
-                        placeholder="상품명/설명 검색"
+                        placeholder={t('store.products.searchPlaceholder')}
                         style={input}
                     />
                     <input
@@ -85,7 +99,7 @@ export default function ProductListPage() {
                         min={0}
                         value={minPrice}
                         onChange={(e) => setMinPrice(e.target.value)}
-                        placeholder="최소 가격"
+                        placeholder={t('store.products.minPrice')}
                         style={input}
                     />
                     <input
@@ -93,28 +107,28 @@ export default function ProductListPage() {
                         min={0}
                         value={maxPrice}
                         onChange={(e) => setMaxPrice(e.target.value)}
-                        placeholder="최대 가격"
+                        placeholder={t('store.products.maxPrice')}
                         style={input}
                     />
                     <select value={sort} onChange={(e) => setSort(e.target.value as ProductSearchParams['sort'])} style={input}>
-                        <option value="newest">최신순</option>
-                        <option value="priceAsc">가격 낮은순</option>
-                        <option value="priceDesc">가격 높은순</option>
-                        <option value="nameAsc">이름순</option>
+                        <option value="newest">{t('store.products.sort.newest')}</option>
+                        <option value="priceAsc">{t('store.products.sort.priceAsc')}</option>
+                        <option value="priceDesc">{t('store.products.sort.priceDesc')}</option>
+                        <option value="nameAsc">{t('store.products.sort.nameAsc')}</option>
                     </select>
                 </div>
                 <div style={{ display: 'flex', gap: 8, marginTop: 12 }}>
-                    <button onClick={applyFilters}>검색</button>
-                    <button onClick={resetFilters}>초기화</button>
+                    <button onClick={applyFilters}>{t('store.products.search')}</button>
+                    <button onClick={resetFilters}>{t('store.products.reset')}</button>
                 </div>
             </section>
 
             {!products.length ? (
-                <div style={{ padding: '16px 4px' }}>검색 결과가 없습니다.</div>
+                <div style={{ padding: '16px 4px' }}>{t('store.products.empty')}</div>
             ) : (
                 <>
                     <div style={{ margin: '8px 0 12px', color: '#555', fontSize: 14 }}>
-                        총 {data?.total ?? 0}건 / {data?.page ?? 1}페이지
+                        {t('store.products.summary', { total: data?.total ?? 0, page: data?.page ?? 1 })}
                     </div>
                     <div style={grid}>
                         {products.map((p) => <ProductCard key={p.id} product={p} />)}
@@ -127,7 +141,7 @@ export default function ProductListPage() {
                     onClick={() => setPage((prev) => Math.max(1, prev - 1))}
                     disabled={(data?.page ?? 1) <= 1}
                 >
-                    이전
+                    {t('store.products.previous')}
                 </button>
                 <span style={{ alignSelf: 'center', fontSize: 14 }}>
                     {data?.page ?? 1} / {Math.max(1, data?.totalPages ?? 1)}
@@ -136,7 +150,7 @@ export default function ProductListPage() {
                     onClick={() => setPage((prev) => prev + 1)}
                     disabled={(data?.totalPages ?? 0) === 0 || (data?.page ?? 1) >= (data?.totalPages ?? 1)}
                 >
-                    다음
+                    {t('store.products.next')}
                 </button>
             </div>
         </div>

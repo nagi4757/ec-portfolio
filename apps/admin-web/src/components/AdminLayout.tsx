@@ -20,7 +20,7 @@ export default function AdminLayout({ children }: Props) {
 
     return (
         <div style={{ minHeight: '100vh', display: 'flex', flexDirection: 'column' }}>
-            {/* 상단 헤더 */}
+            {/* Top header */}
             <header style={headerStyle}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '24px', flexWrap: 'wrap' }}>
                     <span style={{ fontWeight: 700, fontSize: '16px' }}>EC Admin</span>
@@ -52,7 +52,7 @@ export default function AdminLayout({ children }: Props) {
                 </div>
             </header>
 
-            {/* 본문 */}
+            {/* Main content */}
             <main style={{ flex: 1 }}>
                 {children}
             </main>

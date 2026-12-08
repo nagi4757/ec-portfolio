@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { useTranslation } from 'react-i18next'
 import type { Category, CreateCategory, UpdateCategory } from '@/types/category'
 
 type Props = {
@@ -8,6 +9,7 @@ type Props = {
 }
 
 export default function CategoryForm({ initial, onSubmit, submitting }: Props) {
+    const { t } = useTranslation()
     const [name, setName] = useState(initial?.name ?? '')
     const [description, setDescription] = useState(initial?.description ?? '')
 
@@ -23,17 +25,17 @@ export default function CategoryForm({ initial, onSubmit, submitting }: Props) {
             }}
         >
             <label>
-                <div>Name</div>
+                <div>{t('admin.category.name')}</div>
                 <input value={name} onChange={(e) => setName(e.target.value)} required />
             </label>
 
             <label>
-                <div>Description</div>
+                <div>{t('admin.category.description')}</div>
                 <textarea value={description} onChange={(e) => setDescription(e.target.value)} />
             </label>
 
             <button type="submit" disabled={submitting}>
-                {submitting ? 'Saving...' : 'Save'}
+                {submitting ? t('admin.common.saving') : t('admin.common.save')}
             </button>
         </form>
     )

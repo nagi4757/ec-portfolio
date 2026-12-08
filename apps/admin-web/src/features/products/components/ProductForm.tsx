@@ -29,7 +29,7 @@ export default function ProductForm({ initial, onSubmit, submitting }: Props) {
             }}
         >
             <label>
-                <div>Name</div>
+                <div>{t('admin.product.name')}</div>
                 <input value={name} onChange={(e) => setName(e.target.value)} required />
             </label>
 
@@ -49,7 +49,7 @@ export default function ProductForm({ initial, onSubmit, submitting }: Props) {
             </label>
 
             <label>
-                <div>Price</div>
+                <div>{t('admin.product.price')}</div>
                 <input
                     type="number"
                     value={price}
@@ -60,17 +60,17 @@ export default function ProductForm({ initial, onSubmit, submitting }: Props) {
             </label>
 
             <label>
-                <div>Image URL</div>
+                <div>{t('admin.product.imageUrl')}</div>
                 <input value={imageUrl} onChange={(e) => setImageUrl(e.target.value)} />
             </label>
 
             <label>
-                <div>Description</div>
+                <div>{t('admin.product.description')}</div>
                 <textarea value={description} onChange={(e) => setDescription(e.target.value)} />
             </label>
 
             <button type="submit" disabled={submitting}>
-                {submitting ? 'Saving...' : 'Save'}
+                {submitting ? t('admin.common.saving') : t('admin.common.save')}
             </button>
         </form>
     )

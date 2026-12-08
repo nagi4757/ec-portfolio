@@ -34,7 +34,7 @@ export default function AdminCategoryListPage() {
 
     async function onDelete(id: number) {
         if (deletingId !== null) return
-        if (!confirm(`Delete category ${id}?`)) return
+        if (!confirm(t('admin.category.deleteConfirm', { id }))) return
         setDeletingId(id)
         setActionError(null)
         try {
@@ -50,16 +50,16 @@ export default function AdminCategoryListPage() {
 
     return (
         <div style={{ padding: 24 }}>
-            <h1>카테고리 관리</h1>
+            <h1>{t('admin.category.title')}</h1>
 
             <div style={{ marginBottom: 16 }}>
-                <button onClick={() => navigate('/categories/new')}>+ New Category</button>
+                <button onClick={() => navigate('/categories/new')}>+ {t('admin.category.new')}</button>
             </div>
 
             {actionError && <p role="alert" style={{ color: '#e53e3e' }}>{t(actionError)}</p>}
 
             {loading ? (
-                <div>Loading...</div>
+                <div>{t('admin.common.loading')}</div>
             ) : loadError ? (
                 <div role="alert">
                     <p>{t(loadError)}</p>
@@ -70,7 +70,7 @@ export default function AdminCategoryListPage() {
                     <table border={1} cellPadding={8} style={{ minWidth: 640, width: '100%', background: '#fff' }}>
                         <thead>
                             <tr>
-                                <th>ID</th><th>Name</th><th>Description</th><th>Actions</th>
+                                <th>ID</th><th>{t('admin.category.name')}</th><th>{t('admin.category.description')}</th><th>{t('admin.common.actions')}</th>
                             </tr>
                         </thead>
                         <tbody>
@@ -80,14 +80,14 @@ export default function AdminCategoryListPage() {
                                     <td>{c.name}</td>
                                     <td>{c.description}</td>
                                     <td>
-                                        <Link to={`/categories/${c.id}/edit`}>Edit</Link>
+                                        <Link to={`/categories/${c.id}/edit`}>{t('admin.common.edit')}</Link>
                                         {' | '}
-                                        <button disabled={deletingId !== null} onClick={() => onDelete(c.id)}>Delete</button>
+                                        <button disabled={deletingId !== null} onClick={() => onDelete(c.id)}>{t('admin.common.delete')}</button>
                                     </td>
                                 </tr>
                             ))}
                             {items.length === 0 && (
-                                <tr><td colSpan={4}>No data</td></tr>
+                                <tr><td colSpan={4}>{t('admin.common.noData')}</td></tr>
                             )}
                         </tbody>
                     </table>

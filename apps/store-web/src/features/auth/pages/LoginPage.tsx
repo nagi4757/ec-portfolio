@@ -33,10 +33,10 @@ export default function LoginPage() {
     return (
         <div style={wrap}>
             <div style={card}>
-                <h1 style={title}>로그인</h1>
+                <h1 style={title}>{t('actions.login')}</h1>
                 <form onSubmit={handleSubmit} style={form}>
                     <label style={labelStyle}>
-                        <span style={labelText}>이메일</span>
+                        <span style={labelText}>{t('store.auth.email')}</span>
                         <input
                             type="email"
                             value={email}
@@ -48,25 +48,25 @@ export default function LoginPage() {
                         />
                     </label>
                     <label style={labelStyle}>
-                        <span style={labelText}>비밀번호</span>
+                        <span style={labelText}>{t('store.auth.password')}</span>
                         <input
                             type="password"
                             autoComplete="current-password"
                             value={password}
                             onChange={(e) => setPassword(e.target.value)}
                             required
-                            placeholder="비밀번호"
+                            placeholder={t('store.auth.password')}
                             style={input}
                         />
                     </label>
                     {error && <div role="alert" style={errBox}>{t(error)}</div>}
                     <button type="submit" disabled={loading} style={btn(loading)}>
-                        {loading ? '로그인 중...' : '로그인'}
+                        {loading ? t('store.auth.loggingIn') : t('actions.login')}
                     </button>
                 </form>
                 <div style={{ marginTop: 16, textAlign: 'center', fontSize: 14, color: '#555' }}>
-                    계정이 없으신가요?{' '}
-                    <Link to="/signup" style={{ color: '#2b6cb0', fontWeight: 600 }}>회원가입</Link>
+                    {t('store.auth.noAccount')}{' '}
+                    <Link to="/signup" style={{ color: '#2b6cb0', fontWeight: 600 }}>{t('store.actions.signUp')}</Link>
                 </div>
             </div>
         </div>
