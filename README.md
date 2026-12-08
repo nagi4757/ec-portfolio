@@ -6,26 +6,30 @@
 
 Kotlin / Spring Boot と React / TypeScript で構築した EC サイトのポートフォリオです。商品・カート・注文の CRUD だけでなく、**決済と返金という「失敗しうる外部呼び出し」を含む処理をどう安全に設計するか**を主題にしています。決済 gateway の応答が失われたら、同じリクエストが二重に届いたら、DB migration を含む release を自動デプロイしてよいか — こうした判断を transaction 境界・idempotency・row lock・release guard として実装しました。
 
-インフラは Terraform で管理し、GitHub Actions から OIDC で AWS へデプロイします。個人ポートフォリオとして月額コストを抑えるため、ALB と NAT Gateway を使わない構成を選んでいます。
+インフラは Terraform で管理し、GitHub Actions から OIDC で AWS を操作します。API の origin は **ECS on EC2 Spot** を主系、**停止状態の On-Demand EC2 を cold standby** とし、Step Functions と DynamoDB が平日 08:00〜22:00 JST の起動・監視・切り替え・停止を自動で行います。個人ポートフォリオとして月額コストを抑えるため、ALB と NAT Gateway は使いません。
 
 ## Highlights
 
 - **Transaction 境界を分けた checkout** — 外部 gateway 呼び出しを DB transaction の外に置き、予約・結果記録・確定を独立した transaction に分離
 - **返金の orchestration と復旧** — 注文行ロック下で「いま有効な refund attempt」を確認し、古い attempt の replay が新しい返金を壊さないよう保護
 - **Idempotency と同時実行制御** — idempotency key、request fingerprint、`SELECT ... FOR UPDATE`、条件付き状態遷移による在庫復元の重複防止
-- **Migration guard による fail-closed release** — Flyway migration を含む変更は自動デプロイを停止し、手動 release を要求
-- **frontend 先行配信の防止** — migration guard または online な API デプロイの失敗時に、frontend だけが backend より先に出ることを防ぐ
-- **Terraform による AWS Demo 環境** — VPC、CloudFront、S3/OAC、EC2、RDS、ECR、Parameter Store、Scheduler を IaC で管理
+- **Migration guard による fail-closed release** — Flyway migration を含む変更は自動 release を停止し、手動 release を要求
+- **ECS on EC2 Spot と Valkey sidecar** — Spot host 上の ECS service で Spring Boot と Valkey を 1 つの task として実行し、ALB・NAT Gateway なしで origin を構成
+- **On-Demand cold standby と自動 failover / failback** — Spot が確保できない・中断される場合は、停止中の On-Demand host を自動で起動し、Elastic IP を付け替えて origin を切り替え。健全な Spot が戻れば Spot へ戻す
+- **Step Functions と DynamoDB による運用自動化** — 起動・監視・切り替え・停止を 5 つの state machine で実装。DynamoDB の lease（token・期限・fencing 付き条件書き込み）で、runtime を変更できる workflow を常に 1 つに限定
+- **build-only CI と Terraform による release** — CI は immutable image の publish まで。API の release は Terraform の image SHA pin で行う。plan gate の mutation test（397 mutant）を並列化して 8 shard に分割し、CI を 260.1 分から 7.9〜9.9 分に短縮（約 96〜97%、実測）
 
 ## Demo
 
 | | URL |
 |---|---|
-| Store | <https://d39sletn97e89c.cloudfront.net> |
-| Admin | <https://d1ap338mlg8v7d.cloudfront.net> |
-| API | <https://d1q0vfmnxby7vo.cloudfront.net> |
+| Store | <https://demo.yoonec.dev> |
+| Admin | <https://admin.yoonec.dev> |
+| API | <https://api.yoonec.dev> |
 
-> **稼働時間**: コスト最適化のため Demo の runtime は平日のみ起動します。RDS は 09:50 起動 / 17:10 停止、EC2 は 10:00 起動 / 17:00 停止（JST、`infra/terraform/demo/scheduler.tf`）。API が利用できるのはおおむね平日 10:00〜17:00 JST で、起動と readiness の状況により多少前後します。Store / Admin は S3 + CloudFront のため常時参照できます。
+> **ドメイン**: 3 つの CloudFront distribution に独自ドメインを設定しています。CloudFront の既定ドメイン（`*.cloudfront.net`）も引き続き有効で、frontend からの API 呼び出しと runtime の end-to-end 確認はこちらを使います。
+>
+> **稼働時間**: API は平日 08:00〜22:00 JST に稼働します。07:15 に day-open が RDS と Spot host を起動し、22:00 に day-close が runtime を停止、22:30 に RDS を停止します（`infra/terraform/demo/runtime_orchestration.tf`、`scheduler.tf`）。夜間と週末は API を停止しています。Store / Admin は S3 + CloudFront のため常時参照できます。
 >
 > **リリース反映**: DB migration を含む release は安全確認のため手動 release の対象となり、Demo への反映が main より遅れる場合があります。
 
@@ -38,58 +42,101 @@ UI の既定表示は日本語で、Store / Admin ともに画面上で日本語
 ```mermaid
 flowchart TD
     U[Browser<br/>JP / KR only]
-    U --> SCF[CloudFront<br/>Store]
-    U --> ACF[CloudFront<br/>Admin]
-    U --> API[CloudFront<br/>API]
-    SCF -->|OAC signed| SS3[(S3 private<br/>Store)]
-    ACF -->|OAC signed| AS3[(S3 private<br/>Admin)]
-    API -->|HTTPS + X-Origin-Verify| NGINX
-    subgraph EC2 [EC2 t3a.medium / public subnet / EIP]
-        NGINX[Nginx<br/>origin verification] --> APP[Spring Boot<br/>Docker]
-        APP --> VK[(Valkey<br/>Docker)]
+    U --> SCF[CloudFront<br/>Store<br/>demo.yoonec.dev]
+    U --> ACF[CloudFront<br/>Admin<br/>admin.yoonec.dev]
+    U --> ACF2[CloudFront<br/>API<br/>api.yoonec.dev]
+    SCF -->|OAC| SS3[(S3 private<br/>Store)]
+    ACF -->|OAC| AS3[(S3 private<br/>Admin)]
+    ACF2 -->|HTTPS + X-Origin-Verify<br/>origin-demo.yoonec.dev| EIP((Elastic IP))
+    EIP -->|primary| NG1
+    EIP -.->|failover| NG2
+    subgraph SPOT [ECS on EC2 Spot / t3a.medium / Auto Scaling 0-2]
+        NG1[Nginx<br/>TLS / origin verify] --> T1[ECS task<br/>Spring Boot]
+        T1 --> V1[(Valkey sidecar)]
     end
-    APP --> RDS[(RDS MariaDB<br/>private subnet)]
-    ECR[ECR<br/>immutable image] -.-> APP
-    SSM[SSM Parameter Store<br/>config / secrets] -.-> APP
-    SCH[EventBridge Scheduler<br/>weekday start / stop] -.-> EC2
-    SCH -.-> RDS
-    DIRECT[Direct EIP access] -. blocked by SG .-> NGINX
+    subgraph OD [On-Demand EC2 / cold standby / normally stopped]
+        NG2[Nginx<br/>TLS / origin verify] --> A2[Spring Boot<br/>Docker]
+        A2 --> V2[(Valkey<br/>Docker)]
+    end
+    T1 --> RDS[(RDS MariaDB<br/>private subnet)]
+    A2 --> RDS
+    TLS[(S3 private<br/>origin TLS state)] -.->|restore at boot| NG1
+    ECR[ECR<br/>immutable image] -.-> T1
+    ECR -.-> A2
 ```
 
 | Component | 役割 |
 |---|---|
-| CloudFront | Store / Admin / API を別 distribution で配信。TLS 終端、JP/KR geo restriction、API は `Idempotency-Key` を含む必要な header のみ origin へ転送 |
-| S3 | Store / Admin の静的成果物を private bucket に保持。public access は遮断し、閲覧者への配信経路は CloudFront OAC に限定 |
-| EC2 | 単一 instance。Nginx が `X-Origin-Verify` を検証し CloudFront 以外の直接アクセスを遮断。Spring Boot と Valkey は private Docker network 上のコンテナ |
-| RDS | MariaDB 10.11、private subnet、暗号化、public access 無効。アプリは `sslMode=verify-full` で接続 |
-| ECR | API イメージを full Git SHA の immutable tag で保持。`latest` は使用しない |
-| Parameter Store | runtime 設定と DB password / JWT secret などの SecureString。EC2 instance role から読み取り |
-| EventBridge Scheduler | 平日のみ EC2 / RDS を起動・停止し、待機時間の compute コストを削減 |
+| CloudFront | Store / Admin / API を別 distribution で配信し、それぞれに独自ドメインと ACM 証明書（us-east-1、DNS 検証）を設定。TLS 終端、JP/KR geo restriction。API は必要な header だけを origin へ転送し、`X-Origin-Verify` を付与 |
+| S3 | Store / Admin の静的成果物（private bucket + OAC）と、origin TLS state（Let's Encrypt 証明書と ACME account の tar、versioning 付き private bucket） |
+| Elastic IP / Route 53 | `demo` / `admin` / `api.yoonec.dev` は Route 53 の alias（A / AAAA）で各 distribution を指す。origin 用の `origin-demo.yoonec.dev` は固定の Elastic IP を指す。origin の切り替えは EIP の付け替えだけで行い、DNS と CloudFront は変更しない |
+| ECS on EC2 Spot | Auto Scaling group（t3a.medium、0〜2 台）の Spot host で ECS service（DAEMON）を実行。Spring Boot API と Valkey を 1 つの task（host network、Valkey は 127.0.0.1 のみ）で動かし、host の Nginx が TLS 終端と `X-Origin-Verify` の検証を行う |
+| On-Demand EC2 | cold standby。通常は停止しており、Spot が使えないときだけ workflow が起動して同じ API を提供 |
+| RDS | MariaDB 10.11、private subnet、暗号化、public access 無効。アプリは `sslMode=verify-full` で接続。夜間と週末は停止 |
+| ECR | API イメージを full Git SHA の immutable tag で保持。稼働する image は Terraform の `ecs_api_image_sha` で固定 |
+| Parameter Store | runtime 設定と DB password / JWT secret などの SecureString |
+
+### Runtime Orchestration
+
+```mermaid
+flowchart LR
+    SCH[EventBridge Scheduler<br/>weekdays JST] --> DO[day-open<br/>07:15]
+    SCH --> RC[ready-check<br/>08:00]
+    SCH --> OG[origin-guard<br/>every 30 min 08:00-21:30]
+    SCH --> DC[day-close<br/>22:00]
+    EV[EventBridge rules<br/>Spot interruption / rebalance<br/>ASG / ECS task / OD state] --> OG
+    DO --> ODS[od-standby]
+    OG --> ODS
+    DDB[(DynamoDB<br/>mode / lease / readiness)]
+    DO <--> DDB
+    RC <--> DDB
+    OG <--> DDB
+    DC <--> DDB
+    ODS <--> DDB
+    OG -->|EIP association| EIP((Elastic IP))
+    DO -. failure .-> SNS[SNS alert]
+    OG -. failure .-> SNS
+    BK[Backstop schedules<br/>22:15-06:15 hourly] -.->|Spot ASG 0 / OD stop| CAP[Spot / On-Demand]
+```
+
+| Workflow | 起動 | 役割 |
+|---|---|---|
+| day-open | 平日 07:15 | RDS を起動し、Spot を 1 台に scale out。Spot が間に合わなければ od-standby で On-Demand host を起動 |
+| ready-check | 平日 08:00 | 開店時刻の origin と readiness を照合 |
+| origin-guard | 平日 08:00〜21:30 の 30 分ごと、EventBridge の signal | Spot の中断警告・rebalance・ASG・ECS task・On-Demand host の状態変化を受けて origin を照合し、必要なら failover / failback を開始 |
+| od-standby | day-open / origin-guard から | On-Demand host を起動し、end-to-end の確認後に EIP を移す（failover）。OD 稼働から 1 時間後、健全な Spot が 1 台あれば Spot へ戻す（failback、1 日 2 回まで） |
+| day-close | 平日 22:00 | ECS を 0 台にし、On-Demand host を停止して EIP を待機位置へ戻す。RDS は 22:30 に停止 |
+
+DynamoDB の制御テーブルが runtime の唯一の状態です。
+
+- **`mode`** — production / rehearsal の scope と状態（`off`、`spot-active`、`failover-prep`、`od-active`、`failback`、`degraded` など）。本番での実行は承認参照付きの arming を必要とします。
+- **`lock#runtime`** — 実行中の workflow が持つ lease（owner、token、期限）。runtime を変更する操作の直前に `Fence*` の条件付き書き込みで token を確認するため、lease を失った実行は何も変更できません。
+- **`ready#<instance>`** — host ごとの readiness の証明（instance、image SHA、task definition、有効期限）。failover / failback は有効な証明を持つ host にだけ行います。
+- **`day#<date>`** — 1 日の起動・failback 回数などの上限。
+
+入力・arming・事前の snapshot が想定と異なる場合、workflow は何も書き込まずに `Failed` で終わります。途中で失敗した場合も推測で処理を続けずに止まり、SNS で通知します（fail-closed）。workflow が失敗しても夜間に費用が流れ続けないよう、Spot ASG を 0 台にする schedule と On-Demand host の停止 schedule を、22:15〜06:15 に毎時、独立して実行します。
+
+障害ではない事象では workflow を失敗させません。Spot・ECS task・On-Demand host の通常の状態変化や、day-close の scale-in 中に届く Spot 通知を受けた workflow は、lease を取らず何も書き込まずに終了し、SNS 通知も出しません。failback 中の On-Demand host には、その host を停止するか復帰先として使う親 workflow の書き込み期限（`failbackUntil`）まで、他の workflow は触れません。prepare が起動中の On-Demand host も、今回の起動の readiness が証明されるか prepare の書き込み期間が終わるまで、recovery の対象にしません。
 
 ### Why this architecture
 
-- **ALB と NAT Gateway を使わない** — 低トラフィックの Demo では固定費が価値を上回るため、EC2 を public subnet に置き EIP と Security Group で制御し、RDS は private subnet に残します。
-- **CloudFront を前段に置く** — TLS 終端、geo restriction、origin 隠蔽をマネージドで得られ、EC2 の SG は CloudFront prefix list のみ許可します。SG だけでは経路を強制できないため、Nginx が共有 secret header を検証します。
+- **ALB と NAT Gateway を使わない** — 低トラフィックの Demo では固定費が価値を上回るため、host を public subnet に置き、Security Group は CloudFront の prefix list だけを許可します。SG だけでは経路を強制できないため、Nginx が共有 secret header を検証します。RDS は private subnet に残します。
+- **Spot を主系、On-Demand を cold standby に** — Spot で compute コストを下げつつ、Spot が取れない・中断されるときの受け皿として、停止中は EBS 分しか課金されない On-Demand host を残します。
+- **origin の切り替えは Elastic IP で** — CloudFront の origin 名と DNS は固定のまま、EIP の関連付けだけを動かします。DNS の TTL 待ちも distribution の更新も不要です。
+- **運用を state machine と lease で表す** — 起動・切り替え・停止を cron script ではなく Step Functions で実装し、判断条件と失敗状態を定義として残します。複数の workflow が同時に動いても、DynamoDB の lease と fencing で書き込めるのは 1 つだけです。
+- **origin TLS state の永続化** — Spot host は置き換わる前提のため、Let's Encrypt の証明書と ACME account を private S3 に保存し、起動時に復元します。起動のたびに発行すると duplicate certificate の rate limit に到達するためです。
 - **immutable なリリース成果物** — image tag は full Git SHA で `latest` を禁止し、実行中のイメージとコミットが常に一対一で対応します。
-- **secret を image に入れない** — 設定は runtime 環境変数として注入し、値は Parameter Store の SecureString から instance role で取得します。CI が image 内に secret がないことを検証します。
-- **desired state による収束** — デプロイ対象の SHA を Parameter Store に記録するため、EC2 停止中でもデプロイは失敗せず、起動時に systemd unit が収束させます。
+- **secret を image に入れない** — 設定は runtime 環境変数として注入し、値は Parameter Store の SecureString から取得します。CI が image 内に secret がないことを検証します。
 
-### Planned Next Demo Architecture
+### Cost Optimization
 
-次の目標は、origin host を**置き換え可能・停止可能な構成にすること**です。
+- Spot（t3a.medium）を主系にし、On-Demand host は停止状態で待機
+- 平日 08:00〜22:00 JST 以外は ECS・On-Demand host・RDS を停止
+- ALB・NAT Gateway・WAF・Multi-AZ・ElastiCache を使わず、Valkey は sidecar
+- ECS のログは CloudWatch Logs に 7 日保持
+- 月額 Budget（税込 30.30 USD）で 70 / 90 / 100% を通知
 
-```
-CloudFront → HTTPS origin (EIP) → ECS on EC2 Spot
-                                    ├─ Spring Boot
-                                    └─ Valkey sidecar
-                                  → RDS (private)
-```
-
-NAT Gateway を使わないコスト方針は維持したうえで、単一の長寿命 EC2 instance から、停止・置換を前提とした task ベースの構成へ移すことを目標にしています。
-
-その前提として、**origin TLS state の永続化**を準備しています。Let's Encrypt の証明書と ACME account を private S3 に tar で保持し、host が置き換わっても再発行せず復元する仕組みです。boot ごとに発行すると duplicate certificate の rate limit に到達するためです。
-
-> ECS / Spot の Terraform 実装はまだリポジトリに存在せず、上記は設計方針です。ALB + ECS/Fargate + Multi-AZ を含む長期的な production 参照設計は [aws-production.md](docs/architecture/aws-production.md) にあります。
+ALB + ECS/Fargate + Multi-AZ を含む本番想定の参照設計は [aws-production.md](docs/architecture/aws-production.md) にあります。
 
 ## Core Features
 
@@ -172,6 +219,8 @@ flowchart TD
 - **Migration guard** — 最後に正常稼働した release と今回の commit の間に Flyway の migration ファイルまたは設定の差分があれば、publish job を fail-closed で止めます。対象 SHA は「保留中の migration release」として Parameter Store に記録され、手動 release の入力になります。
 - **3 つの release state** — 「デプロイすべき SHA」「最後に正常稼働した SHA」「migration 待ちの SHA」を Parameter Store で管理します。ロールバック先が存在しない release は publish 時点で拒否します。
 - **build-only CI** — CI は API image を publish するだけで、desired SHA の記録や host へのデプロイは行いません（Phase 6C-5c D3）。API の release は Terraform の `ecs_api_image_sha` を pin する PR と、承認済みの plan / apply で行います。
+- **本番と計測で同じ container 定義** — Spot host のサイズを決めるための計測用 ECS stack は、本番と同じ Terraform の local から container 定義を生成します。本番の task definition を provider が読み戻した値に依存しないため、本番の task definition を置き換える apply でも計測側の plan が apply 中に変わらず、image や CORS などの設定は常に本番と一致します。
+- **CI の高速化** — runtime の plan gate は 397 個の mutant でテスト自体の検出力を確認しています。mutant ごとに fork して並列に実行し、最初の assertion failure で打ち切ります。さらに mutant を 8 つの shard に分けて並列の job で実行し、全 shard の結果を集計して 397 個がそれぞれ一度ずつ kill されたことを確認します。mutant の数と検証の強さは変えずに、全 mutation を実行する CI を 260.1 分から 7.9〜9.9 分に短縮しました（約 96〜97%、実測）。gate が読まないと確認できた変更では mutation を省略し、アプリケーションだけの変更は約 3 分（実測）、cold standby と無関係な Terraform の変更も約 3 分の見込みです（推定）。
 - **frontend / backend の順序** — frontend のデプロイは API image の publish 成功を前提とします。migration guard で止まった release で frontend だけが先行すると、稼働中の backend に存在しない endpoint を呼び出すためです。CI は API をデプロイしないため、新しい endpoint を必要とする frontend は、対応する `ecs_api_image_sha` の apply 後に `demo-frontend` の承認を行います。
 - **short-lived credential** — GitHub Actions は OIDC で AWS role を assume します。static な access key は保存していません。
 
@@ -182,12 +231,13 @@ flowchart TD
 | 認証 / 認可 | JWT。`/api/admin/**` は `ROLE_ADMIN`、ユーザーは自分の注文のみ操作可能 |
 | 情報漏洩の抑止 | 他人の注文への操作は「権限なし」ではなく「存在しない」として応答し、ID の実在を推測させない |
 | DB 接続 | `sslMode=verify-full` と RDS Tokyo CA bundle。system trust store への fallback を無効化 |
-| Cache 接続 | Demo では Valkey を host に公開せず、Spring Boot と同一 host の private Docker network 内からのみ到達させます。この構成では TLS と認証を使わない Demo 限定の明示的な例外としています。production profile では Valkey の TLS と username / password を必須にします |
-| Secret | image に含めず、Parameter Store の SecureString から instance role で取得 |
+| Cache 接続 | Demo では Valkey を外部に公開せず、Spring Boot と同じ host の中からのみ到達させます（ECS host では 127.0.0.1 に bind、On-Demand host では private Docker network）。この構成では TLS と認証を使わない Demo 限定の明示的な例外としています。production profile では Valkey の TLS と username / password を必須にします |
+| Secret | image に含めず、Parameter Store の SecureString から取得 |
+| IMDS | host network の container から instance role の認証情報を取得できないよう、ECS host では root 以外のプロセスから IMDS への通信を遮断 |
 | Container | multi-stage build、non-root 実行 |
 | API ドキュメント | OpenAPI UI は production profile で既定無効 |
-| ネットワーク | RDS は private。EC2 への直接アクセスは SG で遮断し、Nginx が origin header を検証 |
-| AWS 認証 | GitHub OIDC による短期認証情報のみ |
+| ネットワーク | RDS は private。host への直接アクセスは SG で遮断し、Nginx が origin header を検証 |
+| AWS 認証 | GitHub OIDC による短期認証情報のみ。運用 workflow の role は対象 resource を ARN で限定 |
 
 ## Tech Stack
 
@@ -197,9 +247,9 @@ flowchart TD
 | Persistence | MariaDB 10.11, MyBatis, Flyway |
 | Cache / Session | Valkey (Redis protocol) |
 | Frontend | React 19, TypeScript, Vite, React Router, i18next |
-| Infrastructure | AWS (CloudFront, S3, EC2, RDS, ECR, SSM, EventBridge), Terraform |
+| Infrastructure | AWS (CloudFront, S3, ECS on EC2 Spot, EC2, RDS, ECR, Step Functions, DynamoDB, EventBridge, SSM, SNS, Route 53, ACM), Terraform |
 | CI/CD | GitHub Actions, GitHub OIDC |
-| Runtime | Docker, Nginx |
+| Runtime | Amazon ECS, Docker, Nginx |
 | Testing | JUnit 5, Testcontainers, Vitest |
 
 ## Repository Structure
@@ -209,7 +259,7 @@ apps/api          Kotlin / Spring Boot API（domain / application / infra / pres
 apps/store-web    Store frontend（React + TypeScript）
 apps/admin-web    Admin frontend（React + TypeScript）
 packages          workspace 共有パッケージ（contracts / i18n / ui / config）
-infra/terraform   AWS Demo 環境の Terraform
+infra/terraform   AWS Demo 環境（Step Functions 定義を含む）と IAM 権限の Terraform
 infra/runtime     デプロイ・収束・ホスト設定スクリプトとその検証スイート
 docs              アーキテクチャ設計と ADR
 ```
@@ -251,22 +301,42 @@ npm run lint  --workspace=store-web
 npm run build --workspace=store-web
 ```
 
-`integrationTest` には checkout / refund の orchestration、同時実行、DB 制約、migration upgrade の検証が含まれます。デプロイスクリプトは `infra/runtime/demo/*.test.sh` に独自の検証スイートを持ち、CI から実行されます。
+`integrationTest` には checkout / refund の orchestration、同時実行、DB 制約、migration upgrade の検証が含まれます。デプロイスクリプトは `infra/runtime/demo/*.test.sh` に、Step Functions の定義と Terraform の plan gate は `infra/terraform/demo/scripts` に独自の検証スイート（mutation test を含む）を持ち、CI から実行されます。
 
 ## Status & Roadmap
 
-**Completed** — 認証・商品・カテゴリ・検索・カート・注文、Checkout と決済 orchestration、Refund orchestration と server-side reconcile、AWS Demo 環境の Terraform 化、GitHub OIDC による自動デプロイ、migration guard と release state 管理、起動時収束
+**Completed**
 
-**In Progress** — 置き換え可能な origin host の前提となる origin TLS state 永続化の準備
+- 認証・商品・カテゴリ・検索・カート・注文、Checkout と決済 orchestration、Refund orchestration と server-side reconcile
+- AWS Demo 環境の Terraform 化、GitHub OIDC、build-only CI、migration guard と release state 管理
+- ECS on EC2 Spot と Valkey sidecar、origin TLS state の S3 永続化
+- On-Demand cold standby と、Step Functions / DynamoDB による runtime 制御（5 workflow）の本番適用
+- 定時運用（本番）: 2026-12-07 22:00 の day-close（22:30 に完了）と 22:30 の RDS 停止、2026-12-08 07:15 の day-open（Spot を origin として 07:55 に完了）と 08:00 の ready-check が、手動の操作なしで成功。初回（2026-12-07）の定時起動は、Scheduler 入力の escape 不具合を workflow の入力検証が拒否し、何も変更せずに停止したため、修正を適用しています
+- 自動 failover: リハーサルで Spot から On-Demand への切り替えを確認。2026-12-07 の本番では、Spot を待てない時刻の起動で od-standby が On-Demand host を自動で起動して origin とし、API の応答（HTTP 200）を確認
+- 自動 failback: 2026-12-07 の本番で、On-Demand host の稼働から 1 時間後の 11:00 の origin-guard tick を起点に、手動の操作なしで Spot へ戻ることを確認（mode `spot-active`、EIP holder が Spot、On-Demand host 停止、ECS task 1/1、API HTTP 200、runtime lock 解放）。ただし、failback を開始した親 workflow は、子の停止処理が先に lease を取得したため lease を再取得できず `FAILED` で終了しました（状態は正しい）。この競合は 2026-12-08 に修正を適用しています（下記のとおり本番では未確認）
+- 独自ドメイン（`demo.yoonec.dev` / `admin.yoonec.dev` / `api.yoonec.dev`）: 2026-12-07 に適用し、HTTPS、API の応答、CORS を確認
+- 計測用 ECS stack の container 定義を本番と共通化（2026-12-08）
+- plan gate の mutation test の並列化と 8 shard 分割による CI の短縮（260.1 分 → 7.9〜9.9 分、約 96〜97%、実測。mutant 397 個は維持）
+
+**オフラインテストで確認済み・本番では未確認**
+
+- runtime workflow の改善（2026-12-08 適用）: 障害ではないイベントによる `FAILED` と SNS 通知、failback 中の lease 競合、prepare 中の On-Demand host に対する早すぎる recovery を修正。ASL の replay テスト（442 件）と mutation test（1,018 mutant）で確認済みで、本番での効果は 2026-12-08 以降の通常運用で確認します
+- 本番で Spot の稼働中に Spot を失った場合の failover（リハーサルでのみ確認）
+- failback で Spot の end-to-end 確認が失敗した場合の On-Demand host への復帰と、failback を開始した親 workflow が異常終了した場合の On-Demand host の停止（ASL の replay テストのみ）
+
+**In Progress**
+
+- Amazon Cognito による認証: 認証設計の方針を Auth0 から Amazon Cognito に変更し、次の開発項目として着手
 
 **Planned**
 
-- ECS on EC2 Spot と Valkey sidecar への移行
 - 実決済 provider adapter の導入。現在は mock gateway であり、同一 idempotency key の replay 保証または provider の status lookup のいずれかを導入前に確認する必要があります
+- Valkey の永続化方針の見直し。現在の sidecar は永続化しないため、host の置き換えと夜間停止でカートの内容は失われます（Demo として許容している制約）
 
 ## Documentation
 
 - [Demo AWS Architecture](docs/architecture/aws-demo.md) — Demo 環境の設計意図、ネットワーク境界、コスト試算
 - [Production AWS Architecture](docs/architecture/aws-production.md) — 本番想定の参照設計
-- [ADR-001](docs/adr/ADR-001-cost-optimized-demo-aws.md) — Demo で ALB / ECS / NAT Gateway を採用しなかった判断
+- [ADR-001](docs/adr/ADR-001-cost-optimized-demo-aws.md) — 当初の単一 EC2 構成で ALB / ECS / NAT Gateway を採用しなかった判断（ECS は後に EC2 Spot 上で採用）
+- [Access Terraform](infra/terraform/access/README.md) — Terraform の Plan / Apply 権限と guardrail
 - [Runtime deployment](infra/runtime/demo/README.md) / [Terraform](infra/terraform/demo/README.md) — 運用手順とインフラ構成
