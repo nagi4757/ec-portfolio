@@ -30,11 +30,13 @@ Set `PRODUCT_ID` to the ID recorded for this test. Run the following in Bash wit
     --data-urlencode 'size=1' -o "$body" -w '%{http_code}' "$api") || exit 1
   [[ "$status" == 200 ]] || { echo "Expected search 200, got $status" >&2; exit 1; }
   jq -e '.total == 0 and .items == []' "$body" >/dev/null || exit 1
+
+  echo "PASS: product $PRODUCT_ID returns 404 PRODUCT_NOT_FOUND and the E2E- search returns 0 items"
 )
 ```
 
-If the search returns matches, inspect their IDs and owners before taking any action. The keyword search can also match the string inside a name. A 403, timeout, 5xx, unexpected JSON or a positive count leaves verification open.
+The block prints `PASS: ...` and exits with status 0 only when both checks pass. Any other outcome exits with status 1 without printing `PASS`. If the search returns matches, inspect their IDs and owners before taking any action. The keyword search can also match the string inside a name. A 403, timeout, 5xx, unexpected JSON or a positive count leaves verification open.
 
-## December 8 incident
+## 2026-12-08 incident
 
 After the operator deactivated ID 4 in Admin, the public detail returned `404 PRODUCT_NOT_FOUND`, the `E2E` search returned zero matches, and the item disappeared from the Store. Public items 1–3 were unchanged. These observations support deactivation indirectly. The stored `active` value and the original creator were not independently verified. [Issue #118](https://github.com/nagi4757/ec-portfolio/issues/118)

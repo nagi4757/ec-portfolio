@@ -61,7 +61,7 @@ Implemented on the main branch:
 | Orders | List / detail, cancel an unpaid legacy order | List / detail, status changes along a server-side transition table |
 | Refunds | Request a refund, resume an unsettled refund (reconcile) | Process refunds, including customer-initiated ones, and reconcile |
 
-On December 8, product ID 4 was no longer visible in the Store or through the public API. Screenshots are deferred until the translations have been verified on the Demo. [Demo test product runbook](demo-e2e-catalog.md)
+On 2026-12-08, product ID 4 was no longer visible in the Store or through the public API. Screenshots are deferred until the translations have been verified on the Demo. [Demo test product runbook](demo-e2e-catalog.md)
 
 ## Technical highlights
 
