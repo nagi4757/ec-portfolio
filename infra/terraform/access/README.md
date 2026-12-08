@@ -3193,10 +3193,14 @@ every Demo change since Phase 6C-3 does.
 Maintained by hand; this root does not manage it. The only placeholder is
 `<ACCOUNT_ID>`, filled when the policy is created (step 2 of the order below).
 
-`scripts/policy-gate.sh canonical` of this block as written (placeholder
-included): `9a175a98162ab20ba88aa4fca61ed41bbc9a71fc72030bedd8be4fd241d137d1`.
-5 statements, 21 actions, 1,824 of the 6,144 non-whitespace characters a
-managed policy allows (filled).
+The policy has two versions. Version 1 is the block below and is the default
+only while the user pool is created; version 2 is the same document without
+the statement `TagDemoUserPoolOnCreate` (step 5 of the order below).
+
+| Version | `scripts/policy-gate.sh canonical` (placeholder included) | Statements | Actions | Non-whitespace characters (filled, of 6,144) |
+| --- | --- | ---: | ---: | ---: |
+| 1 | `fc9b1e93bfd8451a95ad9287eb31b8bbc55dfaab6772fa5549fb1edcd99c925b` | 6 | 21 | 2,258 |
+| 2 | `3733d846a3b3b7c9915956161bad0355dcc04f637779c5eb5491939a7838b46e` | 5 | 21 | 1,908 |
 
 ```json
 {
@@ -3216,7 +3220,7 @@ managed policy allows (filled).
       }
     },
     {
-      "Sid": "TagNewDemoUserPool",
+      "Sid": "TagDemoUserPoolOnCreate",
       "Effect": "Allow",
       "Action": "cognito-idp:TagResource",
       "Resource": "arn:aws:cognito-idp:ap-northeast-1:<ACCOUNT_ID>:userpool/*",
@@ -3224,6 +3228,24 @@ managed policy allows (filled).
         "StringEquals": {
           "aws:RequestTag/Project": "ec-portfolio",
           "aws:RequestTag/Environment": "demo"
+        },
+        "ForAllValues:StringEquals": {
+          "aws:TagKeys": ["Environment", "Name", "Owner", "Project"]
+        }
+      }
+    },
+    {
+      "Sid": "TagDemoUserPool",
+      "Effect": "Allow",
+      "Action": "cognito-idp:TagResource",
+      "Resource": "arn:aws:cognito-idp:ap-northeast-1:<ACCOUNT_ID>:userpool/*",
+      "Condition": {
+        "StringEquals": {
+          "aws:ResourceTag/Project": "ec-portfolio",
+          "aws:ResourceTag/Environment": "demo"
+        },
+        "ForAllValues:StringEquals": {
+          "aws:TagKeys": ["Environment", "Name", "Owner", "Project"]
         }
       }
     },
@@ -3303,15 +3325,25 @@ the Service Authorization Reference for `cognito-idp`.
 - `CreateUserPool` and `DescribeUserPoolDomain` have no resource-level
   permission, so their resource is `*`. The conditions bind them to the region
   and, for the create, to the project tags.
-- `TagResource` accepts only a request that carries both project tags. Cognito
-  documents tagging permissions next to `CreateUserPool` when tags are
-  propagated. Whether a direct `CreateUserPool` with `UserPoolTags` is also
-  authorized against `TagResource` is not documented, and this statement
-  covers that case. A new pool has no tags yet, so this statement cannot also
-  require `aws:ResourceTag`; this role could therefore put both project tags on
-  another user pool of the account and bring it into scope. That is the limit
-  of tag-based scoping here: such a call is itself a Terraform change of this
-  role, reviewed in its plan.
+- `TagResource`:
+  - A `CreateUserPool` that carries `UserPoolTags` also needs `TagResource`:
+    the Service Authorization Reference lists it among the actions of the
+    `CreateUserPool` operation, and the Cognito developer guide says the same
+    for CloudFormation. AWS provider 6.62.0 sends the project tags in
+    `CreateUserPool`. After the create it changes tags only through
+    `TagResource` and `UntagResource`; its `UpdateUserPool` sends no tags.
+  - `TagDemoUserPool` changes tags only on a pool that already carries both
+    project tags, and only with the keys the Demo provider sets (`Project`,
+    `Environment`, `Owner`, `Name`). It cannot bring another pool into scope.
+  - `TagDemoUserPoolOnCreate` is the exception the create needs. A new pool has
+    no tags yet, so the statement cannot require `aws:ResourceTag`, and
+    Cognito has no condition key that tells a create from a later call. While
+    it is in the default version, this role could put both project tags on
+    another user pool of the account and bring it into scope. It is therefore
+    in version 1 only, which is the default from step 2 until step 5 of the
+    order below: right after the Demo apply that creates the pool. With
+    version 2 another create is expected to fail closed when Cognito authorizes
+    its tags, and needs a reviewed policy version.
 - `ManageDemoUserPool` creates and updates the pool, its MFA configuration, the
   domain, the app clients, the group and the managed login branding.
 - The reads are those of the Plan document below. The managed login branding
@@ -3334,9 +3366,10 @@ the Service Authorization Reference for `cognito-idp`.
     `iam:PassRole`, SES and SNS.
 
 Not verified offline: that Cognito evaluates `aws:ResourceTag` for each of
-these actions as the Service Authorization Reference lists. A miss fails
-closed with an AccessDenied in the first credentialed Demo plan or apply,
-which is a STOP.
+these actions as the Service Authorization Reference lists, and which resource
+it evaluates for the `TagResource` of a `CreateUserPool` (granted here on
+`userpool/*`). A miss fails closed with an AccessDenied in the first
+credentialed Demo plan or apply, which is a STOP.
 
 ### Plan read (`policy_plan_cognito.tf`)
 
@@ -3364,9 +3397,9 @@ a STOP.
 1. `ECPortfolioAccessAdmin`: replace its inline policy with the rendering of the
    document above from merged `main` (see
    [Changing the `ECPortfolioAccessAdmin` policy](#changing-the-ecportfolioaccessadmin-policy)).
-2. An administrator renders `ECPortfolioTerraformApplyCognito` from merged
-   `main` with `<ACCOUNT_ID>` filled, checks its canonical SHA-256 against the
-   one recorded here, creates the policy and attaches it to
+2. An administrator renders version 1 of `ECPortfolioTerraformApplyCognito`
+   from merged `main` with `<ACCOUNT_ID>` filled, checks its canonical SHA-256
+   against the one recorded here, creates the policy and attaches it to
    `ECPortfolioTerraformApply`. Discovery: Apply carries 19 customer managed
    policy references and Plan 7. Apart from the new reference, the baseline
    equals the previous one.
@@ -3375,6 +3408,10 @@ a STOP.
    Then apply, convergence and a discovery.
 4. The Demo root: the Cognito resources, in their own change, with a
    credentialed plan and a separately approved apply.
+5. Right after that apply and its convergence: the administrator renders
+   version 2, checks its canonical SHA-256 against the one recorded here,
+   creates it as the default version and deletes version 1. The default
+   version then reads back with the version 2 SHA-256.
 
 Rollback: detach the policy and remove the Plan document. A Cognito resource
 the Demo root already created then fails closed with an AccessDenied on the
