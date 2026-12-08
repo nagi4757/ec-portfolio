@@ -138,7 +138,7 @@ export default function CheckoutPage() {
             </main>
         )
     }
-    if (loading) return <main style={pageStyle}>Loading...</main>
+    if (loading) return <main style={pageStyle}>{t('store.common.loading')}</main>
     if (!cart) {
         return (
             <main style={pageStyle}>

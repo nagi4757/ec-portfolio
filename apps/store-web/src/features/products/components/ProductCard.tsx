@@ -55,7 +55,7 @@ export function ProductCard({ product }: { product: ProductResponse }) {
                         <img src={product.imageUrl} alt={product.name}
                              style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
                     ) : (
-                        <div style={styles.noImg}>No Image</div>
+                        <div style={styles.noImg}>{t('store.common.noImage')}</div>
                     )}
                 </div>
                 <div style={{ padding: 12 }}>

@@ -67,31 +67,31 @@ export default function AdminOrderListPage() {
         }
     }
 
-    if (loading) return <div style={{ padding: 24 }}>Loading...</div>
-    if (error)   return <div style={{ padding: 24, color: 'crimson' }}>Error: {error}</div>
+    if (loading) return <div style={{ padding: 24 }}>{t('admin.common.loading')}</div>
+    if (error)   return <div style={{ padding: 24, color: 'crimson' }}>{t('admin.common.error', { message: error })}</div>
 
     const orders = data?.items ?? []
 
     return (
         <div style={{ padding: 24 }}>
-            <h1 style={{ marginTop: 0 }}>주문 관리</h1>
+            <h1 style={{ marginTop: 0 }}>{t('admin.order.listTitle')}</h1>
             <div style={{ marginBottom: 12, color: '#555', fontSize: 14 }}>
-                총 {data?.total ?? 0}건 / {data?.page ?? 1}페이지
+                {t('admin.common.summary', { total: data?.total ?? 0, page: data?.page ?? 1 })}
             </div>
 
             {orders.length === 0 ? (
-                <div>주문이 없습니다.</div>
+                <div>{t('admin.order.empty')}</div>
             ) : (
                 <div style={{ overflowX: 'auto' }}>
                     <table style={{ ...tableStyle, minWidth: 840 }}>
                         <thead>
                             <tr style={{ background: '#f7f8fa' }}>
-                                <th style={th}>주문 번호</th>
-                                <th style={th}>회원 ID</th>
-                                <th style={th}>상태</th>
-                                <th style={th}>합계</th>
-                                <th style={th}>주문일시</th>
-                                <th style={th}>상태 변경</th>
+                                <th style={th}>{t('admin.order.columns.number')}</th>
+                                <th style={th}>{t('admin.order.columns.userId')}</th>
+                                <th style={th}>{t('admin.order.columns.status')}</th>
+                                <th style={th}>{t('admin.order.columns.total')}</th>
+                                <th style={th}>{t('admin.order.columns.orderedAt')}</th>
+                                <th style={th}>{t('admin.order.columns.changeStatus')}</th>
                             </tr>
                         </thead>
                         <tbody>
@@ -150,7 +150,7 @@ export default function AdminOrderListPage() {
 
             <div style={{ display: 'flex', gap: 8, marginTop: 20 }}>
                 <button onClick={() => setPage((p) => Math.max(1, p - 1))} disabled={(data?.page ?? 1) <= 1}>
-                    이전
+                    {t('admin.common.previous')}
                 </button>
                 <span style={{ alignSelf: 'center', fontSize: 14 }}>
                     {data?.page ?? 1} / {Math.max(1, data?.totalPages ?? 1)}
@@ -159,7 +159,7 @@ export default function AdminOrderListPage() {
                     onClick={() => setPage((p) => p + 1)}
                     disabled={(data?.totalPages ?? 0) === 0 || (data?.page ?? 1) >= (data?.totalPages ?? 1)}
                 >
-                    다음
+                    {t('admin.common.next')}
                 </button>
             </div>
         </div>

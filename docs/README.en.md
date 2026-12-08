@@ -43,7 +43,7 @@ This README keeps these states apart:
 | API | <https://api.yoonec.dev> |
 
 - **Hours**: the API runs on weekdays, 08:00–22:00 JST, and is stopped at night and on weekends. The Store and Admin are served from S3 + CloudFront and always load, but they cannot fetch data while the API is stopped.
-- **Language**: the UI defaults to Japanese; both the Store and Admin switch between Japanese and Korean (some text is not translated yet, see [Known issues](#known-issues)).
+- **Language**: the UI defaults to Japanese; both the Store and Admin switch between Japanese and Korean. Every on-screen string comes from the ja / ko translation resources, and tests check that the keys match and that no text is hardcoded.
 - **Domains**: the three CloudFront distributions have custom domains. The default CloudFront domains (`*.cloudfront.net`) stay valid; the frontends call the API and the runtime end-to-end checks run through them.
 - **Release timing**: a release that includes a DB migration requires a manual release for safety, so the Demo can lag behind main.
 
@@ -300,7 +300,7 @@ Deployment and operations: [infra/runtime/demo/README.md](../infra/runtime/demo/
 
 ### Known issues
 
-- Some text on the Store product list (heading, search fields, sort, paging) is not translated and shows in Korean even in the Japanese UI
+- Untranslated Store / Admin text that showed in Korean or English even in the Japanese UI is fixed on main ([#117](https://github.com/nagi4757/ec-portfolio/issues/117)). The Demo picks it up with the next frontend deploy
 
 ## Documentation
 

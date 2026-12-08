@@ -119,11 +119,11 @@ export default function AdminProductEditPage() {
         </div>
     )
 
-    if (isEdit && (loading || initial?.id !== productId)) return <div style={{ padding: 24 }}>Loading...</div>
+    if (isEdit && (loading || initial?.id !== productId)) return <div style={{ padding: 24 }}>{t('admin.common.loading')}</div>
 
     return (
         <div style={{ padding: 24 }}>
-            <h1>{isNew ? '상품 등록' : `상품 수정 #${id}`}</h1>
+            <h1>{isNew ? t('admin.product.createTitle') : t('admin.product.editTitle', { id })}</h1>
             {saveError && <p role="alert" style={{ color: '#e53e3e' }}>{t(saveError)}</p>}
             {(saveError === STOCK_CONFLICT || saveError === CHANGED_SINCE_LOAD) && (
                 // Refetches from the server; the new key rebuilds the form from that

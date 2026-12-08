@@ -29,16 +29,16 @@ export default function ProductDetailPage() {
         setErr(null);
         ProductAPI.get(Number(id))
             .then(setData)
-            .catch((e: unknown) => setErr(e instanceof Error ? e : new Error('Unable to load product.')))
+            .catch((e: unknown) => setErr(e instanceof Error ? e : new Error()))
             .finally(() => setLoading(false));
     }, [id]);
 
-    if (loading) return <div style={{ padding: 24 }}>Loading...</div>;
+    if (loading) return <div style={{ padding: 24 }}>{t('store.common.loading')}</div>;
     if (err) return (
         <div role="alert" style={{ padding: 24, color: 'crimson' }}>
             {isApiErrorCode(err, 'PRODUCT_NOT_FOUND')
                 ? t('store.errors.api.productNotFound')
-                : `Error: ${err.message}`}
+                : t('store.common.error', { message: err.message || t('store.products.loadFailed') })}
         </div>
     );
     if (!data) return <div style={{ padding: 24 }}>{t('store.errors.api.productNotFound')}</div>;
@@ -71,13 +71,13 @@ export default function ProductDetailPage() {
 
     return (
         <div style={{ padding: 'clamp(12px, 4vw, 24px)', maxWidth: 960, margin: '0 auto' }}>
-            <Link to="/" style={{ display: 'inline-block', marginBottom: 16 }}>← 목록으로</Link>
+            <Link to="/" style={{ display: 'inline-block', marginBottom: 16 }}>← {t('store.products.backToList')}</Link>
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: 20 }}>
                 <div style={{ border: '1px solid #eee', borderRadius: 12, overflow: 'hidden', background: '#fff' }}>
                     {data.imageUrl ? (
                         <img src={data.imageUrl} alt={data.name} style={{ width: '100%', objectFit: 'cover' }} />
                     ) : (
-                        <div style={{ height: 320, display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#888' }}>No Image</div>
+                        <div style={{ height: 320, display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#888' }}>{t('store.common.noImage')}</div>
                     )}
                 </div>
                 <div>
@@ -90,12 +90,12 @@ export default function ProductDetailPage() {
                             ? t('store.stock.outOfStock')
                             : t('store.stock.remaining', { count: data.stockQuantity })}
                     </div>
-                    <p style={{ lineHeight: 1.6, color: '#333' }}>{data.description ?? '상품 설명 없음'}</p>
+                    <p style={{ lineHeight: 1.6, color: '#333' }}>{data.description ?? t('store.products.noDescription')}</p>
                     <div style={{ marginTop: 16, display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                         <button onClick={addToCart} disabled={adding || data.stockQuantity === 0}>
                             {adding ? t('store.cart.adding') : t('store.cart.add')}
                         </button>
-                        <Link to="/cart">장바구니로 이동</Link>
+                        <Link to="/cart">{t('store.products.goToCart')}</Link>
                     </div>
                     {feedback && (
                         <div style={{ marginTop: 10, fontSize: 14, color: feedback.kind === 'success' ? '#2b6cb0' : 'crimson' }}>

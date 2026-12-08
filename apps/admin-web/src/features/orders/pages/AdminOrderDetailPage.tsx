@@ -33,7 +33,7 @@ export default function AdminOrderDetailPage() {
 
     const loadOrder = useCallback(async () => {
         if (!id) {
-            setError('주문 ID가 없습니다.')
+            setError(t('admin.order.missingId'))
             setLoading(false)
             return
         }
@@ -141,43 +141,43 @@ export default function AdminOrderDetailPage() {
         }
     }
 
-    if (loading) return <div style={{ padding: 24 }}>Loading...</div>
+    if (loading) return <div style={{ padding: 24 }}>{t('admin.common.loading')}</div>
     if (error) {
         return (
             <div style={{ padding: 24 }}>
-                <div style={{ color: 'crimson', marginBottom: 12 }}>Error: {error}</div>
-                <button onClick={() => navigate('/orders')}>목록으로 돌아가기</button>
+                <div style={{ color: 'crimson', marginBottom: 12 }}>{t('admin.common.error', { message: error })}</div>
+                <button onClick={() => navigate('/orders')}>{t('admin.order.backToListButton')}</button>
             </div>
         )
     }
-    if (!order) return <div style={{ padding: 24 }}>주문을 찾을 수 없습니다.</div>
+    if (!order) return <div style={{ padding: 24 }}>{t('admin.errors.api.orderNotFound')}</div>
 
     const nextStatuses = ORDER_STATUS_TRANSITIONS[order.status]
 
     return (
         <div style={{ padding: 'clamp(12px, 4vw, 24px)', maxWidth: 980, margin: '0 auto' }}>
             <Link to="/orders" style={{ display: 'inline-block', marginBottom: 12 }}>
-                ← 주문 목록
+                ← {t('admin.order.backToList')}
             </Link>
 
-            <h1 style={{ marginTop: 0 }}>주문 상세 #{order.id}</h1>
+            <h1 style={{ marginTop: 0 }}>{t('admin.order.detailTitle', { id: order.id })}</h1>
             <div style={summaryBox}>
                 <div>
-                    <div style={label}>주문 상태</div>
+                    <div style={label}>{t('admin.order.columns.status')}</div>
                     <span style={{ ...badgeStyle, background: statusColor[order.status] ?? '#555' }}>
                         {t(ORDER_STATUS_TRANSLATION_KEY[order.status])}
                     </span>
                 </div>
                 <div>
-                    <div style={label}>주문일시</div>
+                    <div style={label}>{t('admin.order.columns.orderedAt')}</div>
                     <div>{order.createdAt ?? '-'}</div>
                 </div>
                 <div>
-                    <div style={label}>총 금액</div>
+                    <div style={label}>{t('admin.order.columns.totalAmount')}</div>
                     <div style={{ fontWeight: 700 }}>{t('admin.money.amount', { amount: order.totalAmount })}</div>
                 </div>
                 <div>
-                    <div style={label}>상태 변경</div>
+                    <div style={label}>{t('admin.order.columns.changeStatus')}</div>
                     {nextStatuses.length > 0 ? (
                         <select
                             value=""
@@ -244,16 +244,16 @@ export default function AdminOrderDetailPage() {
                 )}
             </section>
 
-            <h2 style={{ margin: '20px 0 10px' }}>주문 아이템</h2>
+            <h2 style={{ margin: '20px 0 10px' }}>{t('admin.order.items')}</h2>
             <div style={{ overflowX: 'auto' }}>
                 <table style={{ ...tableStyle, minWidth: 680 }}>
                     <thead>
                         <tr style={{ background: '#f7f8fa' }}>
-                            <th style={th}>상품 ID</th>
-                            <th style={th}>상품명</th>
-                            <th style={th}>단가</th>
-                            <th style={th}>수량</th>
-                            <th style={th}>합계</th>
+                            <th style={th}>{t('admin.order.columns.productId')}</th>
+                            <th style={th}>{t('admin.order.columns.productName')}</th>
+                            <th style={th}>{t('admin.order.columns.unitPrice')}</th>
+                            <th style={th}>{t('admin.order.columns.quantity')}</th>
+                            <th style={th}>{t('admin.order.columns.total')}</th>
                         </tr>
                     </thead>
                     <tbody>

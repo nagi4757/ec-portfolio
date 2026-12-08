@@ -12,14 +12,14 @@ type ActionError = {
     fallback?: string
 }
 
-function toActionError(error: unknown, fallback: string): ActionError {
+function toActionError(error: unknown, fallbackKey: string): ActionError {
     if (isApiErrorCode(error, 'PRODUCT_NOT_AVAILABLE')) {
         return { messageKey: 'store.errors.api.productNotAvailable' }
     }
     if (isApiErrorCode(error, 'INSUFFICIENT_STOCK')) {
         return { messageKey: 'store.stock.insufficient' }
     }
-    return { fallback: error instanceof Error ? error.message : fallback }
+    return error instanceof Error ? { fallback: error.message } : { messageKey: fallbackKey }
 }
 
 export default function CartPage() {
@@ -27,7 +27,7 @@ export default function CartPage() {
     const navigate = useNavigate()
     const [cart, setCart] = useState<CartResponse | null>(null)
     const [loading, setLoading] = useState(true)
-    const [error, setError] = useState<string | null>(null)
+    const [error, setError] = useState<ActionError | null>(null)
     const [actionError, setActionError] = useState<ActionError | null>(null)
 
     const applyCart = useCallback((data: CartResponse) => {
@@ -43,7 +43,7 @@ export default function CartPage() {
             const data = await CartAPI.get()
             applyCart(data)
         } catch (e) {
-            setError(e instanceof Error ? e.message : '장바구니를 불러오지 못했습니다.')
+            setError(e instanceof Error ? { fallback: e.message } : { messageKey: 'store.checkout.loadFailed' })
         } finally {
             setLoading(false)
         }
@@ -70,7 +70,7 @@ export default function CartPage() {
             const data = await CartAPI.updateItem(productId, quantity)
             applyCart(data)
         } catch (e) {
-            setActionError(toActionError(e, '수량 변경에 실패했습니다.'))
+            setActionError(toActionError(e, 'store.cart.updateFailed'))
         }
     }
 
@@ -80,7 +80,7 @@ export default function CartPage() {
             const data = await CartAPI.removeItem(productId)
             applyCart(data)
         } catch (e) {
-            setActionError(toActionError(e, '상품 삭제에 실패했습니다.'))
+            setActionError(toActionError(e, 'store.cart.removeFailed'))
         }
     }
 
@@ -90,30 +90,36 @@ export default function CartPage() {
             const data = await CartAPI.clear()
             applyCart(data)
         } catch (e) {
-            setActionError(toActionError(e, '장바구니 비우기에 실패했습니다.'))
+            setActionError(toActionError(e, 'store.cart.clearFailed'))
         }
     }
 
     if (!authStore.isLoggedIn()) {
         return (
             <div style={{ padding: 24 }}>
-                <h1>장바구니</h1>
-                <p>장바구니는 로그인 후 이용할 수 있습니다.</p>
-                <button onClick={() => navigate('/login')}>로그인하러 가기</button>
+                <h1>{t('store.cart.title')}</h1>
+                <p>{t('store.cart.loginRequired')}</p>
+                <button onClick={() => navigate('/login')}>{t('store.common.goToLogin')}</button>
             </div>
         )
     }
 
-    if (loading) return <div style={{ padding: 24 }}>Loading...</div>
-    if (error) return <div style={{ padding: 24, color: 'crimson' }}>Error: {error}</div>
+    if (loading) return <div style={{ padding: 24 }}>{t('store.common.loading')}</div>
+    if (error) {
+        return (
+            <div style={{ padding: 24, color: 'crimson' }}>
+                {t('store.common.error', { message: error.messageKey ? t(error.messageKey) : error.fallback })}
+            </div>
+        )
+    }
 
     const items = cart?.items ?? []
     const hasUnavailableItems = items.some((item) => !item.available)
 
     return (
         <div style={{ padding: 'clamp(12px, 4vw, 24px)', maxWidth: 980, margin: '0 auto' }}>
-            <h1 style={{ marginTop: 0 }}>장바구니</h1>
-            <Link to="/" style={{ display: 'inline-block', marginBottom: 12 }}>← 쇼핑 계속하기</Link>
+            <h1 style={{ marginTop: 0 }}>{t('store.cart.title')}</h1>
+            <Link to="/" style={{ display: 'inline-block', marginBottom: 12 }}>← {t('store.common.continueShopping')}</Link>
 
             {actionError && (
                 <div role="alert" style={{ marginBottom: 12, color: 'crimson' }}>
@@ -122,7 +128,7 @@ export default function CartPage() {
             )}
 
             {items.length === 0 ? (
-                <div>장바구니가 비어 있습니다.</div>
+                <div>{t('store.checkout.emptyCart')}</div>
             ) : (
                 <>
                     <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
@@ -166,18 +172,18 @@ export default function CartPage() {
                                     {t('store.money.amount', { amount: item.lineAmount })}
                                 </div>
 
-                                <button onClick={() => removeItem(item.productId)}>삭제</button>
+                                <button onClick={() => removeItem(item.productId)}>{t('store.cart.remove')}</button>
                             </div>
                         ))}
                     </div>
 
                     <div style={{ marginTop: 20, borderTop: '1px solid #eee', paddingTop: 14 }}>
-                        <div>총 수량: {cart?.totalQuantity ?? 0}</div>
+                        <div>{t('store.cart.totalQuantity', { count: cart?.totalQuantity ?? 0 })}</div>
                         <div style={{ fontSize: 20, fontWeight: 700 }}>
-                            총 금액: {t('store.money.amount', { amount: cart?.totalAmount ?? 0 })}
+                            {t('store.cart.totalAmount', { amount: t('store.money.amount', { amount: cart?.totalAmount ?? 0 }) })}
                         </div>
                         <div style={{ marginTop: 10, display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                            <button onClick={clearCart}>장바구니 비우기</button>
+                            <button onClick={clearCart}>{t('store.cart.clear')}</button>
                             <button
                                 onClick={() => navigate('/checkout')}
                                 disabled={hasUnavailableItems}
