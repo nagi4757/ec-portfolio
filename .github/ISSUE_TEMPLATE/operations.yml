@@ -1,0 +1,47 @@
+name: インフラ・運用課題
+description: CI や運用で確認した事象と、その影響を報告します。
+body:
+  - type: markdown
+    attributes:
+      value: |
+        既存の Issue を検索し、同じ事象の場合は既存の Issue に追記してください。
+        この Issue は公開されます。ログや画像に含まれる認証情報（パスワード、トークン、Secret、アクセスキー）、個人情報、AWS アカウント ID やインスタンス ID などの内部識別子はマスキングしてください。環境変数の一覧や Terraform State は添付しないでください。
+        脆弱性が疑われる場合は、この Issue に詳細を書かず、[SECURITY.md](https://github.com/nagi4757/ec-portfolio/blob/main/SECURITY.md) の手順に従ってください。
+  - type: textarea
+    id: observed
+    attributes:
+      label: 確認した事象
+      description: 影響を受けた機能、発生時刻とタイムゾーン、公開できる状態値を記載してください。
+    validations:
+      required: true
+  - type: textarea
+    id: impact
+    attributes:
+      label: 影響と期待する状態
+      description: 利用者や後続ジョブへの影響、復旧と判断できる状態を記載してください。
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: 発生条件・再現手順
+      description: 事象が起きた操作やジョブ、条件を記載してください。再現できない場合は観測時刻と頻度を記載してください。再現のために実環境を操作する必要はありません。
+    validations:
+      required: true
+  - type: textarea
+    id: hypothesis
+    attributes:
+      label: 推定原因・未確認事項
+      description: 観測結果だけでは特定できない原因や範囲を、未確認の推定として記載してください。
+  - type: textarea
+    id: evidence
+    attributes:
+      label: 根拠・関連リンク
+      description: 公開できる範囲で、マスキング済みの観測結果、関連 Issue・PR・コミット・CI へのリンクを記載してください。
+  - type: textarea
+    id: completion
+    attributes:
+      label: 完了条件
+      description: 解決を判断できる結果を記載してください。解決時は変更内容、検証結果と根拠を追記し、未達の項目は継続して追跡します。
+    validations:
+      required: true
