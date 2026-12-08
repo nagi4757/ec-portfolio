@@ -3,11 +3,12 @@
 set -euo pipefail
 
 readonly SCRIPT_DIRECTORY="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-readonly SCOPE_SCRIPT="$SCRIPT_DIRECTORY/frontend-release-scope.sh"
+readonly SCOPE_SCRIPT="$SCRIPT_DIRECTORY/ci-release-scope.sh"
 readonly WORKFLOW_FILE="$SCRIPT_DIRECTORY/../../../.github/workflows/ci.yml"
 readonly TEST_REPOSITORY="example/ec-portfolio"
 readonly REAL_GIT="$(command -v git)"
 
+scope_target=frontend
 work_directory=""
 
 cleanup() {
@@ -22,7 +23,7 @@ cleanup() {
 trap cleanup EXIT
 
 fail() {
-    printf '[frontend-scope-test] FAIL: %s\n' "$*" >&2
+    printf '[ci-release-scope-test] FAIL: %s\n' "$*" >&2
     exit 1
 }
 
@@ -55,14 +56,14 @@ install_mocks() {
     cat >"$mock_directory/gh" <<'MOCK'
 #!/usr/bin/env bash
 set -euo pipefail
-printf '%s\n' "gh $*" >>"$MOCK_CALL_LOG"
+printf '%s\n' "gh ${1-} ${2-}" >>"$MOCK_CALL_LOG"
 
 [[ "$#" == 4 && "$1" == "api" && "$3" == "--jq" ]] || { echo "unexpected gh call: $*" >&2; exit 99; }
 path="$2"
 expression="$4"
 prefix="repos/$MOCK_REPOSITORY/deployments"
 
-if [[ "$path" == "$prefix?environment=demo-frontend&per_page=30" ]]; then
+if [[ "$path" == "$prefix?environment=demo-$MOCK_COMPONENT&ref=main&per_page=30" ]]; then
     [[ "${MOCK_LIST_FAIL-false}" != "true" ]] || { echo "HTTP 502" >&2; exit 1; }
     jq -r "$expression" "$MOCK_GH_DIRECTORY/deployments.json"
 elif [[ "$path" =~ ^repos/[^/]+/[^/]+/deployments/([0-9]+)/statuses\?per_page=100$ && "$path" == "$prefix/"* ]]; then
@@ -164,12 +165,13 @@ run_scope() {
         env PATH="$work_directory/bin:$PATH" \
             MOCK_CALL_LOG="$MOCK_CALL_LOG" \
             MOCK_REPOSITORY="$TEST_REPOSITORY" \
+            MOCK_COMPONENT="$scope_target" \
             MOCK_GH_DIRECTORY="$work_directory/gh" \
             GITHUB_REPOSITORY="$TEST_REPOSITORY" \
             GITHUB_OUTPUT="$scope_output_file" \
             RELEASE_SHA="$release_sha" \
             "$@" \
-            bash "$SCOPE_SCRIPT"
+            bash "$SCOPE_SCRIPT" "$scope_target"
     )
 }
 
@@ -192,8 +194,8 @@ assert_scope() {
     local output
 
     output="$(run_scope "$release_sha" "$@" 2>&1)" || fail "$description must be decided, not fail: $output"
-    [[ "$(cat "$scope_output_file")" == "frontend_changed=$expected" ]] ||
-        fail "$description: got [$(cat "$scope_output_file")] want [frontend_changed=$expected]"
+    [[ "$(cat "$scope_output_file")" == "required=$expected" ]] ||
+        fail "$description: got [$(cat "$scope_output_file")] want [required=$expected]"
     assert_reads_only "$description"
 }
 
@@ -225,7 +227,7 @@ set_deployments "101 $base_sha success,in_progress,waiting"
 # The shape of the Phase 6C-5c P3-a change: Terraform, its README and the
 # workflow file.
 p3a_sha="$(commit_on "$base_sha" "p3a" infra/terraform/demo/main.tf .github/workflows/ci.yml README.md)"
-assert_scope "A Terraform and workflow change" false "$p3a_sha"
+assert_scope "A Terraform and workflow change" true "$p3a_sha"
 access_sha="$(commit_on "$base_sha" "access" infra/terraform/access/README.md)"
 assert_scope "An access change" false "$access_sha"
 api_sha="$(commit_on "$base_sha" "api" apps/api/src/main/java/Api.java)"
@@ -233,7 +235,7 @@ assert_scope "An API change" false "$api_sha"
 runtime_sha="$(commit_on "$base_sha" "runtime" infra/runtime/demo/deploy-api.sh)"
 assert_scope "A host runtime change" false "$runtime_sha"
 assert_scope "The deployed commit itself" false "$base_sha"
-api_list_calls="$(grep -c "deployments?environment=demo-frontend&per_page=30" "$work_directory/calls.log")"
+api_list_calls="$(grep -c "deployments?environment=demo-frontend&ref=main&per_page=30" "$work_directory/calls.log")"
 [[ "$api_list_calls" == 1 ]] || fail "The scope must list the deployments exactly once."
 
 # --- pushes that change the frontends -----------------------------------------
@@ -262,6 +264,42 @@ assert_scope "An infrastructure push after the frontend change was deployed" fal
 set_deployments "102 $store_sha inactive,success,in_progress" "101 $base_sha inactive,success"
 assert_scope "A successful deployment later marked inactive" false "$infra_after_store_sha"
 
+# Each component is compared with its own environment, including when this push
+# is documentation-only and a previous release was cancelled or rejected.
+set_deployments "101 $base_sha success"
+assert_both() {
+    local path_sha="$1" backend="$2" frontend="$3"
+    scope_target=backend assert_scope "$4 (backend)" "$backend" "$path_sha"
+    scope_target=frontend assert_scope "$4 (frontend)" "$frontend" "$path_sha"
+}
+docs_sha="$(commit_on "$base_sha" docs README.md docs/guide.md apps/store-web/README.md apps/admin-web/README.md apps/api/README.md)"
+assert_both "$docs_sha" false false "Documentation only"
+assert_both "$api_sha" true false "Backend only"
+assert_both "$store_sha" false true "Frontend only"
+both_sha="$(commit_on "$api_sha" combined apps/admin-web/src/main.ts)"
+assert_both "$both_sha" true true "Combined release"
+shared_sha="$(commit_on "$base_sha" shared packages/contracts/src/index.ts)"
+assert_both "$shared_sha" false true "Shared web workspace"
+assert_both "$p3a_sha" true true "Release workflow"
+for path in infra/runtime/demo/publish-api-image.sh apps/api/src/main/resources/db/migration/V2__example.sql; do
+    assert_both "$(commit_on "$base_sha" backend "$path")" true false "$path"
+done
+assert_both "$(commit_on "$base_sha" frontend infra/runtime/demo/deploy-frontends.sh)" false true "Frontend publication script"
+assert_both "$(commit_on "$base_sha" scope infra/runtime/demo/ci-release-scope.sh)" true true "Shared scope script"
+docs_after_api="$(commit_on "$api_sha" docs README.md)"
+set_deployments "102 $api_sha failure,in_progress" "101 $base_sha success"
+assert_both "$docs_after_api" true false "Previous backend publication failed"
+set_deployments "102 $api_sha success" "101 $base_sha success"
+assert_both "$docs_after_api" false false "Previous backend publication completed"
+
+# A frontend may already have shipped while backend publication is still due.
+set_deployments "101 $base_sha success"
+scope_target=backend assert_scope "Backend still due" true "$both_sha"
+set_deployments "102 $both_sha success"
+scope_target=frontend assert_scope "Frontend already shipped" false "$both_sha"
+set_deployments "102 $api_sha in_progress" "101 $base_sha success"
+scope_target=backend assert_scope "An in-flight release may still finish" true "$docs_sha"
+
 # --- no usable baseline: deploy as before ------------------------------------
 set_deployments
 assert_scope "No deployment at all" true "$p3a_sha"
@@ -286,6 +324,9 @@ set_deployments "101 $base_sha success"
 printf '{"message":"Not Found"}' >"$work_directory/gh/statuses-101.json"
 scope_fails "A status response that is not a list" "Unable to read the statuses of deployment 101" "$p3a_sha"
 
+set_deployments "102 $api_sha unrecognized" "101 $base_sha success"
+scope_target=backend scope_fails "Unknown status before the baseline" "Unable to read the statuses" "$docs_after_api"
+
 set_deployments "101 $base_sha success"
 scope_fails "A malformed release SHA" "RELEASE_SHA must be a full lowercase Git SHA" "not-a-sha"
 scope_fails "A release commit missing from the checkout" "is not present" "0123456789abcdef0123456789abcdef01234567"
@@ -302,7 +343,7 @@ git_mock_directory="$work_directory/git-mock"
 mkdir -p "$git_mock_directory"
 printf '#!/usr/bin/env bash\nif [[ "${1-}" == diff ]]; then echo "fatal: simulated diff failure" >&2; exit 128; fi\nexec "%s" "$@"\n' "$REAL_GIT" >"$git_mock_directory/git"
 chmod 755 "$git_mock_directory/git"
-scope_fails "A git diff failure" "Unable to compare the frontend release inputs" "$p3a_sha" PATH="$git_mock_directory:$work_directory/bin:$PATH"
+scope_fails "A git diff failure" "Unable to compare the release inputs" "$p3a_sha" PATH="$git_mock_directory:$work_directory/bin:$PATH"
 printf '#!/usr/bin/env bash\nif [[ "${1-}" == merge-base ]]; then echo "fatal: simulated merge-base failure" >&2; exit 128; fi\nexec "%s" "$@"\n' "$REAL_GIT" >"$git_mock_directory/git"
 scope_fails "A git merge-base failure" "Unable to check whether" "$p3a_sha" PATH="$git_mock_directory:$work_directory/bin:$PATH"
 
@@ -313,7 +354,7 @@ done
 gh_calls="$(grep -E '(^|[^a-z_])gh ' "$SCOPE_SCRIPT" | grep -v '^ *#' || true)"
 [[ "$(printf '%s\n' "$gh_calls" | grep -c .)" == 2 ]] || fail "The scope script must make exactly its two gh reads."
 while IFS= read -r gh_call; do
-    [[ "$gh_call" =~ ^[[:space:]]*(listing|succeeded)=\"\$\(gh\ api\ \"repos/\$GITHUB_REPOSITORY/deployments[?/] ]] ||
+    [[ "$gh_call" =~ ^[[:space:]]*(listing|status)=\"\$\(gh\ api\ \"repos/\$GITHUB_REPOSITORY/deployments[?/] ]] ||
         fail "Every gh call must be a deployments read: $gh_call"
 done <<<"$gh_calls"
 
@@ -333,32 +374,50 @@ read_job_needs() {
     '
 }
 
-scope_job="$(job_block frontend-release-scope)"
+scope_job="$(job_block release-scope)"
+publish_job="$(job_block build-and-push-api)"
 frontend_job="$(job_block deploy-frontends)"
 tests_job="$(job_block runtime-tests)"
 [[ -n "$scope_job" && -n "$frontend_job" && -n "$tests_job" ]] || fail "Could not read the jobs from $WORKFLOW_FILE"
 
 [[ "$(printf '%s\n' "$scope_job" | grep '^    if:')" == "    if: github.event_name == 'push' && github.ref == 'refs/heads/main'" ]] ||
-    fail "frontend-release-scope must run for every push to main."
-assert_contains "$scope_job" "run: infra/runtime/demo/frontend-release-scope.sh" "frontend-release-scope must run the scope script."
-assert_contains "$scope_job" "frontend_changed: \${{ steps.scope.outputs.frontend_changed }}" "frontend-release-scope must export frontend_changed."
-assert_contains "$scope_job" "fetch-depth: 0" "frontend-release-scope needs the history back to the deployed commit."
-assert_contains "$scope_job" "RELEASE_SHA: \${{ github.sha }}" "frontend-release-scope must decide for the pushed commit."
-assert_contains "$scope_job" "deployments: read" "frontend-release-scope must be able to read the deployments."
+    fail "release-scope must run for every push to main."
+for component in backend frontend; do
+    assert_contains "$scope_job" "run: infra/runtime/demo/ci-release-scope.sh $component" "Check each environment separately."
+    assert_contains "$scope_job" "${component}_required: \${{ steps.$component.outputs.required }}" "Export the scope for $component."
+done
+assert_contains "$scope_job" "fetch-depth: 0" "ci-release-scope needs the history back to the deployed commit."
+assert_contains "$scope_job" "RELEASE_SHA: \${{ github.sha }}" "ci-release-scope must decide for the pushed commit."
+assert_contains "$scope_job" "deployments: read" "ci-release-scope must be able to read the deployments."
 for forbidden in "environment:" "id-token" "aws-actions" "secrets." "write"; do
-    assert_absent "$scope_job" "$forbidden" "frontend-release-scope must hold no deployment environment, credential or write permission"
+    assert_absent "$scope_job" "$forbidden" "ci-release-scope must hold no deployment environment, credential or write permission"
 done
 
 frontend_needs="$(read_job_needs deploy-frontends)"
-for required_need in backend frontend docker build-and-push-api frontend-release-scope; do
+for required_need in backend frontend docker build-and-push-api release-scope; do
     printf '%s\n' "$frontend_needs" | grep -qx -- "$required_need" ||
         fail "deploy-frontends must keep needing $required_need."
 done
-[[ "$(printf '%s\n' "$frontend_job" | grep -c '^    if:')" == 1 ]] || fail "deploy-frontends must keep exactly one job-level if."
-[[ "$(printf '%s\n' "$frontend_job" | grep '^    if:')" == \
-    "    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.frontend-release-scope.outputs.frontend_changed == 'true'" ]] ||
-    fail "deploy-frontends must run for a push to main exactly when the frontend scope says the frontends changed."
-assert_contains "$frontend_job" "run: infra/runtime/demo/deploy-frontends.sh deploy" "deploy-frontends must still deploy."
-assert_contains "$tests_job" "infra/runtime/demo/frontend-release-scope.test.sh" "runtime-tests must run this suite on every pull request."
+assert_contains "$(read_job_needs build-and-push-api)" "release-scope" "Publish must wait for the scope."
+[[ "$(printf '%s\n' "$publish_job" | grep '^    if:')" == \
+    "    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.release-scope.outputs.backend_required == 'true'" ]] ||
+    fail "Only a required backend release can request approval."
 
-printf '[frontend-scope-test] PASS\n'
+# Read the complete folded GitHub job condition. All prerequisites must be
+# checked explicitly when allowing an intentionally skipped direct dependency.
+expected_frontend_condition="$(cat <<'CONDITION'
+    if: >-
+      !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+      needs.release-scope.result == 'success' && needs.release-scope.outputs.frontend_required == 'true' &&
+      needs.backend.result == 'success' && needs.frontend.result == 'success' && needs.docker.result == 'success' &&
+      ((needs.release-scope.outputs.backend_required == 'false' && needs.build-and-push-api.result == 'skipped') ||
+       (needs.release-scope.outputs.backend_required == 'true' && needs.build-and-push-api.result == 'success'))
+CONDITION
+)"
+actual_frontend_condition="$(printf '%s\n' "$frontend_job" | sed -n '/^    if:/,/^    needs:/{ /^    needs:/!p; }')"
+[[ "$actual_frontend_condition" == "$expected_frontend_condition" ]] ||
+    fail "Frontend deployment must require either a deliberate backend skip or a successful required publication."
+assert_contains "$frontend_job" "run: infra/runtime/demo/deploy-frontends.sh deploy" "deploy-frontends must still deploy."
+assert_contains "$tests_job" "infra/runtime/demo/ci-release-scope.test.sh" "runtime-tests must run this suite on every pull request."
+
+printf '[ci-release-scope-test] PASS\n'

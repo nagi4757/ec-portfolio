@@ -1,0 +1,41 @@
+name: 改善提案
+description: 利用者や開発者が抱える課題と、目指す改善を提案します。
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        既存の Issue を検索し、同じ事象の場合は既存の Issue に追記してください。
+        この Issue は公開されます。ログや画像に含まれる認証情報（パスワード、トークン、Secret、アクセスキー）、個人情報、AWS アカウント ID やインスタンス ID などの内部識別子はマスキングしてください。環境変数の一覧や Terraform State は添付しないでください。
+        脆弱性が疑われる場合は、この Issue に詳細を書かず、[SECURITY.md](https://github.com/nagi4757/ec-portfolio/blob/main/SECURITY.md) の手順に従ってください。
+  - type: textarea
+    id: observed
+    attributes:
+      label: 現在の課題と利用場面
+      description: 誰がどの操作で困っているか、確認した事実を記載してください。
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 提案と期待する効果
+      description: 希望する変更と、利用者にとって何が改善されるかを記載してください。
+    validations:
+      required: true
+  - type: textarea
+    id: hypothesis
+    attributes:
+      label: 未確認の前提・代替案
+      description: 効果の見込みや前提、ほかに検討した案があれば記載してください。
+  - type: textarea
+    id: evidence
+    attributes:
+      label: 根拠・関連リンク
+      description: 公開できる範囲で、マスキング済みの観測結果、関連 Issue・PR・コミット・CI へのリンクを記載してください。
+  - type: textarea
+    id: completion
+    attributes:
+      label: 完了条件
+      description: 解決を判断できる結果を記載してください。解決時は変更内容、検証結果と根拠を追記し、未達の項目は継続して追跡します。
+    validations:
+      required: true

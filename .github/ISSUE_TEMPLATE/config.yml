@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: セキュリティ上の問題の報告方法
+    url: https://github.com/nagi4757/ec-portfolio/blob/main/SECURITY.md
+    about: 脆弱性が疑われる場合は、公開 Issue に詳細を書かず、報告方法を確認してください。
