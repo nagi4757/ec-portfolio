@@ -177,7 +177,8 @@ EventBridge Scheduler と EventBridge が 5 つの Step Functions workflow を�
 
 - **定時運用**: 2026-12-07 22:00 の day-close と 22:30 の RDS 停止、2026-12-08 07:15 の day-open と 08:00 の ready-check が、手動の操作なしで成功しました。初回（2026-12-07）の定時起動は、Scheduler 入力の escape 不具合を workflow の入力検証が拒否して何も変更せずに停止したため、修正を適用しています。
 - **自動 failover / failback**: 2026-12-07 に、Spot を待てない時刻の起動で On-Demand host を自動で起動して origin とし、1 時間後の 11:00 の tick から手動の操作なしで Spot へ戻りました。
-- **初めての本番 Spot 中断（2026-12-08）**: 10:01 の中断警告を受けて On-Demand host を起動し、10:05 に EIP を移して origin とし、11:30〜11:34 に新しい Spot へ戻しました。いずれも手動の操作はありません。EIP がどの host にも関連付いていない時間は、観測で 52 秒以上、推定で約 1.5 分です。利用者側への影響は計測していません。周辺の実行 5 件が `FAILED` で終了して通知し、その修正は同日 18:08 に AWS へ適用しました（[開発状況](#開発状況とロードマップ)）。
+- **初めての本番 Spot 中断（2026-12-08）**: 10:01 の中断警告を受けて On-Demand host を起動し、10:05 に EIP を移して origin とし、11:30〜11:34 に新しい Spot へ戻しました。いずれも手動の操作はありません。EIP がどの host にも関連付いていない時間は、観測で 52 秒以上、推定で約 1.5 分です。利用者側への影響は計測していません。周辺の実行 5 件が `FAILED` で終了して通知し、その修正は同日 18:08 に AWS へ適用し、19:39 の convergence plan は `No changes` でした（[開発状況](#開発状況とロードマップ)）。
+- **2 回目の本番 Spot 中断（2026-12-08 18:08）**: #115 の適用（18:08:22〜18:08:30）の直後、18:08:31 に中断警告を受けました。On-Demand host を起動して 18:11 に EIP を移して origin とし、19:30 の tick から 19:31〜19:32 に新しい Spot へ戻しました。手動の操作はなく、18:00 から convergence plan までの実行はすべて `SUCCEEDED` で終了しました。適用と中断の時刻は重なっていますが、因果関係は確認していません。EIP が関連付いていない時間と利用者側への影響は計測していません。
 
 ## CI/CD とセキュリティ
 
@@ -276,7 +277,7 @@ docs              アーキテクチャ設計、ADR、構成図
 - 認証・商品・カテゴリ・検索・カート・注文、Checkout と決済 orchestration、Refund orchestration と server-side reconcile
 - AWS Demo 環境の Terraform 化、GitHub OIDC、build-only CI、migration guard と release state 管理
 - ECS on EC2 Spot と Valkey sidecar、origin TLS state の S3 永続化
-- On-Demand cold standby と、Step Functions / DynamoDB による runtime 制御（5 workflow）。定時運用、自動 failover / failback、本番の Spot 中断からの復旧を確認（[本番での実績](#本番での実績)）
+- On-Demand cold standby と、Step Functions / DynamoDB による runtime 制御（5 workflow）。定時運用、自動 failover / failback、本番の Spot 中断（2 回）からの復旧を確認（[本番での実績](#本番での実績)）
 - 独自ドメイン（`demo.yoonec.dev` / `admin.yoonec.dev` / `api.yoonec.dev`）: 2026-12-07 に適用し、HTTPS、API の応答、CORS を確認
 - 計測用 ECS stack の container 定義を本番と共通化（2026-12-08）
 - plan gate の mutation test の並列化と 8 shard 分割による CI の短縮（260.1 分 → 7.9〜9.9 分、約 96〜97%、実測。mutant 397 個は維持）
@@ -285,7 +286,7 @@ docs              アーキテクチャ設計、ADR、構成図
 
 - runtime workflow の改善（2026-12-08 適用）: 障害ではないイベントによる `FAILED` と SNS 通知、failback 中の lease 競合、prepare 中の On-Demand host に対する早すぎる recovery を修正。ASL の replay テスト（442 件）と mutation test（1,018 mutant）で確認済みで、本番での効果は通常運用で確認します
 - failback で Spot の end-to-end 確認が失敗した場合の On-Demand host への復帰と、failback を開始した親 workflow が異常終了した場合の On-Demand host の停止（ASL の replay テストのみ）
-- 2026-12-08 の Spot 中断で見つかった不具合の修正（#115、2026-12-08 18:08 に AWS へ適用、適用後の convergence の確認は未了）: EIP の holder を読む 5 箇所で、関連付いていない EIP を「holder なし」として読み直す。DynamoDB transaction の取り消し（`TransactionConflict`）を 2 回まで再試行する。重複した prepare、prepare 中の recovery、中断通知の直後の health 失敗を、書き込みなしの成功として終了する。ASL の replay テスト（488 件）と mutation test（1,059 mutant）で確認済みです。EIP が関連付いていない時間の短縮は含みません
+- 2026-12-08 の Spot 中断で見つかった不具合の修正（#115、2026-12-08 18:08 に AWS へ適用し、19:39 の convergence plan は `No changes`。18:08 の中断で、重複した prepare と prepare 中の recovery が本番で `SUCCEEDED` で終了したことを確認。そのほかの経路は本番では未確認）: EIP の holder を読む 5 箇所で、関連付いていない EIP を「holder なし」として読み直す。DynamoDB transaction の取り消し（`TransactionConflict`）を 2 回まで再試行する。重複した prepare、prepare 中の recovery、中断通知の直後の health 失敗を、書き込みなしの成功として終了する。ASL の replay テスト（488 件）と mutation test（1,059 mutant）で確認済みです。EIP が関連付いていない時間の短縮は含みません
 
 ### 進行中
 

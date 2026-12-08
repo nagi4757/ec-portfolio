@@ -177,7 +177,8 @@ EventBridge Scheduler와 EventBridge가 5개의 Step Functions workflow를 기�
 
 - **정시 운영**: 2026-12-07 22:00 day-close와 22:30 RDS 정지, 2026-12-08 07:15 day-open과 08:00 ready-check가 수동 조작 없이 성공했습니다. 첫 정시 기동(2026-12-07)은 Scheduler 입력의 escape 결함을 workflow 입력 검증이 거부해 아무것도 바꾸지 않고 멈췄으며, 수정을 적용했습니다.
 - **자동 failover / failback**: 2026-12-07에 Spot을 기다릴 수 없는 시각의 기동에서 On-Demand host를 자동으로 기동해 origin으로 삼았고, 1시간 뒤 11:00 tick부터 수동 조작 없이 Spot으로 돌아왔습니다.
-- **첫 운영 Spot 중단(2026-12-08)**: 10:01 중단 경고를 받아 On-Demand host를 기동하고, 10:05에 EIP를 옮겨 origin으로 삼았으며, 11:30~11:34에 새 Spot으로 되돌렸습니다. 모두 수동 조작은 없었습니다. EIP가 어떤 host에도 연결되지 않은 시간은 관측상 52초 이상, 추정 약 1.5분입니다. 사용자 측 영향은 측정하지 않았습니다. 주변 실행 5건이 `FAILED`로 끝나 알림을 보냈고, 그 수정은 같은 날 18:08에 AWS에 적용했습니다([개발 현황](#개발-현황-및-로드맵)).
+- **첫 운영 Spot 중단(2026-12-08)**: 10:01 중단 경고를 받아 On-Demand host를 기동하고, 10:05에 EIP를 옮겨 origin으로 삼았으며, 11:30~11:34에 새 Spot으로 되돌렸습니다. 모두 수동 조작은 없었습니다. EIP가 어떤 host에도 연결되지 않은 시간은 관측상 52초 이상, 추정 약 1.5분입니다. 사용자 측 영향은 측정하지 않았습니다. 주변 실행 5건이 `FAILED`로 끝나 알림을 보냈고, 그 수정은 같은 날 18:08에 AWS에 적용했고, 19:39의 convergence plan은 `No changes`였습니다([개발 현황](#개발-현황-및-로드맵)).
+- **두 번째 운영 Spot 중단(2026-12-08 18:08)**: #115 적용(18:08:22~18:08:30) 직후인 18:08:31에 중단 경고를 받았습니다. On-Demand host를 기동하고 18:11에 EIP를 옮겨 origin으로 삼았으며, 19:30 tick부터 19:31~19:32에 새 Spot으로 되돌렸습니다. 수동 조작은 없었고, 18:00부터 convergence plan까지의 실행은 모두 `SUCCEEDED`로 끝났습니다. 적용과 중단의 시각은 겹치지만 인과관계는 확인하지 않았습니다. EIP가 연결되지 않은 시간과 사용자 측 영향은 측정하지 않았습니다.
 
 ## CI/CD 및 보안
 
@@ -276,7 +277,7 @@ docs              아키텍처 설계, ADR, 구성도
 - 인증·상품·카테고리·검색·장바구니·주문, Checkout과 결제 orchestration, Refund orchestration과 server-side reconcile
 - AWS Demo 환경의 Terraform화, GitHub OIDC, build-only CI, migration guard와 release state 관리
 - ECS on EC2 Spot과 Valkey sidecar, origin TLS state의 S3 영속화
-- On-Demand cold standby와 Step Functions / DynamoDB에 의한 runtime 제어(5 workflow). 정시 운영, 자동 failover / failback, 운영 중 Spot 중단으로부터의 복구를 확인([운영 실적](#운영-실적))
+- On-Demand cold standby와 Step Functions / DynamoDB에 의한 runtime 제어(5 workflow). 정시 운영, 자동 failover / failback, 운영 중 Spot 중단(2회)으로부터의 복구를 확인([운영 실적](#운영-실적))
 - 독자 도메인(`demo.yoonec.dev` / `admin.yoonec.dev` / `api.yoonec.dev`): 2026-12-07에 적용하고 HTTPS, API 응답, CORS를 확인
 - 계측용 ECS stack의 container 정의를 운영과 공통화(2026-12-08)
 - plan gate mutation test 병렬화와 8 shard 분할로 CI 단축(260.1분 → 7.9~9.9분, 약 96~97%, 실측. mutant 397개 유지)
@@ -285,7 +286,7 @@ docs              아키텍처 설계, ADR, 구성도
 
 - runtime workflow 개선(2026-12-08 적용): 장애가 아닌 이벤트로 인한 `FAILED`와 SNS 알림, failback 중 lease 경합, prepare 중인 On-Demand host에 대한 이른 recovery를 수정. ASL replay 테스트(442건)와 mutation test(1,018 mutant)로 확인했으며, 운영에서의 효과는 평상시 운영에서 확인합니다
 - failback에서 Spot end-to-end 확인이 실패했을 때 On-Demand host로 복귀하는 처리와, failback을 시작한 부모 workflow가 비정상 종료했을 때 On-Demand host를 정지하는 처리(ASL replay 테스트만)
-- 2026-12-08 Spot 중단에서 발견된 결함 수정(#115, 2026-12-08 18:08 AWS 적용, 적용 후 convergence 확인은 미완료): EIP holder를 읽는 5곳에서 연결되지 않은 EIP를 "holder 없음"으로 다시 읽음. DynamoDB transaction 취소(`TransactionConflict`)를 2회까지 재시도. 중복 prepare, prepare 중 recovery, 중단 통지 직후의 health 실패를 쓰기 없는 성공으로 종료. ASL replay 테스트(488건)와 mutation test(1,059 mutant)로 확인했습니다. EIP가 연결되지 않은 시간의 단축은 포함하지 않습니다
+- 2026-12-08 Spot 중단에서 발견된 결함 수정(#115, 2026-12-08 18:08 AWS 적용, 19:39 convergence plan `No changes`. 18:08 중단에서 중복 prepare와 prepare 중 recovery가 운영 환경에서 `SUCCEEDED`로 끝난 것을 확인. 그 밖의 경로는 운영 미확인): EIP holder를 읽는 5곳에서 연결되지 않은 EIP를 "holder 없음"으로 다시 읽음. DynamoDB transaction 취소(`TransactionConflict`)를 2회까지 재시도. 중복 prepare, prepare 중 recovery, 중단 통지 직후의 health 실패를 쓰기 없는 성공으로 종료. ASL replay 테스트(488건)와 mutation test(1,059 mutant)로 확인했습니다. EIP가 연결되지 않은 시간의 단축은 포함하지 않습니다
 
 ### 진행 중
 

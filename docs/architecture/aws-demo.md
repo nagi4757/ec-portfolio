@@ -28,7 +28,7 @@ The target architecture for a real production service is a separate document, [P
 | Edge, network, custom domains | Applied. Custom domains on the three CloudFront distributions since 2026-12-07 |
 | ECS on EC2 Spot with the On-Demand cold standby | Applied |
 | Runtime automation (five workflows) | Applied. Scheduled production runs since 2026-12-07 |
-| Fixes for the five failed executions of 2026-12-08 (PR #115) | Applied at 18:08 JST on 2026-12-08 (0 added, 3 changed, 0 destroyed). The convergence plan after the apply has not been run yet |
+| Fixes for the five failed executions of 2026-12-08 (PR #115) | Applied at 18:08 JST on 2026-12-08 (0 added, 3 changed, 0 destroyed). The convergence plan at 19:39 reported `No changes` |
 | Amazon Cognito authentication | In progress: the IAM permissions Terraform needs are designed in a draft pull request. No Cognito resource exists; the API still uses its own JWT |
 
 ## Architecture
@@ -417,13 +417,45 @@ Five executions around the event ended `FAILED` and alerted:
 - One was a health check failure on the host being interrupted.
 - Two were unnecessary recoveries during a prepare.
 
-The fixes (PR #115) read an unassociated address as "no holder" at all five readers, retry a transaction conflict up to twice, and end a duplicate prepare, a recovery during a prepare and a health failure right after an interruption notice as successes without writes. They pass 488 ASL replay tests and 1,059 mutants. They were applied at 18:08 JST on 2026-12-08: 0 added, 3 changed, 0 destroyed, and the post-apply checks of the three state machines passed. The convergence plan after the apply has not been run yet. Shortening the time the Elastic IP has no association is not part of them and is left for later.
+The fixes (PR #115) read an unassociated address as "no holder" at all five readers, retry a transaction conflict up to twice, and end a duplicate prepare, a recovery during a prepare and a health failure right after an interruption notice as successes without writes. They pass 488 ASL replay tests and 1,059 mutants. They were applied at 18:08 JST on 2026-12-08: 0 added, 3 changed, 0 destroyed, and the post-apply checks of the three state machines passed. The convergence plan at 19:39, after the failback below, reported `No changes`. Shortening the time the Elastic IP has no association is not part of them and is left for later.
+
+- **Second production Spot interruption.**
+
+| Time (JST) | Event |
+|---|---|
+| 18:08:22–18:08:30 | PR #115 applied (three state machine definitions updated) |
+| 18:08:29 | Rebalance recommendation |
+| 18:08:31 | Spot interruption warning |
+| 18:08:36 | On-Demand host started |
+| 18:09:58 | On-Demand host readiness confirmed |
+| 18:11:05 | Elastic IP associated to the On-Demand host (`od-active`) |
+| 18:11:17–18:11:28 | End-to-end check through the On-Demand host |
+| 18:17 | New Spot host `InService` and `Healthy` (observed) |
+| 19:30:06 | Failback started from the 19:30 origin-guard tick |
+| 19:31:40 | Elastic IP associated to the new Spot host (`spot-active` at 19:31:50) |
+| 19:32:02–19:32:33 | On-Demand host stopped |
+| 19:39 | Convergence plan after the apply: `No changes` |
+
+No step was manual. Every `od-standby` and `origin-guard` execution from 18:00 to the convergence plan ended `SUCCEEDED` (17 and 16); none of the five workflows was running at the end. The API readiness check answered HTTP 200 after the failover (18:17) and after the failback (19:39).
+
+The apply ended at 18:08:30, between the rebalance recommendation and the interruption warning. It changed only three Step Functions definitions and nothing on the EC2 or Auto Scaling side. The overlap in time is recorded as observed; no causal relation was examined.
+
+Four executions entered states that exist only in the #115 definitions: one `od-standby` ended a duplicate prepare, and three `origin-guard` executions ended a recovery during the prepare, all `SUCCEEDED`. At 10:01 the recovery during a prepare had ended `FAILED` twice.
+
+The failover wrote the desired image SHA again with the same value. The convergence plan reported it, with the Elastic IP association and two time attributes, as drift of runtime-owned values; every planned change was no-op.
+
+Not confirmed:
+
+- Which definition the failover execution that started at 18:08:31 ran. The read role cannot read the definition of an execution, and that execution entered no state that exists in only one of the definitions.
+- How long the Elastic IP had no association. It was not measured this time.
+- The effect on users. It was not measured.
+- The other #115 paths (an unassociated Elastic IP read, a transaction conflict retry, a health failure right after an interruption notice) in production.
 
 ### Verified only offline
 
 - The runtime changes applied on 2026-12-08 (no `FAILED` or SNS alert for non-failure events, the failback lease race, no early recovery of an On-Demand host that a prepare is starting) pass 442 ASL replay tests and 1,018 mutants; their production effect is confirmed in normal operation.
 - The return to the On-Demand host when the Spot end-to-end check fails during a failback, and the stop of the On-Demand host when the parent of a failback ends abnormally, are covered only by ASL replay tests.
-- The #115 fixes, applied on 2026-12-08: their production effect is not confirmed yet.
+- The #115 fixes, applied on 2026-12-08: only the duplicate prepare and the recovery during a prepare have been seen in production (the 18:08 interruption above); the other paths are confirmed by tests only.
 
 ## Future work and design gates
 

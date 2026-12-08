@@ -15,9 +15,9 @@ Base main:
 ## Natural start gate
 
 - RDS was started ahead of time by the existing Scheduler at 09:50 JST and was `available`
-- EC2 `i-01aab176822e4e38c` was started by the existing Scheduler at 10:00 JST
+- The Demo EC2 instance (the host that is now the On-Demand cold standby) was started by the existing Scheduler at 10:00 JST
 - The SSM managed instance was `Online`
-- The pinned AMI `ami-0794a632d5c1058bf` was retained
+- The pinned AMI (`demo_ami_id` in `infra/terraform/demo/locals.tf`) was retained
 - All 4 Schedulers were `ENABLED`, and their cron / timezone matched the Terraform source
 
 ## Measured boot chain
