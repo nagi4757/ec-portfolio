@@ -403,6 +403,17 @@
         }
       ],
       "Next": "EndChoice",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "DynamoDb.TransactionCanceledException"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 2,
+          "BackoffRate": 2,
+          "JitterStrategy": "FULL"
+        }
+      ],
       "TimeoutSeconds": 60
     },
     "EndChoice": {
@@ -751,6 +762,10 @@
         {
           "Condition": "{% $request.trigger='scheduler' and $tickReady.instanceId.S=$holder and $tickReady.sha.S=$liveSha and $tickReady.taskDefinition.S=$tdArn and $number($tickReady.validUntil.N)>$millis() and (($mode.state.S='spot-active' and $holder in $group.Instances[LifecycleState='InService' and HealthStatus='Healthy'].InstanceId and $instances[InstanceId=$holder][0].InstanceLifecycle='spot' and $instances[InstanceId=$holder][0].IamInstanceProfile.Arn='${spot_instance_profile_arn}' and $instances[InstanceId=$holder][0].State.Name='running' and $instances[InstanceId='${od_instance_id}'][0].State.Name='stopped') or ($mode.state.S='od-active' and $holder='${od_instance_id}' and $instances[InstanceId='${od_instance_id}'][0].State.Name='running' and $exists($tickDay.odDeadline.N) and $number($tickDay.odDeadline.N)>$millis())) %}",
           "Next": "Done"
+        },
+        {
+          "Condition": "{% $mode.state.S='failover-prep' and $holder!='' and $holder!='${od_instance_id}' and $holder in $group.Instances.InstanceId and ($exists($holderRecord.interruptionAt.N) or $exists($holderRecord.terminatingAt.N)) and $exists($tickDay.odStartedAt.N) and $millis()<$number($tickDay.odStartedAt.N)+4800000 %}",
+          "Next": "PrepareOwnsFailover"
         },
         {
           "Condition": "{% ($holder='${od_instance_id}' and $mode.state.S in ['failover-prep','failback','degraded']) or ($holder in $group.Instances[LifecycleState='InService' and HealthStatus='Healthy'].InstanceId and $mode.state.S in ['failback','failover-prep','degraded']) %}",
@@ -1109,6 +1124,17 @@
         }
       ],
       "Next": "Dispatch",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "DynamoDb.TransactionCanceledException"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 2,
+          "BackoffRate": 2,
+          "JitterStrategy": "FULL"
+        }
+      ],
       "TimeoutSeconds": 60
     },
     "BootstrapBusy": {
@@ -1304,6 +1330,17 @@
         }
       ],
       "Next": "Supervise",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "DynamoDb.TransactionCanceledException"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 2,
+          "BackoffRate": 2,
+          "JitterStrategy": "FULL"
+        }
+      ],
       "TimeoutSeconds": 60
     },
     "Supervise": {
@@ -1464,6 +1501,17 @@
         }
       ],
       "Next": "StopStray",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "DynamoDb.TransactionCanceledException"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 2,
+          "BackoffRate": 2,
+          "JitterStrategy": "FULL"
+        }
+      ],
       "TimeoutSeconds": 60
     },
     "StopStray": {
@@ -1624,6 +1672,17 @@
         }
       ],
       "Next": "Prepare",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "DynamoDb.TransactionCanceledException"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 2,
+          "BackoffRate": 2,
+          "JitterStrategy": "FULL"
+        }
+      ],
       "TimeoutSeconds": 60
     },
     "Prepare": {
@@ -1954,6 +2013,17 @@
         }
       ],
       "Next": "Associate",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "DynamoDb.TransactionCanceledException"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 2,
+          "BackoffRate": 2,
+          "JitterStrategy": "FULL"
+        }
+      ],
       "TimeoutSeconds": 60
     },
     "Associate": {
@@ -2033,7 +2103,7 @@
         }
       ],
       "Assign": {
-        "actualHolder": "{% $states.result.Addresses[0].InstanceId %}",
+        "actualHolder": "{% $exists($states.result.Addresses[0].InstanceId) ? $states.result.Addresses[0].InstanceId : '' %}",
         "polls": "{% $polls+1 %}"
       },
       "TimeoutSeconds": 60,
@@ -2249,6 +2319,17 @@
         }
       ],
       "Next": "Release",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "DynamoDb.TransactionCanceledException"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 2,
+          "BackoffRate": 2,
+          "JitterStrategy": "FULL"
+        }
+      ],
       "TimeoutSeconds": 60
     },
     "OdActive": {
@@ -2423,6 +2504,17 @@
         }
       ],
       "Next": "Release",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "DynamoDb.TransactionCanceledException"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 2,
+          "BackoffRate": 2,
+          "JitterStrategy": "FULL"
+        }
+      ],
       "TimeoutSeconds": 60
     },
     "SpotActive": {
@@ -2594,6 +2686,17 @@
         }
       ],
       "Next": "CleanupOdChoice",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "DynamoDb.TransactionCanceledException"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 2,
+          "BackoffRate": 2,
+          "JitterStrategy": "FULL"
+        }
+      ],
       "TimeoutSeconds": 60
     },
     "SignalChoice": {
@@ -2790,6 +2893,17 @@
         }
       ],
       "Next": "SignalDispatch",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "DynamoDb.TransactionCanceledException"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 2,
+          "BackoffRate": 2,
+          "JitterStrategy": "FULL"
+        }
+      ],
       "TimeoutSeconds": 60
     },
     "SignalDispatch": {
@@ -2949,6 +3063,17 @@
         }
       ],
       "Next": "RefreshHolder",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "DynamoDb.TransactionCanceledException"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 2,
+          "BackoffRate": 2,
+          "JitterStrategy": "FULL"
+        }
+      ],
       "TimeoutSeconds": 60
     },
     "RefreshHolder": {
@@ -3552,6 +3677,17 @@
         }
       ],
       "Next": "FenceStopPreparedOd",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "DynamoDb.TransactionCanceledException"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 2,
+          "BackoffRate": 2,
+          "JitterStrategy": "FULL"
+        }
+      ],
       "TimeoutSeconds": 60
     },
     "FenceStopPreparedOd": {
@@ -3676,6 +3812,17 @@
         }
       ],
       "Next": "StopPreparedOd",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "DynamoDb.TransactionCanceledException"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 2,
+          "BackoffRate": 2,
+          "JitterStrategy": "FULL"
+        }
+      ],
       "TimeoutSeconds": 60
     },
     "StopPreparedOd": {
@@ -3936,6 +4083,17 @@
         }
       ],
       "Next": "Release",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "DynamoDb.TransactionCanceledException"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 2,
+          "BackoffRate": 2,
+          "JitterStrategy": "FULL"
+        }
+      ],
       "TimeoutSeconds": 60
     },
     "ObserveCandidateChoice": {
@@ -4107,6 +4265,17 @@
         }
       ],
       "Next": "FenceSupervise",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "DynamoDb.TransactionCanceledException"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 2,
+          "BackoffRate": 2,
+          "JitterStrategy": "FULL"
+        }
+      ],
       "TimeoutSeconds": 60
     },
     "ReadFailureMode": {
@@ -4290,6 +4459,17 @@
         }
       ],
       "Next": "Release",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "DynamoDb.TransactionCanceledException"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 2,
+          "BackoffRate": 2,
+          "JitterStrategy": "FULL"
+        }
+      ],
       "TimeoutSeconds": 60
     },
     "ReadTickReady": {
@@ -4535,6 +4715,17 @@
         }
       ],
       "Next": "MarkDegraded",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "DynamoDb.TransactionCanceledException"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 2,
+          "BackoffRate": 2,
+          "JitterStrategy": "FULL"
+        }
+      ],
       "TimeoutSeconds": 60
     },
     "RecoverNeedsProof": {
@@ -4672,6 +4863,17 @@
         }
       ],
       "Next": "RequestRecoveryProof",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "DynamoDb.TransactionCanceledException"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 2,
+          "BackoffRate": 2,
+          "JitterStrategy": "FULL"
+        }
+      ],
       "TimeoutSeconds": 60
     },
     "RequestRecoveryProof": {
@@ -4697,6 +4899,13 @@
       "Comment": "A prepare that has not proved the On-Demand host it started may still write. No lease, no write.",
       "Output": {
         "outcome": "prepare-owns-od"
+      }
+    },
+    "PrepareOwnsFailover": {
+      "Type": "Succeed",
+      "Comment": "A prepare is replacing a Spot holder that is going away; nothing is recovered to it. No lease, no write.",
+      "Output": {
+        "outcome": "prepare-owns-failover"
       }
     },
     "FailbackOwnsOd": {
@@ -5209,6 +5418,17 @@
         }
       ],
       "Next": "Release",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "DynamoDb.TransactionCanceledException"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 2,
+          "BackoffRate": 2,
+          "JitterStrategy": "FULL"
+        }
+      ],
       "TimeoutSeconds": 60
     }
   }

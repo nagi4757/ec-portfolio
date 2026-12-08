@@ -1,28 +1,28 @@
 # Phase 5F-3c boot smoke
 
-## 結論
+## Conclusion
 
-2026-09-14 の既存 Scheduler による自然起動を利用し、`ec-portfolio-api-converge.service` の実環境 boot convergence を確認しました。
+Using the natural start by the existing Scheduler on 2026-09-14, we confirmed the real-environment boot convergence of `ec-portfolio-api-converge.service`.
 
-手動の EC2 / RDS start・stop・reboot、Terraform apply、追加 deployment、workflow rerun は実施していません。
+No manual EC2 / RDS start, stop or reboot, no Terraform apply, no additional deployment and no workflow rerun was performed.
 
-基準 main:
+Base main:
 
 ```text
 6b189db6598c1417c856d979a34af1db49997631
 ```
 
-## 自然起動ゲート
+## Natural start gate
 
-- RDS は 09:50 JST の既存 Scheduler により先行起動し `available`
-- EC2 `i-01aab176822e4e38c` は 10:00 JST の既存 Scheduler により起動
-- SSM managed instance は `Online`
-- pin 済み AMI `ami-0794a632d5c1058bf` を維持
-- Scheduler 4件はすべて `ENABLED` で、cron / timezone は Terraform source と一致
+- RDS was started ahead of time by the existing Scheduler at 09:50 JST and was `available`
+- The Demo EC2 instance (the host that is now the On-Demand cold standby) was started by the existing Scheduler at 10:00 JST
+- The SSM managed instance was `Online`
+- The pinned AMI (`demo_ami_id` in `infra/terraform/demo/locals.tf`) was retained
+- All 4 Schedulers were `ENABLED`, and their cron / timezone matched the Terraform source
 
-## 実測 boot chain
+## Measured boot chain
 
-UTC の journal / systemd timestamp で次を確認しました。
+From the UTC journal / systemd timestamps, the following was confirmed.
 
 ```text
 01:00:33  EC2 boot
@@ -35,7 +35,7 @@ UTC の journal / systemd timestamp で次を確認しました。
 01:01:13  oneshot completed successfully
 ```
 
-確認できた実行順序:
+Confirmed execution order:
 
 ```text
 Scheduler start
@@ -49,61 +49,61 @@ Scheduler start
   -> success
 ```
 
-## systemd 判定
+## systemd verdict
 
-成功条件は次の3点を同時に満たしました。
+The success condition required all of the following 3 points at once.
 
 - `Result=success`
 - `ExecMainStatus=0`
-- journal に convergence / readiness success log が存在
+- The convergence / readiness success log exists in the journal
 
-`Type=oneshot` かつ `RemainAfterExit` を設定していないため、成功後の `ActiveState=inactive` / `SubState=dead` は正常です。
+Because the unit is `Type=oneshot` without `RemainAfterExit`, `ActiveState=inactive` / `SubState=dead` after success is normal.
 
-実行時間は約30秒で、`TimeoutStartSec=20min` の一部のみを使用しました。
+The run took about 30 seconds, using only a part of `TimeoutStartSec=20min`.
 
 ## already-converged path
 
-今回の boot は次の状態でした。
+This boot was in the following state.
 
 ```text
 desired SHA == last-known-good SHA == running image SHA
 pending migration SHA == none
 ```
 
-したがって再 deployment は行わず、既存 container の readiness を確認して `Nothing to deploy` で正常終了しました。
+Therefore no redeployment was performed; the readiness of the existing container was checked and the run ended normally with `Nothing to deploy`.
 
-stale `-rollback` / `-candidate` container は存在せず、deployment lock 競合も確認されませんでした。
+No stale `-rollback` / `-candidate` container existed, and no deployment lock contention was observed.
 
-## boot readiness budget の実証
+## Demonstration of the boot readiness budget
 
-既存 API container は 01:00:43 に復元され、readiness probing は 01:00:49 から 01:01:13 まで約24秒を要しました。
+The existing API container was restored at 01:00:43, and readiness probing took about 24 seconds, from 01:00:49 to 01:01:13.
 
-CI/default wrapper の readiness budget は `3回 / 2秒` のままですが、boot unit は次を注入します。
+The readiness budget of the CI/default wrapper remains `3 attempts / 2 seconds`, but the boot unit injects the following.
 
 ```text
 CONVERGED_READINESS_ATTEMPTS=36
 CONVERGED_READINESS_INTERVAL_SECONDS=5
 ```
 
-実測では application cold start に旧 budget を超える時間が必要でした。したがって Phase 5F-3a で追加した boot 専用 `36 / 5` budget は、正常な cold boot を readiness failure と誤判定することを防ぐために必要だったことが実環境で確認できました。
+The measurement showed that application cold start needs longer than the old budget. The boot-specific `36 / 5` budget added in Phase 5F-3a was therefore confirmed in the real environment to be necessary to prevent a normal cold boot from being misjudged as a readiness failure.
 
 ## runtime verification
 
-- running API image tag は desired SHA と一致
-- `latest` tag は不使用
-- API container は running
-- stale rollback / candidate container なし
+- The running API image tag matches the desired SHA
+- The `latest` tag is not used
+- The API container is running
+- No stale rollback / candidate container
 - host readiness: `UP`
 - CloudFront `/actuator/health/readiness`: HTTP 200
 - CloudFront `/actuator/health`: HTTP 200
-- flock contention log なし
-- SSM command timeout / failure なし
+- No flock contention log
+- No SSM command timeout / failure
 
-## 未検証の境界
+## Unverified boundary
 
-今回確認したのは **already-converged path** です。
+What was confirmed this time is the **already-converged path**.
 
-次の drift convergence path はまだ実環境では未検証です。
+The following drift convergence path is not yet verified in the real environment.
 
 ```text
 EC2 offline
@@ -116,6 +116,6 @@ EC2 offline
   -> last-known-good SHA advances
 ```
 
-この経路は、EC2 が Scheduler により停止している間に通常の main push が発生した機会を利用して検証します。Parameter Store の手動改変や EC2 の手動 stop/start では作りません。
+This path will be verified by using an occasion when a normal main push happens while EC2 is stopped by the Scheduler. It is not created by manually altering Parameter Store or by manually stopping/starting EC2.
 
-SIGKILL path は引き続き rollback 完了を保証しない設計境界であり、意図的な実環境試験は行いません。
+The SIGKILL path remains a design boundary that does not guarantee rollback completion, and no intentional real-environment test of it will be performed.
