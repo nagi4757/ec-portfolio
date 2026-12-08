@@ -232,7 +232,8 @@ step 2.
         "arn:aws:iam::<ACCOUNT_ID>:policy/ECPortfolioTerraformApplyRuntimeOrchestration",
         "arn:aws:iam::<ACCOUNT_ID>:policy/ECPortfolioTerraformApplyColdStandby",
         "arn:aws:iam::<ACCOUNT_ID>:policy/ECPortfolioColdStandbyOperator",
-        "arn:aws:iam::<ACCOUNT_ID>:policy/ECPortfolioTerraformApplyCustomDomain"
+        "arn:aws:iam::<ACCOUNT_ID>:policy/ECPortfolioTerraformApplyCustomDomain",
+        "arn:aws:iam::<ACCOUNT_ID>:policy/ECPortfolioTerraformApplyCognito"
       ]
     },
     {
@@ -383,7 +384,7 @@ rendering of it from merged `main`.
 4. Verify read-only, as `ec-portfolio-access-admin`: the step 5 checks of the
    bootstrap, the reserved role reads (`iam:GetRole`, `iam:ListRolePolicies`,
    `iam:GetRolePolicy`, `iam:ListAttachedRolePolicies`), `iam:GetPolicy` and
-   `iam:ListPolicyVersions` on each of the 25 customer managed policies, and
+   `iam:ListPolicyVersions` on each of the 26 customer managed policies, and
    an AccessDenied from `iam:GetPolicy` on an AWS managed policy outside the
    list (for example `arn:aws:iam::aws:policy/ReadOnlyAccess`).
 5. Run the discovery again; its baseline must equal the previous one.
@@ -3166,3 +3167,216 @@ a STOP.
 Rollback: detach the policy and remove the Plan document. The certificates,
 records and aliases then fail closed with an AccessDenied on the next Demo
 plan; remove them from the Demo root first if they were applied.
+
+## Cognito user pool permissions
+
+The Demo root is going to create one Amazon Cognito user pool for customer and
+administrator sign-in. It will hold the pool itself (Essentials tier), a prefix
+domain with managed login and its branding, the Store and Admin public app
+clients, and the `admin` group. This change grants what Terraform needs to
+create, update and refresh those resources, and nothing else. It creates no
+permission set, no role and no Cognito resource, and changes no live resource.
+The Demo resources come in a later change.
+
+| Permission set | Change | Where |
+| --- | --- | --- |
+| `ECPortfolioTerraformApply` | new customer managed policy `ECPortfolioTerraformApplyCognito`, attached as its nineteenth of the 20 the "Managed policies per role" quota allows | created and attached by an administrator from the document below; this root manages neither |
+| `ECPortfolioTerraformPlan` | two statements, `ReadDemoCognitoUserPool` and `ReadDemoCognitoUserPoolDomain`, in the inline policy | `policy_plan_cognito.tf` |
+| `ECPortfolioAccessAdmin` | `CustomerManagedPolicyRead` lists the new policy (25 → 26 ARNs) | the document above; no new write |
+
+The Apply inline policy has no room (10,180 of 10,240 non-whitespace
+characters), so the Apply grants go into their own customer managed policy, as
+every Demo change since Phase 6C-3 does.
+
+### `ECPortfolioTerraformApplyCognito`
+
+Maintained by hand; this root does not manage it. The only placeholder is
+`<ACCOUNT_ID>`, filled when the policy is created (step 2 of the order below).
+
+`scripts/policy-gate.sh canonical` of this block as written (placeholder
+included): `9a175a98162ab20ba88aa4fca61ed41bbc9a71fc72030bedd8be4fd241d137d1`.
+5 statements, 21 actions, 1,824 of the 6,144 non-whitespace characters a
+managed policy allows (filled).
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "CreateDemoUserPool",
+      "Effect": "Allow",
+      "Action": "cognito-idp:CreateUserPool",
+      "Resource": "*",
+      "Condition": {
+        "StringEquals": {
+          "aws:RequestedRegion": "ap-northeast-1",
+          "aws:RequestTag/Project": "ec-portfolio",
+          "aws:RequestTag/Environment": "demo"
+        }
+      }
+    },
+    {
+      "Sid": "TagNewDemoUserPool",
+      "Effect": "Allow",
+      "Action": "cognito-idp:TagResource",
+      "Resource": "arn:aws:cognito-idp:ap-northeast-1:<ACCOUNT_ID>:userpool/*",
+      "Condition": {
+        "StringEquals": {
+          "aws:RequestTag/Project": "ec-portfolio",
+          "aws:RequestTag/Environment": "demo"
+        }
+      }
+    },
+    {
+      "Sid": "ManageDemoUserPool",
+      "Effect": "Allow",
+      "Action": [
+        "cognito-idp:CreateGroup",
+        "cognito-idp:CreateManagedLoginBranding",
+        "cognito-idp:CreateUserPoolClient",
+        "cognito-idp:CreateUserPoolDomain",
+        "cognito-idp:SetUserPoolMfaConfig",
+        "cognito-idp:UpdateGroup",
+        "cognito-idp:UpdateManagedLoginBranding",
+        "cognito-idp:UpdateUserPool",
+        "cognito-idp:UpdateUserPoolClient",
+        "cognito-idp:UpdateUserPoolDomain"
+      ],
+      "Resource": "arn:aws:cognito-idp:ap-northeast-1:<ACCOUNT_ID>:userpool/*",
+      "Condition": {
+        "StringEquals": {
+          "aws:ResourceTag/Project": "ec-portfolio",
+          "aws:ResourceTag/Environment": "demo"
+        }
+      }
+    },
+    {
+      "Sid": "ReadDemoUserPool",
+      "Effect": "Allow",
+      "Action": [
+        "cognito-idp:DescribeManagedLoginBranding",
+        "cognito-idp:DescribeManagedLoginBrandingByClient",
+        "cognito-idp:DescribeUserPool",
+        "cognito-idp:DescribeUserPoolClient",
+        "cognito-idp:GetGroup",
+        "cognito-idp:GetUserPoolMfaConfig",
+        "cognito-idp:ListTagsForResource",
+        "cognito-idp:ListUserPoolClients"
+      ],
+      "Resource": "arn:aws:cognito-idp:ap-northeast-1:<ACCOUNT_ID>:userpool/*",
+      "Condition": {
+        "StringEquals": {
+          "aws:ResourceTag/Project": "ec-portfolio",
+          "aws:ResourceTag/Environment": "demo"
+        }
+      }
+    },
+    {
+      "Sid": "ReadDemoUserPoolDomain",
+      "Effect": "Allow",
+      "Action": "cognito-idp:DescribeUserPoolDomain",
+      "Resource": "*",
+      "Condition": {
+        "StringEquals": {
+          "aws:RequestedRegion": "ap-northeast-1"
+        }
+      }
+    }
+  ]
+}
+```
+
+The actions are the calls AWS provider 6.62.0 makes for
+`aws_cognito_user_pool`, `aws_cognito_user_pool_domain`,
+`aws_cognito_managed_login_branding`, `aws_cognito_user_pool_client` and
+`aws_cognito_user_group`. The resource types and condition keys are those of
+the Service Authorization Reference for `cognito-idp`.
+
+- Scope:
+  - Cognito generates the user pool ID, so no grant can name the pool before
+    it exists. Every grant is on the user pools of this account in
+    `ap-northeast-1`, bound to the project tags the Demo provider sends on
+    create (`default_tags`).
+  - The create is bound with `aws:RequestTag`; every later call needs both tags
+    on the pool (`aws:ResourceTag`). Another user pool of the account is
+    reachable only if it carries both tags.
+- `CreateUserPool` and `DescribeUserPoolDomain` have no resource-level
+  permission, so their resource is `*`. The conditions bind them to the region
+  and, for the create, to the project tags.
+- `TagResource` accepts only a request that carries both project tags. Cognito
+  documents tagging permissions next to `CreateUserPool` when tags are
+  propagated. Whether a direct `CreateUserPool` with `UserPoolTags` is also
+  authorized against `TagResource` is not documented, and this statement
+  covers that case. A new pool has no tags yet, so this statement cannot also
+  require `aws:ResourceTag`; this role could therefore put both project tags on
+  another user pool of the account and bring it into scope. That is the limit
+  of tag-based scoping here: such a call is itself a Terraform change of this
+  role, reviewed in its plan.
+- `ManageDemoUserPool` creates and updates the pool, its MFA configuration, the
+  domain, the app clients, the group and the managed login branding.
+- The reads are those of the Plan document below. The managed login branding
+  read lists the app clients of the pool and reads the branding of each.
+- Not granted:
+  - `DeleteUserPool`. The Demo root keeps the pool with deletion protection
+    and `prevent_destroy`. `UpdateUserPool` can turn deletion protection off,
+    but this role still cannot delete the pool.
+  - `DeleteUserPoolDomain`, `DeleteUserPoolClient`, `DeleteGroup`,
+    `DeleteManagedLoginBranding` and `UntagResource`. Terraform destroys before
+    it creates by default, so a replacement or a removal stops with an
+    AccessDenied before anything changes. Either needs a reviewed policy
+    version.
+  - Every user and membership action (`Admin*`, `SignUp`, `ListUsers` and the
+    rest). Administrator accounts and their `admin` group membership are
+    created outside Terraform, each with its own approval, so no password ever
+    reaches the Terraform state.
+  - `AddCustomAttributes`, identity providers, resource servers, risk
+    configuration, log delivery, UI customization, user import, replicas,
+    `iam:PassRole`, SES and SNS.
+
+Not verified offline: that Cognito evaluates `aws:ResourceTag` for each of
+these actions as the Service Authorization Reference lists. A miss fails
+closed with an AccessDenied in the first credentialed Demo plan or apply,
+which is a STOP.
+
+### Plan read (`policy_plan_cognito.tf`)
+
+Two statements:
+
+- `ReadDemoCognitoUserPool`: the reads of the Apply document above on the
+  tagged user pools. The tag condition also keeps the app client secrets of
+  any other pool out of reach.
+- `ReadDemoCognitoUserPoolDomain`: `DescribeUserPoolDomain` in
+  `ap-northeast-1`.
+
+No user, group membership or export action is granted. Rendered offline with
+the provider, the Plan inline policy grows from 45 to 47 statements and from
+8,797 to 9,516 of the 10,240 non-whitespace characters. Every existing
+statement and the whole Apply inline policy render unchanged, and the
+guardrails report no grant. The canonical SHA-256 of the addition
+(`<ACCOUNT_ID>` unfilled) is
+`dde99c92c518b46f79c2a14e9f6903d773a482fc2c2d942fc7f1720572b1c749`.
+
+### Order after merge
+
+Each step is approved separately; any AccessDenied or unexpected difference is
+a STOP.
+
+1. `ECPortfolioAccessAdmin`: replace its inline policy with the rendering of the
+   document above from merged `main` (see
+   [Changing the `ECPortfolioAccessAdmin` policy](#changing-the-ecportfolioaccessadmin-policy)).
+2. An administrator renders `ECPortfolioTerraformApplyCognito` from merged
+   `main` with `<ACCOUNT_ID>` filled, checks its canonical SHA-256 against the
+   one recorded here, creates the policy and attaches it to
+   `ECPortfolioTerraformApply`. Discovery: Apply carries 19 customer managed
+   policy references and Plan 7. Apart from the new reference, the baseline
+   equals the previous one.
+3. This root: a plan that changes only
+   `aws_ssoadmin_permission_set_inline_policy.plan` (two statements added).
+   Then apply, convergence and a discovery.
+4. The Demo root: the Cognito resources, in their own change, with a
+   credentialed plan and a separately approved apply.
+
+Rollback: detach the policy and remove the Plan document. A Cognito resource
+the Demo root already created then fails closed with an AccessDenied on the
+next Demo plan. Removing it needs its own approved change, because the pool
+keeps deletion protection.
