@@ -232,7 +232,8 @@ step 2.
         "arn:aws:iam::<ACCOUNT_ID>:policy/ECPortfolioTerraformApplyRuntimeOrchestration",
         "arn:aws:iam::<ACCOUNT_ID>:policy/ECPortfolioTerraformApplyColdStandby",
         "arn:aws:iam::<ACCOUNT_ID>:policy/ECPortfolioColdStandbyOperator",
-        "arn:aws:iam::<ACCOUNT_ID>:policy/ECPortfolioTerraformApplyCustomDomain"
+        "arn:aws:iam::<ACCOUNT_ID>:policy/ECPortfolioTerraformApplyCustomDomain",
+        "arn:aws:iam::<ACCOUNT_ID>:policy/ECPortfolioTerraformApplyCognito"
       ]
     },
     {
@@ -383,7 +384,7 @@ rendering of it from merged `main`.
 4. Verify read-only, as `ec-portfolio-access-admin`: the step 5 checks of the
    bootstrap, the reserved role reads (`iam:GetRole`, `iam:ListRolePolicies`,
    `iam:GetRolePolicy`, `iam:ListAttachedRolePolicies`), `iam:GetPolicy` and
-   `iam:ListPolicyVersions` on each of the 25 customer managed policies, and
+   `iam:ListPolicyVersions` on each of the 26 customer managed policies, and
    an AccessDenied from `iam:GetPolicy` on an AWS managed policy outside the
    list (for example `arn:aws:iam::aws:policy/ReadOnlyAccess`).
 5. Run the discovery again; its baseline must equal the previous one.
@@ -3166,3 +3167,406 @@ a STOP.
 Rollback: detach the policy and remove the Plan document. The certificates,
 records and aliases then fail closed with an AccessDenied on the next Demo
 plan; remove them from the Demo root first if they were applied.
+
+## Cognito user pool permissions
+
+The Demo root is going to create one Amazon Cognito user pool for customer and
+administrator sign-in. It will hold the pool itself (Essentials tier), a prefix
+domain with managed login and its branding, the Store and Admin public app
+clients, and the `admin` group. This change grants what Terraform needs to
+create, update and refresh those resources, and nothing else. It creates no
+permission set, no role and no Cognito resource, and changes no live resource.
+The Demo resources come in a later change.
+
+| Permission set | Change | Where |
+| --- | --- | --- |
+| `ECPortfolioTerraformApply` | new customer managed policy `ECPortfolioTerraformApplyCognito`, attached as its nineteenth of the 20 the "Managed policies per role" quota allows | created and attached by an administrator from the document below; this root manages neither |
+| `ECPortfolioTerraformPlan` | two statements, `ReadDemoCognitoUserPool` and `ReadDemoCognitoUserPoolDomain`, in the inline policy | `policy_plan_cognito.tf` |
+| `ECPortfolioAccessAdmin` | `CustomerManagedPolicyRead` lists the new policy (25 → 26 ARNs) | the document above; no new write |
+
+The Apply inline policy has no room (10,180 of 10,240 non-whitespace
+characters), so the Apply grants go into their own customer managed policy, as
+every Demo change since Phase 6C-3 does.
+
+### `ECPortfolioTerraformApplyCognito`
+
+Maintained by hand; this root does not manage it. The only placeholder is
+`<ACCOUNT_ID>`, filled when the policy is created (step 2 of the order below).
+
+The policy has two documents. `scripts/cognito-policy.test.sh` reads both from
+this README and checks their digests and shape.
+
+- The base document, the block below. It is the only version of the policy and
+  its default at all times except the create window. Apart from the tagged
+  create itself, none of its statements works on a user pool that does not
+  already carry both project tags.
+- The create document: the base document plus the statement
+  `TagDemoUserPoolOnCreate`
+  ([below](#create-window-statement-tagdemouserpooloncreate)). It is a version
+  of the policy only during the create window (steps 6 to 8 of the order
+  below), which opens right before the Demo apply that creates the user pool
+  and closes as soon as that apply ends, whatever its result.
+
+IAM numbers the versions itself (`v1`, `v2` and so on), so the order below
+tells the documents apart by their canonical SHA-256, never by a version ID.
+
+| Document | `scripts/policy-gate.sh canonical` (placeholder included) | Statements | Actions | Non-whitespace characters (filled, of 6,144) |
+| --- | --- | ---: | ---: | ---: |
+| base | `3733d846a3b3b7c9915956161bad0355dcc04f637779c5eb5491939a7838b46e` | 5 | 21 | 1,908 |
+| create | `fc9b1e93bfd8451a95ad9287eb31b8bbc55dfaab6772fa5549fb1edcd99c925b` | 6 | 21 | 2,258 |
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "CreateDemoUserPool",
+      "Effect": "Allow",
+      "Action": "cognito-idp:CreateUserPool",
+      "Resource": "*",
+      "Condition": {
+        "StringEquals": {
+          "aws:RequestedRegion": "ap-northeast-1",
+          "aws:RequestTag/Project": "ec-portfolio",
+          "aws:RequestTag/Environment": "demo"
+        }
+      }
+    },
+    {
+      "Sid": "TagDemoUserPool",
+      "Effect": "Allow",
+      "Action": "cognito-idp:TagResource",
+      "Resource": "arn:aws:cognito-idp:ap-northeast-1:<ACCOUNT_ID>:userpool/*",
+      "Condition": {
+        "StringEquals": {
+          "aws:ResourceTag/Project": "ec-portfolio",
+          "aws:ResourceTag/Environment": "demo"
+        },
+        "ForAllValues:StringEquals": {
+          "aws:TagKeys": ["Environment", "Name", "Owner", "Project"]
+        }
+      }
+    },
+    {
+      "Sid": "ManageDemoUserPool",
+      "Effect": "Allow",
+      "Action": [
+        "cognito-idp:CreateGroup",
+        "cognito-idp:CreateManagedLoginBranding",
+        "cognito-idp:CreateUserPoolClient",
+        "cognito-idp:CreateUserPoolDomain",
+        "cognito-idp:SetUserPoolMfaConfig",
+        "cognito-idp:UpdateGroup",
+        "cognito-idp:UpdateManagedLoginBranding",
+        "cognito-idp:UpdateUserPool",
+        "cognito-idp:UpdateUserPoolClient",
+        "cognito-idp:UpdateUserPoolDomain"
+      ],
+      "Resource": "arn:aws:cognito-idp:ap-northeast-1:<ACCOUNT_ID>:userpool/*",
+      "Condition": {
+        "StringEquals": {
+          "aws:ResourceTag/Project": "ec-portfolio",
+          "aws:ResourceTag/Environment": "demo"
+        }
+      }
+    },
+    {
+      "Sid": "ReadDemoUserPool",
+      "Effect": "Allow",
+      "Action": [
+        "cognito-idp:DescribeManagedLoginBranding",
+        "cognito-idp:DescribeManagedLoginBrandingByClient",
+        "cognito-idp:DescribeUserPool",
+        "cognito-idp:DescribeUserPoolClient",
+        "cognito-idp:GetGroup",
+        "cognito-idp:GetUserPoolMfaConfig",
+        "cognito-idp:ListTagsForResource",
+        "cognito-idp:ListUserPoolClients"
+      ],
+      "Resource": "arn:aws:cognito-idp:ap-northeast-1:<ACCOUNT_ID>:userpool/*",
+      "Condition": {
+        "StringEquals": {
+          "aws:ResourceTag/Project": "ec-portfolio",
+          "aws:ResourceTag/Environment": "demo"
+        }
+      }
+    },
+    {
+      "Sid": "ReadDemoUserPoolDomain",
+      "Effect": "Allow",
+      "Action": "cognito-idp:DescribeUserPoolDomain",
+      "Resource": "*",
+      "Condition": {
+        "StringEquals": {
+          "aws:RequestedRegion": "ap-northeast-1"
+        }
+      }
+    }
+  ]
+}
+```
+
+The actions are the calls AWS provider 6.62.0 makes for
+`aws_cognito_user_pool`, `aws_cognito_user_pool_domain`,
+`aws_cognito_managed_login_branding`, `aws_cognito_user_pool_client` and
+`aws_cognito_user_group`. The resource types and condition keys are those of
+the Service Authorization Reference for `cognito-idp`.
+
+- Scope:
+  - Cognito generates the user pool ID, so no grant can name the pool before
+    it exists. Every grant is on the user pools of this account in
+    `ap-northeast-1`, bound to the project tags the Demo provider sends on
+    create (`default_tags`).
+  - The create is bound with `aws:RequestTag`; every later call needs both tags
+    on the pool (`aws:ResourceTag`). Another user pool of the account is
+    reachable only if it carries both tags.
+- `CreateUserPool` and `DescribeUserPoolDomain` have no resource-level
+  permission, so their resource is `*`. The conditions bind them to the region
+  and, for the create, to the project tags.
+- `TagResource`:
+  - A `CreateUserPool` that carries `UserPoolTags` also needs `TagResource`:
+    the Service Authorization Reference lists it among the actions of the
+    `CreateUserPool` operation, and the Cognito developer guide says the same
+    for CloudFormation. AWS provider 6.62.0 sends the project tags in
+    `CreateUserPool`. After the create it changes tags only through
+    `TagResource` and `UntagResource`; its `UpdateUserPool` sends no tags.
+  - `TagDemoUserPool` changes tags only on a pool that already carries both
+    project tags, and only with the keys the Demo provider sets (`Project`,
+    `Environment`, `Owner`, `Name`). It cannot bring another pool into scope.
+  - `TagDemoUserPoolOnCreate` is the exception the create needs. A new pool has
+    no tags yet, so the statement cannot require `aws:ResourceTag`, and
+    Cognito has no condition key that tells a create from a later call. While
+    it is in the default version, this role could put both project tags on
+    another user pool of the account and bring it into scope, and the tags
+    would stay, because `UntagResource` is not granted. It is therefore only in
+    the create document, which is the default only during the create window
+    (steps 6 to 8 of the order below). Outside that window another create is
+    expected to fail closed when Cognito authorizes its tags, and needs the
+    same reviewed window.
+- `ManageDemoUserPool` creates and updates the pool, its MFA configuration, the
+  domain, the app clients, the group and the managed login branding.
+- The reads are those of the Plan document below. The managed login branding
+  read lists the app clients of the pool and reads the branding of each.
+- Not granted:
+  - `DeleteUserPool`. The Demo root keeps the pool with deletion protection
+    and `prevent_destroy`. `UpdateUserPool` can turn deletion protection off,
+    but this role still cannot delete the pool.
+  - `DeleteUserPoolDomain`, `DeleteUserPoolClient`, `DeleteGroup`,
+    `DeleteManagedLoginBranding` and `UntagResource`. Terraform destroys before
+    it creates by default, so a replacement or a removal stops with an
+    AccessDenied before anything changes. Either needs a reviewed policy
+    version.
+  - Every user and membership action (`Admin*`, `SignUp`, `ListUsers` and the
+    rest). Administrator accounts and their `admin` group membership are
+    created outside Terraform, each with its own approval, so no password ever
+    reaches the Terraform state.
+  - `AddCustomAttributes`, identity providers, resource servers, risk
+    configuration, log delivery, UI customization, user import, replicas,
+    `iam:PassRole`, SES and SNS.
+
+Not verified offline: that Cognito evaluates `aws:ResourceTag` for each of
+these actions as the Service Authorization Reference lists, and which resource
+it evaluates for the `TagResource` of a `CreateUserPool` (granted here on
+`userpool/*`). A miss fails closed with an AccessDenied in the first
+credentialed Demo plan or apply, which is a STOP.
+
+#### Create window statement `TagDemoUserPoolOnCreate`
+
+Added to the base document only for the create window:
+
+```json
+{
+  "Sid": "TagDemoUserPoolOnCreate",
+  "Effect": "Allow",
+  "Action": "cognito-idp:TagResource",
+  "Resource": "arn:aws:cognito-idp:ap-northeast-1:<ACCOUNT_ID>:userpool/*",
+  "Condition": {
+    "StringEquals": {
+      "aws:RequestTag/Project": "ec-portfolio",
+      "aws:RequestTag/Environment": "demo"
+    },
+    "ForAllValues:StringEquals": {
+      "aws:TagKeys": ["Environment", "Name", "Owner", "Project"]
+    }
+  }
+}
+```
+
+### Plan read (`policy_plan_cognito.tf`)
+
+Two statements:
+
+- `ReadDemoCognitoUserPool`: the reads of the Apply document above on the
+  tagged user pools. The tag condition also keeps the app client secrets of
+  any other pool out of reach.
+- `ReadDemoCognitoUserPoolDomain`: `DescribeUserPoolDomain` in
+  `ap-northeast-1`.
+
+No user, group membership or export action is granted. Rendered offline with
+the provider, the Plan inline policy grows from 45 to 47 statements and from
+8,797 to 9,516 of the 10,240 non-whitespace characters. Every existing
+statement and the whole Apply inline policy render unchanged, and the
+guardrails report no grant. The canonical SHA-256 of the addition
+(`<ACCOUNT_ID>` unfilled) is
+`dde99c92c518b46f79c2a14e9f6903d773a482fc2c2d942fc7f1720572b1c749`.
+
+### Order after merge
+
+Each step is approved separately; any AccessDenied or unexpected difference is
+a STOP, and nothing is retried. "The administrator" is a person working with
+their own administrator access, never with the roles this root manages.
+`<base digest>` and `<create digest>` are the two SHA-256 values in the table
+above. A version is read back with `aws iam get-policy-version`, `<ACCOUNT_ID>`
+is put back into its document, and `scripts/policy-gate.sh canonical` must
+print the recorded digest.
+
+1. `ECPortfolioAccessAdmin`: replace its inline policy with the rendering of the
+   document above from merged `main` (see
+   [Changing the `ECPortfolioAccessAdmin` policy](#changing-the-ecportfolioaccessadmin-policy)).
+2. The administrator renders the base document from merged `main` with
+   `<ACCOUNT_ID>` filled, checks its canonical SHA-256 against
+   `<base digest>`, creates `ECPortfolioTerraformApplyCognito` with it and
+   attaches it to `ECPortfolioTerraformApply`. Read back: the policy has one
+   version, the default, with `<base digest>`. Discovery: Apply carries 19
+   customer managed policy references and Plan 7. Apart from the new reference,
+   the baseline equals the previous one. The create document is not a version
+   of the policy at this point.
+3. This root: a plan that changes only
+   `aws_ssoadmin_permission_set_inline_policy.plan` (two statements added).
+   Then apply, convergence and a discovery.
+4. The Demo root: the Cognito resources, in their own change. A credentialed
+   saved plan with the Plan role, reviewed before anything below: it creates
+   the Cognito resources only, with no change, replacement or destroy of
+   anything else. The window opens only after this review, so the review time
+   is not part of it.
+5. Pre-checks, by the administrator, right before the window opens:
+   - Every user pool of the account in `ap-northeast-1`, all pages of
+     `aws cognito-idp list-user-pools`: none is expected. Any pool, with or
+     without the project tags, is a STOP, because the create document could
+     tag it into scope. A pool left by an earlier interrupted create is
+     imported in a reviewed change, never created again.
+   - The saved plan still applies: the Demo state has the serial and lineage
+     the plan was made from, no Terraform lock, and no other run on that
+     state. A policy version change writes nothing to the Terraform state, so
+     the window itself cannot make the saved plan stale.
+   - The policy reads back as step 2 left it: one version, `<base digest>`,
+     still attached to `ECPortfolioTerraformApply` (discovery 19 / 7).
+6. The window opens: the administrator adds the create document from merged
+   `main` as a new version and makes it the default in the same call
+   (`aws iam create-policy-version --set-as-default`). Read back: two versions,
+   the default with `<create digest>`. The `CreateDate` of the new version is
+   recorded as the open time `T_open` (UTC). IAM changes are eventually
+   consistent, so the apply starts no sooner than 60 seconds after the
+   read-back. The wait lowers the chance of an early AccessDenied; it does not
+   guarantee that the new default is in effect everywhere, because IAM gives no
+   bound. Nothing probes the grant first: the create itself is the test, and an
+   AccessDenied there ends the window as in step 8.
+7. The apply, with the Apply role: the saved plan from step 4, once, without
+   `-target` or `-refresh=false`. It is bounded at 15 minutes. At the bound the
+   run gets SIGINT, never SIGKILL, so Terraform finishes the calls in flight and
+   writes the state before it exits.
+8. The window closes as soon as the apply process ends, whatever the result.
+   The administrator who opened it closes it; closing depends neither on the
+   apply process nor on its credentials:
+   - Make the version with `<base digest>` the default, then delete every
+     other version. The time of the switch is recorded as the close time
+     `T_close` (UTC). The switch is eventually consistent too, so the create
+     document can stay in effect for a short time after it.
+   - Wait at least 60 seconds after the switch. Nobody uses the Apply role
+     during the wait. As at the open, the wait does not guarantee that the
+     create document is out of effect everywhere; step 9 covers the time after
+     it.
+   - Read back: one version, the default, with `<base digest>`, still attached
+     to `ECPortfolioTerraformApply` (discovery 19 / 7).
+   - List every user pool of `ap-northeast-1` again, all pages, with the tags of
+     each. After a success, exactly one pool is expected: the one in the Demo
+     state, with exactly the tags of the Demo provider. After a failure before
+     the pool exists, none is expected. Any other pool, or any other tag, is a
+     STOP: see [Unexpected pool, tag or call](#unexpected-pool-tag-or-call).
+
+   Then, by the result of the apply:
+   - Success: steps 9 and 10.
+   - Failure before the pool exists (an AccessDenied on the create, or a stale
+     saved plan): nothing was created. STOP and report; a new plan needs a new
+     approval.
+   - Partial success (the pool is in the Demo state, a later resource failed):
+     STOP and report. The remaining resources need no exception, because the
+     pool already carries both project tags. They are completed by a new
+     reviewed plan and a separately approved apply with the base document; the
+     window is never opened again for them.
+   - Bound reached, or the run interrupted: if the pool exists in AWS but not in
+     the Demo state (the process ended between the create and the state
+     write), STOP. The pool is imported in a reviewed change, never created
+     again.
+9. The CloudTrail check, by the administrator, read only, after every window
+   whatever its result. CloudTrail event history (management events) shows
+   which calls the window allowed and what they changed:
+   - Cognito, in `ap-northeast-1`:
+     `aws cloudtrail lookup-events --region ap-northeast-1 --lookup-attributes AttributeKey=EventSource,AttributeValue=cognito-idp.amazonaws.com --start-time <T_open minus 5 minutes> --end-time <T_close plus 15 minutes>`,
+     all pages.
+   - IAM, which records its events in `us-east-1`:
+     `aws cloudtrail lookup-events --region us-east-1 --lookup-attributes AttributeKey=EventSource,AttributeValue=iam.amazonaws.com --start-time <T_open minus 5 minutes> --end-time <T_close plus 15 minutes>`,
+     all pages, kept to the events whose request names the policy.
+
+   Expected, and nothing else:
+   - IAM: one `CreatePolicyVersion` at `T_open`, one `SetDefaultPolicyVersion`
+     at `T_close` and the `DeletePolicyVersion` calls that follow it, all by
+     the administrator.
+   - Cognito, by the Apply role: after a success, exactly one `CreateUserPool`,
+     and the writes of the saved plan, each on the pool in the Demo state.
+     A `TagResource`, if any, is on that pool only, with the tags of the Demo
+     provider. After a failure before the pool exists, no write succeeded.
+   - Cognito, by anybody else: no write. Reads such as the administrator's
+     `ListUserPools` are expected.
+
+   Event history shows an event typically within minutes of the call, with no
+   guaranteed bound. The check therefore runs no sooner than 15 minutes after
+   `T_close`, and it is complete only when the three IAM events and, after a
+   success, the `CreateUserPool` are all visible. If one is missing, the check
+   is not passed but incomplete: it runs again, read only, no sooner than
+   60 minutes after `T_close`. Still incomplete then, or anything unexpected at
+   any time, is a STOP: see
+   [Unexpected pool, tag or call](#unexpected-pool-tag-or-call). The two times,
+   the queries and the result are recorded in the issue that tracks the window,
+   without the account ID.
+10. Convergence: a credentialed Demo plan with the Plan role reports
+    `No changes`, and the policy and the discovery read back as at the end of
+    step 8.
+
+If the process that opened the window cannot close it (it was killed, the
+machine slept or the session expired), any administrator closes it from a new
+session before doing anything else, including looking into the apply: the
+first three bullets of step 8 (switch, wait, read back), which give the same
+result however often they run. The base version is told apart by `<base digest>`, not by its version ID.
+The time of that switch is `T_close`. After that, the rest of step 8, the cases
+above and the CloudTrail check of step 9 apply unchanged.
+
+#### Unexpected pool, tag or call
+
+Found in step 5, 8 or 9: a user pool other than the Demo one, a tag the Demo
+provider does not set, a pool the create document tagged into scope, or a
+Cognito write outside the saved plan.
+
+1. STOP. No further Demo apply, no new window, no retry.
+2. The window is closed first, if it is not already: the first three bullets
+   of step 8.
+3. The administrator records what was found (pool, tags before and after,
+   event names, times and principals) in the tracking issue, with the account
+   ID and pool IDs masked, and reports it.
+4. Recovery is the administrator's, with their own access, each action with
+   its own approval and a read back before and after. The Apply role cannot
+   delete a pool or remove a tag, so it is never used for this.
+   - A pool the window tagged into scope: remove the tags the window added
+     (`aws cognito-idp untag-resource`), never more, and read the tags back.
+   - A pool created outside the Demo state: imported into the Demo state in a
+     reviewed change, or deleted by the administrator after checking that
+     nothing uses it. It is never created again.
+   - A Cognito write by the Apply role outside the saved plan: detach
+     `ECPortfolioTerraformApplyCognito` from `ECPortfolioTerraformApply` (the
+     rollback below) until the cause is known.
+5. Steps 9 and 10 run again after the recovery, each with a new approval.
+
+Rollback: detach the policy and remove the Plan document. A Cognito resource
+the Demo root already created then fails closed with an AccessDenied on the
+next Demo plan. Removing it needs its own approved change, because the pool
+keeps deletion protection.

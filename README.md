@@ -61,7 +61,7 @@ main branch に実装済みの機能です。
 | 注文 | 一覧 / 詳細、未決済の legacy 注文のキャンセル | 一覧 / 詳細、サーバー側の遷移表に従う状態変更 |
 | Refund | 返金申請、未確定の返金の再開（reconcile） | 顧客が開始した返金を含む処理と reconcile |
 
-画面のスクリーンショットは、[既知の課題](#既知の課題)の 2 点を修正した後に追加します。現在の公開画面には未翻訳の文言とテスト用の商品が表示されるためです。
+2026-12-08、Store と公開 API で検証用の商品 ID 4 が表示されなくなったことを確認しました。画面の掲載は Demo で翻訳を確認してから行います。[検証用商品の運用手順](docs/demo-e2e-catalog.md)
 
 ## 技術的な特徴
 
@@ -188,7 +188,7 @@ EventBridge Scheduler と EventBridge が 5 つの Step Functions workflow を�
 - **Production image の検証** — 実行イメージに JAR 以外のビルド成果物が残っていないこと、RDS の CA bundle が正しい権限で存在すること、環境変数やレイヤー履歴に secret が含まれないことを CI が確認します。
 - **Migration guard** — 最後に正常稼働した release と今回の commit の間に Flyway の migration ファイルまたは設定の差分があれば、publish job を fail-closed で止めます。対象 SHA は「保留中の migration release」として Parameter Store に記録され、手動 release の入力になります。
 - **3 つの release state** — 「デプロイすべき SHA」「最後に正常稼働した SHA」「migration 待ちの SHA」を Parameter Store で管理します。ロールバック先が存在しない release は publish 時点で拒否します。
-- **frontend / backend の順序** — frontend のデプロイは API image の publish 成功を前提とします。新しい endpoint を必要とする frontend は、対応する `ecs_api_image_sha` の apply 後に `demo-frontend` の承認を行います。
+- **frontend / backend の順序** — 各 Environment の直近の成功記録（Backend は Publish job の成功で、稼働中の API への反映ではありません）と比較し、配信対象に差分がある場合だけ承認を求めます。判定に失敗した場合は Publish と配信を開始しません。Frontend だけの変更は Publish を省略でき、両方に変更がある場合は Publish の成功を待ちます。新しい endpoint を必要とする frontend は、対応する `ecs_api_image_sha` の apply 後に `demo-frontend` の承認を行います。
 - **承認ゲート** — API image の publish は `demo-backend`、frontend のデプロイは `demo-frontend` の GitHub Environment で承認を必要とします。
 - **本番と計測で同じ container 定義** — Spot host のサイズを決めるための計測用 ECS stack は、本番と同じ Terraform の local から container 定義を生成します。
 - **CI の高速化** — runtime の plan gate は 397 個の mutant でテスト自体の検出力を確認しています。mutant ごとに fork して並列に実行し、さらに 8 つの shard に分けて並列の job で実行します。全 shard の結果を集計し、397 個がそれぞれ一度ずつ kill されたことを確認します。mutant の数と検証の強さは変えずに、全 mutation を実行する CI を 260.1 分から 7.9〜9.9 分に短縮しました（約 96〜97%、実測）。gate が読まないと確認できた変更では mutation を省略し、アプリケーションだけの変更は約 3 分です（実測）。
@@ -301,7 +301,6 @@ docs              アーキテクチャ設計、ADR、構成図
 ### 既知の課題
 
 - Store / Admin の一部の文言が翻訳されず、日本語表示でも韓国語や英語で表示される問題は main で修正済みです（[#117](https://github.com/nagi4757/ec-portfolio/issues/117)）。Demo 環境には次回の frontend deploy で反映されます
-- Store の商品一覧に E2E テスト用の商品が公開状態で表示されています
 
 ## 技術ドキュメント
 
