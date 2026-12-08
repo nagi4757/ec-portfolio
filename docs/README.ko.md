@@ -188,7 +188,7 @@ EventBridge Scheduler와 EventBridge가 5개의 Step Functions workflow를 기�
 - **Production image 검증** — 실행 이미지에 JAR 이외의 빌드 산출물이 남지 않았는지, RDS CA bundle이 올바른 권한으로 존재하는지, 환경 변수나 레이어 이력에 secret이 없는지 CI가 확인합니다.
 - **Migration guard** — 마지막으로 정상 가동한 release와 이번 commit 사이에 Flyway migration 파일이나 설정의 차이가 있으면 publish job을 fail-closed로 멈춥니다. 대상 SHA는 "보류 중인 migration release"로 Parameter Store에 기록되어 수동 release의 입력이 됩니다.
 - **3가지 release state** — "배포할 SHA", "마지막으로 정상 가동한 SHA", "migration 대기 SHA"를 Parameter Store로 관리합니다. 롤백 대상이 없는 release는 publish 시점에 거부합니다.
-- **frontend / backend 순서** — frontend 배포는 API image publish 성공을 전제로 합니다. 새 endpoint가 필요한 frontend는 해당 `ecs_api_image_sha`를 apply한 뒤에 `demo-frontend`를 승인합니다.
+- **frontend / backend 순서** — 각 Environment의 마지막 성공 기록(Backend는 Publish job의 성공이며 운영 중인 API 반영을 뜻하지 않습니다)을 기준으로 배포 입력에 차이가 있을 때 승인을 요청합니다. 판정에 실패하면 Publish와 배포를 시작하지 않습니다. Frontend만 바뀌면 Publish를 생략할 수 있고, 둘 다 바뀌면 Publish가 성공해야 Frontend를 배포합니다. 새 endpoint가 필요한 frontend는 해당 `ecs_api_image_sha`를 apply한 뒤에 `demo-frontend`를 승인합니다.
 - **승인 게이트** — API image publish는 `demo-backend`, frontend 배포는 `demo-frontend` GitHub Environment의 승인이 필요합니다.
 - **운영과 계측에 같은 container 정의** — Spot host 크기를 정하기 위한 계측용 ECS stack은 운영과 같은 Terraform local에서 container 정의를 생성합니다.
 - **CI 고속화** — runtime plan gate는 397개 mutant로 테스트 자체의 검출력을 확인합니다. mutant마다 fork해 병렬로 실행하고, 다시 8개 shard로 나눠 병렬 job으로 실행합니다. 모든 shard 결과를 집계해 397개가 각각 한 번씩 kill되었는지 확인합니다. mutant 수와 검증 강도는 그대로 두고, 전체 mutation을 실행하는 CI를 260.1분에서 7.9~9.9분으로 단축했습니다(약 96~97%, 실측). gate가 읽지 않는다고 확인된 변경에서는 mutation을 생략하며, 애플리케이션만의 변경은 약 3분입니다(실측).

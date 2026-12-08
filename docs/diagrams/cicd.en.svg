@@ -60,7 +60,7 @@
 </svg>
 <text x="944" y="308" font-size="13" font-weight="bold" fill="#232F3E" text-anchor="middle">S3 + CloudFront</text>
 <text x="944" y="325" font-size="12" font-weight="normal" fill="#545B64" text-anchor="middle">Store / Admin</text>
-<text x="34" y="302" font-size="12" font-weight="normal" fill="#545B64" text-anchor="start">Frontend deployment also requires a successful API job.</text>
+<text x="34" y="302" font-size="12" font-weight="normal" fill="#545B64" text-anchor="start">Combined releases wait for a successful Publish job.</text>
 <text x="34" y="321" font-size="12" font-weight="normal" fill="#545B64" text-anchor="start">CI uses GitHub OIDC for short-lived AWS credentials.</text>
 <text x="32" y="384" font-size="15" font-weight="bold" fill="#232F3E" text-anchor="start">API release</text>
 <rect x="64" y="406" width="190" height="60" rx="8" fill="#F7F8F8" stroke="#7D8998" stroke-width="1.6"/>

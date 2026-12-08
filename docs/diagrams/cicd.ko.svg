@@ -60,7 +60,7 @@
 </svg>
 <text x="944" y="308" font-size="13" font-weight="bold" fill="#232F3E" text-anchor="middle">S3 + CloudFront</text>
 <text x="944" y="325" font-size="12" font-weight="normal" fill="#545B64" text-anchor="middle">Store / Admin</text>
-<text x="34" y="302" font-size="12" font-weight="normal" fill="#545B64" text-anchor="start">프론트엔드 배포에는 API 작업의 성공도 필요합니다.</text>
+<text x="34" y="302" font-size="12" font-weight="normal" fill="#545B64" text-anchor="start">두 작업이 모두 필요하면 Publish 성공 후 배포합니다.</text>
 <text x="34" y="321" font-size="12" font-weight="normal" fill="#545B64" text-anchor="start">CI는 GitHub OIDC로 AWS에 인증합니다.</text>
 <text x="32" y="384" font-size="15" font-weight="bold" fill="#232F3E" text-anchor="start">API 릴리스</text>
 <rect x="64" y="406" width="190" height="60" rx="8" fill="#F7F8F8" stroke="#7D8998" stroke-width="1.6"/>
