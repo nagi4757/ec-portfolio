@@ -15,21 +15,21 @@ Set `PRODUCT_ID` to the ID recorded for this test. Run the following in Bash wit
 
 ```bash
 (
-  set -eu
+  set -u
   : "${PRODUCT_ID:?Set the product ID from the test record}"
-  [[ "$PRODUCT_ID" =~ ^[1-9][0-9]*$ ]]
+  [[ "$PRODUCT_ID" =~ ^[1-9][0-9]*$ ]] || exit 1
   api=https://api.yoonec.dev/api/public/products
-  body=$(mktemp)
+  body=$(mktemp) || exit 1
   trap 'rm -f "$body"' EXIT
 
-  status=$(curl -sS --max-time 20 -o "$body" -w '%{http_code}' "$api/$PRODUCT_ID")
-  [[ "$status" == 404 ]]
-  jq -e '.code == "PRODUCT_NOT_FOUND"' "$body" >/dev/null
+  status=$(curl -sS --max-time 20 -o "$body" -w '%{http_code}' "$api/$PRODUCT_ID") || exit 1
+  [[ "$status" == 404 ]] || { echo "Expected product 404, got $status" >&2; exit 1; }
+  jq -e '.code == "PRODUCT_NOT_FOUND"' "$body" >/dev/null || exit 1
 
   status=$(curl -sS --max-time 20 --get --data-urlencode 'keyword=E2E-' \
-    --data-urlencode 'size=1' -o "$body" -w '%{http_code}' "$api")
-  [[ "$status" == 200 ]]
-  jq -e '.total == 0 and .items == []' "$body" >/dev/null
+    --data-urlencode 'size=1' -o "$body" -w '%{http_code}' "$api") || exit 1
+  [[ "$status" == 200 ]] || { echo "Expected search 200, got $status" >&2; exit 1; }
+  jq -e '.total == 0 and .items == []' "$body" >/dev/null || exit 1
 )
 ```
 
