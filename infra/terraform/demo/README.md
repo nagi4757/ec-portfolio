@@ -1582,6 +1582,89 @@ After apply: `curl -sI https://<name>` for the three names and the three
 `*.cloudfront.net` names, a CORS preflight from both new origins and from both
 CloudFront origins, and a convergence plan with `No changes`.
 
+## Phase 6C-5c: the Spot interruption of 2026-12-08
+
+The first Spot interruption in production. The failover to the On-Demand host and the failback to a new Spot host ran with no manual step and ended in the designed state. Five executions around them ended `FAILED` and alerted; one of them was the failover's own run. This change fixes the four causes in the definitions of `day-open`, `origin-guard` and `od-standby`. Merged code is not applied until a separately approved plan and apply.
+
+### What was observed
+
+From the executions' histories (times JST):
+
+| Time | Observed |
+| --- | --- |
+| 09:55:48 | rebalance recommendation for the Spot holder |
+| 10:01:34 | Spot interruption warning; origin-guard records it on the holder (`interruptionAt`) |
+| 10:01:37 | origin-guard `FencePrepare` cancelled with `TransactionConflict` by the `Bootstrap` of the od-standby run started by the same warning; that run waits 20 s for the lease |
+| 10:01:58 | the od-standby run sets `failover-prep` and starts the On-Demand host |
+| 10:04:18 | the address reads unassociated at `ReadOdPromotion` |
+| 10:05:10 | the promote-od child associates the address with the On-Demand host (`od-active`) |
+| 10:09:53 | a new Spot host launches |
+| 11:30–11:34 | failback to the new Spot host; the On-Demand host stopped and its public address turned off |
+
+Afterwards: `spot-active`, no lease, the group at 1/1, the address on the Spot host.
+
+The address was on no host for at least 52 s (observed: the read at 10:04:18 to the association at 10:05:10) and for about 1.5 minutes by estimate (from the Spot host's termination two minutes after the warning, which was not observed, to the association). This is a time without the address on a host, not a measured outage: the viewer-side errors in that window were not measured (the Plan role cannot read the CloudFront metrics).
+
+### The five FAILED executions
+
+| Execution | Where it ended | Cause | What it was |
+| --- | --- | --- | --- |
+| od-standby, the run started by the warning (the failover itself) | `ReadOdPromotion`, then its `Release` | `Addresses[0].InstanceId` absent while the address was unassociated: `States.QueryEvaluationError`. Its release was then refused because the promote-od child held the lease | a defect: the child still completed the association, but the run's On-Demand end-to-end check did not run |
+| origin-guard on the warning | `FencePrepare` | `TransactionConflict` with that od-standby `Bootstrap`; transactions were not retried | a race; the failover went on through the od-standby run |
+| od-standby supervise (guard-health), 10:01:43 | `HealthFailureChoice` | the refresh of the interrupted holder failed (first failure) | an effect of the interruption, nine seconds after the warning |
+| origin-guard on the On-Demand host's state changes, 10:01:59 and 10:02:02 | `RecoverObserved`, then `PromotionPolicy` | in `failover-prep` the holder was still the interrupted Spot host; recovery offered it back and the policy refused it (`interruptionAt`) | runs with nothing to do while the prepare ran |
+
+### The change
+
+1. **Unassociated address reads.** Every EIP holder read uses one expression, `ADDRESS_HOLDER`: an unassociated address is holder `''`, as `ReadPark` has done since P3-a8, and is read again within the reader's existing bound. A failed `describeAddresses` is still a Task failure (`READ_RETRY`, then the `Catch`). The five readers that failed on an unassociated address:
+
+   | Reader | Workflow | Bound (unchanged) |
+   | --- | --- | --- |
+   | `PollPromotion` | day-open | 8 reads, 15 s apart |
+   | `VerifyAddress` | origin-guard | 6 reads, 10 s apart |
+   | `ReadOdPromotion` | od-standby | 28 reads, 15 s apart (`RecoveryModeChoice`, which already polled; no loop is added) |
+   | `ReadFailbackAddress` | od-standby | 8 reads, 15 s apart |
+   | `ReadRestoreAddress` | od-standby | 8 reads, 15 s apart |
+
+2. **Cancelled transactions.** Every transaction of the three workflows retries `DynamoDb.TransactionCanceledException` twice, 1 s and then 2 s apart with full jitter: at most about 3 s, far inside the 120 s write margin. DynamoDB applies nothing of a cancelled transaction, so a retry is the same transaction a moment later: every condition (arming, approval, mode, maintenance, lease owner, token, expiry, write window, redrive count) is evaluated again. A `ConditionalCheckFailed` therefore fails again and takes the same `Catch` after the retries; a conflict that clears goes on. Nothing else is retried: a timeout or another error may have committed and keeps its `Catch` at once. No `ClientRequestToken` is sent: a retry follows only a cancellation, which applied nothing, and its arguments differ from the first attempt (they carry the current time), which the token would refuse. `day-close` is unchanged.
+3. **Outcomes with nothing to do.** Three cases end `SUCCEEDED` with no write. Every other case keeps its path to `Failed` and the alert; the alert rule is unchanged.
+
+   | Outcome | Workflow | When | Otherwise |
+   | --- | --- | --- | --- |
+   | `prepare-owned-by-peer` | od-standby | a prepare request (or the holder-loss event) while another prepare owns the failover: `failover-prep`, a start recorded today within the orphan window (80 minutes). Before its `Bootstrap` at `PrepareGate`; after it, when `FailoverMode` is cancelled, by reading the mode and the day again, with the same arming and approval, then releasing its lease | `Failed`; a release refused (lease lost, arming changed) also ends `Failed` |
+   | `prepare-owns-failover` | origin-guard | `failover-prep`, the holder a Spot host of the group with an interruption notice or terminate hook recorded, a start recorded today within the orphan window. No lease | `RecoverObserved` as before; past the window `BootstrapOrphan` as before |
+   | `holder-leaving` | od-standby | a refresh of the holder fails for the first time within 10 minutes of its interruption notice. The failure stays recorded and the lease is released | a first failure without a recent notice fails; a second failure still asks for a prepare, the way back if the holder-loss prepare failed |
+
+   The duplicate prepare did not happen on 12-08, because `FencePrepare` failed first. With the retry, origin-guard starts its prepare, and the od-standby run started by the same warning is a second prepare of the same failover; the first to move the mode owns it and the other ends `prepare-owned-by-peer`.
+
+The definitions add no service integration and call no new API: IAM, rules, schedules, alarms and the documents do not change.
+
+### Tests
+
+- `scripts/runtime-asl.test.mjs`: the replay models `Retry` (by error name; `States.TaskFailed` matches all but `States.Timeout`; an expression error is not retried; the upper bound of each interval). 488 tests, 46 of them new: each reader polled, never associated and failing; one, two and three cancellations, a refusal, a disarm between attempts and a timeout; each outcome and its refusals (a stale start, no start, an undeliverable event, another mode, a changed approval, a lost lease, a stale notice, a second failure); and 12-08 in its observed order. 29 of the new tests fail on the previous definitions.
+- `scripts/runtime-asl.mutation.mjs`: 1059/1059 killed, 25 new: each reader unguarded, the retry removed, widened to every error or to `States.TaskFailed`, or unbounded, and each condition of the three outcomes removed or its release skipped.
+
+### Plan delta
+
+Expected, not from a real plan:
+
+```
+Plan: 0 to add, 3 to change, 0 to destroy.
+```
+
+`aws_sfn_state_machine.runtime["day_open"]`, `["origin_guard"]` and `["od_standby"]`, in `definition` only. `day_close` and `ready_check` do not change. Any other change, a replacement or a destroy stops the apply.
+
+### Not verified
+
+- In production. A new interruption is needed; no rehearsal is planned for it.
+- The time without the address on a host does not change: the waits that make it (the lease wait, the readiness rechecks, the promote-od child's stability wait) are a separate decision.
+- `prepare-owns-failover` needs the holder still in the group. If the group has already removed the interrupted host, the run ends `Failed` as before.
+- The 10-minute window of `holder-leaving` is a choice: the host is reclaimed two minutes after the notice.
+
+### Rollback
+
+A revert and an apply of the three definitions. The change stores nothing new.
+
 ## Local validation
 
 Run static checks in the isolated code worktree without AWS credentials or runtime input files:

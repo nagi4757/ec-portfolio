@@ -314,6 +314,7 @@ npm run build --workspace=store-web
 - 정시 운영(운영 환경): 2026-12-07 22:00 day-close(22:30 완료)와 22:30 RDS 정지, 2026-12-08 07:15 day-open(Spot 을 origin 으로 07:55 완료)과 08:00 ready-check 가 수동 조작 없이 성공. 첫 정시 기동(2026-12-07)은 Scheduler 입력의 escape 결함을 workflow 입력 검증이 거부해 아무것도 바꾸지 않고 멈췄기 때문에 수정을 적용했습니다
 - 자동 failover: 리허설에서 Spot 에서 On-Demand 로의 전환을 확인. 2026-12-07 운영에서는 Spot 을 기다릴 수 없는 시각의 기동에서 od-standby 가 On-Demand host 를 자동으로 기동해 origin 으로 삼고 API 응답(HTTP 200)을 확인
 - 자동 failback: 2026-12-07 운영에서, On-Demand host 가동 1 시간 후인 11:00 origin-guard tick 을 기점으로 수동 조작 없이 Spot 으로 복귀함을 확인(mode `spot-active`, EIP holder 가 Spot, On-Demand host 정지, ECS task 1/1, API HTTP 200, runtime lock 해제). 다만 failback 을 시작한 부모 workflow 는 자식의 정지 처리가 먼저 lease 를 잡아 lease 를 다시 얻지 못하고 `FAILED` 로 끝났습니다(상태는 정상). 이 경합은 2026-12-08 에 수정을 적용했습니다(아래와 같이 운영 환경에서는 미확인)
+- 운영 환경의 Spot 중단(2026-12-08 10:01 JST, 최초): 중단 경고를 받아 od-standby 가 On-Demand host 를 기동하고 10:05 에 EIP 를 옮겨 origin 으로 삼았으며, 11:30~11:34 에 새 Spot 으로 failback. 모두 수동 조작 없음. EIP 가 어느 host 에도 연결되지 않은 시간은 관측 52 초 이상, 추정 약 1.5 분입니다(사용자 측 영향은 미측정). 주변 실행 5 건이 `FAILED` 로 끝나 알림을 보냈습니다. 1 건은 failover 를 수행한 od-standby 자신의 결함(연결되지 않은 EIP 읽기)으로, 그 실행의 On-Demand host end-to-end 확인은 실행되지 않았습니다. 나머지는 같은 경고로 인한 transaction 경합(1 건), 중단 중인 host 의 health 실패(1 건), prepare 중의 불필요한 recovery(2 건)입니다. 수정은 아래와 같이 미적용입니다
 - 사용자 도메인(`demo.yoonec.dev` / `admin.yoonec.dev` / `api.yoonec.dev`): 2026-12-07 적용 후 HTTPS, API 응답, CORS 확인
 - 측정용 ECS stack 의 container 정의를 운영과 공통화(2026-12-08)
 - plan gate mutation test 병렬화와 8 shard 분할로 CI 단축(260.1 분 → 7.9~9.9 분, 약 96~97%, 실측. mutant 397 개 유지)
@@ -321,7 +322,7 @@ npm run build --workspace=store-web
 **오프라인 테스트로 확인, 운영 환경에서는 미확인**
 
 - runtime workflow 개선(2026-12-08 적용): 장애가 아닌 이벤트로 인한 `FAILED` 와 SNS 알림, failback 중 lease 경합, prepare 중인 On-Demand host 에 대한 이른 recovery 를 수정. ASL replay 테스트(442 건)와 mutation test(1,018 mutant)로 확인했으며, 운영 환경에서의 효과는 2026-12-08 이후 일상 운영에서 확인합니다
-- 운영 환경에서 Spot 가동 중 Spot 을 잃었을 때의 failover(리허설에서만 확인)
+- 2026-12-08 Spot 중단에서 발견된 결함 수정(미적용): EIP holder 를 읽는 5 곳에서 연결되지 않은 EIP 를 'holder 없음'으로 다시 읽기. DynamoDB transaction 취소(`TransactionConflict`)를 최대 2 회 재시도. 중복 prepare, prepare 중의 recovery, 중단 알림 직후의 health 실패를 쓰기 없는 성공으로 종료. ASL replay 테스트(488 건)와 mutation test(1,059 mutant)로 확인했습니다. EIP 미연결 시간 단축은 포함하지 않습니다
 - failback 에서 Spot end-to-end 확인이 실패했을 때 On-Demand host 로의 복귀와, failback 을 시작한 부모 workflow 가 비정상 종료했을 때의 On-Demand host 정지(ASL replay 테스트만)
 
 **In Progress**

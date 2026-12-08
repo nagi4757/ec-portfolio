@@ -404,6 +404,17 @@
         }
       ],
       "Next": "EndChoice",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "DynamoDb.TransactionCanceledException"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 2,
+          "BackoffRate": 2,
+          "JitterStrategy": "FULL"
+        }
+      ],
       "TimeoutSeconds": 60
     },
     "EndChoice": {
@@ -876,6 +887,17 @@
         }
       ],
       "Next": "RdsChoice",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "DynamoDb.TransactionCanceledException"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 2,
+          "BackoffRate": 2,
+          "JitterStrategy": "FULL"
+        }
+      ],
       "TimeoutSeconds": 60
     },
     "BootstrapBusy": {
@@ -1032,6 +1054,17 @@
         }
       ],
       "Next": "StartRds",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "DynamoDb.TransactionCanceledException"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 2,
+          "BackoffRate": 2,
+          "JitterStrategy": "FULL"
+        }
+      ],
       "TimeoutSeconds": 60
     },
     "StartRds": {
@@ -1236,6 +1269,17 @@
         }
       ],
       "Next": "FenceSetDesired",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "DynamoDb.TransactionCanceledException"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 2,
+          "BackoffRate": 2,
+          "JitterStrategy": "FULL"
+        }
+      ],
       "TimeoutSeconds": 60
     },
     "FenceSetDesired": {
@@ -1360,6 +1404,17 @@
         }
       ],
       "Next": "SetDesired",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "DynamoDb.TransactionCanceledException"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 2,
+          "BackoffRate": 2,
+          "JitterStrategy": "FULL"
+        }
+      ],
       "TimeoutSeconds": 60
     },
     "SetDesired": {
@@ -1622,6 +1677,17 @@
         }
       ],
       "Next": "SpotSmoke",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "DynamoDb.TransactionCanceledException"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 2,
+          "BackoffRate": 2,
+          "JitterStrategy": "FULL"
+        }
+      ],
       "TimeoutSeconds": 60
     },
     "SpotSmoke": {
@@ -1887,6 +1953,17 @@
         }
       ],
       "Next": "FencePromoteSpot",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "DynamoDb.TransactionCanceledException"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 2,
+          "BackoffRate": 2,
+          "JitterStrategy": "FULL"
+        }
+      ],
       "TimeoutSeconds": 60
     },
     "FencePromoteSpot": {
@@ -2011,6 +2088,17 @@
         }
       ],
       "Next": "PromoteSpot",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "DynamoDb.TransactionCanceledException"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 2,
+          "BackoffRate": 2,
+          "JitterStrategy": "FULL"
+        }
+      ],
       "TimeoutSeconds": 60
     },
     "PromoteSpot": {
@@ -2170,6 +2258,17 @@
         }
       ],
       "Next": "WaitPromotion",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "DynamoDb.TransactionCanceledException"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 2,
+          "BackoffRate": 2,
+          "JitterStrategy": "FULL"
+        }
+      ],
       "TimeoutSeconds": 60
     },
     "WaitPromotion": {
@@ -2197,7 +2296,7 @@
         }
       ],
       "Assign": {
-        "newHolder": "{% $states.result.Addresses[0].InstanceId %}",
+        "newHolder": "{% $exists($states.result.Addresses[0].InstanceId) ? $states.result.Addresses[0].InstanceId : '' %}",
         "attempts": "{% $attempts+1 %}"
       },
       "TimeoutSeconds": 60,
@@ -2345,6 +2444,17 @@
         }
       ],
       "Next": "FenceSpotEndToEnd",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "DynamoDb.TransactionCanceledException"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 2,
+          "BackoffRate": 2,
+          "JitterStrategy": "FULL"
+        }
+      ],
       "TimeoutSeconds": 60
     },
     "FenceSpotEndToEnd": {
@@ -2487,6 +2597,17 @@
         }
       ],
       "Next": "SpotEndToEnd",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "DynamoDb.TransactionCanceledException"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 2,
+          "BackoffRate": 2,
+          "JitterStrategy": "FULL"
+        }
+      ],
       "TimeoutSeconds": 60
     },
     "SpotEndToEnd": {
@@ -2706,6 +2827,17 @@
         }
       ],
       "Next": "OpenMissed",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "DynamoDb.TransactionCanceledException"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 2,
+          "BackoffRate": 2,
+          "JitterStrategy": "FULL"
+        }
+      ],
       "TimeoutSeconds": 60
     },
     "OpenMissed": {
@@ -2870,6 +3002,17 @@
         }
       ],
       "Next": "FenceSpotSmoke",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "DynamoDb.TransactionCanceledException"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 2,
+          "BackoffRate": 2,
+          "JitterStrategy": "FULL"
+        }
+      ],
       "TimeoutSeconds": 60
     },
     "ReleaseRefreshWait": {
@@ -3008,6 +3151,17 @@
         }
       ],
       "Next": "RefreshTimeChoice",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "DynamoDb.TransactionCanceledException"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 2,
+          "BackoffRate": 2,
+          "JitterStrategy": "FULL"
+        }
+      ],
       "TimeoutSeconds": 60
     },
     "RefreshTimeChoice": {
@@ -3450,6 +3604,17 @@
         }
       ],
       "Next": "FenceRefreshReadySmoke",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "DynamoDb.TransactionCanceledException"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 2,
+          "BackoffRate": 2,
+          "JitterStrategy": "FULL"
+        }
+      ],
       "TimeoutSeconds": 60
     },
     "FenceRefreshReadySmoke": {
@@ -3592,6 +3757,17 @@
         }
       ],
       "Next": "RefreshReadySmoke",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "DynamoDb.TransactionCanceledException"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 2,
+          "BackoffRate": 2,
+          "JitterStrategy": "FULL"
+        }
+      ],
       "TimeoutSeconds": 60
     },
     "RefreshReadySmoke": {
@@ -3857,6 +4033,17 @@
         }
       ],
       "Next": "Release",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "DynamoDb.TransactionCanceledException"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 2,
+          "BackoffRate": 2,
+          "JitterStrategy": "FULL"
+        }
+      ],
       "TimeoutSeconds": 60
     },
     "OpeningDeadline": {
@@ -4047,6 +4234,17 @@
         }
       ],
       "Next": "Release",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "DynamoDb.TransactionCanceledException"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 2,
+          "BackoffRate": 2,
+          "JitterStrategy": "FULL"
+        }
+      ],
       "TimeoutSeconds": 60
     },
     "SelectMorningOd": {
@@ -4171,6 +4369,17 @@
         }
       ],
       "Next": "FenceMorningOdReadiness",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "DynamoDb.TransactionCanceledException"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 2,
+          "BackoffRate": 2,
+          "JitterStrategy": "FULL"
+        }
+      ],
       "TimeoutSeconds": 60
     },
     "FenceMorningOdReadiness": {
@@ -4313,6 +4522,17 @@
         }
       ],
       "Next": "MorningOdReadiness",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "DynamoDb.TransactionCanceledException"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 2,
+          "BackoffRate": 2,
+          "JitterStrategy": "FULL"
+        }
+      ],
       "TimeoutSeconds": 60
     },
     "MorningOdReadiness": {
@@ -4578,6 +4798,17 @@
         }
       ],
       "Next": "Release",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "DynamoDb.TransactionCanceledException"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 2,
+          "BackoffRate": 2,
+          "JitterStrategy": "FULL"
+        }
+      ],
       "TimeoutSeconds": 60
     },
     "ReleaseOpenMissed": {
@@ -4716,6 +4947,17 @@
         }
       ],
       "Next": "MissedRefreshTimeChoice",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "DynamoDb.TransactionCanceledException"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 2,
+          "BackoffRate": 2,
+          "JitterStrategy": "FULL"
+        }
+      ],
       "TimeoutSeconds": 60
     },
     "MissedRefreshTimeChoice": {
@@ -4896,6 +5138,17 @@
         }
       ],
       "Next": "MarkDegraded",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "DynamoDb.TransactionCanceledException"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 2,
+          "BackoffRate": 2,
+          "JitterStrategy": "FULL"
+        }
+      ],
       "TimeoutSeconds": 60
     },
     "ReacquireSmokeLeaseRead": {
