@@ -60,8 +60,12 @@ data "aws_iam_policy_document" "github_backend_deploy" {
   statement {
     sid    = "PublishImmutableApiImage"
     effect = "Allow"
+    # BatchGetImage is part of the ECR push permissions (AWS ECR IAM
+    # documentation): a push can check for an existing manifest before it
+    # writes one. It reads image manifests of this repository only.
     actions = [
       "ecr:BatchCheckLayerAvailability",
+      "ecr:BatchGetImage",
       "ecr:CompleteLayerUpload",
       "ecr:InitiateLayerUpload",
       "ecr:PutImage",

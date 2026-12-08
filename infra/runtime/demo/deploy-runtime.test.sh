@@ -1109,6 +1109,10 @@ frontend_job="$(job_block deploy-frontends)"
 
 assert_contains "$publish_job" "run: infra/runtime/demo/publish-api-image.sh release-scope" \
     "build-and-push-api must decide the release scope."
+# release-scope compares the API build context with the desired image and stops
+# when the parameter name is missing, so the job must still pass it (read only).
+assert_contains "$publish_job" "      DESIRED_IMAGE_SHA_PARAMETER: /ec-portfolio/demo/deploy/desired-image-sha" \
+    "build-and-push-api must give release-scope the desired image SHA parameter."
 scope_line="$(printf '%s\n' "$publish_job" | grep -n "publish-api-image.sh release-scope" | cut -d: -f1)"
 for gated_mode in ensure-image migration-guard assert-rollback-image; do
     mode_line="$(printf '%s\n' "$publish_job" | grep -n "run: infra/runtime/demo/publish-api-image.sh $gated_mode\$" | cut -d: -f1)"

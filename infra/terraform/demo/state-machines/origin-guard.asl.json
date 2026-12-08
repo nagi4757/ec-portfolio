@@ -733,6 +733,14 @@
           "Next": "BootstrapOrphan"
         },
         {
+          "Condition": "{% $mode.state.S='failover-prep' and $holder='${od_instance_id}' and $not($exists($tickDay.odStartedAt.N)) %}",
+          "Next": "ManualRecoveryRequired"
+        },
+        {
+          "Condition": "{% $mode.state.S='failover-prep' and $holder='${od_instance_id}' and $exists($tickDay.odStartedAt.N) and $millis()<$number($tickDay.odStartedAt.N)+4800000 and $not($exists($tickReady.readyAt.N) and $tickReady.instanceId.S='${od_instance_id}' and $number($tickReady.readyAt.N)>=$number($tickDay.odStartedAt.N)) %}",
+          "Next": "PrepareOwnsOd"
+        },
+        {
           "Condition": "{% $holder='${od_instance_id}' and $instances[InstanceId='${od_instance_id}'][0].State.Name='running' and $exists($tickDay.odDeadline.N) and $number($tickDay.odDeadline.N)>$millis() and $db.DbInstanceStatus='available' and $mode.state.S in ['failover-prep','failback','degraded'] and ($not($exists($tickReady.validUntil.N)) or $number($tickReady.validUntil.N)<=$millis() or $tickReady.sha.S!=$liveSha or $tickReady.taskDefinition.S!=$tdArn or ($mode.state.S='degraded' and ($not($exists($tickReady.proofKind.S)) or $tickReady.proofKind.S!='recovery-endToEnd'))) %}",
           "Next": "RecoverNeedsProof"
         },
@@ -751,6 +759,10 @@
         {
           "Condition": "{% $holder='${od_instance_id}' and $mode.state.S='od-active' %}",
           "Next": "BootstrapSupervise"
+        },
+        {
+          "Condition": "{% $mode.state.S='spot-active' and $instances[InstanceId='${od_instance_id}'][0].State.Name='running' and $exists($tickDay.failbackUntil.N) and $millis()<$number($tickDay.failbackUntil.N) %}",
+          "Next": "FailbackOwnsOd"
         },
         {
           "Condition": "{% $instances[InstanceId='${od_instance_id}'][0].State.Name='running' and $not($mode.state.S in ['failover-prep','od-active','failback']) %}",
@@ -2592,6 +2604,10 @@
           "Next": "LaunchSignal"
         },
         {
+          "Condition": "{% $mode.state.S='day-close' and ($request.trigger='event' and (($event.source='aws.ec2' and $event.\"detail-type\" in ['EC2 Spot Instance Interruption Warning','EC2 Instance Rebalance Recommendation'] and $event.detail.\"instance-id\" in $group.Instances.InstanceId) or ($event.source='aws.autoscaling' and $event.\"detail-type\"='EC2 Instance-terminate Lifecycle Action' and $event.detail.AutoScalingGroupName='${asg_name}' and $event.detail.EC2InstanceId in $group.Instances.InstanceId))) %}",
+          "Next": "Done"
+        },
+        {
           "Condition": "{% $request.trigger='event' and (($event.source='aws.ec2' and $event.\"detail-type\" in ['EC2 Spot Instance Interruption Warning','EC2 Instance Rebalance Recommendation'] and $event.detail.\"instance-id\" in $group.Instances.InstanceId) or ($event.source='aws.autoscaling' and $event.\"detail-type\"='EC2 Instance-terminate Lifecycle Action' and $event.detail.AutoScalingGroupName='${asg_name}' and $event.detail.EC2InstanceId in $group.Instances.InstanceId)) %}",
           "Next": "SetSignal"
         },
@@ -3684,7 +3700,7 @@
       "Type": "Choice",
       "Choices": [
         {
-          "Condition": "{% $instances[InstanceId='${od_instance_id}'][0].State.Name='running' %}",
+          "Condition": "{% $instances[InstanceId='${od_instance_id}'][0].State.Name='running' and $not($request.intent='failback') %}",
           "Next": "FenceStopPreparedOd"
         }
       ],
@@ -4676,10 +4692,24 @@
       ],
       "TimeoutSeconds": 60
     },
+    "PrepareOwnsOd": {
+      "Type": "Succeed",
+      "Comment": "A prepare that has not proved the On-Demand host it started may still write. No lease, no write.",
+      "Output": {
+        "outcome": "prepare-owns-od"
+      }
+    },
+    "FailbackOwnsOd": {
+      "Type": "Succeed",
+      "Comment": "A failback parent may still stop the On-Demand host or restore to it. No lease, no write.",
+      "Output": {
+        "outcome": "failback-owns-od"
+      }
+    },
     "ManualRecoveryRequired": {
       "Type": "Fail",
       "Error": "Runtime.ManualRecovery",
-      "Cause": "failover-prep with no recorded start today and the EIP not on the On-Demand host. Nothing proves the prepare has ended, so no write was made. See the README."
+      "Cause": "failover-prep with no recorded start today. Nothing proves the prepare has ended, or that a proof of the On-Demand host is from this prepare, so no write was made. See the README."
     },
     "BootstrapOrphan": {
       "Type": "Pass",

@@ -28,7 +28,7 @@ locals {
   # On-Demand host runs; a data source would let a CI publish change what a new
   # Spot host starts without any plan showing it. A full Git SHA in an
   # IMMUTABLE repository, never a moving tag. Changing it is an explicit PR.
-  ecs_api_image_sha = "868efcc04316de89e73174c48d42619cd4466a14"
+  ecs_api_image_sha = "151f8751a909eb586dc19925a78afb687f1f6774"
 
   # The image the standalone host runs (deploy-api.sh VALKEY_IMAGE,
   # valkey/valkey:8.1.9-alpine), pinned to the linux/amd64 manifest that was
@@ -210,13 +210,14 @@ resource "aws_iam_role_policy" "ecs_task_execution_logs" {
 #
 # no-new-privileges matches the standalone host's --security-opt; no container
 # is privileged, and none runs as root.
-resource "aws_ecs_task_definition" "api" {
-  family                   = local.ecs_api_family
-  network_mode             = "host"
-  requires_compatibilities = ["EC2"]
-  execution_role_arn       = aws_iam_role.ecs_task_execution.arn
-
-  container_definitions = jsonencode([
+locals {
+  # The production containers, defined once. The production task definition
+  # encodes this list, and the measurement task (ecs_measurement.tf) derives
+  # its containers from the same list rather than from the provider's
+  # read-back of the task definition, so a plan that replaces this task
+  # definition computes the same measurement containers before and after the
+  # apply.
+  ecs_api_container_definitions = [
     {
       name                  = "valkey"
       image                 = local.ecs_valkey_image
@@ -314,7 +315,16 @@ resource "aws_ecs_task_definition" "api" {
         }
       }
     },
-  ])
+  ]
+}
+
+resource "aws_ecs_task_definition" "api" {
+  family                   = local.ecs_api_family
+  network_mode             = "host"
+  requires_compatibilities = ["EC2"]
+  execution_role_arn       = aws_iam_role.ecs_task_execution.arn
+
+  container_definitions = jsonencode(local.ecs_api_container_definitions)
 
   tags = {
     Name = local.ecs_api_family

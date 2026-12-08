@@ -423,7 +423,7 @@ The role grants only what publication needs:
 |---|---|---|
 | `GetEcrAuthorizationToken` | `ecr:GetAuthorizationToken` | `*`, because the API supports no resource-level restriction |
 | `InspectExistingApiImage` | `ecr:DescribeImages` | the Demo API repository ARN |
-| `PublishImmutableApiImage` | `ecr:BatchCheckLayerAvailability`, `CompleteLayerUpload`, `InitiateLayerUpload`, `PutImage`, `UploadLayerPart` | the Demo API repository ARN |
+| `PublishImmutableApiImage` | `ecr:BatchCheckLayerAvailability`, `BatchGetImage`, `CompleteLayerUpload`, `InitiateLayerUpload`, `PutImage`, `UploadLayerPart` | the Demo API repository ARN |
 | `ReadDeploymentState` | `ssm:GetParameter` | the three deployment-state parameter ARNs |
 | `RecordDeploymentState` | `ssm:PutParameter` | the desired and pending parameter ARNs only |
 
@@ -510,7 +510,7 @@ Five non-secret `String` parameters carry the runtime configuration that `deploy
 | `/ec-portfolio/demo/runtime/db-username` | `aws_db_instance.demo.username` | `^[A-Za-z0-9_]{1,64}$` |
 | `/ec-portfolio/demo/runtime/cors-allowed-origins` | Phase 5C contract, below | `^https?://[A-Za-z0-9.:-]+(,https?://[A-Za-z0-9.:-]+)*$` |
 
-The CORS allowlist is the Phase 5C contract and has four entries: the Store and Admin Vite dev servers on `http://127.0.0.1:5174` and `http://127.0.0.1:5173`, plus the two deployed frontend origins, which are interpolated from the applied Phase 5A distributions rather than hardcoded. **Reducing this list to the two CloudFront origins would silently break the Phase 5C contract**, so the loopback entries are written out explicitly and the parameter pattern rejects a malformed list.
+The CORS allowlist is the Phase 5C contract and had four entries (six since the custom viewer domains, see [Custom viewer domains](#custom-viewer-domains)): the Store and Admin Vite dev servers on `http://127.0.0.1:5174` and `http://127.0.0.1:5173`, plus the two deployed frontend origins, which are interpolated from the applied Phase 5A distributions rather than hardcoded. **Reducing this list to the two CloudFront origins would silently break the Phase 5C contract**, so the loopback entries are written out explicitly and the parameter pattern rejects a malformed list.
 
 No new secret is introduced. The database password and the JWT signing secret stay in their existing SecureStrings, and only the EC2 instance role decrypts them.
 
@@ -721,7 +721,7 @@ The DAEMON service is what the bootstrap's post phase relies on: every host that
 | Container | Image | User | Listens on | Notes |
 | --- | --- | --- | --- | --- |
 | `valkey` | `valkey/valkey@sha256:16625369f78a3844287f298799bebb7f4e59d0f7f40e789779d60e890f3d4399` (the `8.1.9-alpine` linux/amd64 manifest) | `999:1000` | `127.0.0.1:6379` only | `--bind 127.0.0.1 --protected-mode yes --save '' --appendonly no`; health check `valkey-cli -h 127.0.0.1 -p 6379 ping` |
-| `api` | `<ecr repository>:868efcc04316de89e73174c48d42619cd4466a14` | `10001:10001` | `127.0.0.1:8080` only | starts after `valkey` is `HEALTHY`; `SERVER_ADDRESS=127.0.0.1`, `JAVA_TOOL_OPTIONS=-Djava.net.preferIPv4Stack=true`, `REDIS_HOST=127.0.0.1` |
+| `api` | `<ecr repository>:151f8751a909eb586dc19925a78afb687f1f6774` | `10001:10001` | `127.0.0.1:8080` only | starts after `valkey` is `HEALTHY`; `SERVER_ADDRESS=127.0.0.1`, `JAVA_TOOL_OPTIONS=-Djava.net.preferIPv4Stack=true`, `REDIS_HOST=127.0.0.1` |
 
 - Both containers are essential, unprivileged, run with `no-new-privileges`, and log to the log group with the `awslogs` driver through the execution role (`ECS_ENABLE_AWSLOGS_EXECUTIONROLE_OVERRIDE=true`, Phase 6C-4b).
 - The Valkey user comes from the image itself: its `/etc/passwd` reads `valkey:x:999:1000` (linux/amd64 manifest `sha256:16625369f78a3844287f298799bebb7f4e59d0f7f40e789779d60e890f3d4399`). The task definition pins that digest rather than the tag, because a tag is only resolved when the first task starts, which with the group at desired 0 is long after the apply. Neither user is 0, so the IMDS guard rejects both.
@@ -859,7 +859,7 @@ The names are fixed by the Access IaC ("Phase 6C-5c measurement stack permission
 | `aws_autoscaling_lifecycle_hook.ecs_spot_measurement_launching[0]` | `ec-portfolio-demo-ecs-spot-measure-launching` | LAUNCHING, ABANDON, 3600 s (the production contract) |
 | `aws_autoscaling_schedule.ecs_spot_measurement_backstop[0]` | `ec-portfolio-demo-ecs-spot-measure-backstop` | `30 0-11,16-23 * * *` Asia/Tokyo to 0/0/1 (see cost control) |
 
-The task definition is derived from `aws_ecs_task_definition.api.container_definitions`, so the measurement runs the production API and Valkey. Only two things change on them: every container logs to the measurement group under a `measure-` prefix, and the API's `JAVA_TOOL_OPTIONS` gains ` -Xlog:gc,gc+init:stdout:uptime,level,tags`. Two non-essential helpers join them, both on the pinned Valkey image as `65534:65534`, read-only, no capability, no new privileges, no port, 16 MiB reserved and 32 MiB hard:
+The task definition is derived from `local.ecs_api_container_definitions`, the container list `aws_ecs_task_definition.api` encodes, so the measurement runs the production API and Valkey. Only two things change on them: every container logs to the measurement group under a `measure-` prefix, and the API's `JAVA_TOOL_OPTIONS` gains ` -Xlog:gc,gc+init:stdout:uptime,level,tags`. Two non-essential helpers join them, both on the pinned Valkey image as `65534:65534`, read-only, no capability, no new privileges, no port, 16 MiB reserved and 32 MiB hard:
 
 - `memory-probe`: `ecs-memory-probe.sh` (Phase 6C-5c S0);
 - `load-driver`: `ecs-measurement-load.sh`, started after the API container starts (runtime README).
@@ -1017,6 +1017,8 @@ No state machine is started by hand and no rehearsal runs after this apply. The 
 - `scripts/runtime-asl.test.mjs` and `runtime-asl.mutation.mjs`: the five definitions against fixtures, with mutants of every write fence and the arming gate.
 - `scripts/ssm/ssm_test.py` and `scripts/runtime-iam.test.py`: the SSM documents and the runtime IAM documents.
 - `scripts/cold-standby-plan-gate.test.sh` and `cold-standby-plan-gate.mutation.sh`: the gate on synthetic plans and on mutants of each of its checks.
+  - In CI the mutants run in eight shards (`--shard I/8 --report FILE`, round robin over the fixed mutant list). `scripts/cold-standby-plan-gate.shards.py` accepts the run only with all eight reports from the same commit, each mutant reported once, every control passed and every mutant killed.
+  - `scripts/cold-standby-plan-gate.scope.sh` skips the mutants for a change whose every path is known not to be read by the gate or its suite. The Demo files it skips are listed one by one, so a new Demo file is unknown. Gate paths, unknown paths, schedules and manual runs run all of them. `scope.test.sh` checks the scope's gate list against what the exporter, the gate and the suite read (`scope.references.py`).
 
 ### Open points
 
@@ -1489,6 +1491,96 @@ Apply over a weekend, and finish it. A partial apply can only leave the legacy s
 Revert this change. `Plan: 0 to add, 11 to change, 1 to destroy.`, from a new saved plan (a P3-c plan is never reused). Gate mode `p3r` requires the same 11 updates the other way (the legacy four back to the values up to P3-c0, the new seven `DISABLED`), the backstop destroyed because the source no longer has it, `ignore_changes` gone so Terraform owns `desired_capacity` again, the Spot group at rest, and the P3-c0 grants kept. The backstop's own `start_time` observation is checked by `p3r`, because the allow-list rule only applies to a resource that stays.
 
 Terraform re-enables the legacy schedules before it disables the new ones, so for a moment both can start the origin. Set the `maintenance` item first, and apply outside 07:15-08:00 and 09:50-10:00. A day-open that runs in between is refused by its interlock without a write.
+
+## Custom viewer domains
+
+`domain.tf` gives each existing CloudFront distribution one name in the existing
+public `yoonec.dev` zone. No hosted zone, distribution, ALB or NAT Gateway is
+created.
+
+| Distribution | Name | Certificate |
+|---|---|---|
+| Store (`aws_cloudfront_distribution.frontend["store"]`) | `demo.yoonec.dev` | `aws_acm_certificate.custom_domain["store"]` |
+| Admin (`aws_cloudfront_distribution.frontend["admin"]`) | `admin.yoonec.dev` | `aws_acm_certificate.custom_domain["admin"]` |
+| API (`aws_cloudfront_distribution.api`) | `api.yoonec.dev` | `aws_acm_certificate.custom_domain["api"]` |
+
+- Certificates are public ACM certificates in `us-east-1` (provider
+  `aws.us_east_1`, the only region CloudFront reads viewer certificates from),
+  one per distribution and DNS validated. The validation CNAMEs stay in the
+  zone so ACM renews them automatically.
+- Viewer TLS is `sni-only` with `TLSv1.2_2021`. A dedicated IP certificate
+  (600 USD a month) is never used.
+- Each name has an Alias `A` and `AAAA` record to its distribution
+  (`is_ipv6_enabled` is on for all three). Alias queries to CloudFront are free.
+- The `*.cloudfront.net` names keep working. The runtime end-to-end checks
+  (`cloudfront_domain` in the state machines and SSM documents), the frontends'
+  `VITE_API_BASE_URL` and existing links still use them; moving any of them is
+  a separate change.
+- CORS: the runtime allowlist gains `https://demo.yoonec.dev` and
+  `https://admin.yoonec.dev` from the same map as the aliases, so it now has six
+  entries. The CloudFront origins stay. The API uses bearer tokens with
+  `allowCredentials = false`, so no cookie or authentication domain changes.
+- The origin side is unchanged: `origin-demo.yoonec.dev`, the host's Let's
+  Encrypt certificate and `X-Origin-Verify`. No CAA record is added; one would
+  have to allow both `amazon.com` and `letsencrypt.org`.
+
+Cost: no fixed monthly charge is added. Public ACM certificates, SNI custom
+domains and Alias queries are free; the hosted zone is already paid for.
+
+### Apply window and expected plan
+
+The CORS change rewrites `/ec-portfolio/demo/runtime/cors-allowed-origins` and
+registers a new revision of the API task definition. The DAEMON service would
+replace a running task, and every readiness record names the task definition
+it proved, so the apply runs while the runtime is off (after the 22:30 RDS stop
+and before the 07:15 day-open, or on a weekend). The next day-open then starts
+the new revision on the Spot host.
+
+The On-Demand host does not pick the allowlist up at its next boot. Its boot
+convergence (`deploy-api-from-ssm.sh`) leaves a host that already runs the
+desired image as it is, and Docker restarts the container with the allowlist
+it was created with. The host reads the new allowlist only when it next deploys
+a different image. Until then, while the On-Demand host holds the origin, a
+browser on `demo.yoonec.dev` or `admin.yoonec.dev` gets no CORS grant from the
+API, and the `*.cloudfront.net` names keep working.
+
+The same apply releases the API image `151f8751a909eb586dc19925a78afb687f1f6774`
+(`ecs_api_image_sha`, previously `868efcc04316de89e73174c48d42619cd4466a14`).
+CI published it to the `IMMUTABLE` repository, and its migration guard found no
+Flyway migration, configuration or dependency change between the two. The new
+SHA rides on the task definition replacement the CORS change already makes,
+so the counts below do not change. The state machine definitions do not embed
+the SHA (the workflows read it from the live task definition), so no workflow
+changes. When od-standby next prepares the On-Demand host, it writes that SHA
+to `desired-image-sha`, and the host deploys a different image and reads the
+new allowlist with it. `868efcc0` stays published as the rollback image.
+
+Expected plan: 17 to add, 6 to change, 2 to destroy.
+
+- Add: 3 certificates, 3 validation records, 3 validations and 6 alias records.
+- Change: the 3 distributions, the CORS parameter, the API service and the
+  measurement service.
+- Replace (1 add and 1 destroy each): the API task definition and the
+  measurement task definition, which copies the API container definitions
+  (`ecs_measurement.tf`). The measurement Auto Scaling group stays at 0.
+
+Anything else stops the apply.
+
+The Plan and Apply permission sets need, before the plan:
+
+- Apply: `acm:RequestCertificate` in `us-east-1` for exactly the three names
+  with DNS validation; `acm:DescribeCertificate`, `acm:ListTagsForCertificate`,
+  `acm:AddTagsToCertificate` and `acm:DeleteCertificate` on `us-east-1`
+  certificates; `route53:ChangeResourceRecordSets` on the zone for `A`/`AAAA`
+  at the three names and `CNAME` at `_*.` under them; and
+  `cloudfront:UpdateDistribution` on the Store and Admin distributions (the API
+  distribution already has it).
+- Plan: `acm:DescribeCertificate` and `acm:ListTagsForCertificate` on
+  `us-east-1` certificates.
+
+After apply: `curl -sI https://<name>` for the three names and the three
+`*.cloudfront.net` names, a CORS preflight from both new origins and from both
+CloudFront origins, and a convergence plan with `No changes`.
 
 ## Local validation
 

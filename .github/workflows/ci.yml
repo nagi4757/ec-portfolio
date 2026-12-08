@@ -213,14 +213,17 @@ jobs:
   # definitions, the two SSM documents, the runtime IAM documents and the gate
   # its saved plan must pass before apply. Everything runs offline against
   # fixtures; the only Terraform call is a provider-free `terraform console`.
-  cold-standby-tests:
-    name: Cold standby offline tests
+  # The cold standby offline tests are three jobs: this suite, the plan gate
+  # mutants in eight shards when the scope asks for them, and the check named
+  # "Cold standby offline tests" that requires both.
+  cold-standby-suite:
+    name: Cold standby offline suite
     runs-on: ubuntu-latest
-    # A full mutation run takes about 20 minutes; a hung run fails here rather
-    # than after the 6 hour default.
-    timeout-minutes: 120
+    timeout-minutes: 20
     env:
       TERRAFORM_VERSION: "1.16.0"
+    outputs:
+      mutation: ${{ steps.plan-gate-scope.outputs.mutation }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -238,7 +241,8 @@ jobs:
       # The gate renders the reviewed HCL with the same Terraform version the
       # saved plan must be made with. The archive is checked against the
       # release checksum file before it is unpacked.
-      - name: Install Terraform
+      - &install-terraform
+        name: Install Terraform
         run: |
           set -euo pipefail
           directory="$RUNNER_TEMP/terraform"
@@ -278,10 +282,11 @@ jobs:
       - name: Test runtime schedules
         run: python3 -I -B infra/terraform/demo/scripts/runtime-schedule.test.py --mutation
 
-      # Mutating the plan gate is the slow part. A change that touches only
-      # application or documentation source cannot change what the gate reads,
-      # so it runs the gate's suite without mutants; anything else, a schedule,
-      # a manual run or a change the scope cannot read runs every mutant.
+      # Mutating the plan gate is the slow part. A change whose every path is
+      # known not to be read by the gate or its suite runs the suite without
+      # mutants; a gate path, an unknown path, a schedule, a manual run or a
+      # change the scope cannot read runs every mutant. The scope test also
+      # checks the scope's gate list against what the gate tools read.
       - name: Decide the plan gate mutation scope
         id: plan-gate-scope
         env:
@@ -293,18 +298,102 @@ jobs:
           infra/terraform/demo/scripts/cold-standby-plan-gate.scope.sh
 
       # The gate the P3-a saved plan must pass before apply: exactly the 25
-      # inert creates, reviewed values, every existing resource no-op. The
-      # mutation run starts with the same suite, so the suite runs once.
+      # inert creates, reviewed values, every existing resource no-op.
       - name: Test cold standby plan gate
+        run: infra/terraform/demo/scripts/cold-standby-plan-gate.test.sh
+
+      - name: Test the plan gate mutation shard aggregation
+        run: python3 -I -B infra/terraform/demo/scripts/cold-standby-plan-gate.shards.test.py
+
+  # Every plan gate mutant, split round robin over eight shards by its position
+  # in the fixed mutant list; each shard runs the suite, its mutants and the
+  # unmodified control, and keeps a report for cold-standby-tests.
+  cold-standby-mutation:
+    name: Cold standby plan gate mutation (${{ matrix.shard }}/8)
+    needs: cold-standby-suite
+    if: needs.cold-standby-suite.outputs.mutation == 'run'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      # Every shard runs to its end, so the reports name every surviving mutant.
+      fail-fast: false
+      matrix:
+        # The shard count is also in "--shard $SHARD/8" below and in the 8 that
+        # cold-standby-tests checks the reports against.
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+    env:
+      TERRAFORM_VERSION: "1.16.0"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - *install-terraform
+
+      - name: Run this shard of the plan gate mutants
         env:
-          PLAN_GATE_MUTATION: ${{ steps.plan-gate-scope.outputs.mutation }}
+          SHARD: ${{ matrix.shard }}
         run: |
           set -euo pipefail
-          if [[ "$PLAN_GATE_MUTATION" == skip ]]; then
-            infra/terraform/demo/scripts/cold-standby-plan-gate.test.sh
-          else
-            infra/terraform/demo/scripts/cold-standby-plan-gate.mutation.sh
-          fi
+          infra/terraform/demo/scripts/cold-standby-plan-gate.mutation.sh \
+            --shard "$SHARD/8" --report "$RUNNER_TEMP/plan-gate-mutation-$SHARD.json"
+
+      - name: Keep the shard report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: plan-gate-mutation-${{ matrix.shard }}
+          path: ${{ runner.temp }}/plan-gate-mutation-${{ matrix.shard }}.json
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+
+  # The check that stands for the cold standby offline tests: the suite passed,
+  # and the mutants ran exactly when the scope asked for them, with every shard
+  # report present, from this commit, each mutant once and every one killed.
+  cold-standby-tests:
+    name: Cold standby offline tests
+    needs:
+      - cold-standby-suite
+      - cold-standby-mutation
+    # Runs after any outcome of the jobs before it, so a failed, cancelled or
+    # skipped dependency fails this check instead of skipping it.
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Require the suite and the mutation run the scope asked for
+        env:
+          SUITE_RESULT: ${{ needs.cold-standby-suite.result }}
+          MUTATION_SCOPE: ${{ needs.cold-standby-suite.outputs.mutation }}
+          MUTATION_RESULT: ${{ needs.cold-standby-mutation.result }}
+        run: |
+          set -euo pipefail
+          echo "suite: $SUITE_RESULT, mutation scope: $MUTATION_SCOPE, mutation shards: $MUTATION_RESULT"
+          [[ "$SUITE_RESULT" == success ]]
+          case "$MUTATION_SCOPE" in
+            skip) [[ "$MUTATION_RESULT" == skipped ]] ;;
+            run) [[ "$MUTATION_RESULT" == success ]] ;;
+            *) exit 1 ;;
+          esac
+
+      - name: Checkout
+        if: needs.cold-standby-suite.outputs.mutation == 'run'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Download the shard reports
+        if: needs.cold-standby-suite.outputs.mutation == 'run'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: plan-gate-mutation-*
+          path: ${{ runner.temp }}/plan-gate-mutation
+          merge-multiple: true
+
+      - name: Check the shard reports
+        if: needs.cold-standby-suite.outputs.mutation == 'run'
+        run: python3 -I -B infra/terraform/demo/scripts/cold-standby-plan-gate.shards.py "$RUNNER_TEMP/plan-gate-mutation" 8
 
   # Whether this push changes what the Store and Admin frontends are built and
   # published from, compared with the last successful demo-frontend deployment.
@@ -467,6 +556,8 @@ jobs:
       ECR_REPOSITORY_NAME: ec-portfolio-demo-api
       BUILD_CONTEXT: apps/api
       MIGRATION_PATH: apps/api/src/main/resources/db/migration
+      # Read only, by release-scope: od-standby owns the value (Phase 6C-5c D3).
+      DESIRED_IMAGE_SHA_PARAMETER: /ec-portfolio/demo/deploy/desired-image-sha
       LAST_KNOWN_GOOD_IMAGE_SHA_PARAMETER: /ec-portfolio/demo/deploy/last-known-good-image-sha
       PENDING_MIGRATION_IMAGE_SHA_PARAMETER: /ec-portfolio/demo/deploy/pending-migration-image-sha
       IMAGE_TAG: ${{ github.sha }}
