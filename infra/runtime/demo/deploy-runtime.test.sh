@@ -1153,10 +1153,10 @@ assert_count "$all_workflow_contents" "environment: demo-backend" 1 \
     "Only build-and-push-api may use the demo-backend environment."
 assert_contains "$publish_job" "    environment: demo-backend" "build-and-push-api must stay behind the demo-backend approval."
 
-# deploy-frontends is skipped only by its own frontend scope
-# (frontend-release-scope.test.sh), never by the API release scope.
-for api_scope_reference in "needs.build-and-push-api" "api_changed" "api_converge" "runtime_pending"; do
-    assert_absent "$(printf '%s\n' "$frontend_job" | grep '^    if:')" "$api_scope_reference" "deploy-frontends must not read the API release scope."
+# Frontend reads the publication result, never the privileged step outputs
+# (SSM deployment state). ci-release-scope.test.sh checks the exact condition.
+for api_scope_reference in "needs.build-and-push-api.outputs" "api_changed" "api_converge" "runtime_pending"; do
+    assert_absent "$frontend_job" "$api_scope_reference" "deploy-frontends must not read the host release state."
 done
 
 # The runtime install has to outlast its own delivery timeout.

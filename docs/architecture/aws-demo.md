@@ -247,7 +247,7 @@ No long-lived access key is stored in GitHub. Each role trusts the GitHub OIDC p
 
 ### Frontend deployment
 
-1. A push to `main` passes the Backend, Frontend and production Docker image checks and the API publish job.
+1. A push to `main` passes the Backend, Frontend and production Docker image checks and, when backend publication is required, the API publish job.
 2. A scope check compares the frontend inputs with the last successful `demo-frontend` deployment; without a change, the deployment is skipped and no approval is requested.
 3. After approval, the job builds the Store and Admin and assumes the frontend role for 15 minutes.
 4. It uploads a `_releases/<git-sha>/` snapshot with a checksum manifest, then the hashed assets, other files and `index.html` last, and verifies metadata and checksums.
@@ -256,7 +256,7 @@ The deploy script rejects source maps, unexpected artifacts and unhashed `/asset
 
 ### Backend image publication and release
 
-- The publish job runs only for a push to `main`, after the Backend and Docker checks, in the `demo-backend` Environment. It first rejects a stale run whose commit is no longer the head of `main`.
+- Before approval, CI compares release inputs with the last successful `demo-backend` job on `main`. An outstanding difference carries forward after a rejected, failed or cancelled attempt. A CI workflow change requests both approvals. The publish job runs only when that scope requires it on a push to `main`, after the Backend and Docker checks, in the `demo-backend` Environment. It first rejects a stale run whose commit is no longer the head of `main`.
 - It publishes an image only when the API inputs changed since the desired image. It re-checks the image it pushes (non-root `10001:10001`, the expected entrypoint, one exposed port, one JAR, the RDS CA bundle, no secret in the environment or history) before using the ECR credentials.
 - **Migration guard.** Flyway applies migrations at startup, so an image rollback cannot undo a schema change. When the Flyway migrations or settings changed since the last known good image, the job stops fail-closed and records the SHA as the pending migration release.
 - **Release state.** Three `String` parameters hold the desired image SHA, the last known good image SHA and the pending migration SHA; each must be a 40-character lowercase SHA (or `none` for pending). Since Phase 6C-5c the CI only reads them; `od-standby` writes the desired SHA when it prepares a host, and a verified host records the last known good SHA.

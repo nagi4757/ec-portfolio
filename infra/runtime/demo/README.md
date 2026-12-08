@@ -225,6 +225,24 @@ hostでの同時deploymentは`flock`による非待機lock（`/var/lock/ec-portf
 
 CI側は`concurrency` groupでもjobの重複を抑止しますが、hostのlockはSSM Run Commandの再送や手動実行など、CI以外の経路も含めて保護します。
 
+### main の Publish・Frontend 配信の承認待ち
+
+CI の `Release scope` は GitHub の読み取り権限で、各 Environment の直近の成功記録と今回の main の入力を比較します。Backend は API のビルドコンテキストと公開スクリプト、Frontend は両アプリ、共通 npm workspace と配信スクリプトが対象です。CI workflow と共通の判定スクリプトの変更は両方を対象にします。直近 30 件に利用可能な成功記録がない場合や先行ジョブが実行中の場合は保守的に承認を求めます。API の読み取りや差分の計算に失敗した場合は両方とも開始しません。
+
+- 文書だけの push で保留中の差分もなければ、両ジョブをスキップします。以前の変更がまだ反映されていれば、次の文書 push でも該当する承認が必要です。
+- Frontend のみの場合は Publish を省略し、必要なテストの成功後に配信の承認を求めます。両方に差分がある場合は Publish の成功が必要です。対象 API の新機能が必要な Frontend は、対応する image SHA を Terraform で反映してから配信を承認します。
+- Backend の成功記録はその SHA のジョブが完了したことを示します。実際の image 公開は承認後も既存の desired SHA 比較に従います。稼働中の API の判定には Terraform の pin を使用します。
+
+承認が滞留したときは Actions の CI run と Environment を照合します。以下は読み取り専用です。
+
+```bash
+gh run list --workflow ci.yml --branch main --limit 30
+gh run view "$RUN_ID" --json headSha,status,conclusion,jobs
+gh api "repos/{owner}/{repo}/actions/runs/$RUN_ID/pending_deployments" --jq '.[].environment.name'
+```
+
+対象 SHA、承認待ちの Environment、必須 CI の成功、Publish・配信で AWS 認証以降のステップが未実行であることを確認します。対象 run のキャンセルが承認された場合に限り、その run をキャンセルします。終了後にジョブの conclusion、承認待ち 0 件、後続 run の状態を確認します。後続 run の承認は個別に判断します。
+
 ### release scope と runtime 導入の順序（Phase 6C-5c M1）
 
 `main`へのpushは、変更した範囲だけをリリースします。
