@@ -1,0 +1,141 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="700" viewBox="0 0 1080 700" xml:lang="ko" role="img" aria-label="평일 자동 운영과 장애 시 전환" font-family="&#x27;Apple SD Gothic Neo&#x27;,&#x27;Malgun Gothic&#x27;,&#x27;Noto Sans KR&#x27;,sans-serif">
+<title>평일 자동 운영과 장애 시 전환</title>
+<defs><marker id="arrow-normal" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#232F3E"/></marker><marker id="arrow-failover" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#A34300"/></marker><marker id="arrow-control" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#586574"/></marker></defs>
+<rect x="0.5" y="0.5" width="1079" height="699" rx="12" fill="#FFFFFF" stroke="#D5DBDB"/>
+<text x="32" y="44" font-size="21" font-weight="bold" fill="#232F3E" text-anchor="start">평일 자동 운영과 장애 시 전환</text>
+<text x="32" y="68" font-size="13" font-weight="normal" fill="#545B64" text-anchor="start">EventBridge Scheduler · EventBridge · Step Functions · DynamoDB (시각은 JST)</text>
+<text x="32" y="108" font-size="15" font-weight="bold" fill="#232F3E" text-anchor="start">① 평일 스케줄</text>
+<rect x="241.515" y="126" width="721.212" height="178" fill="#EEF6E6" stroke="#7AA116" stroke-width="1" rx="6"/>
+<text x="602.121" y="139" font-size="12" font-weight="bold" fill="#4D6A0E" text-anchor="middle">API 제공 시간 08:00~22:00</text>
+<line x1="190" y1="304" x2="190" y2="310" stroke="#586574"/>
+<text x="190" y="324" font-size="11" font-weight="normal" fill="#545B64" text-anchor="middle">07</text>
+<line x1="241.515" y1="304" x2="241.515" y2="310" stroke="#586574"/>
+<text x="241.515" y="324" font-size="11" font-weight="normal" fill="#545B64" text-anchor="middle">08</text>
+<line x1="293.03" y1="304" x2="293.03" y2="310" stroke="#586574"/>
+<text x="293.03" y="324" font-size="11" font-weight="normal" fill="#545B64" text-anchor="middle">09</text>
+<line x1="344.545" y1="304" x2="344.545" y2="310" stroke="#586574"/>
+<text x="344.545" y="324" font-size="11" font-weight="normal" fill="#545B64" text-anchor="middle">10</text>
+<line x1="396.061" y1="304" x2="396.061" y2="310" stroke="#586574"/>
+<text x="396.061" y="324" font-size="11" font-weight="normal" fill="#545B64" text-anchor="middle">11</text>
+<line x1="447.576" y1="304" x2="447.576" y2="310" stroke="#586574"/>
+<text x="447.576" y="324" font-size="11" font-weight="normal" fill="#545B64" text-anchor="middle">12</text>
+<line x1="499.091" y1="304" x2="499.091" y2="310" stroke="#586574"/>
+<text x="499.091" y="324" font-size="11" font-weight="normal" fill="#545B64" text-anchor="middle">13</text>
+<line x1="550.606" y1="304" x2="550.606" y2="310" stroke="#586574"/>
+<text x="550.606" y="324" font-size="11" font-weight="normal" fill="#545B64" text-anchor="middle">14</text>
+<line x1="602.121" y1="304" x2="602.121" y2="310" stroke="#586574"/>
+<text x="602.121" y="324" font-size="11" font-weight="normal" fill="#545B64" text-anchor="middle">15</text>
+<line x1="653.636" y1="304" x2="653.636" y2="310" stroke="#586574"/>
+<text x="653.636" y="324" font-size="11" font-weight="normal" fill="#545B64" text-anchor="middle">16</text>
+<line x1="705.152" y1="304" x2="705.152" y2="310" stroke="#586574"/>
+<text x="705.152" y="324" font-size="11" font-weight="normal" fill="#545B64" text-anchor="middle">17</text>
+<line x1="756.667" y1="304" x2="756.667" y2="310" stroke="#586574"/>
+<text x="756.667" y="324" font-size="11" font-weight="normal" fill="#545B64" text-anchor="middle">18</text>
+<line x1="808.182" y1="304" x2="808.182" y2="310" stroke="#586574"/>
+<text x="808.182" y="324" font-size="11" font-weight="normal" fill="#545B64" text-anchor="middle">19</text>
+<line x1="859.697" y1="304" x2="859.697" y2="310" stroke="#586574"/>
+<text x="859.697" y="324" font-size="11" font-weight="normal" fill="#545B64" text-anchor="middle">20</text>
+<line x1="911.212" y1="304" x2="911.212" y2="310" stroke="#586574"/>
+<text x="911.212" y="324" font-size="11" font-weight="normal" fill="#545B64" text-anchor="middle">21</text>
+<line x1="962.727" y1="304" x2="962.727" y2="310" stroke="#586574"/>
+<text x="962.727" y="324" font-size="11" font-weight="normal" fill="#545B64" text-anchor="middle">22</text>
+<line x1="1014.24" y1="304" x2="1014.24" y2="310" stroke="#586574"/>
+<text x="1014.24" y="324" font-size="11" font-weight="normal" fill="#545B64" text-anchor="middle">23</text>
+<text x="32" y="171" font-size="13" font-weight="bold" fill="#232F3E" text-anchor="start">RDS</text>
+<text x="32" y="211" font-size="13" font-weight="bold" fill="#232F3E" text-anchor="start">Spot 호스트</text>
+<text x="32" y="251" font-size="13" font-weight="bold" fill="#232F3E" text-anchor="start">origin-guard</text>
+<text x="32" y="291" font-size="13" font-weight="bold" fill="#232F3E" text-anchor="start">야간 정지 안전장치</text>
+<rect x="202.879" y="156" width="785.606" height="22" rx="5" fill="#F6E3F8" stroke="#C925D1"/>
+<text x="212.879" y="171" font-size="12" font-weight="normal" fill="#232F3E" text-anchor="start">07:15 기동 → 22:30 정지</text>
+<rect x="202.879" y="196" width="759.848" height="22" rx="5" fill="#FFE9D2" stroke="#ED7100"/>
+<text x="212.879" y="211" font-size="12" font-weight="normal" fill="#232F3E" text-anchor="start">07:15 기동 → 22:00 정지</text>
+<rect x="238.515" y="241" width="6" height="12" rx="1.5" fill="#E7157B"/>
+<rect x="264.273" y="241" width="6" height="12" rx="1.5" fill="#E7157B"/>
+<rect x="290.03" y="241" width="6" height="12" rx="1.5" fill="#E7157B"/>
+<rect x="315.788" y="241" width="6" height="12" rx="1.5" fill="#E7157B"/>
+<rect x="341.545" y="241" width="6" height="12" rx="1.5" fill="#E7157B"/>
+<rect x="367.303" y="241" width="6" height="12" rx="1.5" fill="#E7157B"/>
+<rect x="393.061" y="241" width="6" height="12" rx="1.5" fill="#E7157B"/>
+<rect x="418.818" y="241" width="6" height="12" rx="1.5" fill="#E7157B"/>
+<rect x="444.576" y="241" width="6" height="12" rx="1.5" fill="#E7157B"/>
+<rect x="470.333" y="241" width="6" height="12" rx="1.5" fill="#E7157B"/>
+<rect x="496.091" y="241" width="6" height="12" rx="1.5" fill="#E7157B"/>
+<rect x="521.848" y="241" width="6" height="12" rx="1.5" fill="#E7157B"/>
+<rect x="547.606" y="241" width="6" height="12" rx="1.5" fill="#E7157B"/>
+<rect x="573.364" y="241" width="6" height="12" rx="1.5" fill="#E7157B"/>
+<rect x="599.121" y="241" width="6" height="12" rx="1.5" fill="#E7157B"/>
+<rect x="624.879" y="241" width="6" height="12" rx="1.5" fill="#E7157B"/>
+<rect x="650.636" y="241" width="6" height="12" rx="1.5" fill="#E7157B"/>
+<rect x="676.394" y="241" width="6" height="12" rx="1.5" fill="#E7157B"/>
+<rect x="702.152" y="241" width="6" height="12" rx="1.5" fill="#E7157B"/>
+<rect x="727.909" y="241" width="6" height="12" rx="1.5" fill="#E7157B"/>
+<rect x="753.667" y="241" width="6" height="12" rx="1.5" fill="#E7157B"/>
+<rect x="779.424" y="241" width="6" height="12" rx="1.5" fill="#E7157B"/>
+<rect x="805.182" y="241" width="6" height="12" rx="1.5" fill="#E7157B"/>
+<rect x="830.939" y="241" width="6" height="12" rx="1.5" fill="#E7157B"/>
+<rect x="856.697" y="241" width="6" height="12" rx="1.5" fill="#E7157B"/>
+<rect x="882.455" y="241" width="6" height="12" rx="1.5" fill="#E7157B"/>
+<rect x="908.212" y="241" width="6" height="12" rx="1.5" fill="#E7157B"/>
+<rect x="933.97" y="241" width="6" height="12" rx="1.5" fill="#E7157B"/>
+<text x="602.121" y="232" font-size="11" font-weight="normal" fill="#545B64" text-anchor="middle">30분마다 origin 점검</text>
+<rect x="972.606" y="281" width="6" height="12" rx="1.5" fill="#586574"/>
+<rect x="1024.12" y="281" width="6" height="12" rx="1.5" fill="#586574"/>
+<text x="965.606" y="292" font-size="11" font-weight="normal" fill="#545B64" text-anchor="end">22:15~06:15 매시, Spot 0대 · On-Demand 정지</text>
+<line x1="202.879" y1="126" x2="202.879" y2="344" stroke="#232F3E" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="207.879" y="350" font-size="12" font-weight="bold" fill="#232F3E" text-anchor="start">07:15 day-open</text>
+<line x1="241.515" y1="126" x2="241.515" y2="362" stroke="#232F3E" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="246.515" y="368" font-size="12" font-weight="bold" fill="#232F3E" text-anchor="start">08:00 ready-check</text>
+<line x1="962.727" y1="126" x2="962.727" y2="344" stroke="#232F3E" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="957.727" y="350" font-size="12" font-weight="bold" fill="#232F3E" text-anchor="end">22:00 day-close</text>
+<line x1="988.485" y1="126" x2="988.485" y2="362" stroke="#232F3E" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="983.485" y="368" font-size="12" font-weight="bold" fill="#232F3E" text-anchor="end">22:30 RDS 정지</text>
+<text x="32" y="418" font-size="15" font-weight="bold" fill="#232F3E" text-anchor="start">② 장애 시 자동 전환 (failover / failback)</text>
+<text x="32" y="442" font-size="12" font-weight="normal" fill="#545B64" text-anchor="start">실제 사례 (2026-12-08): 10:01 Spot 중단 경고 → 10:05 On-Demand로 전환 → 11:30~11:34 Spot으로 복귀. 수동 조작 없음</text>
+<rect x="40" y="462" width="220" height="74" rx="10" fill="#FFF6EC" stroke="#ED7100" stroke-width="1.8"/>
+<text x="150" y="494" font-size="14" font-weight="bold" fill="#232F3E" text-anchor="middle">Spot으로 운영</text>
+<text x="150" y="518" font-size="12" font-weight="normal" fill="#545B64" text-anchor="middle">mode: spot-active</text>
+<rect x="300" y="462" width="220" height="74" rx="10" fill="#FFF3D6" stroke="#A34300" stroke-width="1.8"/>
+<text x="410" y="494" font-size="14" font-weight="bold" fill="#232F3E" text-anchor="middle">On-Demand 기동 · 확인</text>
+<text x="410" y="518" font-size="12" font-weight="normal" fill="#545B64" text-anchor="middle">mode: failover-prep</text>
+<rect x="560" y="462" width="220" height="74" rx="10" fill="#F5F6F7" stroke="#545B64" stroke-width="1.8"/>
+<text x="670" y="494" font-size="14" font-weight="bold" fill="#232F3E" text-anchor="middle">On-Demand로 운영</text>
+<text x="670" y="518" font-size="12" font-weight="normal" fill="#545B64" text-anchor="middle">mode: od-active</text>
+<rect x="820" y="462" width="220" height="74" rx="10" fill="#F3F7EA" stroke="#7AA116" stroke-width="1.8"/>
+<text x="930" y="494" font-size="14" font-weight="bold" fill="#232F3E" text-anchor="middle">Spot으로 복귀</text>
+<text x="930" y="518" font-size="12" font-weight="normal" fill="#545B64" text-anchor="middle">mode: failback</text>
+<path d="M 262 499 L 298 499" fill="none" stroke="#A34300" stroke-width="2.2" stroke-dasharray="8 5" stroke-linejoin="round" marker-end="url(#arrow-failover)"/>
+<text x="280" y="556" font-size="11" font-weight="normal" fill="#A34300" text-anchor="middle">중단 경고 · 장애 감지</text>
+<path d="M 522 499 L 558 499" fill="none" stroke="#A34300" stroke-width="2.2" stroke-dasharray="8 5" stroke-linejoin="round" marker-end="url(#arrow-failover)"/>
+<text x="540" y="556" font-size="11" font-weight="normal" fill="#A34300" text-anchor="middle">확인 후 EIP 전환</text>
+<path d="M 782 499 L 818 499" fill="none" stroke="#232F3E" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow-normal)"/>
+<text x="800" y="556" font-size="11" font-weight="normal" fill="#545B64" text-anchor="middle">1시간 후 · 정상 Spot 1대</text>
+<path d="M 930 536 L 930 578 L 150 578 L 150 540" fill="none" stroke="#232F3E" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow-normal)"/>
+<text x="540" y="594" font-size="11" font-weight="normal" fill="#545B64" text-anchor="middle">Spot 확인 후 EIP 복귀</text>
+<svg x="40" y="602" width="20" height="20" viewBox="0 0 64 64" version="1.1" xmlns="http://www.w3.org/2000/svg">
+    <g stroke="none" stroke-width="1" fill="none" fill-rule="evenodd">
+        <g fill="#E7157B">
+            <rect x="0" y="0" width="64" height="64"></rect>
+        </g>
+        <path d="M37,34 L52,34 L52,30 L37,30 L37,34 Z M53,28 L36,28 C35.447,28 35,28.448 35,29 L35,35 C35,35.552 35.447,36 36,36 L53,36 C53.553,36 54,35.552 54,35 L54,29 C54,28.448 53.553,28 53,28 L53,28 Z M34.5,49.5 C34.5,50.878 33.379,52 32,52 C30.621,52 29.5,50.878 29.5,49.5 C29.5,48.122 30.621,47 32,47 C33.379,47 34.5,48.122 34.5,49.5 L34.5,49.5 Z M12,38 L12,35 L25,35 L25,38 L20,38 L18,38 L12,38 Z M12,29 L12,26 L18,26 L20,26 L25,26 L25,29 L12,29 Z M29.5,14.5 C29.5,13.122 30.621,12 32,12 C33.379,12 34.5,13.122 34.5,14.5 C34.5,15.878 33.379,17 32,17 C30.621,17 29.5,15.878 29.5,14.5 L29.5,14.5 Z M44,42 L20,42 L20,40 L26,40 C26.553,40 27,39.552 27,39 L27,34 C27,33.448 26.553,33 26,33 L20,33 L20,31 L26,31 C26.553,31 27,30.552 27,30 L27,25 C27,24.448 26.553,24 26,24 L20,24 L20,22 L44,22 L44,26 L46,26 L46,21 C46,20.448 45.553,20 45,20 L33,20 L33,18.879 C35,18.422 36.5,16.637 36.5,14.5 C36.5,12.019 34.481,10 32,10 C29.519,10 27.5,12.019 27.5,14.5 C27.5,16.637 29,18.422 31,18.879 L31,20 L19,20 C18.447,20 18,20.448 18,21 L18,24 L11,24 C10.447,24 10,24.448 10,25 L10,30 C10,30.552 10.447,31 11,31 L18,31 L18,33 L11,33 C10.447,33 10,33.448 10,34 L10,39 C10,39.552 10.447,40 11,40 L18,40 L18,43 C18,43.552 18.447,44 19,44 L31,44 L31,45.121 C29,45.578 27.5,47.363 27.5,49.5 C27.5,51.981 29.519,54 32,54 C34.481,54 36.5,51.981 36.5,49.5 C36.5,47.363 35,45.578 33,45.121 L33,44 L45,44 C45.553,44 46,43.552 46,43 L46,38 L44,38 L44,42 Z" fill="#FFFFFF"></path>
+    </g>
+</svg>
+<text x="68" y="617" font-size="12" font-weight="normal" fill="#232F3E" text-anchor="start">workflow 5개: day-open · ready-check · origin-guard · od-standby · day-close</text>
+<svg x="40" y="628" width="20" height="20" viewBox="0 0 64 64" version="1.1" xmlns="http://www.w3.org/2000/svg">
+    <g stroke="none" stroke-width="1" fill="none" fill-rule="evenodd">
+        <g fill="#C925D1">
+            <rect x="0" y="0" width="64" height="64"></rect>
+        </g>
+        <path d="M46.5858287,25.2492763 L43.0008475,25.2492763 C42.6728493,25.2492763 42.3658509,25.086523 42.1788519,24.8145936 C41.9918528,24.5416533 41.9488531,24.1939071 42.0648525,23.8835638 L44.5578394,17.162156 L35.6448862,17.162156 L31.5539077,26.2601663 L36.0008843,26.2601663 C36.3218827,26.2601663 36.6238811,26.4158434 36.8128801,26.6806966 C36.9998791,26.943528 37.0518788,27.2821762 36.9488794,27.5904976 L33.2888986,38.6910812 L46.5858287,25.2492763 Z M49.7068123,24.9530855 L31.7079069,43.1491063 C31.5159079,43.3442081 31.2589093,43.4452971 31.0009106,43.4452971 C30.8189116,43.4452971 30.6379125,43.3957635 30.4759134,43.2946744 C30.0809155,43.0480173 29.9049164,42.5597574 30.0529156,42.1149658 L34.6128916,28.2819464 L30.0009159,28.2819464 C29.6609177,28.2819464 29.3449193,28.1070624 29.1599203,27.8189588 C28.9769213,27.5288333 28.9499214,27.1659238 29.0909207,26.8525479 L34.0908944,15.7327574 C34.2528935,15.3718697 34.6078917,15.1403759 35.0008896,15.1403759 L46.0008318,15.1403759 C46.32883,15.1403759 46.6358284,15.3031292 46.8228274,15.5750586 C47.0098265,15.8479989 47.0528262,16.1957451 46.9378268,16.5060883 L44.44384,23.2274962 L48.999816,23.2274962 C49.4038139,23.2274962 49.769812,23.4741534 49.9238111,23.8512154 C50.0788103,24.2292882 49.9928108,24.663971 49.7068123,24.9530855 L49.7068123,24.9530855 Z M41.0008581,44.2196388 C38.2908723,46.1059597 33.3138985,47.1016863 28.5329236,47.1016863 C23.7169489,47.1016863 18.6959753,46.0928181 15.9999895,44.1781923 L16.0009895,47.9943023 C16.0009895,49.6582273 20.7689644,51.9782199 28.5329236,51.9782199 C36.0278842,51.9782199 41.0008581,49.2761108 41.0008581,47.4888572 L41.0008581,44.2196388 Z M43.0648472,40.9504204 C43.0648472,41.1374351 43.0328474,41.3173735 43.0008475,41.4963011 L43.0008475,47.4888572 C43.0008475,51.0795387 36.5108817,54 28.5329236,54 C21.6299599,54 14.6619965,52.1106465 14.0599997,48.4997473 L14.001,48.4997473 L14,43.4452971 L14,30.3037265 L14,16.1512659 L14.001,16.1512659 C14.001,12.1552176 21.4879606,10 28.5329236,10 C32.4739029,10 36.262883,10.6398934 38.9298689,11.755916 L38.163873,13.6240408 C35.7318858,12.6050636 32.2209042,12.0217801 28.5329236,12.0217801 C20.7689644,12.0217801 16.0009895,14.4266875 16.0009895,16.1512659 C16.0009895,17.8758443 20.7689644,20.2807517 28.5329236,20.2807517 C28.7279226,20.2807517 28.9319215,20.2817626 29.1289205,20.2736755 L29.2069201,22.2934338 C28.9819212,22.3025318 28.7579224,22.3025318 28.5329236,22.3025318 C23.7159489,22.3025318 18.6959753,21.2936636 15.9999895,19.3790378 L15.9999895,23.7369848 L16.0009895,23.7369848 L16.0009895,23.7541699 C16.0059895,24.2838763 16.4899869,24.8974866 17.3649823,25.4736939 C19.3469719,26.7615678 22.9149531,27.642053 26.9039322,27.8250241 L26.8129326,29.8447824 C22.6869543,29.6547351 19.0629734,28.7762717 16.7269857,27.4287552 C16.4169873,27.7269678 16.0009895,28.4851353 16.0009895,28.8955567 C16.0009895,30.6201351 20.7689644,33.0250425 28.5329236,33.0250425 C29.2709197,33.0250425 29.9979159,32.9997703 30.6949122,32.9502366 L30.8359115,34.9669623 C30.0919154,35.0205394 29.3169195,35.0468226 28.5329236,35.0468226 C23.7159489,35.0468226 18.6959753,34.0379543 15.9999895,32.1233286 L15.9999895,35.7928594 L16.0009895,35.7928594 C16.0059895,36.339751 16.4899869,36.9533612 17.3649823,37.5295685 C19.6329704,39.0044571 23.9139479,39.9233562 28.5329236,39.9233562 L28.8629219,39.9233562 L28.8629219,41.9451362 L28.5329236,41.9451362 C23.7549487,41.9451362 18.6729754,40.9372789 16.0009895,39.4017369 C15.6789912,39.6999495 16.0009895,40.4126269 16.0009895,40.9504204 C16.0009895,42.6749989 20.7689644,45.0799063 28.5329236,45.0799063 C36.2978828,45.0799063 41.0648577,42.6749989 41.0648577,40.9504204 C41.0648577,40.3408537 40.4658609,39.7757662 39.9728635,39.4118458 C39.5638656,39.658503 39.113868,39.8950512 38.6008707,40.1113817 L37.8328747,38.2442678 C38.3638719,38.0208611 38.8228695,37.7812802 39.1968675,37.5326012 C40.2978617,36.798695 41.0008581,35.7544456 41.0008581,35.3581767 L43.0008475,35.3581767 C43.0008475,36.2983045 42.3798508,37.3051509 41.583855,38.1330699 C42.7758487,39.1732757 43.0648472,40.2114598 43.0648472,40.9504204 L43.0648472,40.9504204 Z M17.1419835,48.3885494 C17.9329793,48.796949 18.8579745,49.1608694 19.893969,49.4691908 L20.457966,47.5292928 C19.5419709,47.2573634 18.7319751,46.9399439 18.0519787,46.5881542 L17.1419835,48.3885494 Z M19.893969,37.3385103 L20.457966,35.3996232 C19.5419709,35.1266829 18.7319751,34.8102743 18.0519787,34.4584846 L17.1419835,36.2578689 C17.9329793,36.6672793 18.8579745,37.0301889 19.893969,37.3385103 L19.893969,37.3385103 Z M17.1419835,24.1281992 L18.0519787,22.3278041 C18.7319751,22.6795938 19.5419709,22.9960024 20.457966,23.2689427 L19.893969,25.2088407 C18.8579745,24.9005192 17.9329793,24.5365988 17.1419835,24.1281992 L17.1419835,24.1281992 Z" fill="#FFFFFF"></path>
+    </g>
+</svg>
+<text x="68" y="643" font-size="12" font-weight="normal" fill="#232F3E" text-anchor="start">DynamoDB의 lease와 fencing으로 runtime을 변경하는 workflow는 항상 1개</text>
+<svg x="40" y="654" width="20" height="20" viewBox="0 0 64 64" version="1.1" xmlns="http://www.w3.org/2000/svg">
+    <g stroke="none" stroke-width="1" fill="none" fill-rule="evenodd">
+        <g fill="#E7157B">
+            <rect x="0" y="0" width="64" height="64"></rect>
+        </g>
+        <path d="M14,31 C14.552,31 15,31.449 15,32 C15,32.551 14.552,33 14,33 C13.448,33 13,32.551 13,32 C13,31.449 13.448,31 14,31 L14,31 Z M33.396,51 C24.508,51 16.822,44.081 15.152,34.768 C15.93,34.443 16.531,33.797 16.815,33 L22,33 L22,31 L16.815,31 C16.532,30.204 15.932,29.558 15.155,29.232 C16.776,20.49 24.451,14 33.396,14 C37.587,14 40.588,14.844 43.429,16.821 L44.571,15.179 C41.411,12.98 37.965,12 33.396,12 C23.394,12 14.826,19.322 13.141,29.14 C11.907,29.512 11,30.646 11,32 C11,33.353 11.906,34.486 13.139,34.859 C14.88,45.248 23.456,53 33.396,53 C37.628,53 41.729,51.591 45.585,48.811 L44.415,47.189 C40.907,49.718 37.199,51 33.396,51 L33.396,51 Z M25.062,29.459 C26.457,29.837 28.091,30 29.434,30 C30.716,30 32.26,29.855 33.618,29.526 L30.105,36.553 C30.036,36.691 30,36.845 30,37 L30,40.501 C29.875,40.602 29.741,40.714 29.601,40.832 C29.207,41.162 28.432,41.813 28,41.974 L28,37 C28,36.873 27.976,36.747 27.929,36.628 L25.062,29.459 Z M29.434,26 C32.033,26 34.015,26.566 34.769,27 C34.015,27.434 32.033,28 29.434,28 C26.739,28 24.901,27.399 24.218,27 C24.901,26.601 26.739,26 29.434,26 L29.434,26 Z M27,44 L28,44 C28.043,44 28.086,43.997 28.128,43.992 C29.094,43.867 30.046,43.068 30.886,42.364 C31.145,42.147 31.372,41.952 31.546,41.838 C31.829,41.653 32,41.338 32,41 L32,37.236 L36.592,28.053 C36.85,27.745 37,27.396 37,27 C37,24.799 32.475,24 29.434,24 C26.445,24 22,24.799 22,27 C22,27.317 22.101,27.601 22.268,27.862 L26,37.192 L26,43 C26,43.552 26.447,44 27,44 L27,44 Z M49,43 C49.552,43 50,43.449 50,44 C50,44.551 49.552,45 49,45 C48.448,45 48,44.551 48,44 C48,43.449 48.448,43 49,43 L49,43 Z M49,19 C49.552,19 50,19.449 50,20 C50,20.551 49.552,21 49,21 C48.448,21 48,20.551 48,20 C48,19.449 48.448,19 49,19 L49,19 Z M51,31 C51.552,31 52,31.449 52,32 C52,32.551 51.552,33 51,33 C50.448,33 50,32.551 50,32 C50,31.449 50.448,31 51,31 L51,31 Z M44,33 L48.185,33 C48.599,34.162 49.698,35 51,35 C52.654,35 54,33.654 54,32 C54,30.346 52.654,29 51,29 C49.698,29 48.599,29.838 48.185,31 L44,31 L44,21 L46.185,21 C46.599,22.162 47.698,23 49,23 C50.654,23 52,21.654 52,20 C52,18.346 50.654,17 49,17 C47.698,17 46.599,17.838 46.185,19 L43,19 C42.447,19 42,19.448 42,20 L42,31 L37,31 L37,33 L42,33 L42,44 C42,44.552 42.447,45 43,45 L46.185,45 C46.599,46.162 47.698,47 49,47 C50.654,47 52,45.654 52,44 C52,42.346 50.654,41 49,41 C47.698,41 46.599,41.838 46.185,43 L44,43 L44,33 Z" fill="#FFFFFF"></path>
+    </g>
+</svg>
+<text x="68" y="669" font-size="12" font-weight="normal" fill="#232F3E" text-anchor="start">사전 조건이 맞지 않으면 중단하고, 실행 중 실패는 SNS로 알림</text>
+</svg>

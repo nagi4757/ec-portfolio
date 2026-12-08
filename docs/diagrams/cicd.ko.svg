@@ -1,0 +1,88 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="518" viewBox="0 0 1080 518" xml:lang="ko" role="img" aria-label="CI/CD와 릴리스" font-family="&#x27;Apple SD Gothic Neo&#x27;,&#x27;Malgun Gothic&#x27;,&#x27;Noto Sans KR&#x27;,sans-serif">
+<title>CI/CD와 릴리스</title>
+<defs><marker id="arrow-normal" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#232F3E"/></marker><marker id="arrow-failover" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#A34300"/></marker><marker id="arrow-control" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#586574"/></marker></defs>
+<rect x="0.5" y="0.5" width="1079" height="517" rx="12" fill="#FFFFFF" stroke="#D5DBDB"/>
+<text x="32" y="44" font-size="21" font-weight="bold" fill="#232F3E" text-anchor="start">CI/CD와 릴리스</text>
+<text x="32" y="68" font-size="13" font-weight="normal" fill="#545B64" text-anchor="start">API 이미지 게시, 프론트엔드 배포, 실행 중인 API 갱신에는 각각 다른 조건이 적용됩니다.</text>
+<rect x="24" y="126" width="132" height="66" rx="8" fill="#F7F8F8" stroke="#7D8998" stroke-width="1.6"/>
+<text x="90" y="152" font-size="13" font-weight="bold" fill="#232F3E" text-anchor="middle">Pull Request</text>
+<text x="90" y="170" font-size="12" font-weight="normal" fill="#545B64" text-anchor="middle">main push</text>
+<rect x="185" y="101" width="294" height="158" rx="8" fill="#F7F8F8" stroke="#7D8998" stroke-width="1.6"/>
+<text x="332" y="128" font-size="14" font-weight="bold" fill="#232F3E" text-anchor="middle">CI (GitHub Actions)</text>
+<text x="200" y="155" font-size="12" font-weight="normal" fill="#232F3E" text-anchor="start">• Backend: unit / integration test</text>
+<text x="200" y="179" font-size="12" font-weight="normal" fill="#232F3E" text-anchor="start">• Frontend: lint / build</text>
+<text x="200" y="203" font-size="12" font-weight="normal" fill="#232F3E" text-anchor="start">• 배포용 이미지 내용 검사</text>
+<text x="200" y="227" font-size="12" font-weight="normal" fill="#232F3E" text-anchor="start">• runtime · Terraform 검사, 조건부 mutation</text>
+<path d="M 156 158 L 183 158" fill="none" stroke="#232F3E" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow-normal)"/>
+<rect x="569" y="120" width="245" height="65" rx="8" fill="#F7F8F8" stroke="#7D8998" stroke-width="1.6"/>
+<text x="691.5" y="146" font-size="13" font-weight="bold" fill="#232F3E" text-anchor="middle">API 입력 변경 시 게시</text>
+<text x="691.5" y="164" font-size="12" font-weight="normal" fill="#545B64" text-anchor="middle">migration · rollback 검사</text>
+<rect x="616" y="93" width="150" height="22" rx="11" fill="#FFF3D6" stroke="#A34300"/>
+<text x="691" y="108" font-size="11" font-weight="normal" fill="#8A3B00" text-anchor="middle">승인: demo-backend</text>
+<path d="M 479 156 L 567 156" fill="none" stroke="#232F3E" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow-normal)"/>
+<text x="523" y="146" font-size="11" font-weight="normal" fill="#545B64" text-anchor="middle">main만</text>
+<svg x="924" y="120" width="40" height="40" viewBox="0 0 64 64" version="1.1" xmlns="http://www.w3.org/2000/svg">
+    <g stroke="none" stroke-width="1" fill="none" fill-rule="evenodd">
+        <g fill="#ED7100">
+            <rect x="0" y="0" width="64" height="64"></rect>
+        </g>
+        <path d="M30.726,29.9221953 C30.279,30.1827125 30,30.6666734 30,31.1847019 L30,51.5341041 L15,42.8578781 L15,23.0114745 L32.172,13.0777519 L47.088,20.4574036 L30.726,29.9221953 Z M49.704,20.42033 C49.704,19.9023015 49.426,19.4203446 48.921,19.1317717 L32.879,11.1960158 C32.433,10.9354986 31.876,10.9344966 31.428,11.1940118 L13.729,21.4333413 C13.28,21.6928565 13,22.1768174 13,22.6968499 L13,43.1725028 C13,43.6905313 13.279,44.1744922 13.728,44.4350094 L29.816,53.7414867 C30.04,53.8717454 30.292,53.9368747 30.545,53.9368747 C30.796,53.9368747 31.047,53.8727473 31.272,53.7424887 C31.721,53.4829735 32,52.9990126 32,52.4789801 L32,31.4993265 L48.978,21.6778267 C49.426,21.4193134 49.704,20.9373565 49.704,20.42033 L49.704,20.42033 Z M50,42.9410432 L37.004,51.5331022 L37.004,44.4099597 L43.603,39.4160446 C43.853,39.2266686 44,38.9300798 44,38.6164571 L44,30.4803034 L50,27.0064062 L50,42.9410432 Z M51.273,24.7990236 C50.825,24.5385063 50.267,24.5375044 49.817,24.7990236 L42.879,28.812993 C42.639,28.9422497 42,29.287936 42,30.0304101 L42,38.1174664 L35.663,42.9129875 C35.255,43.1805187 35.004,43.6414338 35.004,44.1344126 L35.004,52.5461134 C35.004,53.0661459 35.284,53.5501068 35.733,53.809622 C35.951,53.9348707 36.195,54 36.445,54 C36.709,54 36.982,53.9278568 37.239,53.7775584 L51.275,44.4971327 C51.722,44.2376175 52,43.7536566 52,43.2356281 L52,26.0625322 C52,25.5424997 51.721,25.0585388 51.273,24.7990236 L51.273,24.7990236 Z" fill="#FFFFFF"></path>
+    </g>
+</svg>
+<text x="944" y="174" font-size="13" font-weight="bold" fill="#232F3E" text-anchor="middle">ECR</text>
+<text x="944" y="190" font-size="12" font-weight="normal" fill="#545B64" text-anchor="middle">Git SHA immutable tag</text>
+<path d="M 814 146 L 921 146" fill="none" stroke="#232F3E" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow-normal)"/>
+<rect x="569" y="244" width="245" height="65" rx="8" fill="#F7F8F8" stroke="#7D8998" stroke-width="1.6"/>
+<text x="691.5" y="270" font-size="13" font-weight="bold" fill="#232F3E" text-anchor="middle">프론트엔드 배포</text>
+<text x="691.5" y="288" font-size="12" font-weight="normal" fill="#545B64" text-anchor="middle">직전 배포 이후 변경 시</text>
+<rect x="616" y="218" width="150" height="22" rx="11" fill="#FFF3D6" stroke="#A34300"/>
+<text x="691" y="233" font-size="11" font-weight="normal" fill="#8A3B00" text-anchor="middle">승인: demo-frontend</text>
+<path d="M 479 232 L 503 232 L 503 273 L 567 273" fill="none" stroke="#232F3E" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow-normal)"/>
+<text x="531" y="263" font-size="11" font-weight="normal" fill="#545B64" text-anchor="middle">main만</text>
+<path d="M 814 273 L 897 273" fill="none" stroke="#232F3E" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow-normal)"/>
+<svg x="903" y="254" width="34" height="34" viewBox="0 0 64 64" version="1.1" xmlns="http://www.w3.org/2000/svg">
+    <g stroke="none" stroke-width="1" fill="none" fill-rule="evenodd">
+        <g fill="#7AA116">
+            <rect x="0" y="0" width="64" height="64"></rect>
+        </g>
+        <g transform="translate(10.999800, 10.000200)" fill="#FFFFFF">
+            <path d="M36.759,23.948 L36.993,22.131 C39.166,23.385 39.842,24.121 40.037,24.424 C39.713,24.485 38.832,24.509 36.759,23.948 L36.759,23.948 Z M19.5,11 C9.125,11 2.382,8.488 2,6.696 L2,6.511 C2.349,5.392 8.14,2 19.5,2 C30.84,2 36.632,5.381 37,6.505 L37,6.616 C36.724,8.446 29.961,11 19.5,11 L19.5,11 Z M34.818,23.362 C30.053,21.797 23.912,18.979 21.594,17.888 C21.535,16.786 20.628,15.906 19.512,15.906 C18.358,15.906 17.418,16.845 17.418,18 C17.418,19.154 18.358,20.094 19.512,20.094 C19.969,20.094 20.389,19.942 20.733,19.693 C23.132,20.822 29.619,23.798 34.558,25.38 L32.837,38.724 C32.583,40.352 27.919,42 19.497,42 C11.072,42 6.405,40.352 6.155,38.751 L2.435,9.814 C5.945,11.915 12.749,13 19.5,13 C26.25,13 33.054,11.915 36.565,9.815 L34.818,23.362 Z M39,6.5 C39,3.431 30.661,0 19.5,0 C8.339,0 -3.55271368e-15,3.431 -3.55271368e-15,6.5 L-3.55271368e-15,7.043 L4.174,39.033 C4.875,43.516 15.123,44 19.497,44 C23.869,44 34.113,43.516 34.818,39.007 L36.501,25.947 C37.778,26.279 38.812,26.456 39.616,26.455 C40.606,26.455 41.273,26.203 41.697,25.697 C42.047,25.281 42.185,24.756 42.085,24.221 C41.857,23 40.403,21.712 37.37,20.044 L37.27,19.989 L39,7.044 L39,6.5 Z"></path>
+        </g>
+    </g>
+</svg>
+<svg x="951" y="254" width="34" height="34" viewBox="0 0 64 64" version="1.1" xmlns="http://www.w3.org/2000/svg">
+    <g stroke="none" stroke-width="1" fill="none" fill-rule="evenodd">
+        <g fill="#8C4FFF">
+            <rect x="0" y="0" width="64" height="64"></rect>
+        </g>
+        <path d="M41.5,43.5 C40.397,43.5 39.5,42.603 39.5,41.5 C39.5,40.397 40.397,39.5 41.5,39.5 C42.603,39.5 43.5,40.397 43.5,41.5 C43.5,42.603 42.603,43.5 41.5,43.5 L41.5,43.5 Z M41.5,37.5 C39.294,37.5 37.5,39.294 37.5,41.5 C37.5,43.706 39.294,45.5 41.5,45.5 C43.706,45.5 45.5,43.706 45.5,41.5 C45.5,39.294 43.706,37.5 41.5,37.5 L41.5,37.5 Z M22.5,32.5 C21.397,32.5 20.5,31.603 20.5,30.5 C20.5,29.397 21.397,28.5 22.5,28.5 C23.603,28.5 24.5,29.397 24.5,30.5 C24.5,31.603 23.603,32.5 22.5,32.5 L22.5,32.5 Z M22.5,26.5 C20.294,26.5 18.5,28.294 18.5,30.5 C18.5,32.706 20.294,34.5 22.5,34.5 C24.706,34.5 26.5,32.706 26.5,30.5 C26.5,28.294 24.706,26.5 22.5,26.5 L22.5,26.5 Z M45.389,47.124 C45.168,46.607 44.936,46.094 44.685,45.591 L42.896,46.486 C43.17,47.035 43.42,47.599 43.656,48.165 C42.82,48.762 41.943,49.288 41.028,49.74 C41.384,48.865 41.694,47.975 41.974,47.012 L40.054,46.454 C39.564,48.134 38.985,49.581 38.184,51.133 C36.357,51.698 34.452,52 32.5,52 C29.465,52 26.567,51.314 23.871,49.976 C22.503,46.615 21.838,43.534 21.838,40.559 C21.838,39.267 22.063,38.196 22.322,36.956 C22.386,36.652 22.45,36.343 22.514,36.024 L20.551,35.638 C20.49,35.949 20.427,36.25 20.365,36.545 C20.094,37.838 19.838,39.06 19.838,40.559 C19.838,43.074 20.274,45.644 21.154,48.354 C16.072,44.724 13,38.854 13,32.5 C13,32.389 13.01,32.273 13.012,32.161 C14.642,31.799 16.123,31.614 17.854,31.571 L17.804,29.572 C16.169,29.612 14.694,29.779 13.163,30.084 C14.081,22.683 19.212,16.394 26.323,14.019 C27.873,14.818 29.02,15.524 30.135,16.37 L31.344,14.776 C30.646,14.248 29.934,13.771 29.146,13.299 C30.244,13.108 31.363,13 32.5,13 C35.032,13 37.532,13.494 39.849,14.439 C39.342,14.593 38.82,14.763 38.243,14.971 L38.923,16.852 C40.316,16.349 41.408,16.04 42.571,15.821 C48.399,19.341 52,25.667 52,32.5 C52,38.156 49.605,43.416 45.389,47.124 L45.389,47.124 Z M43.008,13.749 C39.826,11.95 36.192,11 32.5,11 C30.392,11 28.324,11.301 26.357,11.895 C17.723,14.464 11.568,22.23 11.045,31.196 C11.01,31.625 11,32.062 11,32.5 C11,40.444 15.352,47.707 22.354,51.455 C25.459,53.12 28.968,54 32.5,54 C34.892,54 37.229,53.61 39.437,52.843 C41.684,52.086 43.773,50.963 45.646,49.507 C50.955,45.399 54,39.2 54,32.5 C54,24.732 49.787,17.546 43.008,13.749 L43.008,13.749 Z M38.384,37.411 L37.003,38.858 C34.022,36.015 31.047,34.146 27.637,32.975 L28.287,31.083 C31.979,32.351 35.188,34.362 38.384,37.411 L38.384,37.411 Z M38.444,22.364 C41.282,26.692 42.88,31.444 43.193,36.488 L41.197,36.612 C40.905,31.919 39.417,27.495 36.772,23.46 L38.444,22.364 Z M26.451,26.797 L24.773,25.708 C26.316,23.332 27.639,21.758 29.336,20.278 L30.65,21.786 C29.103,23.135 27.886,24.587 26.451,26.797 L26.451,26.797 Z M34.5,16.5 C35.603,16.5 36.5,17.397 36.5,18.5 C36.5,19.603 35.603,20.5 34.5,20.5 C33.397,20.5 32.5,19.603 32.5,18.5 C32.5,17.397 33.397,16.5 34.5,16.5 L34.5,16.5 Z M34.5,22.5 C36.706,22.5 38.5,20.706 38.5,18.5 C38.5,16.294 36.706,14.5 34.5,14.5 C32.294,14.5 30.5,16.294 30.5,18.5 C30.5,20.706 32.294,22.5 34.5,22.5 L34.5,22.5 Z" fill="#FFFFFF"></path>
+    </g>
+</svg>
+<text x="944" y="308" font-size="13" font-weight="bold" fill="#232F3E" text-anchor="middle">S3 + CloudFront</text>
+<text x="944" y="325" font-size="12" font-weight="normal" fill="#545B64" text-anchor="middle">Store / Admin</text>
+<text x="34" y="302" font-size="12" font-weight="normal" fill="#545B64" text-anchor="start">프론트엔드 배포에는 API 작업의 성공도 필요합니다.</text>
+<text x="34" y="321" font-size="12" font-weight="normal" fill="#545B64" text-anchor="start">CI는 GitHub OIDC로 AWS에 인증합니다.</text>
+<text x="32" y="384" font-size="15" font-weight="bold" fill="#232F3E" text-anchor="start">API 릴리스</text>
+<rect x="64" y="406" width="190" height="60" rx="8" fill="#F7F8F8" stroke="#7D8998" stroke-width="1.6"/>
+<text x="159" y="432" font-size="13" font-weight="bold" fill="#232F3E" text-anchor="middle">Terraform PR</text>
+<text x="159" y="450" font-size="12" font-weight="normal" fill="#545B64" text-anchor="middle">image SHA 고정</text>
+<rect x="299" y="406" width="190" height="60" rx="8" fill="#F7F8F8" stroke="#7D8998" stroke-width="1.6"/>
+<text x="394" y="432" font-size="13" font-weight="bold" fill="#232F3E" text-anchor="middle">plan</text>
+<text x="394" y="450" font-size="12" font-weight="normal" fill="#545B64" text-anchor="middle">차이 검토</text>
+<path d="M 254 436 L 297 436" fill="none" stroke="#232F3E" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow-normal)"/>
+<rect x="534" y="406" width="190" height="60" rx="8" fill="#F7F8F8" stroke="#7D8998" stroke-width="1.6"/>
+<text x="629" y="432" font-size="13" font-weight="bold" fill="#232F3E" text-anchor="middle">apply</text>
+<text x="629" y="450" font-size="12" font-weight="normal" fill="#545B64" text-anchor="middle">승인된 Plan 적용</text>
+<path d="M 489 436 L 532 436" fill="none" stroke="#232F3E" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow-normal)"/>
+<svg x="924" y="408" width="40" height="40" viewBox="0 0 64 64" version="1.1" xmlns="http://www.w3.org/2000/svg">
+    <g stroke="none" stroke-width="1" fill="none" fill-rule="evenodd">
+        <g fill="#ED7100">
+            <rect x="0" y="0" width="64" height="64"></rect>
+        </g>
+        <path d="M50,36.3822466 L44,33.3822885 L44,25.0004058 C44,24.6374109 43.803,24.3024156 43.485,24.1264181 L35,19.412484 L35,12.7495773 L50,21.5724538 L50,36.3822466 Z M51.507,20.1384739 L34.507,10.1386138 C34.199,9.95761637 33.815,9.95461641 33.504,10.1326139 C33.192,10.3106114 33,10.6416068 33,11.0006018 L33,20.0004758 C33,20.3634707 33.197,20.6984661 33.515,20.8744636 L42,25.5883976 L42,34.0002799 C42,34.3792746 42.214,34.7252697 42.553,34.8952674 L50.553,38.8952114 C50.694,38.9652104 50.847,39.0002099 51,39.0002099 C51.183,39.0002099 51.365,38.9502106 51.525,38.851212 C51.82,38.6682146 52,38.3472191 52,38.0002239 L52,21.0004618 C52,20.6464668 51.812,20.3184714 51.507,20.1384739 L51.507,20.1384739 Z M32,51.8280304 L15,41.4391758 L15,21.5544541 L29,12.8045765 L29,19.4464836 L21.47,24.1524177 C21.178,24.3354152 21,24.6554107 21,25.0004058 L21,38.0002239 C21,38.351219 21.185,38.6772144 21.485,38.8572119 L31.485,44.857128 C31.789,45.0401254 32.167,45.0481253 32.479,44.8781277 L42.988,39.1462079 L48.035,42.0291675 L32,51.8280304 Z M50.496,41.1321801 L43.496,37.1322361 C43.194,36.9592385 42.825,36.9562385 42.521,37.1222362 L32.023,42.8481561 L23,37.4342318 L23,25.5543981 L30.53,20.848464 C30.822,20.6654665 31,20.345471 31,20.0004758 L31,11.0006018 C31,10.6366069 30.803,10.3026115 30.484,10.125614 C30.168,9.9486165 29.778,9.95961634 29.47,10.1526136 L13.47,20.1524737 C13.178,20.3354711 13,20.6554667 13,21.0004618 L13,42.0001679 C13,42.3481631 13.182,42.6711585 13.479,42.854156 L31.479,53.854002 C31.639,53.9510007 31.819,54 32,54 C32.181,54 32.361,53.9510007 32.521,53.854002 L50.521,42.854156 C50.823,42.6691586 51.005,42.3391632 51.0001004,41.9851681 C50.995,41.6321731 50.803,41.3071776 50.496,41.1321801 L50.496,41.1321801 Z" fill="#FFFFFF"></path>
+    </g>
+</svg>
+<text x="944" y="462" font-size="13" font-weight="bold" fill="#232F3E" text-anchor="middle">ECS</text>
+<text x="944" y="478" font-size="12" font-weight="normal" fill="#545B64" text-anchor="middle">task definition 갱신</text>
+<path d="M 724 436 L 920 436" fill="none" stroke="#232F3E" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow-normal)"/>
+</svg>

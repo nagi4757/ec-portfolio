@@ -4,22 +4,37 @@
 
 ![Kotlin](https://img.shields.io/badge/Kotlin-2.0-7F52FF?logo=kotlin&logoColor=white) ![Spring Boot](https://img.shields.io/badge/Spring%20Boot-3.5-6DB33F?logo=springboot&logoColor=white) ![React](https://img.shields.io/badge/React-19-61DAFB?logo=react&logoColor=black) ![TypeScript](https://img.shields.io/badge/TypeScript-3178C6?logo=typescript&logoColor=white) ![MariaDB](https://img.shields.io/badge/MariaDB-10.11-003545?logo=mariadb&logoColor=white) ![Docker](https://img.shields.io/badge/Docker-2496ED?logo=docker&logoColor=white) ![AWS](https://img.shields.io/badge/AWS-232F3E?logo=amazonwebservices&logoColor=white) ![Terraform](https://img.shields.io/badge/Terraform-844FBA?logo=terraform&logoColor=white) ![GitHub Actions](https://img.shields.io/badge/GitHub%20Actions-2088FF?logo=githubactions&logoColor=white)
 
-An e-commerce portfolio built with Kotlin / Spring Boot and React / TypeScript. Rather than stopping at CRUD for products, carts and orders, it is about **how to design the parts that can fail: payment and refund, where an external call sits in the middle of a business transaction**. What happens when the gateway's response is lost, when the same request arrives twice, or when a release contains a database migration — those decisions are implemented here as transaction boundaries, idempotency, row locks and release guards.
+## Contents
 
-The infrastructure is managed with Terraform and operated from GitHub Actions over OIDC. The API origin runs on **ECS on EC2 Spot**, with a **stopped On-Demand EC2 instance as cold standby**, and Step Functions with DynamoDB start, watch, switch and stop it on weekdays from 08:00 to 22:00 JST. Because this is a personal portfolio with a monthly cost ceiling, it deliberately runs without an ALB or a NAT Gateway.
+1. [Overview](#overview)
+2. [Live demo](#live-demo)
+3. [Features and screens](#features-and-screens)
+4. [Technical highlights](#technical-highlights)
+5. [System architecture](#system-architecture)
+6. [Backend design](#backend-design)
+7. [Infrastructure automation](#infrastructure-automation)
+8. [CI/CD and security](#cicd-and-security)
+9. [Tech stack](#tech-stack)
+10. [Local development](#local-development)
+11. [Status and roadmap](#status-and-roadmap)
+12. [Documentation](#documentation)
 
-## Highlights
+## Overview
 
-- **Checkout split across transaction boundaries** — the external gateway call sits outside any database transaction, with reservation, result recording and finalisation committing independently
-- **Refund orchestration and recovery** — finalisation asks, under the order row lock, which refund attempt currently speaks for the order, so a replayed older attempt cannot break a newer refund
-- **Idempotency and concurrency control** — idempotency keys, request fingerprints, `SELECT ... FOR UPDATE` and guarded state transitions prevent duplicate stock restoration
-- **Fail-closed releases behind a migration guard** — a change touching Flyway migrations stops the automatic release and requires a manual one
-- **ECS on EC2 Spot with a Valkey sidecar** — an ECS service on Spot hosts runs Spring Boot and Valkey as one task, an origin without an ALB or a NAT Gateway
-- **On-Demand cold standby with automatic failover and failback** — when Spot capacity is unavailable or interrupted, the stopped On-Demand host is started automatically and the Elastic IP moves to it; once a healthy Spot host is back, the origin returns to Spot
-- **Operations automated with Step Functions and DynamoDB** — start, watch, switch and stop are five state machines; a DynamoDB lease (token, expiry and fenced conditional writes) keeps exactly one workflow able to change the runtime
-- **Build-only CI and releases through Terraform** — CI stops at publishing an immutable image; an API release is an image SHA pinned in Terraform. Parallelising the plan gate's mutation tests (397 mutants) and splitting them into eight shards cut CI from 260.1 to 7.9–9.9 minutes (about 96–97%, measured)
+An e-commerce portfolio built with Kotlin / Spring Boot and React / TypeScript. Beyond CRUD for products, carts and orders, its subject is **how to design flows that include external calls that can fail — payments and refunds — safely**. What if the payment gateway's response is lost, what if the same request arrives twice, may a release with a DB migration deploy automatically: these decisions are implemented as transaction boundaries, idempotency, row locks and a release guard.
 
-## Demo
+The infrastructure is managed with Terraform, and GitHub Actions reaches AWS through OIDC. The API origin runs on **ECS on EC2 Spot**, with a **stopped On-Demand EC2 host as a cold standby**. Step Functions and DynamoDB start, watch, switch and stop the runtime on weekdays, 08:00–22:00 JST. To keep a personal portfolio's monthly cost low, there is no ALB and no NAT Gateway.
+
+This README keeps these states apart:
+
+| Label | Meaning |
+|---|---|
+| In production | Applied to the AWS Demo environment and seen working in real operation |
+| Not applied | Merged to main but not yet applied to AWS |
+| Not yet seen in production | Applied or implemented and verified by offline tests, but the case has not happened in real operation |
+| In progress / planned | Being designed or not started |
+
+## Live demo
 
 | | URL |
 |---|---|
@@ -27,136 +42,79 @@ The infrastructure is managed with Terraform and operated from GitHub Actions ov
 | Admin | <https://admin.yoonec.dev> |
 | API | <https://api.yoonec.dev> |
 
-> **Domains**: each of the three CloudFront distributions has a custom domain. The default `*.cloudfront.net` names stay valid; the frontends call the API through them, and the runtime's end-to-end checks use them.
->
-> **Operating window**: the API runs on weekdays from 08:00 to 22:00 JST. At 07:15 day-open starts RDS and a Spot host, at 22:00 day-close stops the runtime, and RDS stops at 22:30 (`infra/terraform/demo/runtime_orchestration.tf`, `scheduler.tf`). The API is down at night and at weekends. Store and Admin are served from S3 + CloudFront and stay reachable.
->
-> **Release timing**: a release containing a database migration goes through a manual release for safety, so the demo can lag behind `main` for a while.
+- **Hours**: the API runs on weekdays, 08:00–22:00 JST, and is stopped at night and on weekends. The Store and Admin are served from S3 + CloudFront and always load, but they cannot fetch data while the API is stopped.
+- **Language**: the UI defaults to Japanese; both the Store and Admin switch between Japanese and Korean (some text is not translated yet, see [Known issues](#known-issues)).
+- **Domains**: the three CloudFront distributions have custom domains. The default CloudFront domains (`*.cloudfront.net`) stay valid; the frontends call the API and the runtime end-to-end checks run through them.
+- **Release timing**: a release that includes a DB migration requires a manual release for safety, so the Demo can lag behind main.
 
-The UI defaults to Japanese, and both Store and Admin let you switch between Japanese and Korean in the interface.
+## Features and screens
 
-## Architecture
-
-### Current Demo Architecture
-
-```mermaid
-flowchart TD
-    U[Browser<br/>JP / KR only]
-    U --> SCF[CloudFront<br/>Store<br/>demo.yoonec.dev]
-    U --> ACF[CloudFront<br/>Admin<br/>admin.yoonec.dev]
-    U --> ACF2[CloudFront<br/>API<br/>api.yoonec.dev]
-    SCF -->|OAC| SS3[(S3 private<br/>Store)]
-    ACF -->|OAC| AS3[(S3 private<br/>Admin)]
-    ACF2 -->|HTTPS + X-Origin-Verify<br/>origin-demo.yoonec.dev| EIP((Elastic IP))
-    EIP -->|primary| NG1
-    EIP -.->|failover| NG2
-    subgraph SPOT [ECS on EC2 Spot / t3a.medium / Auto Scaling 0-2]
-        NG1[Nginx<br/>TLS / origin verify] --> T1[ECS task<br/>Spring Boot]
-        T1 --> V1[(Valkey sidecar)]
-    end
-    subgraph OD [On-Demand EC2 / cold standby / normally stopped]
-        NG2[Nginx<br/>TLS / origin verify] --> A2[Spring Boot<br/>Docker]
-        A2 --> V2[(Valkey<br/>Docker)]
-    end
-    T1 --> RDS[(RDS MariaDB<br/>private subnet)]
-    A2 --> RDS
-    TLS[(S3 private<br/>origin TLS state)] -.->|restore at boot| NG1
-    ECR[ECR<br/>immutable image] -.-> T1
-    ECR -.-> A2
-```
-
-| Component | Role |
-|---|---|
-| CloudFront | Separate distributions for Store, Admin and API, each with a custom domain and an ACM certificate (us-east-1, DNS validated): TLS termination and a JP/KR geo restriction. The API forwards only the headers it needs and adds `X-Origin-Verify` |
-| S3 | The Store and Admin static builds (private buckets behind OAC) and the origin TLS state (a tar of the Let's Encrypt certificate and ACME account in a private, versioned bucket) |
-| Elastic IP / Route 53 | `demo`, `admin` and `api.yoonec.dev` are Route 53 aliases (A / AAAA) for the distributions. `origin-demo.yoonec.dev`, the origin name, points at a fixed Elastic IP. Switching the origin only moves the EIP association; DNS and CloudFront do not change |
-| ECS on EC2 Spot | An ECS service (DAEMON) on Spot hosts of an Auto Scaling group (t3a.medium, 0 to 2). Spring Boot and Valkey run as one task (host network, Valkey bound to 127.0.0.1) and the host's Nginx terminates TLS and checks `X-Origin-Verify` |
-| On-Demand EC2 | Cold standby. Stopped normally; a workflow starts it only when Spot is not available, and it serves the same API |
-| RDS | MariaDB 10.11 in a private subnet, encrypted, no public access; the application connects with `sslMode=verify-full`. Stopped at night and at weekends |
-| ECR | API images under the full Git SHA as an immutable tag. The image that runs is pinned by Terraform's `ecs_api_image_sha` |
-| Parameter Store | Runtime configuration and SecureStrings such as the database password and the JWT secret |
-
-### Runtime Orchestration
-
-```mermaid
-flowchart LR
-    SCH[EventBridge Scheduler<br/>weekdays JST] --> DO[day-open<br/>07:15]
-    SCH --> RC[ready-check<br/>08:00]
-    SCH --> OG[origin-guard<br/>every 30 min 08:00-21:30]
-    SCH --> DC[day-close<br/>22:00]
-    EV[EventBridge rules<br/>Spot interruption / rebalance<br/>ASG / ECS task / OD state] --> OG
-    DO --> ODS[od-standby]
-    OG --> ODS
-    DDB[(DynamoDB<br/>mode / lease / readiness)]
-    DO <--> DDB
-    RC <--> DDB
-    OG <--> DDB
-    DC <--> DDB
-    ODS <--> DDB
-    OG -->|EIP association| EIP((Elastic IP))
-    DO -. failure .-> SNS[SNS alert]
-    OG -. failure .-> SNS
-    BK[Backstop schedules<br/>22:15-06:15 hourly] -.->|Spot ASG 0 / OD stop| CAP[Spot / On-Demand]
-```
-
-| Workflow | Started by | Role |
-|---|---|---|
-| day-open | Weekdays 07:15 | Starts RDS and scales Spot out to one host; if Spot is late, starts the On-Demand host through od-standby |
-| ready-check | Weekdays 08:00 | Checks the origin and its readiness at opening time |
-| origin-guard | Every 30 minutes 08:00-21:30 on weekdays, and EventBridge signals | Reacts to Spot interruption warnings, rebalance recommendations and ASG, ECS task and On-Demand host state changes by checking the origin, and starts a failover or failback when needed |
-| od-standby | day-open / origin-guard | Starts the On-Demand host and moves the EIP after an end-to-end check (failover). One hour after the On-Demand host started, with exactly one healthy Spot host, returns the origin to Spot (failback, at most twice a day) |
-| day-close | Weekdays 22:00 | Scales ECS to zero, stops the On-Demand host and parks the EIP; RDS stops at 22:30 |
-
-A DynamoDB control table is the only state of the runtime.
-
-- **`mode`** — the production or rehearsal scope and the state (`off`, `spot-active`, `failover-prep`, `od-active`, `failback`, `degraded` and others). Production runs require an arming that carries an approval reference.
-- **`lock#runtime`** — the lease the running workflow holds (owner, token, expiry). Each step that changes the runtime is preceded by a `Fence*` conditional write that checks the token, so an execution that lost its lease cannot change anything.
-- **`ready#<instance>`** — a readiness proof per host (instance, image SHA, task definition, expiry). Failover and failback only go to a host with a valid proof.
-- **`day#<date>`** — daily limits such as the number of starts and failbacks.
-
-When the input, the arming or the opening snapshot is not what a workflow expects, it ends in `Failed` without writing anything; a failure midway also stops instead of guessing, and alerts through SNS (fail-closed). So that a failed workflow cannot leave the bill running overnight, schedules that scale the Spot group to zero and stop the On-Demand host run independently every hour from 22:15 to 06:15.
-
-Events that are not failures do not fail a workflow. A workflow started by an ordinary state change of a Spot host, an ECS task or the On-Demand host, or by a Spot notice that arrives while day-close scales in, ends without taking the lease, writing anything or alerting. During a failback no other workflow touches the On-Demand host until the write deadline (`failbackUntil`) of the parent workflow that either stops it or restores to it. An On-Demand host that a prepare is starting is not recovered either, until the readiness of this start is proven or the prepare's write window ends.
-
-### Why this architecture
-
-- **No ALB, no NAT Gateway** — for a low-traffic demo their fixed cost outweighs what they add. The hosts sit in a public subnet whose security group only admits the CloudFront prefix list; because a security group cannot enforce the path on its own, Nginx also verifies a shared secret header. RDS stays in a private subnet.
-- **Spot as primary, On-Demand as cold standby** — Spot lowers the compute cost, and an On-Demand host that costs only its EBS volume while stopped covers the times Spot is unavailable or interrupted.
-- **Switch the origin by Elastic IP** — CloudFront's origin name and DNS stay fixed and only the EIP association moves, so there is no DNS TTL to wait for and no distribution update.
-- **Operations as state machines and a lease** — start, switch and stop are Step Functions, not cron scripts, so the decision rules and failure states are kept as definitions. However many workflows run at once, the DynamoDB lease and fencing let only one of them write.
-- **Persisted origin TLS state** — Spot hosts are expected to be replaced, so the Let's Encrypt certificate and ACME account are stored in private S3 and restored at boot. Issuing a certificate on every boot would hit the duplicate certificate rate limit.
-- **Immutable release artifacts** — image tags are the full Git SHA and `latest` is forbidden, so a running image always maps to exactly one commit.
-- **No secrets in the image** — configuration is injected as runtime environment variables, with values read from Parameter Store SecureStrings; CI verifies that the image carries none.
-
-### Cost Optimization
-
-- Spot (t3a.medium) is the primary; the On-Demand host waits stopped
-- ECS, the On-Demand host and RDS are stopped outside weekdays 08:00-22:00 JST
-- No ALB, NAT Gateway, WAF, Multi-AZ or ElastiCache; Valkey is a sidecar
-- ECS logs are kept in CloudWatch Logs for 7 days
-- A monthly budget (30.30 USD including tax) alerts at 70, 90 and 100%
-
-The long-term production reference design with ALB, ECS/Fargate and Multi-AZ is in [aws-production.md](architecture/aws-production.md).
-
-## Core Features
-
-Implemented on `main`.
+Implemented on the main branch:
 
 | Area | Store | Admin |
 |---|---|---|
-| Auth | Sign-up and login with JWT | Operator login with `ROLE_ADMIN` route guards |
-| Products | List and detail, keyword search, price range filter, sorting, pagination | CRUD, stock and availability |
-| Categories | Filtering | CRUD |
-| Cart | Held in Valkey. Add, change quantity, remove, clear | — |
-| Checkout | Creates an order from the cart and charges for it; the amount is computed server-side | — |
-| Orders | List and detail, cancellation for unpaid legacy orders | List and detail, transitions enforced by a server-side table |
-| Refund | Request a refund and resume an unresolved one (reconcile) | Refund handling and reconcile, including refunds a customer started |
+| Auth | Sign-up / login (JWT) | Admin login, route guard on `ROLE_ADMIN` |
+| Products | List, detail, keyword search, price range filter, sorting, pagination | CRUD, stock and visibility |
+| Categories | Filter | CRUD |
+| Cart | Held in Valkey. Add / change quantity / remove / clear | — |
+| Checkout | Creates an order from the cart and charges it. The server computes the amount from the cart | — |
+| Orders | List / detail, cancel an unpaid legacy order | List / detail, status changes along a server-side transition table |
+| Refunds | Request a refund, resume an unsettled refund (reconcile) | Process refunds, including customer-initiated ones, and reconcile |
 
-## Backend Design Highlights
+Screenshots will be added after the two items in [Known issues](#known-issues) are fixed, because the public screens currently show untranslated text and a test product.
+
+## Technical highlights
+
+- **Checkout with split transaction boundaries** — the external gateway call runs outside any DB transaction; reserve, record and finalize are separate transactions
+- **Refund orchestration and recovery** — under the order row lock, the current refund attempt is checked, so a replay of an old attempt cannot break a newer refund
+- **Idempotency and concurrency control** — idempotency keys, request fingerprints, `SELECT ... FOR UPDATE` and conditional state transitions that keep stock restoration from running twice
+- **Fail-closed release with a migration guard** — a change that includes a Flyway migration stops the automatic release and requires a manual one
+- **ECS on EC2 Spot with a Valkey sidecar** — one ECS task on a Spot host runs Spring Boot and Valkey; the origin works without an ALB or a NAT Gateway
+- **On-Demand cold standby with automatic failover and failback** — when Spot is unavailable or interrupted, the stopped On-Demand host is started automatically and the Elastic IP moves to it; when a healthy Spot host is back, the origin returns to Spot
+- **Runtime automation with Step Functions and DynamoDB** — five state machines start, watch, switch and stop the runtime. A DynamoDB lease (token, expiry and fenced conditional writes) lets only one workflow change the runtime at a time
+- **Build-only CI and releases through Terraform** — CI stops at publishing an immutable image; an API release pins the image SHA in Terraform. The plan gate's mutation test (397 mutants) runs in parallel across 8 shards, which cut the CI from 260.1 to 7.9–9.9 minutes (about 96–97%, measured)
+
+## System architecture
+
+![System architecture (Demo environment)](diagrams/architecture.en.svg)
+
+Solid lines are the normal request path, dashed orange lines the failover path and the dotted line the control by the runtime automation. Requests go through CloudFront: the Store and Admin come from S3, the API from the host that holds the Elastic IP. Normally the ECS on EC2 Spot host holds it; only when Spot cannot serve is the stopped On-Demand host started and the Elastic IP moved to it. The diagrams are generated by [`docs/diagrams/build_diagrams.py`](diagrams/build_diagrams.py) with the official AWS icons.
+
+| Component | Role |
+|---|---|
+| CloudFront | Separate distributions for the Store, Admin and API, with custom domains and ACM certificates (us-east-1, DNS validation), TLS termination and a geo restriction allowing only Japan and Korea. The API distribution forwards only the headers the API needs and adds `X-Origin-Verify` |
+| S3 | Static files of the Store and Admin (private buckets with OAC), and the origin TLS state (Let's Encrypt certificate and ACME account, in a versioned private bucket) |
+| Elastic IP / Route 53 | `demo`, `admin` and `api.yoonec.dev` are Route 53 aliases to the distributions; `origin-demo.yoonec.dev` points to the fixed Elastic IP. Switching the origin only moves the Elastic IP; DNS and CloudFront stay unchanged |
+| ECS on EC2 Spot | An Auto Scaling group of Spot hosts (t3a.medium, 0–2) runs an ECS service (DAEMON). One task runs the Spring Boot API and Valkey (host network, Valkey on 127.0.0.1 only); Nginx on the host terminates TLS and checks `X-Origin-Verify` |
+| On-Demand EC2 | The cold standby (t3a.medium). Normally stopped; a workflow starts it only when Spot cannot serve, and it runs the same API with Docker |
+| RDS | MariaDB 10.11 (db.t4g.micro, Single-AZ) in private subnets, encrypted, no public access. The API connects with `sslMode=verify-full`. Stopped at night and on weekends |
+| ECR / Parameter Store | API images tagged with the full Git SHA, immutable. Parameter Store holds the runtime settings, SecureString secrets such as the DB password and JWT secret, and the release state |
+
+### Why this architecture
+
+- **No ALB, no NAT Gateway** — for a low-traffic demo the fixed cost outweighs the value, so the hosts sit in a public subnet and the security group allows only the CloudFront prefix list. A security group cannot force the path by itself, so Nginx also checks a shared secret header. RDS stays private.
+- **Spot active, On-Demand as a cold standby** — Spot lowers the compute cost, and the stopped On-Demand host, billed only for its EBS volume while stopped, covers the times Spot is unavailable or interrupted.
+- **Switch the origin with the Elastic IP** — the CloudFront origin name and DNS stay fixed; only the address association moves. No DNS TTL to wait for and no distribution update.
+- **Operations as state machines and a lease** — starting, switching and stopping are Step Functions workflows rather than cron scripts, so the decisions and failure states are written down as definitions. Even when several workflows run at once, the DynamoDB lease and fencing let only one of them write.
+- **Persistent origin TLS state** — Spot hosts are replaced, so the Let's Encrypt certificate and ACME account live in private S3 and are restored at boot; issuing at every boot would hit the duplicate-certificate rate limit.
+- **Immutable release artifacts** — image tags are full Git SHAs and `latest` is forbidden, so a running image always maps to one commit.
+- **No secrets in images** — settings arrive as runtime environment variables, with values from Parameter Store SecureStrings. CI checks that no image contains a secret.
+
+### Cost
+
+- Spot (t3a.medium) serves; the On-Demand host waits stopped (billed only for EBS)
+- ECS, the On-Demand host and RDS are stopped outside weekdays 08:00–22:00 JST
+- No ALB, NAT Gateway, WAF, Multi-AZ or ElastiCache; Valkey is a sidecar
+- ECS logs are kept in CloudWatch Logs for 7 days
+- A monthly Budget (30.30 USD including tax) alerts at 70 / 90 / 100% actual and 90% forecast
+
+The actual bill has not been reviewed yet. The estimate from list prices and the configuration is about 36 USD a month including tax, assuming 6 hours of On-Demand failover a month; Step Functions is projected at about 55,000 transitions a month (about 1.3 USD). Both are estimates, and the total is expected to exceed the 30.30 USD Budget. The breakdown and assumptions are in [aws-demo.md](architecture/aws-demo.md#cost). A production-shaped reference design with ALB, ECS/Fargate and Multi-AZ (not built) is in [aws-production.md](architecture/aws-production.md).
+
+## Backend design
 
 ### Checkout and refund orchestration
 
-Calling a payment gateway inside a database transaction means holding locks for the length of a network round trip. So the external call is moved out of the transaction, and the work on either side of it is split into transactions that commit independently — a later failure must not roll back a fact that was already settled. Each stage is its own Spring bean, because a call within the same class does not pass through the proxy and the `@Transactional` boundary would be lost.
+Calling the payment gateway inside a DB transaction would hold locks for the whole network wait. The external call therefore runs outside any transaction, with independent transactions before and after it, so a later failure never rolls back a fact already confirmed. Each stage is its own Spring bean, because a call inside the same class bypasses the proxy and loses its `@Transactional` boundary.
 
 ```mermaid
 sequenceDiagram
@@ -180,66 +138,75 @@ sequenceDiagram
 
 ### Idempotency, concurrency and recovery
 
-- **Idempotency key and request fingerprint** — repeating a request under the same key replays the original outcome; the same key presented with different content, such as a different amount or charge, is refused fail-closed.
-- **Row locks** — a customer and an operator acting on the same order contend for the same order row, so only one refund is ever started.
-- **Stale attempt protection** — refund finalisation asks the database, under the order lock, which attempt currently speaks for the order. A replayed older attempt cannot release the `REFUND_PENDING` that a newer refund is relying on.
-- **No duplicate stock restoration** — stock is only returned by the transaction whose conditional update actually moved the order. Repeating the same call cannot inflate it.
-- **Unresolved outcomes** — when the gateway reports nothing, the order is neither cancelled nor released. Cancelling would return goods without knowing the customer was paid; releasing would hide a refund that may already have gone through.
-- **Server-side reconcile** — a client that has lost its idempotency key can still resume, because the server drives the stored attempt under the key recorded on it. The stored key is never handed back to the client, and a new key is never attached to an existing attempt.
-- **A known trade-off** — clearing the cart is the best-effort tail of checkout. If the process dies after payment, order and stock are settled but before the cart is cleared, the purchased lines can remain in it. That follows from splitting the transaction boundaries deliberately, and is safer than subtracting the cart again on every retry, which would delete items the customer added afterwards.
+- **Idempotency key and request fingerprint** — a retry with the same key replays the original result. The same key with different content (amount or target charge) is rejected, fail-closed.
+- **Row lock** — when a customer and an operator act on the same order at once, they contend for the same order row lock, so only one refund starts.
+- **Protection from stale attempts** — refund finalization asks the database for the current attempt under the order row lock. A replay of an older, rejected attempt cannot release the `REFUND_PENDING` that a newer refund holds.
+- **No double stock restoration** — only the transaction whose conditional UPDATE actually changed the state restores stock. Running the same step again adds nothing.
+- **Unknown outcomes** — when the gateway returns no result, the order is neither cancelled nor released but held, so stock is never restored for an unconfirmed refund and a possibly refunded order is never made shippable again.
+- **Server-side reconcile** — a client that lost its idempotency key can resume with the key stored with the attempt on the server. The stored key is never returned to the client, and a new key is never bound to an existing attempt.
+- **Known trade-off** — clearing the cart, the last step of checkout, is best-effort. If the process dies after payment, order and stock are confirmed but before the cart is cleared, the purchased lines can stay in the cart. This follows from splitting the transactions on purpose, and it is safer than re-reading the cart on every retry and deleting what the customer added since.
 
-## Database & Migration Safety
+### Database and migration safety
 
-- **Forward-only Flyway migrations** — there are no down scripts; the schema only moves forward.
-- **Invariants enforced by the database** — the order status CHECK, "a completed refund must carry the provider's reference", and "an order has at most one successful charge" are constraints in the schema rather than conventions in code.
-- **Upgrades of a database that already holds data** — migrations are verified against a real MariaDB via Testcontainers. An empty schema hides ordering mistakes in a migration that rewrites rows.
-- **One statement per constraint swap** — MariaDB does not roll DDL back, so replacing a CHECK is a single `ALTER TABLE` rather than a `DROP` followed by an `ADD`, which could otherwise leave the table with no constraint at all.
+- **Forward-only Flyway migrations** — no down scripts.
+- **Invariants in database constraints** — a CHECK on the order status, a provider reference required on refunded attempts, at most one successful charge per order: the database enforces them, not the application.
+- **Upgrades tested on existing data** — Testcontainers runs the migrations against a real MariaDB with data, because empty tables cannot reveal an ordering mistake in a data-changing migration.
+- **One statement per DDL change** — MariaDB does not roll back DDL, so replacing a CHECK constraint is a single `ALTER TABLE`, never a separate `DROP` and `ADD` that could fail halfway and leave no constraint.
 
-## CI/CD & Release Safety
+## Infrastructure automation
 
-```mermaid
-flowchart TD
-    PUSH[push to main] --> BE[Backend<br/>build / unit / integration]
-    PUSH --> FE[Frontend<br/>lint / build]
-    PUSH --> DK[Production Docker image<br/>contents / no secrets]
-    BE --> PUB[Publish API image]
-    DK --> PUB
-    PUB --> GUARD{Flyway migration<br/>changed?}
-    GUARD -->|yes| STOP[fail-closed<br/>record pending SHA<br/>manual release required]
-    GUARD -->|no| IMG[immutable image in ECR<br/>build-only]
-    IMG --> DFE[Deploy Store / Admin]
-    BE --> DFE
-    FE --> DFE
-    DK --> DFE
-    STOP -.-> SKIP[Frontend deploy skipped]
-    IMG -.-> PIN[API release:<br/>Terraform ecs_api_image_sha pin]
-```
+![Weekday automation and failover](diagrams/operations.en.svg)
 
-- **Production image verification** — CI checks that nothing but the JAR survives into the runtime image, that the RDS CA bundle is present with the right ownership and permissions, and that no secret appears in the environment or the layer history.
-- **Migration guard** — if Flyway migration files or configuration differ between the last known good release and the current commit, the publish job stops fail-closed. The SHA is recorded as the pending migration release and becomes the input to a manual one.
-- **Three pieces of release state** — the SHA to deploy, the last one known to run, and the one waiting on a migration, all in Parameter Store. A release with no recoverable rollback image is refused at publish time.
-- **Build-only CI** — CI only publishes the API image; it neither records the desired SHA nor deploys to a host (Phase 6C-5c D3). An API release is a PR that pins Terraform's `ecs_api_image_sha`, followed by an approved plan and apply.
-- **One container definition for production and measurement** — the measurement ECS stack that sizes the Spot host builds its container definitions from the same Terraform local as production. It no longer depends on the production task definition as read back by the provider, so an apply that replaces the production task definition cannot change the measurement plan midway, and the image, CORS and other settings always match production.
-- **Faster CI** — the runtime plan gate checks its own detection power against 397 mutants. Each mutant runs in its own fork in parallel and stops at the first assertion failure. The mutants are split into eight shards that run as parallel jobs, and an aggregate step checks that each of the 397 was killed exactly once. With the same mutants and the same verification, a CI run with the full mutation went from 260.1 to 7.9–9.9 minutes, about 96–97% shorter (measured). A change confirmed not to touch what the gate reads skips the mutation run: an application-only change takes about 3 minutes (measured), and a Terraform change unrelated to the cold standby is expected to take about the same (estimate).
-- **Frontend follows the API** — the frontend deployment depends on the API image being published, so a release stopped by the guard does not ship a storefront calling endpoints the running backend lacks. Because CI does not deploy the API, a frontend that needs a new endpoint is approved in `demo-frontend` only after the matching `ecs_api_image_sha` is applied.
-- **Short-lived credentials** — GitHub Actions assumes AWS roles over OIDC. No static access keys are stored.
+EventBridge Scheduler and EventBridge start five Step Functions workflows; a DynamoDB control table holds the only runtime state.
 
-## Security
+| Workflow | Started by | What it does |
+|---|---|---|
+| day-open | Weekdays 07:15 | Starts RDS and scales Spot out to 1. If Spot is not ready in time, starts the On-Demand host through od-standby |
+| ready-check | Weekdays 08:00 | Checks the origin and readiness at opening time |
+| origin-guard | Every 30 min, weekdays 08:00–21:30, and EventBridge signals | Reacts to Spot interruption warnings, rebalance recommendations and ASG, ECS task and On-Demand host changes; reconciles the origin and starts a failover or failback when needed |
+| od-standby | From day-open / origin-guard | Starts the On-Demand host, verifies it end to end, then moves the Elastic IP (failover). One hour after On-Demand became active, with one healthy Spot host, returns to Spot (failback, at most twice a day) |
+| day-close | Weekdays 22:00 | Scales ECS to 0, stops the On-Demand host and parks the Elastic IP. RDS stops at 22:30 |
+
+- **Only one writer** — the running workflow holds a DynamoDB lease (owner, token, expiry) and checks the token with a conditional write right before each change to the runtime (fencing). An execution that lost its lease cannot change anything.
+- **Fail-closed** — when the input or the prior state is not what a workflow expects, it stops without writing; a failure midway raises an SNS alert. Normal state changes that are not failures do not fail a workflow.
+- **Night backstops** — so a failed workflow cannot leave costs running, a schedule that scales Spot to 0 and a schedule that stops the On-Demand host run hourly from 22:15 to 06:15, independently.
+
+The state list, each workflow's decisions and the detailed operations record are in [aws-demo.md](architecture/aws-demo.md#runtime-automation).
+
+### Production record
+
+- **Scheduled operation**: the 2026-12-07 22:00 day-close and 22:30 RDS stop, and the 2026-12-08 07:15 day-open and 08:00 ready-check, succeeded without a manual step. The very first scheduled start (2026-12-07) stopped without changing anything because the workflows' input validation rejected an escaping defect in the Scheduler input; the fix has been applied.
+- **Automatic failover and failback**: on 2026-12-07, a start at a time when Spot could not be waited for brought up the On-Demand host as the origin automatically, and from the 11:00 tick one hour later the runtime returned to Spot without a manual step.
+- **First Spot interruption in production (2026-12-08)**: after the 10:01 interruption warning, the On-Demand host was started and became the origin when the Elastic IP moved at 10:05; the origin returned to a new Spot host at 11:30–11:34. No step was manual. The Elastic IP had no association for at least 52 seconds (observed), about 1.5 minutes (estimated); the effect on users was not measured. Five nearby executions ended `FAILED` and alerted; their fix was applied to AWS at 18:08 the same day, and the convergence plan at 19:39 reported `No changes` (see [Status and roadmap](#status-and-roadmap)).
+- **Second Spot interruption in production (2026-12-08 18:08)**: the interruption warning came at 18:08:31, right after the #115 apply (18:08:22–18:08:30). The On-Demand host was started and became the origin when the Elastic IP moved at 18:11; from the 19:30 tick, the origin returned to a new Spot host at 19:31–19:32. No step was manual, and every execution from 18:00 to the convergence plan ended `SUCCEEDED`. The apply and the interruption overlap in time; no causal relation was examined. The time the Elastic IP had no association and the effect on users were not measured.
+
+## CI/CD and security
+
+![CI/CD and release](diagrams/cicd.en.svg)
+
+- **Build-only CI** — CI only publishes the API image; it neither records the desired SHA nor deploys to a host. An API release is a pull request that pins `ecs_api_image_sha` in Terraform, followed by an approved plan and apply.
+- **Production image checks** — CI checks that the runtime image holds no build output other than the JAR, that the RDS CA bundle is present with the right permissions, and that no secret appears in the environment or layer history.
+- **Migration guard** — when the Flyway migrations or settings differ between the last known good release and this commit, the publish job stops fail-closed. The SHA is recorded in Parameter Store as the pending migration release, the input of a manual release.
+- **Three release states** — "the SHA to deploy", "the last known good SHA" and "the SHA waiting on a migration" live in Parameter Store. A release with no rollback target is rejected at publish time.
+- **Frontend after backend** — a frontend deployment requires a successful API image publish. A frontend that needs a new endpoint is approved in `demo-frontend` only after the matching `ecs_api_image_sha` is applied.
+- **Approval gates** — publishing the API image needs approval in the `demo-backend` GitHub Environment, deploying the frontends in `demo-frontend`.
+- **Same container definitions for production and measurement** — the measurement ECS stack, used to size the Spot hosts, builds its container definitions from the same Terraform locals as production.
+- **Faster CI** — the runtime plan gate proves its own detection power with 397 mutants. Each mutant runs in a forked process in parallel, and the mutants are split into 8 shards that run as parallel jobs; the shard reports are merged to confirm that each of the 397 was killed exactly once. With the same mutants and the same strength, the full-mutation CI went from 260.1 to 7.9–9.9 minutes (about 96–97%, measured). Changes the gate provably does not read skip the mutation; an application-only change takes about 3 minutes (measured).
 
 | Area | Implementation |
 |---|---|
-| Authentication / authorisation | JWT; `/api/admin/**` requires `ROLE_ADMIN` and customers can only act on their own orders |
-| Information disclosure | Acting on someone else's order answers "not found" rather than "forbidden", so order ids cannot be probed |
-| Database connection | `sslMode=verify-full` with the RDS Tokyo CA bundle, with the system trust store fallback disabled |
-| Cache connection | In the demo, Valkey is not exposed and is reachable only from inside the host it shares with Spring Boot (bound to 127.0.0.1 on the ECS hosts, a private Docker network on the On-Demand host). That configuration is an explicit demo-only exception that runs without TLS or authentication. The production profile requires Valkey TLS and a username / password |
+| Authentication / authorization | JWT. `/api/admin/**` requires `ROLE_ADMIN`; users can act only on their own orders |
+| Information leakage | An action on someone else's order answers "not found", not "forbidden", so IDs cannot be probed |
+| Database connection | `sslMode=verify-full` with the RDS Tokyo CA bundle; no fallback to the system trust store |
+| Cache connection | In the Demo, Valkey is never exposed and is reachable only from Spring Boot on the same host (bound to 127.0.0.1 on the ECS host, a private Docker network on the On-Demand host). Running it without TLS and authentication is an explicit Demo-only exception; the production profile requires Valkey TLS and a username / password |
 | Secrets | Never in the image; read from Parameter Store SecureStrings |
-| IMDS | On the ECS hosts, processes other than root cannot reach the instance metadata service, so a host-network container cannot take the instance role's credentials |
-| Container | Multi-stage build, runs as a non-root user |
-| API documentation | The OpenAPI UI is disabled by default under the production profile |
-| Network | RDS is private; direct access to the hosts is refused by their security group and Nginx verifies the origin header |
-| AWS authentication | Short-lived credentials from GitHub OIDC only. The roles of the operating workflows are scoped to their resources by ARN |
+| IMDS | On the ECS host, processes other than root cannot reach IMDS, so a container on the host network cannot read the instance role credentials |
+| Containers | Multi-stage build, non-root user |
+| API docs | The OpenAPI UI is disabled by default in the production profile |
+| Network | RDS is private. Direct access to the hosts is blocked by security groups, and Nginx checks the origin header |
+| AWS authentication | GitHub Actions uses only short-lived OIDC credentials; no static access key is stored. The operations workflows' roles are limited to their resources by ARN |
 
-## Tech Stack
+## Tech stack
 
 | Layer | Technology |
 |---|---|
@@ -252,34 +219,22 @@ flowchart TD
 | Runtime | Amazon ECS, Docker, Nginx |
 | Testing | JUnit 5, Testcontainers, Vitest |
 
-## Repository Structure
+## Local development
 
-```
-apps/api          Kotlin / Spring Boot API (domain / application / infra / presentation)
-apps/store-web    Store frontend (React + TypeScript)
-apps/admin-web    Admin frontend (React + TypeScript)
-packages          Shared workspace packages (contracts / i18n / ui / config)
-infra/terraform   Terraform for the AWS demo environment (Step Functions definitions included) and IAM permissions
-infra/runtime     Deployment, convergence and host configuration scripts with their test suites
-docs              Architecture design and ADRs
-```
-
-## Local Development
-
-Docker Desktop and Node.js 22 are required. Java 21 is only needed to run the backend directly.
+You need Docker Desktop and Node.js 22; Java 21 only to run the backend directly.
 
 ```zsh
 git clone git@github.com:nagi4757/ec-portfolio.git
 cd ec-portfolio
 npm install
-cp .env.example .env            # local database and JWT values
+cp .env.example .env            # set local DB / JWT values
 
 docker compose up -d            # API + MariaDB + Valkey
 npm run dev:store               # Store
 npm run dev:admin               # Admin
 ```
 
-Flyway migrations are applied on startup. To run the backend directly with Java 21 instead:
+Flyway migrations run at startup. To run the backend directly with Java 21:
 
 ```zsh
 cd apps/api
@@ -287,9 +242,7 @@ set -a && source ../../.env && set +a
 ./gradlew bootRun
 ```
 
-Deployment and operational procedures live in [infra/runtime/demo/README.md](../infra/runtime/demo/README.md); the infrastructure itself is documented in [infra/terraform/demo/README.md](../infra/terraform/demo/README.md).
-
-## Testing
+### Tests
 
 ```zsh
 cd apps/api
@@ -301,43 +254,61 @@ npm run lint  --workspace=store-web
 npm run build --workspace=store-web
 ```
 
-`integrationTest` covers checkout and refund orchestration, concurrency, database constraints and migration upgrades. The deployment scripts carry their own suites under `infra/runtime/demo/*.test.sh`, and the Step Functions definitions and the Terraform plan gate under `infra/terraform/demo/scripts` (mutation tests included); CI runs them all.
+`integrationTest` covers the checkout / refund orchestration, concurrency, database constraints and migration upgrades. The deployment scripts have their own suites in `infra/runtime/demo/*.test.sh`, and the Step Functions definitions and the Terraform plan gate have theirs, mutation tests included, in `infra/terraform/demo/scripts`; CI runs them all.
 
-## Status & Roadmap
+### Repository layout
 
-**Completed**
+```
+apps/api          Kotlin / Spring Boot API (domain / application / infra / presentation)
+apps/store-web    Store frontend (React + TypeScript)
+apps/admin-web    Admin frontend (React + TypeScript)
+packages          shared workspace packages (contracts / i18n / ui / config)
+infra/terraform   Terraform for the AWS Demo environment (Step Functions definitions included) and IAM permissions
+infra/runtime     deployment, convergence and host setup scripts with their test suites
+docs              architecture, ADRs and diagrams
+```
 
-- Auth, products, categories, search, cart and orders; checkout and payment orchestration; refund orchestration and server-side reconcile
-- The AWS demo environment in Terraform, GitHub OIDC, build-only CI, the migration guard and release state management
-- ECS on EC2 Spot with a Valkey sidecar, and origin TLS state persisted in S3
-- On-Demand cold standby and runtime control with Step Functions and DynamoDB (five workflows) in production
-- Scheduled operation (production): the 2026-12-07 22:00 day-close (done at 22:30) with the 22:30 RDS stop, and the 2026-12-08 07:15 day-open (done at 07:55 with Spot as the origin) with the 08:00 ready-check, all succeeded with no manual step. The first scheduled start (2026-12-07) stopped without changing anything, because the workflow's input validation refused input that a Scheduler escaping defect had broken; the fix is applied
-- Automatic failover: the Spot-to-On-Demand switch was confirmed in a rehearsal. In production on 2026-12-07, a start too late to wait for Spot made od-standby start the On-Demand host on its own and make it the origin, and the API answered (HTTP 200)
-- Automatic failback: in production on 2026-12-07, the 11:00 origin-guard tick, one hour after the On-Demand host started, returned the origin to Spot with no manual step (mode `spot-active`, the EIP on the Spot host, the On-Demand host stopped, ECS task 1/1, API HTTP 200, the runtime lock released). The parent workflow that started the failback still ended `FAILED`: its child's stop run had taken the lease first, so it could not take the lease back (the state was correct). A fix for that race was applied on 2026-12-08 (not yet seen in production, see below)
-- A Spot interruption in production (2026-12-08 10:01 JST, the first): on the warning od-standby started the On-Demand host and made it the origin by moving the EIP at 10:05, and at 11:30–11:34 the origin failed back to a new Spot host, all with no manual step. The EIP was on no host for at least 52 s (observed), about 1.5 minutes by estimate; the effect on users was not measured. Five executions around it ended `FAILED` and alerted. One was a defect in od-standby's own failover run (reading an unassociated EIP), so that run's On-Demand end-to-end check did not run; the others were a transaction race on the same warning (one), the interrupted host failing its health check (one) and recoveries with nothing to do during the prepare (two). The fix is not applied yet (below)
+Deployment and operations: [infra/runtime/demo/README.md](../infra/runtime/demo/README.md). Infrastructure: [infra/terraform/demo/README.md](../infra/terraform/demo/README.md).
+
+## Status and roadmap
+
+### In production
+
+- Auth, products, categories, search, cart, orders, checkout with payment orchestration, refund orchestration with server-side reconcile
+- The AWS Demo environment in Terraform, GitHub OIDC, build-only CI, the migration guard and release state
+- ECS on EC2 Spot with the Valkey sidecar, and the origin TLS state persisted in S3
+- The On-Demand cold standby and the runtime control with Step Functions / DynamoDB (five workflows). Scheduled operation, automatic failover and failback, and recovery from two real Spot interruptions have been seen in production ([Production record](#production-record))
 - Custom domains (`demo.yoonec.dev` / `admin.yoonec.dev` / `api.yoonec.dev`): applied on 2026-12-07; HTTPS, API responses and CORS confirmed
-- The measurement ECS stack's container definitions shared with production (2026-12-08)
-- CI shortened by parallelising the plan gate's mutation tests and splitting them into eight shards (260.1 → 7.9–9.9 minutes, about 96–97%, measured; all 397 mutants kept)
+- Shared container definitions for the measurement ECS stack and production (2026-12-08)
+- Faster CI by parallel and sharded plan gate mutation tests (260.1 → 7.9–9.9 minutes, about 96–97%, measured; all 397 mutants kept)
 
-**Confirmed by offline tests, not yet in production**
+### Not yet seen in production
 
-- Runtime workflow fixes (applied 2026-12-08): no more `FAILED` runs and SNS alerts for events that are not failures, no lease race during a failback, and no premature recovery of an On-Demand host that a prepare is starting. Confirmed by the ASL replay tests (442) and mutation tests (1,018 mutants); their effect in production is checked in normal operation from 2026-12-08
-- Fixes for the defects found in the 2026-12-08 interruption (not applied): the five EIP holder reads treat an unassociated EIP as no holder and read again; cancelled DynamoDB transactions (`TransactionConflict`) are retried up to twice; a duplicate prepare, a recovery during a prepare and a health failure just after an interruption notice end as successes with no write. Confirmed by the ASL replay tests (488) and mutation tests (1,059 mutants). Shortening the time without the EIP is not included
-- Returning to the On-Demand host when the Spot end-to-end check of a failback fails, and stopping the On-Demand host when the parent workflow of a failback ends abnormally (ASL replay tests only)
+- Runtime workflow changes applied on 2026-12-08: no `FAILED` or SNS alert for events that are not failures, the failback lease race, and no early recovery of an On-Demand host a prepare is starting. They pass 442 ASL replay tests and 1,018 mutants; their effect is confirmed in normal operation
+- The return to the On-Demand host when the Spot end-to-end check fails during a failback, and the stop of the On-Demand host when the parent of a failback ends abnormally (ASL replay tests only)
+- Fixes for the defects found in the 2026-12-08 Spot interruption (#115, applied to AWS at 18:08 on 2026-12-08; the convergence plan at 19:39 reported `No changes`. In the 18:08 interruption, a duplicate prepare and a recovery during a prepare ended `SUCCEEDED` in production; the other paths are not yet seen in production): the five readers of the Elastic IP holder read an unassociated address as "no holder"; a DynamoDB transaction cancellation (`TransactionConflict`) is retried up to twice; a duplicate prepare, a recovery during a prepare and a health failure right after an interruption notice end as successes without writes. They pass 488 ASL replay tests and 1,059 mutants. They do not shorten the time the Elastic IP has no association
 
-**In Progress**
+### In progress
 
-- Authentication with Amazon Cognito: the authentication design moves from Auth0 to Amazon Cognito; this is the next piece of development
+- Amazon Cognito authentication: the authentication design moved from Auth0 to Amazon Cognito and work has started. The first step, the IAM permissions Terraform needs to create and read a Cognito user pool, is in a draft pull request (not merged, not applied). The API currently uses its own JWT
 
-**Planned**
+### Planned
 
-- A real payment provider adapter. The gateway is a mock today; before a real one is introduced, either replay safety for a repeated refund idempotency key or an authoritative status lookup has to be confirmed
-- Revisiting Valkey persistence. The sidecar does not persist, so carts are lost when a host is replaced and at the nightly stop (a limitation accepted for the demo)
+- A real payment provider adapter. The gateway is a mock today; before adding a provider, either its replay guarantee for the same idempotency key or a status lookup must be confirmed
+- Revisit Valkey persistence. The sidecar does not persist, so a host replacement or the night stop loses the carts (an accepted Demo limitation)
+- Shortening the time the Elastic IP has no association (deferred as a future improvement)
+
+### Known issues
+
+- Some text on the Store product list (heading, search fields, sort, paging) is not translated and shows in Korean even in the Japanese UI
+- An E2E test product is published and visible on the Store product list
 
 ## Documentation
 
-- [Demo AWS Architecture](architecture/aws-demo.md) — design intent, network boundaries and cost model for the demo
-- [Production AWS Architecture](architecture/aws-production.md) — the production-shaped reference design
+- [Demo AWS Architecture](architecture/aws-demo.md) — the current Demo environment, runtime automation details, operations record and cost
+- [Production AWS Architecture](architecture/aws-production.md) — the target design for a production service; not built
 - [ADR-001](adr/ADR-001-cost-optimized-demo-aws.md) — why the original single-EC2 demo had no ALB, ECS or NAT Gateway (ECS was later adopted on EC2 Spot)
+- [Phase 5F-3c boot smoke](phase5f3c-boot-smoke.md) — the record of the boot-time convergence verified on the real host
 - [Access Terraform](../infra/terraform/access/README.md) — Terraform Plan / Apply permissions and guardrails
-- [Runtime deployment](../infra/runtime/demo/README.md) / [Terraform](../infra/terraform/demo/README.md) — operational procedures and infrastructure layout
+- [Runtime deployment](../infra/runtime/demo/README.md) / [Terraform](../infra/terraform/demo/README.md) — operations procedures and infrastructure
+- [Diagram generator](diagrams/build_diagrams.py) — the README's SVG diagrams ([icon source](diagrams/icons/SOURCE.md))
