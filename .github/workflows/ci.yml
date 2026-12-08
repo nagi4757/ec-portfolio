@@ -166,9 +166,9 @@ jobs:
           infra/runtime/demo/deploy-api-from-ssm.test.sh
           infra/runtime/demo/install-api-convergence.test.sh
 
-      # The same for the frontends: whether a main push deploys them at all.
-      - name: Test frontend release scope
-        run: infra/runtime/demo/frontend-release-scope.test.sh
+      # Scope decisions are tested offline on every pull request.
+      - name: Test protected release job scope
+        run: infra/runtime/demo/ci-release-scope.test.sh
 
       - name: Test origin TLS persistence contract
         run: |
@@ -395,21 +395,22 @@ jobs:
         if: needs.cold-standby-suite.outputs.mutation == 'run'
         run: python3 -I -B infra/terraform/demo/scripts/cold-standby-plan-gate.shards.py "$RUNNER_TEMP/plan-gate-mutation" 8
 
-  # Whether this push changes what the Store and Admin frontends are built and
-  # published from, compared with the last successful demo-frontend deployment.
-  # It runs without a deployment environment or AWS credentials, before
-  # deploy-frontends asks for its approval, so an infrastructure, access, API or
-  # documentation push neither requests the approval nor publishes anything.
-  frontend-release-scope:
-    name: Frontend release scope
+  # Each environment has its own last successful main deployment. Decide before
+  # acquiring either protected environment or its concurrency slot.
+  release-scope:
+    name: Release scope
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: read
       deployments: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_SHA: ${{ github.sha }}
     outputs:
-      frontend_changed: ${{ steps.scope.outputs.frontend_changed }}
+      backend_required: ${{ steps.backend.outputs.required }}
+      frontend_required: ${{ steps.frontend.outputs.required }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -417,40 +418,31 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Decide whether the frontends changed since their last deployment
-        id: scope
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_SHA: ${{ github.sha }}
-        run: infra/runtime/demo/frontend-release-scope.sh
+      - name: Check backend publication inputs
+        id: backend
+        run: infra/runtime/demo/ci-release-scope.sh backend
+
+      - name: Check frontend deployment inputs
+        id: frontend
+        run: infra/runtime/demo/ci-release-scope.sh frontend
 
   deploy-frontends:
     name: Deploy Store and Admin frontends
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.frontend-release-scope.outputs.frontend_changed == 'true'
-    # Skipped when frontend-release-scope finds no frontend change since the last
-    # successful deployment; a frontend change still waits for build-and-push-api.
-    #
-    # build-and-push-api is a dependency so a release whose API image fails the
-    # migration guard or the rollback image check cannot ship its frontend alone;
-    # otherwise the frontend would go out and start calling endpoints the running
-    # backend does not have. That is not hypothetical: it is what the bdc3828
-    # release did.
-    #
-    # CI is build-only (Phase 6C-5c D3): no job here deploys the API or records
-    # its desired image SHA. The backend release is the Terraform-pinned
-    # ecs_api_image_sha, applied through its own reviewed plan, so this job cannot
-    # prove that the running backend already serves this frontend. A frontend
-    # that needs a newer backend is approved only after that pin is applied.
-    #
-    # build-and-push-api runs for every push to main and publishes nothing when
-    # the API build context is unchanged, so this dependency never skips a
-    # frontend change in a push that does not touch the API.
+    # A deliberate Publish skip must not suppress a frontend-only release.
+    # Check all prerequisites explicitly because a status function overrides
+    # GitHub's implicit success() condition on skipped dependencies.
+    if: >-
+      !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+      needs.release-scope.result == 'success' && needs.release-scope.outputs.frontend_required == 'true' &&
+      needs.backend.result == 'success' && needs.frontend.result == 'success' && needs.docker.result == 'success' &&
+      ((needs.release-scope.outputs.backend_required == 'false' && needs.build-and-push-api.result == 'skipped') ||
+       (needs.release-scope.outputs.backend_required == 'true' && needs.build-and-push-api.result == 'success'))
     needs:
       - backend
       - frontend
       - docker
       - build-and-push-api
-      - frontend-release-scope
+      - release-scope
     runs-on: ubuntu-latest
     timeout-minutes: 30
     environment: demo-frontend
@@ -536,8 +528,9 @@ jobs:
 
   build-and-push-api:
     name: Publish Demo API image
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.release-scope.outputs.backend_required == 'true'
     needs:
+      - release-scope
       - backend
       - docker
     runs-on: ubuntu-latest
@@ -651,3 +644,9 @@ jobs:
       # mutants the gate must reject.
       - name: Test Phase 6C-5c cold standby runtime policies
         run: infra/terraform/access/scripts/cold-standby-policy.test.sh
+
+      # The Cognito Apply policy is pasted into the console from the README:
+      # pinned digests of the base and create documents, a shape gate that keeps
+      # the untagged create grant out of the base document, and mutants.
+      - name: Test Cognito user pool Apply policy
+        run: infra/terraform/access/scripts/cognito-policy.test.sh
