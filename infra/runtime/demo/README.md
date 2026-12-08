@@ -227,11 +227,15 @@ CI側は`concurrency` groupでもjobの重複を抑止しますが、hostのlock
 
 ### main の Publish・Frontend 配信の承認待ち
 
-CI の `Release scope` は GitHub の読み取り権限で、各 Environment の直近の成功記録と今回の main の入力を比較します。Backend は API のビルドコンテキストと公開スクリプト、Frontend は両アプリ、共通 npm workspace と配信スクリプトが対象です。CI workflow と共通の判定スクリプトの変更は両方を対象にします。直近 30 件に利用可能な成功記録がない場合や先行ジョブが実行中の場合は保守的に承認を求めます。API の読み取りや差分の計算に失敗した場合は両方とも開始しません。
+CI の `Release scope` は GitHub の読み取り権限で、各 Environment の直近の成功記録と今回の main の入力を比較します。Backend は API のビルドコンテキストと公開スクリプト、Frontend は両アプリ、共通 npm workspace と配信スクリプトが対象です。CI workflow と共通の判定スクリプトの変更は両方を対象にします。判定の結果は次の 2 種類に分かれます。
+
+- **承認が必要（`required=true`）**: 対象の入力に差分がある場合に加えて、直近 30 件に成功記録がない場合、成功記録より新しい記録が実行中（`in_progress`）の場合、成功記録のコミットがこの checkout にない、または今回の main の祖先でない場合も、保守的に承認を求めます。判定ジョブ自体は成功し、保護されたジョブは通常どおり承認待ちになります。
+- **STOP（判定ジョブの失敗）**: GitHub API の読み取りの失敗、想定外の deployment 記録・状態、Git の差分計算の失敗では `Release scope` ジョブが失敗します。Publish と Frontend 配信は開始せず、run は失敗します。原因を確認してから run を再実行します。
 
 - 文書だけの push で保留中の差分もなければ、両ジョブをスキップします。以前の変更がまだ反映されていれば、次の文書 push でも該当する承認が必要です。
 - Frontend のみの場合は Publish を省略し、必要なテストの成功後に配信の承認を求めます。両方に差分がある場合は Publish の成功が必要です。対象 API の新機能が必要な Frontend は、対応する image SHA を Terraform で反映してから配信を承認します。
-- Backend の成功記録はその SHA のジョブが完了したことを示します。実際の image 公開は承認後も既存の desired SHA 比較に従います。稼働中の API の判定には Terraform の pin を使用します。
+- `demo-backend` の成功記録は Publish ジョブの成功（公開前の確認の完了。image を公開しない no-op を含む）を示し、稼働中の Backend への配信の成功ではありません。実際の image 公開は承認後も既存の desired SHA 比較に従い、稼働中の API は Terraform の `ecs_api_image_sha` の pin で決まります。
+- 既存の Backend 互換性の確認（stale な run の拒否、Flyway migration guard、rollback image の確認）と Environment の手動承認は変更しません。
 
 承認が滞留したときは Actions の CI run と Environment を照合します。以下は読み取り専用です。
 
