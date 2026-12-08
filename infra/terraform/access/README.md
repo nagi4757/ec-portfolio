@@ -3454,10 +3454,13 @@ print the recorded digest.
 6. The window opens: the administrator adds the create document from merged
    `main` as a new version and makes it the default in the same call
    (`aws iam create-policy-version --set-as-default`). Read back: two versions,
-   the default with `<create digest>`. The time is recorded. IAM changes are
-   eventually consistent, so the apply starts no sooner than 60 seconds after
-   the read-back. Nothing probes the grant first: the create itself is the
-   test, and an AccessDenied there ends the window as in step 8.
+   the default with `<create digest>`. The `CreateDate` of the new version is
+   recorded as the open time `T_open` (UTC). IAM changes are eventually
+   consistent, so the apply starts no sooner than 60 seconds after the
+   read-back. The wait lowers the chance of an early AccessDenied; it does not
+   guarantee that the new default is in effect everywhere, because IAM gives no
+   bound. Nothing probes the grant first: the create itself is the test, and an
+   AccessDenied there ends the window as in step 8.
 7. The apply, with the Apply role: the saved plan from step 4, once, without
    `-target` or `-refresh=false`. It is bounded at 15 minutes. At the bound the
    run gets SIGINT, never SIGKILL, so Terraform finishes the calls in flight and
@@ -3466,16 +3469,23 @@ print the recorded digest.
    The administrator who opened it closes it; closing depends neither on the
    apply process nor on its credentials:
    - Make the version with `<base digest>` the default, then delete every
-     other version. The switch is eventually consistent too, so the create
+     other version. The time of the switch is recorded as the close time
+     `T_close` (UTC). The switch is eventually consistent too, so the create
      document can stay in effect for a short time after it.
+   - Wait at least 60 seconds after the switch. Nobody uses the Apply role
+     during the wait. As at the open, the wait does not guarantee that the
+     create document is out of effect everywhere; step 9 covers the time after
+     it.
    - Read back: one version, the default, with `<base digest>`, still attached
      to `ECPortfolioTerraformApply` (discovery 19 / 7).
-   - List every user pool again. After a success, exactly one pool is expected:
-     the one in the Demo state, with exactly the project tags. Any other pool is
-     a STOP.
+   - List every user pool of `ap-northeast-1` again, all pages, with the tags of
+     each. After a success, exactly one pool is expected: the one in the Demo
+     state, with exactly the tags of the Demo provider. After a failure before
+     the pool exists, none is expected. Any other pool, or any other tag, is a
+     STOP: see [Unexpected pool, tag or call](#unexpected-pool-tag-or-call).
 
    Then, by the result of the apply:
-   - Success: step 9.
+   - Success: steps 9 and 10.
    - Failure before the pool exists (an AccessDenied on the create, or a stale
      saved plan): nothing was created. STOP and report; a new plan needs a new
      approval.
@@ -3488,16 +3498,73 @@ print the recorded digest.
      the Demo state (the process ended between the create and the state
      write), STOP. The pool is imported in a reviewed change, never created
      again.
-9. Convergence: a credentialed Demo plan with the Plan role reports
-   `No changes`, and the policy and the discovery read back as at the end of
-   step 8.
+9. The CloudTrail check, by the administrator, read only, after every window
+   whatever its result. CloudTrail event history (management events) shows
+   which calls the window allowed and what they changed:
+   - Cognito, in `ap-northeast-1`:
+     `aws cloudtrail lookup-events --region ap-northeast-1 --lookup-attributes AttributeKey=EventSource,AttributeValue=cognito-idp.amazonaws.com --start-time <T_open minus 5 minutes> --end-time <T_close plus 15 minutes>`,
+     all pages.
+   - IAM, which records its events in `us-east-1`:
+     `aws cloudtrail lookup-events --region us-east-1 --lookup-attributes AttributeKey=EventSource,AttributeValue=iam.amazonaws.com --start-time <T_open minus 5 minutes> --end-time <T_close plus 15 minutes>`,
+     all pages, kept to the events whose request names the policy.
+
+   Expected, and nothing else:
+   - IAM: one `CreatePolicyVersion` at `T_open`, one `SetDefaultPolicyVersion`
+     at `T_close` and the `DeletePolicyVersion` calls that follow it, all by
+     the administrator.
+   - Cognito, by the Apply role: after a success, exactly one `CreateUserPool`,
+     and the writes of the saved plan, each on the pool in the Demo state.
+     A `TagResource`, if any, is on that pool only, with the tags of the Demo
+     provider. After a failure before the pool exists, no write succeeded.
+   - Cognito, by anybody else: no write. Reads such as the administrator's
+     `ListUserPools` are expected.
+
+   Event history shows an event typically within minutes of the call, with no
+   guaranteed bound. The check therefore runs no sooner than 15 minutes after
+   `T_close`, and it is complete only when the three IAM events and, after a
+   success, the `CreateUserPool` are all visible. If one is missing, the check
+   is not passed but incomplete: it runs again, read only, no sooner than
+   60 minutes after `T_close`. Still incomplete then, or anything unexpected at
+   any time, is a STOP: see
+   [Unexpected pool, tag or call](#unexpected-pool-tag-or-call). The two times,
+   the queries and the result are recorded in the issue that tracks the window,
+   without the account ID.
+10. Convergence: a credentialed Demo plan with the Plan role reports
+    `No changes`, and the policy and the discovery read back as at the end of
+    step 8.
 
 If the process that opened the window cannot close it (it was killed, the
 machine slept or the session expired), any administrator closes it from a new
 session before doing anything else, including looking into the apply: the
-first two bullets of step 8, which give the same result however often they
-run. The base version is told apart by `<base digest>`, not by its version ID.
-After that, the pool checks of step 8 and the cases above apply unchanged.
+first three bullets of step 8 (switch, wait, read back), which give the same
+result however often they run. The base version is told apart by `<base digest>`, not by its version ID.
+The time of that switch is `T_close`. After that, the rest of step 8, the cases
+above and the CloudTrail check of step 9 apply unchanged.
+
+#### Unexpected pool, tag or call
+
+Found in step 5, 8 or 9: a user pool other than the Demo one, a tag the Demo
+provider does not set, a pool the create document tagged into scope, or a
+Cognito write outside the saved plan.
+
+1. STOP. No further Demo apply, no new window, no retry.
+2. The window is closed first, if it is not already: the first three bullets
+   of step 8.
+3. The administrator records what was found (pool, tags before and after,
+   event names, times and principals) in the tracking issue, with the account
+   ID and pool IDs masked, and reports it.
+4. Recovery is the administrator's, with their own access, each action with
+   its own approval and a read back before and after. The Apply role cannot
+   delete a pool or remove a tag, so it is never used for this.
+   - A pool the window tagged into scope: remove the tags the window added
+     (`aws cognito-idp untag-resource`), never more, and read the tags back.
+   - A pool created outside the Demo state: imported into the Demo state in a
+     reviewed change, or deleted by the administrator after checking that
+     nothing uses it. It is never created again.
+   - A Cognito write by the Apply role outside the saved plan: detach
+     `ECPortfolioTerraformApplyCognito` from `ECPortfolioTerraformApply` (the
+     rollback below) until the cause is known.
+5. Steps 9 and 10 run again after the recovery, each with a new approval.
 
 Rollback: detach the policy and remove the Plan document. A Cognito resource
 the Demo root already created then fails closed with an AccessDenied on the
