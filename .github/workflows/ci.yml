@@ -644,3 +644,9 @@ jobs:
       # mutants the gate must reject.
       - name: Test Phase 6C-5c cold standby runtime policies
         run: infra/terraform/access/scripts/cold-standby-policy.test.sh
+
+      # The Cognito Apply policy is pasted into the console from the README:
+      # pinned digests of the base and create documents, a shape gate that keeps
+      # the untagged create grant out of the base document, and mutants.
+      - name: Test Cognito user pool Apply policy
+        run: infra/terraform/access/scripts/cognito-policy.test.sh

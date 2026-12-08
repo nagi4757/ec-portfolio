@@ -268,7 +268,7 @@ def new_policies: ["ECPortfolioTerraformPlanRuntimeOrchestration", "ECPortfolioT
     | (new_policies[] as $p | if ($r | index("arn:aws:iam::<ACCOUNT_ID>:policy/\($p)")) == null then "missing \($p)" else empty end),
       ($r[] | select(test("[*?]")) | "pattern \(.)"),
       (if ($r | length) != ($r | unique | length) then "duplicate ARN" else empty end),
-      (if ($r | length) != 25 then "expected 25 ARNs, found \($r | length)" else empty end)
+      (if ($r | length) != 26 then "expected 26 ARNs, found \($r | length)" else empty end)
   end
 '
 
