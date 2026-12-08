@@ -282,6 +282,11 @@ jobs:
       - name: Test runtime schedules
         run: python3 -I -B infra/terraform/demo/scripts/runtime-schedule.test.py --mutation
 
+      # The Demo Cognito resources against the Apply role's grants and the
+      # authentication design (cognito.tf), read from the HCL like the above.
+      - name: Test the Cognito user pool configuration
+        run: python3 -I -B infra/terraform/demo/scripts/cognito.test.py
+
       # Mutating the plan gate is the slow part. A change whose every path is
       # known not to be read by the gate or its suite runs the suite without
       # mutants; a gate path, an unknown path, a schedule, a manual run or a
