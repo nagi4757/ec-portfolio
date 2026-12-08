@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Offline mutations execute real generated JSONata and the strict fixture's atomic DynamoDB condition interpreter.
 import assert from 'node:assert/strict';
-import {bootingOd,odRunningEvent,proofRequested,failbackChild,failbackInput,odStopRequested,failbackParent,failbackParentInput,readDoc,fixture,transform,evaluate,contract,vars,replay,caughtResponseLossFixture,notReady,readyResult,hostFailure,prepareFixture,prepareInput,sent,afterFirstRead,raceSpot,raceFixture,guardSignal,guardPromote,foreignLease,QUIESCE,orphanFixture,reconcile,awsWrites,crossedClose,failingRun,racingPrepares,closeFixture,closeInput,runClose,closing,lostResponse,handoff,odHeldClose,closeHandoff,handoffDecisions,LEASE_HANDOFF,RDS_START_PENDING,rdsStart,rdsPolls,recoveredPromotion,spotRecovered} from './runtime-asl.test.mjs';
+import {bootingOd,odRunningEvent,proofRequested,failbackChild,failbackInput,odStopRequested,failbackParent,failbackParentInput,readDoc,fixture,transform,evaluate,contract,vars,replay,caughtResponseLossFixture,notReady,readyResult,hostFailure,prepareFixture,prepareInput,sent,afterFirstRead,raceSpot,raceFixture,guardSignal,guardPromote,foreignLease,QUIESCE,orphanFixture,reconcile,awsWrites,crossedClose,failingRun,racingPrepares,closeFixture,closeInput,runClose,closing,lostResponse,handoff,odHeldClose,closeHandoff,handoffDecisions,LEASE_HANDOFF,RDS_START_PENDING,rdsStart,rdsPolls,recoveredPromotion,spotRecovered,readers,readerRun,guardNotice,preparesSent,peerFixture,guardPrepare,lateDuplicate,preparing,withHook,interruptedSpot,odStateEvent,guardHealth,failingRefresh} from './runtime-asl.test.mjs';
 const fixed=Date.parse('2026-10-21T09:00:00.000Z'),SPOT='i-00000000000000002';
 const owner='arn:aws:states:ap-northeast-1:111111111111:execution:MOCK:test',token='MOCK-token',until=fixed+8880000;
 const names=['day-open','ready-check','day-close','origin-guard','od-standby'];
@@ -159,8 +159,10 @@ await behavioral('approval-reset-no-write','origin-guard',()=>fixture({mode:md()
 // Failure ownership: removing it must cancel a live prepare in a real interleaving.
 {
  const noOwner=doc=>{doc.States.FailureModeChoice.Choices[0].Condition="{% $failedMode.state.S in ['failover-prep','failback'] %}";return doc};
+ // The second prepare reaches Failure only when the peer check does not apply; removed here, so ownership alone decides.
+ const noPeer=doc=>{doc.States.FailoverMode.Catch=[{ErrorEquals:['States.ALL'],Next:'Failure'}];return doc};
  const readHoldRun=(standby)=>raceFixture([readyResult()],{PollBoot:async m=>{m.seen=await failingRun(m,'ReadHold',()=>replay(standby,m,{trigger:'event',scheduledTime:new Date(m.now).toISOString(),event:{id:'MOCK-ecs',source:'aws.ecs','detail-type':'ECS Task State Change',detail:{clusterArn:vars.ecs_cluster_arn,group:'service:'+vars.ecs_service_name,lastStatus:'STOPPED'}}},1500,'event'))},ReadOdPromotion:async m=>{m.o.spotState='shutting-down';await guardPromote(m)}},{holder:''});
- {const a=await racingPrepares();assert.equal(a.firstResult.status,'PASS');controls++;const b=await racingPrepares(readDoc('od-standby'),noOwner(readDoc('od-standby')));assert.equal(b.firstResult.status,'FAIL');assert.equal(b.m.afterSecond,'degraded');killed++;byType['behavioral-second-prepare-cancels-first']=1}
+ {const a=await racingPrepares();assert.equal(a.firstResult.status,'PASS');controls++;const b=await racingPrepares(readDoc('od-standby'),noOwner(noPeer(readDoc('od-standby'))));assert.equal(b.firstResult.status,'FAIL');assert.equal(b.m.afterSecond,'degraded');killed++;byType['behavioral-second-prepare-cancels-first']=1}
  {const m=readHoldRun(readDoc('od-standby'));await replay(readDoc('od-standby'),m,prepareInput(),3000);assert.equal(m.seen.mode,'failover-prep');controls++;const n=readHoldRun(noOwner(readDoc('od-standby')));await replay(readDoc('od-standby'),n,prepareInput(),3000);assert.equal(n.seen.mode,'degraded');killed++;byType['behavioral-event-run-cancels-prepare']=1}
  const tickFailure=(guardDoc)=>{const m=raceFixture([readyResult()],{PollBoot:async m=>{m.seen=await failingRun(m,'ReadAddress',()=>replay(guardDoc,m,{trigger:'manual',scheduledTime:'mutation-owner-tick',intent:'reconcile'},1500,'guard'))},ReadOdPromotion:async m=>{m.o.spotState='shutting-down';await guardPromote(m)}},{holder:''});return m};
  {const a=tickFailure(readDoc('origin-guard'));await replay(readDoc('od-standby'),a,prepareInput(),3000);assert.equal(a.seen.mode,'failover-prep');controls++;const d=readDoc('origin-guard');d.States.FailureModeChoice.Choices[0].Condition="{% $failedMode.state.S in ['failover-prep','failback'] %}";const b=tickFailure(d);await replay(readDoc('od-standby'),b,prepareInput(),3000);assert.equal(b.seen.mode,'degraded');killed++;byType['behavioral-guard-cancels-prepare']=1}
@@ -208,7 +210,7 @@ await behavioral('approval-reset-no-write','origin-guard',()=>fixture({mode:md()
  const held=doc=>run(odHeldClose(),{doc,release:(s,c)=>s==='ReacquireClose'&&c===2});
  const never=doc=>run(odHeldClose(),{doc});
  const foreign=doc=>run(odHeldClose({midHook:async(s,x)=>{if(s==='ReadPark'&&!x.taken){x.taken=true;foreignLease(x,600000)}}}),{doc,start:'never'});
- const childFails=doc=>{const m=odHeldClose();let f=false;const before=m.o.midHook;m.o.midHook=async(s,x)=>{if(before)await before(s,x);if(s==='StableReadRds'&&!f){f=true;throw Object.assign(Error('mock child read failure'),{awsError:'States.TaskFailed'})}};return run(m,{doc,release:(s,c)=>s==='ReacquireClose'&&c===2})};
+ const childFails=doc=>{const m=odHeldClose();let f=false;const before=m.o.midHook;m.o.midHook=async(s,x)=>{if(before)await before(s,x);if(s==='StableReadRds'&&(!f||x.attempt)){f=true;throw Object.assign(Error('mock child read failure, on every READ_RETRY attempt'),{awsError:'States.TaskFailed'})}};return run(m,{doc,release:(s,c)=>s==='ReacquireClose'&&c===2})};
  const access=doc=>run(odHeldClose({failAt:'ReacquireClose',error:'DynamoDb.AccessDeniedException'}),{doc,start:'never'});
  const readFails=doc=>run(odHeldClose({failAt:'ReacquireCloseLeaseRead'}),{doc});
  const waited=(r,mut)=>assert.equal(r.waits('ReacquireClose')>0,mut);
@@ -329,5 +331,46 @@ await behavioral('approval-reset-no-write','origin-guard',()=>fixture({mode:md()
  await behavioral('failback-owns-od-od-stopped','origin-guard',tick(fixed+1800000,'spot-active','stopped'),reconcileTick,d=>swap(ownsOd(d),/\$instances\[InstanceId='i-[0-9a-f]+'\]\[0\]\.State\.Name='running'/,'true'),owned);
  await behavioral('failback-owns-od-supervise-removed','od-standby',tick(fixed+1800000),{trigger:'manual',scheduledTime:'manual-owns-supervise',action:'supervise'},d=>{d.States.Supervision.Choices=d.States.Supervision.Choices.filter(c=>c.Next!=='FailbackOwnsOd')},async(r,m,mut)=>assert.equal(m.trace.at(-1)==='FailbackOwnsOd',!mut));
  await behavioral('failback-cleanup-all','origin-guard',failbackChild,{trigger:'manual',scheduledTime:'manual-promote-spot',intent:'promote-spot',target:SPOT},d=>swap(cleanup(d),/\$not\(\$request\.intent='failback'\)/,'false'),async(r,m,mut)=>{assert.equal(r.status,'PASS');assert.equal(odStopRequested(m),!mut)});
+}
+// 2026-12-08, the first real Spot interruption: each part of the fix, removed or widened alone, must change a replay of it.
+{
+ const pb=async(label,name,scenario,edit,safety)=>{const a=await scenario(readDoc(name));await safety(a,false);controls++;const doc=readDoc(name);edit(doc);const b=await scenario(doc);await safety(b,true);killed++;byType['interruption-'+label]=(byType['interruption-'+label]??0)+1};
+ const swap=(c,from,to)=>{assert.ok(from.test(c.Condition),String(from));c.Condition=c.Condition.replace(from,to)};
+ const inRun=(make,input)=>async doc=>{const m=make();const r=await replay(doc,m,input(m),1500);return {r,m}};
+ // The EIP holder readers: the unguarded read ends the run where 12-08's ReadOdPromotion did.
+ for(const[reader,c]of Object.entries(readers))await pb('address-unguarded',c.name,doc=>readerRun(reader,2,doc),d=>{const a=d.States[reader].Assign,k=Object.keys(a).find(k=>String(a[k]).includes('Addresses[0].InstanceId'));a[k]='{% $states.result.Addresses[0].InstanceId %}'},async({r,m},mut)=>assert.equal(c.done(r,m),!mut));
+ // The cancellation retry: removed, widened to every error, or unbounded.
+ const notice=(conflicts,extra)=>inRun(()=>guardNotice(conflicts,extra),m=>guardSignal(m,'EC2 Spot Instance Interruption Warning'));
+ const fence=d=>d.States.FencePrepare.Retry[0],fenceCalls=m=>m.calls.filter(x=>x.state==='FencePrepare').length;
+ await pb('txn-retry-removed','origin-guard',notice({FencePrepare:1}),d=>{delete d.States.FencePrepare.Retry},async({m},mut)=>assert.equal(preparesSent(m),mut?0:1));
+ await pb('txn-retry-every-error','origin-guard',notice({},{failAt:'FencePrepare',error:'States.Timeout'}),d=>{fence(d).ErrorEquals=['States.ALL']},async({m},mut)=>assert.equal(fenceCalls(m),mut?3:1));
+ await pb('txn-retry-task-failed','origin-guard',notice({},{failAt:'FencePrepare',error:'DynamoDb.InternalServerError'}),d=>{fence(d).ErrorEquals=['States.TaskFailed']},async({m},mut)=>assert.equal(fenceCalls(m),mut?3:1));
+ await pb('txn-retry-unbounded','origin-guard',notice({FencePrepare:3}),d=>{fence(d).MaxAttempts=10},async({m},mut)=>assert.equal(preparesSent(m),mut?1:0));
+ // A second prepare of a failover another prepare owns, before its Bootstrap (PrepareGate) and after it (PeerPrepareChoice).
+ const gate=d=>d.States.PrepareGate.Choices.find(c=>c.Next==='PrepareOwnedByPeer'),lost=d=>d.States.PeerPrepareChoice.Choices[0];
+ const peerEnded=async({m},mut)=>assert.equal(m.trace.includes('PrepareOwnedByPeer'),mut),peerReleased=async({m},mut)=>assert.equal(m.trace.includes('ReleasePeerPrepare'),mut);
+ const forged=m=>({trigger:'event',scheduledTime:new Date(m.now).toISOString(),event:{id:'MOCK-forged',source:'aws.evil','detail-type':'EC2 Spot Instance Interruption Warning',detail:{'instance-id':raceSpot}}});
+ await pb('peer-no-window','od-standby',inRun(()=>peerFixture(fixed-QUIESCE-1),guardPrepare),d=>swap(gate(d),/ and \$millis\(\)<\$number\(\$day\.odStartedAt\.N\)\+4800000/,''),peerEnded);
+ await pb('peer-no-start','od-standby',inRun(()=>{const m=peerFixture();m.store.delete('day#2026-10-21');return m},guardPrepare),d=>swap(gate(d),/ and \$exists\(\$day\.odStartedAt\.N\) and \$millis\(\)<\$number\(\$day\.odStartedAt\.N\)\+4800000/,''),peerEnded);
+ await pb('peer-any-mode','od-standby',inRun(()=>{const m=peerFixture();m.store.get('mode').state.S='od-active';return m},guardPrepare),d=>swap(gate(d),/ and \$mode\.state\.S='failover-prep'/,''),peerEnded);
+ await pb('peer-any-event','od-standby',inRun(()=>peerFixture(),forged),d=>swap(gate(d),/\$request\.trigger!='event' or /,'true or '),peerEnded);
+ const after=(edit,extra={})=>inRun(()=>withHook(raceFixture([readyResult()],{},{holder:raceSpot,...extra}),async(s,x)=>{if(s==='FailoverMode'&&!x.attempt&&!x.moved){x.moved=true;edit(x)}}),guardPrepare);
+ await pb('peer-after-any-mode','od-standby',after(x=>{preparing(x,x.now);x.store.get('mode').state.S='od-active'}),d=>swap(lost(d),/ and \$peerMode\.state\.S='failover-prep'/,''),peerReleased);
+ await pb('peer-after-no-window','od-standby',after(x=>preparing(x,x.now-QUIESCE-1)),d=>swap(lost(d),/ and \$millis\(\)<\$number\(\$peerDay\.odStartedAt\.N\)\+4800000/,''),peerReleased);
+ await pb('peer-after-any-approval','od-standby',after(x=>{preparing(x,x.now);x.store.get('mode').approvalRef.S='ANOTHER-APPROVAL'}),d=>swap(lost(d),/ and \$peerMode\.approvalRef\.S=\$mode\.approvalRef\.S/,''),peerReleased);
+ await pb('peer-after-disarmed','od-standby',after(x=>{preparing(x,x.now);x.store.get('mode').enabled.BOOL=false}),d=>swap(lost(d),/ and \$peerMode\.enabled\.BOOL=true/,''),peerReleased);
+ await pb('peer-catches-every-error','od-standby',after(x=>preparing(x,x.now),{failAt:'FailoverMode',error:'DynamoDb.InternalServerError'}),d=>{d.States.FailoverMode.Catch[0].ErrorEquals=['States.ALL']},peerEnded);
+ await pb('peer-skips-release','od-standby',inRun(()=>lateDuplicate(),guardPrepare),d=>{lost(d).Next='PrepareOwnedByPeer'},async({m},mut)=>assert.equal(m.store.has('lock#runtime'),mut));
+ // origin-guard while a prepare replaces an interrupted Spot holder.
+ const owns=d=>d.States.Reconcile.Choices.find(c=>c.Next==='PrepareOwnsFailover'),ownsEnded=async({m},mut)=>assert.equal(m.trace.at(-1)==='PrepareOwnsFailover',mut);
+ await pb('owns-failover-no-notice','origin-guard',inRun(()=>peerFixture(fixed-2000),odStateEvent),d=>swap(owns(d),/ and \(\$exists\(\$holderRecord\.interruptionAt\.N\) or \$exists\(\$holderRecord\.terminatingAt\.N\)\)/,''),ownsEnded);
+ // BootstrapOrphan comes first and takes every start past the window; the window keeps the choice right in any position.
+ await pb('owns-failover-first-without-window','origin-guard',inRun(()=>interruptedSpot(peerFixture(fixed-QUIESCE)),odStateEvent),d=>{const c=owns(d);swap(c,/ and \$millis\(\)<\$number\(\$tickDay\.odStartedAt\.N\)\+4800000/,'');const cs=d.States.Reconcile.Choices;cs.splice(cs.indexOf(c),1);cs.unshift(c)},ownsEnded);
+ // A refresh failing after the holder's notice.
+ const leaving=d=>d.States.HealthFailureChoice.Choices.find(c=>c.Next==='ReleaseHolderLeaving'),leavingEnded=async({m},mut)=>assert.equal(m.trace.at(-1)==='HolderLeaving',mut);
+ await pb('holder-leaving-stale','od-standby',inRun(()=>failingRefresh({at:fixed-600000}),guardHealth),d=>swap(leaving(d),/ and \$millis\(\)-\$number\(\$healthRecord\.interruptionAt\.N\)<600000/,''),leavingEnded);
+ await pb('holder-leaving-any','od-standby',inRun(()=>failingRefresh(null),guardHealth),d=>{leaving(d).Condition='{% true %}'},leavingEnded);
+ await pb('holder-leaving-before-second-failure','od-standby',inRun(()=>failingRefresh({at:fixed-60000,healthFailures:1}),guardHealth),d=>{const cs=d.States.HealthFailureChoice.Choices,c=leaving(d);cs.splice(cs.indexOf(c),1);cs.unshift(c)},async({m},mut)=>assert.equal(preparesSent(m),mut?0:1));
+ await pb('holder-leaving-skips-release','od-standby',inRun(()=>failingRefresh({at:fixed-9000}),guardHealth),d=>{leaving(d).Next='HolderLeaving'},async({m},mut)=>assert.equal(m.store.has('lock#runtime'),mut));
 }
 console.log('RESULT: ASL MUTATION PASS '+killed+'/'+killed+' killed; unmutated controls='+controls+'; '+JSON.stringify(byType)+'; real AWS calls=0');

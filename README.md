@@ -314,6 +314,7 @@ npm run build --workspace=store-web
 - 定時運用（本番）: 2026-12-07 22:00 の day-close（22:30 に完了）と 22:30 の RDS 停止、2026-12-08 07:15 の day-open（Spot を origin として 07:55 に完了）と 08:00 の ready-check が、手動の操作なしで成功。初回（2026-12-07）の定時起動は、Scheduler 入力の escape 不具合を workflow の入力検証が拒否し、何も変更せずに停止したため、修正を適用しています
 - 自動 failover: リハーサルで Spot から On-Demand への切り替えを確認。2026-12-07 の本番では、Spot を待てない時刻の起動で od-standby が On-Demand host を自動で起動して origin とし、API の応答（HTTP 200）を確認
 - 自動 failback: 2026-12-07 の本番で、On-Demand host の稼働から 1 時間後の 11:00 の origin-guard tick を起点に、手動の操作なしで Spot へ戻ることを確認（mode `spot-active`、EIP holder が Spot、On-Demand host 停止、ECS task 1/1、API HTTP 200、runtime lock 解放）。ただし、failback を開始した親 workflow は、子の停止処理が先に lease を取得したため lease を再取得できず `FAILED` で終了しました（状態は正しい）。この競合は 2026-12-08 に修正を適用しています（下記のとおり本番では未確認）
+- 本番での Spot 中断（2026-12-08 10:01 JST、初回）: 中断警告を受けて od-standby が On-Demand host を起動し、10:05 に EIP を移して origin とし、11:30〜11:34 に新しい Spot へ failback。いずれも手動の操作なし。EIP がどの host にも関連付いていない時間は、観測で 52 秒以上、推定で約 1.5 分です（利用者側への影響は未計測）。周辺の実行 5 件が `FAILED` で終了して通知しました。1 件は failover を行った od-standby 自身の不具合（関連付いていない EIP の読み取り）で、その実行の On-Demand host の end-to-end 確認は行われていません。残りは同じ警告による transaction の競合（1 件）、中断中の host の health 失敗（1 件）、prepare 中の不要な recovery（2 件）です。修正は下記のとおり未適用です
 - 独自ドメイン（`demo.yoonec.dev` / `admin.yoonec.dev` / `api.yoonec.dev`）: 2026-12-07 に適用し、HTTPS、API の応答、CORS を確認
 - 計測用 ECS stack の container 定義を本番と共通化（2026-12-08）
 - plan gate の mutation test の並列化と 8 shard 分割による CI の短縮（260.1 分 → 7.9〜9.9 分、約 96〜97%、実測。mutant 397 個は維持）
@@ -321,7 +322,7 @@ npm run build --workspace=store-web
 **オフラインテストで確認済み・本番では未確認**
 
 - runtime workflow の改善（2026-12-08 適用）: 障害ではないイベントによる `FAILED` と SNS 通知、failback 中の lease 競合、prepare 中の On-Demand host に対する早すぎる recovery を修正。ASL の replay テスト（442 件）と mutation test（1,018 mutant）で確認済みで、本番での効果は 2026-12-08 以降の通常運用で確認します
-- 本番で Spot の稼働中に Spot を失った場合の failover（リハーサルでのみ確認）
+- 2026-12-08 の Spot 中断で見つかった不具合の修正（未適用）: EIP の holder を読む 5 箇所で、関連付いていない EIP を「holder なし」として読み直す。DynamoDB transaction の取り消し（`TransactionConflict`）を 2 回まで再試行する。重複した prepare、prepare 中の recovery、中断通知の直後の health 失敗を、書き込みなしの成功として終了する。ASL の replay テスト（488 件）と mutation test（1,059 mutant）で確認済みです。EIP が関連付いていない時間の短縮は含みません
 - failback で Spot の end-to-end 確認が失敗した場合の On-Demand host への復帰と、failback を開始した親 workflow が異常終了した場合の On-Demand host の停止（ASL の replay テストのみ）
 
 **In Progress**
