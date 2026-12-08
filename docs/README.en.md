@@ -61,7 +61,15 @@ Implemented on the main branch:
 | Orders | List / detail, cancel an unpaid legacy order | List / detail, status changes along a server-side transition table |
 | Refunds | Request a refund, resume an unsettled refund (reconcile) | Process refunds, including customer-initiated ones, and reconcile |
 
-On 2026-12-08, product ID 4 was no longer visible in the Store or through the public API. Screenshots are deferred until the translations have been verified on the Demo. [Demo test product runbook](demo-e2e-catalog.md)
+Demo screens (captured 2026-12-09):
+
+| Store (Japanese) | Store (Korean) |
+|---|---|
+| ![Store product list (Japanese)](images/demo-store-products-ja.jpg) | ![Store product list (Korean)](images/demo-store-products-ko.jpg) |
+
+![Admin product management (Japanese)](images/demo-admin-products-ja.jpg)
+
+The account shown in the Admin header is masked. ID 4 is a deactivated test product; since 2026-12-08 it is not shown in the Store or through the public API ([Demo test product runbook](demo-e2e-catalog.md)).
 
 ## Technical highlights
 
@@ -280,6 +288,7 @@ Deployment and operations: [infra/runtime/demo/README.md](../infra/runtime/demo/
 - The On-Demand cold standby and the runtime control with Step Functions / DynamoDB (five workflows). Scheduled operation, automatic failover and failback, and recovery from two real Spot interruptions have been seen in production ([Production record](#production-record))
 - Custom domains (`demo.yoonec.dev` / `admin.yoonec.dev` / `api.yoonec.dev`): applied on 2026-12-07; HTTPS, API responses and CORS confirmed
 - Shared container definitions for the measurement ECS stack and production (2026-12-08)
+- Japanese and Korean Store / Admin UI: deployed to the Demo on 2026-12-09; on the live site, seven Store and seven Admin screens show no text in the other language ([#117](https://github.com/nagi4757/ec-portfolio/issues/117))
 - Faster CI by parallel and sharded plan gate mutation tests (260.1 → 7.9–9.9 minutes, about 96–97%, measured; all 397 mutants kept)
 
 ### Not yet seen in production
@@ -290,7 +299,7 @@ Deployment and operations: [infra/runtime/demo/README.md](../infra/runtime/demo/
 
 ### In progress
 
-- Amazon Cognito authentication: the authentication design moved from Auth0 to Amazon Cognito and work has started. The first step, the IAM permissions Terraform needs to create and read a Cognito user pool, is in a draft pull request (not merged, not applied). The API currently uses its own JWT
+- Amazon Cognito authentication: the authentication design moved from Auth0 to Amazon Cognito and work has started. The first step, the IAM permissions Terraform needs to create and read a Cognito user pool, is merged to main (not applied to AWS yet). The API currently uses its own JWT
 
 ### Planned
 
@@ -300,7 +309,7 @@ Deployment and operations: [infra/runtime/demo/README.md](../infra/runtime/demo/
 
 ### Known issues
 
-- Untranslated Store / Admin text that showed in Korean or English even in the Japanese UI is fixed on main ([#117](https://github.com/nagi4757/ec-portfolio/issues/117)). The Demo picks it up with the next frontend deploy
+No known defect needs a note in this README. Open work is tracked in [GitHub Issues](https://github.com/nagi4757/ec-portfolio/issues).
 
 ## Documentation
 

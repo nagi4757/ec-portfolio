@@ -61,7 +61,15 @@ main branch に実装済みの機能です。
 | 注文 | 一覧 / 詳細、未決済の legacy 注文のキャンセル | 一覧 / 詳細、サーバー側の遷移表に従う状態変更 |
 | Refund | 返金申請、未確定の返金の再開（reconcile） | 顧客が開始した返金を含む処理と reconcile |
 
-2026-12-08、Store と公開 API で検証用の商品 ID 4 が表示されなくなったことを確認しました。画面の掲載は Demo で翻訳を確認してから行います。[検証用商品の運用手順](docs/demo-e2e-catalog.md)
+Demo の画面（2026-12-09 撮影）:
+
+| Store（日本語） | Store（韓国語） |
+|---|---|
+| ![Store の商品一覧（日本語）](docs/images/demo-store-products-ja.jpg) | ![Store の商品一覧（韓国語）](docs/images/demo-store-products-ko.jpg) |
+
+![Admin の商品管理（日本語）](docs/images/demo-admin-products-ja.jpg)
+
+Admin の画面はヘッダーのアカウント表示をマスキングしています。ID 4 は販売停止中の検証用商品で、2026-12-08 から Store と公開 API には表示されていません（[検証用商品の運用手順](docs/demo-e2e-catalog.md)）。
 
 ## 技術的な特徴
 
@@ -280,6 +288,7 @@ docs              アーキテクチャ設計、ADR、構成図
 - On-Demand cold standby と、Step Functions / DynamoDB による runtime 制御（5 workflow）。定時運用、自動 failover / failback、本番の Spot 中断（2 回）からの復旧を確認（[本番での実績](#本番での実績)）
 - 独自ドメイン（`demo.yoonec.dev` / `admin.yoonec.dev` / `api.yoonec.dev`）: 2026-12-07 に適用し、HTTPS、API の応答、CORS を確認
 - 計測用 ECS stack の container 定義を本番と共通化（2026-12-08）
+- Store / Admin の日本語・韓国語表示: 2026-12-09 に Demo へ配信し、Store と Admin の各 7 画面で表示言語と異なる文字がないことを実画面で確認（[#117](https://github.com/nagi4757/ec-portfolio/issues/117)）
 - plan gate の mutation test の並列化と 8 shard 分割による CI の短縮（260.1 分 → 7.9〜9.9 分、約 96〜97%、実測。mutant 397 個は維持）
 
 ### 本番では未確認
@@ -290,7 +299,7 @@ docs              アーキテクチャ設計、ADR、構成図
 
 ### 進行中
 
-- Amazon Cognito による認証: 認証設計の方針を Auth0 から Amazon Cognito に変更し、着手しています。最初の段階として、Terraform が Cognito user pool を作成・参照するための IAM 権限の設計を Draft PR で進めています（未 Merge・未適用）。現在の認証は自前の JWT です
+- Amazon Cognito による認証: 認証設計の方針を Auth0 から Amazon Cognito に変更し、着手しています。最初の段階として、Terraform が Cognito user pool を作成・参照するための IAM 権限の設計を main に Merge しました（AWS には未適用）。現在の認証は自前の JWT です
 
 ### 計画
 
@@ -300,7 +309,7 @@ docs              アーキテクチャ設計、ADR、構成図
 
 ### 既知の課題
 
-- Store / Admin の一部の文言が翻訳されず、日本語表示でも韓国語や英語で表示される問題は main で修正済みです（[#117](https://github.com/nagi4757/ec-portfolio/issues/117)）。Demo 環境には次回の frontend deploy で反映されます
+現在、README に記載が必要な既知の不具合はありません。未解決の課題は [GitHub Issues](https://github.com/nagi4757/ec-portfolio/issues) で管理しています。
 
 ## 技術ドキュメント
 
