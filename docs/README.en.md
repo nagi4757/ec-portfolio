@@ -61,7 +61,7 @@ Implemented on the main branch:
 | Orders | List / detail, cancel an unpaid legacy order | List / detail, status changes along a server-side transition table |
 | Refunds | Request a refund, resume an unsettled refund (reconcile) | Process refunds, including customer-initiated ones, and reconcile |
 
-Screenshots will be added after the two items in [Known issues](#known-issues) are fixed, because the public screens currently show untranslated text and a test product.
+On December 8, product ID 4 was no longer visible in the Store or through the public API. Screenshots are deferred until the translations have been verified on the Demo. [Demo test product runbook](demo-e2e-catalog.md)
 
 ## Technical highlights
 
@@ -301,7 +301,6 @@ Deployment and operations: [infra/runtime/demo/README.md](../infra/runtime/demo/
 ### Known issues
 
 - Some text on the Store product list (heading, search fields, sort, paging) is not translated and shows in Korean even in the Japanese UI
-- An E2E test product is published and visible on the Store product list
 
 ## Documentation
 
