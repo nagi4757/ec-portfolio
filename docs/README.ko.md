@@ -17,16 +17,18 @@ Kotlin / Spring Boot 와 React / TypeScript 로 만든 이커머스 포트폴리
 - **ECS on EC2 Spot 과 Valkey sidecar** — Spot host 위의 ECS service 에서 Spring Boot 와 Valkey 를 하나의 task 로 실행하고, ALB·NAT Gateway 없이 origin 을 구성
 - **On-Demand cold standby 와 자동 failover / failback** — Spot 을 확보하지 못하거나 중단되면 정지 중인 On-Demand host 를 자동으로 기동하고, Elastic IP 를 옮겨 origin 을 전환. 건강한 Spot 이 돌아오면 Spot 으로 복귀
 - **Step Functions 와 DynamoDB 기반 운영 자동화** — 기동·감시·전환·정지를 5 개의 state machine 으로 구현. DynamoDB lease(token·만료·fencing 조건부 쓰기)로 runtime 을 바꿀 수 있는 workflow 를 항상 하나로 제한
-- **build-only CI 와 Terraform 기반 릴리스** — CI 는 immutable image publish 까지. API 릴리스는 Terraform 의 image SHA pin 으로 수행. plan gate mutation test(397 mutant)를 병렬화하고 8 shard 로 나눠 CI 를 260.1 분에서 7.9 분으로 단축(약 97%, 실측)
+- **build-only CI 와 Terraform 기반 릴리스** — CI 는 immutable image publish 까지. API 릴리스는 Terraform 의 image SHA pin 으로 수행. plan gate mutation test(397 mutant)를 병렬화하고 8 shard 로 나눠 CI 를 260.1 분에서 7.9~9.9 분으로 단축(약 96~97%, 실측)
 
 ## Demo
 
 | | URL |
 |---|---|
-| Store | <https://d39sletn97e89c.cloudfront.net> |
-| Admin | <https://d1ap338mlg8v7d.cloudfront.net> |
-| API | <https://d1q0vfmnxby7vo.cloudfront.net> |
+| Store | <https://demo.yoonec.dev> |
+| Admin | <https://admin.yoonec.dev> |
+| API | <https://api.yoonec.dev> |
 
+> **도메인**: 세 CloudFront distribution 에 사용자 도메인을 설정했습니다. CloudFront 기본 도메인(`*.cloudfront.net`)도 계속 유효하며, frontend 의 API 호출과 runtime 의 end-to-end 확인은 이 도메인을 사용합니다.
+>
 > **운영 시간**: API 는 평일 08:00~22:00 JST 에 가동합니다. 07:15 에 day-open 이 RDS 와 Spot host 를 기동하고, 22:00 에 day-close 가 runtime 을 정지, 22:30 에 RDS 를 정지합니다(`infra/terraform/demo/runtime_orchestration.tf`, `scheduler.tf`). 야간과 주말에는 API 가 정지되어 있습니다. Store / Admin 은 S3 + CloudFront 이므로 상시 조회할 수 있습니다.
 >
 > **릴리스 반영**: DB migration 이 포함된 릴리스는 안전 확인을 위해 수동 릴리스 대상이 되며, Demo 반영이 main 보다 늦어질 수 있습니다.
@@ -40,9 +42,9 @@ UI 기본 언어는 일본어이며, Store / Admin 모두 화면에서 일본어
 ```mermaid
 flowchart TD
     U[Browser<br/>JP / KR only]
-    U --> SCF[CloudFront<br/>Store]
-    U --> ACF[CloudFront<br/>Admin]
-    U --> ACF2[CloudFront<br/>API]
+    U --> SCF[CloudFront<br/>Store<br/>demo.yoonec.dev]
+    U --> ACF[CloudFront<br/>Admin<br/>admin.yoonec.dev]
+    U --> ACF2[CloudFront<br/>API<br/>api.yoonec.dev]
     SCF -->|OAC| SS3[(S3 private<br/>Store)]
     ACF -->|OAC| AS3[(S3 private<br/>Admin)]
     ACF2 -->|HTTPS + X-Origin-Verify<br/>origin-demo.yoonec.dev| EIP((Elastic IP))
@@ -65,9 +67,9 @@ flowchart TD
 
 | Component | 역할 |
 |---|---|
-| CloudFront | Store / Admin / API 를 별도 distribution 으로 배포. TLS 종단, JP/KR geo restriction. API 는 필요한 header 만 origin 으로 전달하고 `X-Origin-Verify` 를 부여 |
+| CloudFront | Store / Admin / API 를 별도 distribution 으로 배포하고, 각각 사용자 도메인과 ACM 인증서(us-east-1, DNS 검증)를 설정. TLS 종단, JP/KR geo restriction. API 는 필요한 header 만 origin 으로 전달하고 `X-Origin-Verify` 를 부여 |
 | S3 | Store / Admin 정적 산출물(private bucket + OAC)과 origin TLS state(Let's Encrypt 인증서와 ACME account 의 tar, versioning 이 켜진 private bucket) |
-| Elastic IP / Route 53 | `origin-demo.yoonec.dev` 는 고정 Elastic IP 를 가리킴. origin 전환은 EIP 연결만 바꿔서 수행하고 DNS 와 CloudFront 는 바꾸지 않음 |
+| Elastic IP / Route 53 | `demo` / `admin` / `api.yoonec.dev` 는 Route 53 alias(A / AAAA)로 각 distribution 을 가리킴. origin 용 `origin-demo.yoonec.dev` 는 고정 Elastic IP 를 가리킴. origin 전환은 EIP 연결만 바꿔서 수행하고 DNS 와 CloudFront 는 바꾸지 않음 |
 | ECS on EC2 Spot | Auto Scaling group(t3a.medium, 0~2 대)의 Spot host 에서 ECS service(DAEMON)를 실행. Spring Boot API 와 Valkey 를 하나의 task(host network, Valkey 는 127.0.0.1 만)로 돌리고, host 의 Nginx 가 TLS 종단과 `X-Origin-Verify` 검증을 담당 |
 | On-Demand EC2 | cold standby. 평소에는 정지해 있고, Spot 을 쓸 수 없을 때만 workflow 가 기동해 같은 API 를 제공 |
 | RDS | MariaDB 10.11, private subnet, 암호화, public access 비활성. 앱은 `sslMode=verify-full` 로 접속. 야간과 주말에는 정지 |
@@ -113,6 +115,8 @@ DynamoDB 제어 테이블이 runtime 의 유일한 상태입니다.
 - **`day#<date>`** — 하루 기동·failback 횟수 등의 상한.
 
 입력·arming·사전 snapshot 이 예상과 다르면 workflow 는 아무것도 쓰지 않고 `Failed` 로 끝납니다. 도중에 실패해도 추측으로 처리를 이어가지 않고 멈추며 SNS 로 알립니다(fail-closed). workflow 가 실패해도 야간에 비용이 계속 나가지 않도록, Spot ASG 를 0 대로 만드는 schedule 과 On-Demand host 정지 schedule 을 22:15~06:15 에 매시 독립적으로 실행합니다.
+
+장애가 아닌 사건으로는 workflow 를 실패시키지 않습니다. Spot·ECS task·On-Demand host 의 일반적인 상태 변화나 day-close 의 scale-in 중에 도착하는 Spot 알림을 받은 workflow 는 lease 를 잡지 않고 아무것도 쓰지 않은 채 끝나며, SNS 알림도 보내지 않습니다. failback 중인 On-Demand host 는 그 host 를 정지하거나 복귀 대상으로 쓰는 부모 workflow 의 쓰기 기한(`failbackUntil`)까지 다른 workflow 가 건드리지 않습니다. prepare 가 기동 중인 On-Demand host 도 이번 기동의 readiness 가 증명되거나 prepare 의 쓰기 기간이 끝날 때까지 recovery 대상으로 삼지 않습니다.
 
 ### Why this architecture
 
@@ -215,7 +219,8 @@ flowchart TD
 - **Migration guard** — 마지막으로 정상 가동한 릴리스와 이번 commit 사이에 Flyway migration 파일이나 설정 차이가 있으면 publish job 을 fail-closed 로 멈춥니다. 해당 SHA 는 "대기 중인 migration 릴리스" 로 Parameter Store 에 기록되어 수동 릴리스의 입력이 됩니다.
 - **3 개의 release state** — "배포해야 할 SHA", "마지막으로 정상 가동한 SHA", "migration 대기 SHA" 를 Parameter Store 로 관리합니다. 롤백할 이미지가 없는 릴리스는 publish 시점에 거부합니다.
 - **build-only CI** — CI 는 API image 를 publish 할 뿐, desired SHA 기록이나 host 배포는 하지 않습니다(Phase 6C-5c D3). API 릴리스는 Terraform 의 `ecs_api_image_sha` 를 pin 하는 PR 과 승인된 plan / apply 로 수행합니다.
-- **CI 고속화** — runtime plan gate 는 397 개의 mutant 로 테스트 자체의 검출력을 확인합니다. mutant 마다 fork 해 병렬로 실행하고 첫 assertion failure 에서 중단합니다. 여기에 mutant 를 8 개 shard 로 나눠 병렬 job 으로 실행하고, 모든 shard 결과를 집계해 397 개가 각각 한 번씩 kill 됐는지 확인합니다. mutant 수와 검증 강도는 그대로 두고 전체 mutation 을 실행하는 CI 를 260.1 분에서 7.9 분으로 단축했습니다(약 97%, 실측). gate 가 읽지 않는다고 확인된 변경에서는 mutation 을 생략하며, 애플리케이션만 바뀐 변경은 약 3 분(실측), cold standby 와 무관한 Terraform 변경도 약 3 분으로 예상합니다(추정).
+- **운영과 측정에 같은 container 정의** — Spot host 크기를 정하기 위한 측정용 ECS stack 은 운영과 같은 Terraform local 에서 container 정의를 생성합니다. 운영 task definition 을 provider 가 읽어 온 값에 의존하지 않으므로, 운영 task definition 을 교체하는 apply 에서도 측정 쪽 plan 이 apply 도중에 바뀌지 않고, image 와 CORS 등의 설정은 항상 운영과 일치합니다.
+- **CI 고속화** — runtime plan gate 는 397 개의 mutant 로 테스트 자체의 검출력을 확인합니다. mutant 마다 fork 해 병렬로 실행하고 첫 assertion failure 에서 중단합니다. 여기에 mutant 를 8 개 shard 로 나눠 병렬 job 으로 실행하고, 모든 shard 결과를 집계해 397 개가 각각 한 번씩 kill 됐는지 확인합니다. mutant 수와 검증 강도는 그대로 두고 전체 mutation 을 실행하는 CI 를 260.1 분에서 7.9~9.9 분으로 단축했습니다(약 96~97%, 실측). gate 가 읽지 않는다고 확인된 변경에서는 mutation 을 생략하며, 애플리케이션만 바뀐 변경은 약 3 분(실측), cold standby 와 무관한 Terraform 변경도 약 3 분으로 예상합니다(추정).
 - **frontend / backend 순서** — frontend 배포는 API image publish 성공을 전제로 합니다. migration guard 로 멈춘 릴리스에서 frontend 만 앞서 나가면 가동 중인 backend 에 없는 endpoint 를 호출하기 때문입니다. CI 는 API 를 배포하지 않으므로, 새 endpoint 가 필요한 frontend 는 해당 `ecs_api_image_sha` 를 apply 한 뒤에 `demo-frontend` 승인을 합니다.
 - **short-lived credential** — GitHub Actions 는 OIDC 로 AWS role 을 assume 합니다. static access key 는 저장하지 않습니다.
 
@@ -242,7 +247,7 @@ flowchart TD
 | Persistence | MariaDB 10.11, MyBatis, Flyway |
 | Cache / Session | Valkey (Redis protocol) |
 | Frontend | React 19, TypeScript, Vite, React Router, i18next |
-| Infrastructure | AWS (CloudFront, S3, ECS on EC2 Spot, EC2, RDS, ECR, Step Functions, DynamoDB, EventBridge, SSM, SNS), Terraform |
+| Infrastructure | AWS (CloudFront, S3, ECS on EC2 Spot, EC2, RDS, ECR, Step Functions, DynamoDB, EventBridge, SSM, SNS, Route 53, ACM), Terraform |
 | CI/CD | GitHub Actions, GitHub OIDC |
 | Runtime | Amazon ECS, Docker, Nginx |
 | Testing | JUnit 5, Testcontainers, Vitest |
@@ -306,14 +311,22 @@ npm run build --workspace=store-web
 - AWS Demo 환경의 Terraform 화, GitHub OIDC, build-only CI, migration guard 와 release state 관리
 - ECS on EC2 Spot 과 Valkey sidecar, origin TLS state 의 S3 영속화
 - On-Demand cold standby 와 Step Functions / DynamoDB 기반 runtime 제어(5 workflow)의 운영 적용
+- 정시 운영(운영 환경): 2026-12-07 22:00 day-close(22:30 완료)와 22:30 RDS 정지, 2026-12-08 07:15 day-open(Spot 을 origin 으로 07:55 완료)과 08:00 ready-check 가 수동 조작 없이 성공. 첫 정시 기동(2026-12-07)은 Scheduler 입력의 escape 결함을 workflow 입력 검증이 거부해 아무것도 바꾸지 않고 멈췄기 때문에 수정을 적용했습니다
 - 자동 failover: 리허설에서 Spot 에서 On-Demand 로의 전환을 확인. 2026-12-07 운영에서는 Spot 을 기다릴 수 없는 시각의 기동에서 od-standby 가 On-Demand host 를 자동으로 기동해 origin 으로 삼고 API 응답(HTTP 200)을 확인
-- 자동 failback: 2026-12-07 운영에서, On-Demand host 가동 1 시간 후인 11:00 origin-guard tick 을 기점으로 수동 조작 없이 Spot 으로 복귀함을 확인(mode `spot-active`, EIP holder 가 Spot, On-Demand host 정지, ECS task 1/1, API HTTP 200, runtime lock 해제). 다만 failback 을 시작한 부모 workflow 는 자식의 정지 처리가 먼저 lease 를 잡아 lease 를 다시 얻지 못하고 `FAILED` 로 끝났습니다. 상태는 정상이며, 종료 판정 개선이 과제로 남아 있습니다
-- plan gate mutation test 병렬화와 8 shard 분할로 CI 단축(260.1 분 → 7.9 분, 약 97%, 실측. mutant 397 개 유지)
+- 자동 failback: 2026-12-07 운영에서, On-Demand host 가동 1 시간 후인 11:00 origin-guard tick 을 기점으로 수동 조작 없이 Spot 으로 복귀함을 확인(mode `spot-active`, EIP holder 가 Spot, On-Demand host 정지, ECS task 1/1, API HTTP 200, runtime lock 해제). 다만 failback 을 시작한 부모 workflow 는 자식의 정지 처리가 먼저 lease 를 잡아 lease 를 다시 얻지 못하고 `FAILED` 로 끝났습니다(상태는 정상). 이 경합은 2026-12-08 에 수정을 적용했습니다(아래와 같이 운영 환경에서는 미확인)
+- 사용자 도메인(`demo.yoonec.dev` / `admin.yoonec.dev` / `api.yoonec.dev`): 2026-12-07 적용 후 HTTPS, API 응답, CORS 확인
+- 측정용 ECS stack 의 container 정의를 운영과 공통화(2026-12-08)
+- plan gate mutation test 병렬화와 8 shard 분할로 CI 단축(260.1 분 → 7.9~9.9 분, 약 96~97%, 실측. mutant 397 개 유지)
+
+**오프라인 테스트로 확인, 운영 환경에서는 미확인**
+
+- runtime workflow 개선(2026-12-08 적용): 장애가 아닌 이벤트로 인한 `FAILED` 와 SNS 알림, failback 중 lease 경합, prepare 중인 On-Demand host 에 대한 이른 recovery 를 수정. ASL replay 테스트(442 건)와 mutation test(1,018 mutant)로 확인했으며, 운영 환경에서의 효과는 2026-12-08 이후 일상 운영에서 확인합니다
+- 운영 환경에서 Spot 가동 중 Spot 을 잃었을 때의 failover(리허설에서만 확인)
+- failback 에서 Spot end-to-end 확인이 실패했을 때 On-Demand host 로의 복귀와, failback 을 시작한 부모 workflow 가 비정상 종료했을 때의 On-Demand host 정지(ASL replay 테스트만)
 
 **In Progress**
 
-- 정시 운영의 운영 환경 검증: 평일 07:15 자동 기동, 22:00 자동 정지. 첫 정시 기동(2026-12-07)은 Scheduler 입력의 escape 결함을 workflow 입력 검증이 거부해 아무것도 바꾸지 않고 멈췄고, 수정은 적용을 마쳤습니다
-- 사용자 도메인(`demo.yoonec.dev` / `admin.yoonec.dev` / `api.yoonec.dev`). 공개 전까지는 위의 CloudFront URL 을 사용합니다
+- Amazon Cognito 기반 인증: 인증 설계 방침을 Auth0 에서 Amazon Cognito 로 변경하고, 다음 개발 항목으로 착수
 
 **Planned**
 
