@@ -3193,14 +3193,27 @@ every Demo change since Phase 6C-3 does.
 Maintained by hand; this root does not manage it. The only placeholder is
 `<ACCOUNT_ID>`, filled when the policy is created (step 2 of the order below).
 
-The policy has two versions. Version 1 is the block below and is the default
-only while the user pool is created; version 2 is the same document without
-the statement `TagDemoUserPoolOnCreate` (step 5 of the order below).
+The policy has two documents. `scripts/cognito-policy.test.sh` reads both from
+this README and checks their digests and shape.
 
-| Version | `scripts/policy-gate.sh canonical` (placeholder included) | Statements | Actions | Non-whitespace characters (filled, of 6,144) |
+- The base document, the block below. It is the only version of the policy and
+  its default at all times except the create window. Apart from the tagged
+  create itself, none of its statements works on a user pool that does not
+  already carry both project tags.
+- The create document: the base document plus the statement
+  `TagDemoUserPoolOnCreate`
+  ([below](#create-window-statement-tagdemouserpooloncreate)). It is a version
+  of the policy only during the create window (steps 6 to 8 of the order
+  below), which opens right before the Demo apply that creates the user pool
+  and closes as soon as that apply ends, whatever its result.
+
+IAM numbers the versions itself (`v1`, `v2` and so on), so the order below
+tells the documents apart by their canonical SHA-256, never by a version ID.
+
+| Document | `scripts/policy-gate.sh canonical` (placeholder included) | Statements | Actions | Non-whitespace characters (filled, of 6,144) |
 | --- | --- | ---: | ---: | ---: |
-| 1 | `fc9b1e93bfd8451a95ad9287eb31b8bbc55dfaab6772fa5549fb1edcd99c925b` | 6 | 21 | 2,258 |
-| 2 | `3733d846a3b3b7c9915956161bad0355dcc04f637779c5eb5491939a7838b46e` | 5 | 21 | 1,908 |
+| base | `3733d846a3b3b7c9915956161bad0355dcc04f637779c5eb5491939a7838b46e` | 5 | 21 | 1,908 |
+| create | `fc9b1e93bfd8451a95ad9287eb31b8bbc55dfaab6772fa5549fb1edcd99c925b` | 6 | 21 | 2,258 |
 
 ```json
 {
@@ -3216,21 +3229,6 @@ the statement `TagDemoUserPoolOnCreate` (step 5 of the order below).
           "aws:RequestedRegion": "ap-northeast-1",
           "aws:RequestTag/Project": "ec-portfolio",
           "aws:RequestTag/Environment": "demo"
-        }
-      }
-    },
-    {
-      "Sid": "TagDemoUserPoolOnCreate",
-      "Effect": "Allow",
-      "Action": "cognito-idp:TagResource",
-      "Resource": "arn:aws:cognito-idp:ap-northeast-1:<ACCOUNT_ID>:userpool/*",
-      "Condition": {
-        "StringEquals": {
-          "aws:RequestTag/Project": "ec-portfolio",
-          "aws:RequestTag/Environment": "demo"
-        },
-        "ForAllValues:StringEquals": {
-          "aws:TagKeys": ["Environment", "Name", "Owner", "Project"]
         }
       }
     },
@@ -3339,11 +3337,12 @@ the Service Authorization Reference for `cognito-idp`.
     no tags yet, so the statement cannot require `aws:ResourceTag`, and
     Cognito has no condition key that tells a create from a later call. While
     it is in the default version, this role could put both project tags on
-    another user pool of the account and bring it into scope. It is therefore
-    in version 1 only, which is the default from step 2 until step 5 of the
-    order below: right after the Demo apply that creates the pool. With
-    version 2 another create is expected to fail closed when Cognito authorizes
-    its tags, and needs a reviewed policy version.
+    another user pool of the account and bring it into scope, and the tags
+    would stay, because `UntagResource` is not granted. It is therefore only in
+    the create document, which is the default only during the create window
+    (steps 6 to 8 of the order below). Outside that window another create is
+    expected to fail closed when Cognito authorizes its tags, and needs the
+    same reviewed window.
 - `ManageDemoUserPool` creates and updates the pool, its MFA configuration, the
   domain, the app clients, the group and the managed login branding.
 - The reads are those of the Plan document below. The managed login branding
@@ -3371,6 +3370,28 @@ it evaluates for the `TagResource` of a `CreateUserPool` (granted here on
 `userpool/*`). A miss fails closed with an AccessDenied in the first
 credentialed Demo plan or apply, which is a STOP.
 
+#### Create window statement `TagDemoUserPoolOnCreate`
+
+Added to the base document only for the create window:
+
+```json
+{
+  "Sid": "TagDemoUserPoolOnCreate",
+  "Effect": "Allow",
+  "Action": "cognito-idp:TagResource",
+  "Resource": "arn:aws:cognito-idp:ap-northeast-1:<ACCOUNT_ID>:userpool/*",
+  "Condition": {
+    "StringEquals": {
+      "aws:RequestTag/Project": "ec-portfolio",
+      "aws:RequestTag/Environment": "demo"
+    },
+    "ForAllValues:StringEquals": {
+      "aws:TagKeys": ["Environment", "Name", "Owner", "Project"]
+    }
+  }
+}
+```
+
 ### Plan read (`policy_plan_cognito.tf`)
 
 Two statements:
@@ -3392,26 +3413,91 @@ guardrails report no grant. The canonical SHA-256 of the addition
 ### Order after merge
 
 Each step is approved separately; any AccessDenied or unexpected difference is
-a STOP.
+a STOP, and nothing is retried. "The administrator" is a person working with
+their own administrator access, never with the roles this root manages.
+`<base digest>` and `<create digest>` are the two SHA-256 values in the table
+above. A version is read back with `aws iam get-policy-version`, `<ACCOUNT_ID>`
+is put back into its document, and `scripts/policy-gate.sh canonical` must
+print the recorded digest.
 
 1. `ECPortfolioAccessAdmin`: replace its inline policy with the rendering of the
    document above from merged `main` (see
    [Changing the `ECPortfolioAccessAdmin` policy](#changing-the-ecportfolioaccessadmin-policy)).
-2. An administrator renders version 1 of `ECPortfolioTerraformApplyCognito`
-   from merged `main` with `<ACCOUNT_ID>` filled, checks its canonical SHA-256
-   against the one recorded here, creates the policy and attaches it to
-   `ECPortfolioTerraformApply`. Discovery: Apply carries 19 customer managed
-   policy references and Plan 7. Apart from the new reference, the baseline
-   equals the previous one.
+2. The administrator renders the base document from merged `main` with
+   `<ACCOUNT_ID>` filled, checks its canonical SHA-256 against
+   `<base digest>`, creates `ECPortfolioTerraformApplyCognito` with it and
+   attaches it to `ECPortfolioTerraformApply`. Read back: the policy has one
+   version, the default, with `<base digest>`. Discovery: Apply carries 19
+   customer managed policy references and Plan 7. Apart from the new reference,
+   the baseline equals the previous one. The create document is not a version
+   of the policy at this point.
 3. This root: a plan that changes only
    `aws_ssoadmin_permission_set_inline_policy.plan` (two statements added).
    Then apply, convergence and a discovery.
-4. The Demo root: the Cognito resources, in their own change, with a
-   credentialed plan and a separately approved apply.
-5. Right after that apply and its convergence: the administrator renders
-   version 2, checks its canonical SHA-256 against the one recorded here,
-   creates it as the default version and deletes version 1. The default
-   version then reads back with the version 2 SHA-256.
+4. The Demo root: the Cognito resources, in their own change. A credentialed
+   saved plan with the Plan role, reviewed before anything below: it creates
+   the Cognito resources only, with no change, replacement or destroy of
+   anything else. The window opens only after this review, so the review time
+   is not part of it.
+5. Pre-checks, by the administrator, right before the window opens:
+   - Every user pool of the account in `ap-northeast-1`, all pages of
+     `aws cognito-idp list-user-pools`: none is expected. Any pool, with or
+     without the project tags, is a STOP, because the create document could
+     tag it into scope. A pool left by an earlier interrupted create is
+     imported in a reviewed change, never created again.
+   - The saved plan still applies: the Demo state has the serial and lineage
+     the plan was made from, no Terraform lock, and no other run on that
+     state. A policy version change writes nothing to the Terraform state, so
+     the window itself cannot make the saved plan stale.
+   - The policy reads back as step 2 left it: one version, `<base digest>`,
+     still attached to `ECPortfolioTerraformApply` (discovery 19 / 7).
+6. The window opens: the administrator adds the create document from merged
+   `main` as a new version and makes it the default in the same call
+   (`aws iam create-policy-version --set-as-default`). Read back: two versions,
+   the default with `<create digest>`. The time is recorded. IAM changes are
+   eventually consistent, so the apply starts no sooner than 60 seconds after
+   the read-back. Nothing probes the grant first: the create itself is the
+   test, and an AccessDenied there ends the window as in step 8.
+7. The apply, with the Apply role: the saved plan from step 4, once, without
+   `-target` or `-refresh=false`. It is bounded at 15 minutes. At the bound the
+   run gets SIGINT, never SIGKILL, so Terraform finishes the calls in flight and
+   writes the state before it exits.
+8. The window closes as soon as the apply process ends, whatever the result.
+   The administrator who opened it closes it; closing depends neither on the
+   apply process nor on its credentials:
+   - Make the version with `<base digest>` the default, then delete every
+     other version. The switch is eventually consistent too, so the create
+     document can stay in effect for a short time after it.
+   - Read back: one version, the default, with `<base digest>`, still attached
+     to `ECPortfolioTerraformApply` (discovery 19 / 7).
+   - List every user pool again. After a success, exactly one pool is expected:
+     the one in the Demo state, with exactly the project tags. Any other pool is
+     a STOP.
+
+   Then, by the result of the apply:
+   - Success: step 9.
+   - Failure before the pool exists (an AccessDenied on the create, or a stale
+     saved plan): nothing was created. STOP and report; a new plan needs a new
+     approval.
+   - Partial success (the pool is in the Demo state, a later resource failed):
+     STOP and report. The remaining resources need no exception, because the
+     pool already carries both project tags. They are completed by a new
+     reviewed plan and a separately approved apply with the base document; the
+     window is never opened again for them.
+   - Bound reached, or the run interrupted: if the pool exists in AWS but not in
+     the Demo state (the process ended between the create and the state
+     write), STOP. The pool is imported in a reviewed change, never created
+     again.
+9. Convergence: a credentialed Demo plan with the Plan role reports
+   `No changes`, and the policy and the discovery read back as at the end of
+   step 8.
+
+If the process that opened the window cannot close it (it was killed, the
+machine slept or the session expired), any administrator closes it from a new
+session before doing anything else, including looking into the apply: the
+first two bullets of step 8, which give the same result however often they
+run. The base version is told apart by `<base digest>`, not by its version ID.
+After that, the pool checks of step 8 and the cases above apply unchanged.
 
 Rollback: detach the policy and remove the Plan document. A Cognito resource
 the Demo root already created then fails closed with an AccessDenied on the
