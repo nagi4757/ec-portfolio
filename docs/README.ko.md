@@ -299,7 +299,7 @@ docs              아키텍처 설계, ADR, 구성도
 
 ### 진행 중
 
-- Amazon Cognito 인증: 인증 설계 방침을 Auth0에서 Amazon Cognito로 바꾸고 착수했습니다. 첫 단계로 Terraform이 Cognito user pool을 생성·조회하기 위한 IAM 권한 설계를 main에 Merge했습니다(AWS 미적용). 현재 인증은 자체 JWT입니다
+- Amazon Cognito 인증: 인증 설계 방침을 Auth0에서 Amazon Cognito로 바꾸고 착수했습니다. Terraform이 Cognito user pool을 생성·조회하기 위한 IAM 권한 설계와 Demo의 Cognito 리소스(user pool, Store / Admin App Client 등) Terraform 정의를 main에 Merge했습니다(둘 다 AWS 미적용, user pool 미생성). 설계는 [ADR-002](adr/ADR-002-cognito-authentication.md)에 정리했습니다. 현재 인증은 자체 JWT입니다
 
 ### 계획
 
@@ -316,6 +316,7 @@ docs              아키텍처 설계, ADR, 구성도
 - [Demo AWS Architecture](architecture/aws-demo.md) — Demo 환경의 현재 구성, 운영 자동화 상세, 운영 기록, 비용(영어)
 - [Production AWS Architecture](architecture/aws-production.md) — 운영을 상정한 목표 구성. 미구축(영어)
 - [ADR-001](adr/ADR-001-cost-optimized-demo-aws.md) — 초기 단일 EC2 구성에서 ALB / ECS / NAT Gateway를 채택하지 않은 판단(ECS는 이후 EC2 Spot 위에서 채택. 영어)
+- [ADR-002](adr/ADR-002-cognito-authentication.md) — Amazon Cognito 인증 전환 설계(내부 ID 유지, 관리자 권한의 3가지 조건, 토큰 검증과 보관, 전환과 롤백. 영어)
 - [Phase 5F-3c boot smoke](phase5f3c-boot-smoke.md) — 기동 시 자동 수렴을 실제 환경에서 확인한 기록(영어)
 - [Access Terraform](../infra/terraform/access/README.md) — Terraform Plan / Apply 권한과 guardrail
 - [Runtime deployment](../infra/runtime/demo/README.md) / [Terraform](../infra/terraform/demo/README.md) — 운영 절차와 인프라 구성

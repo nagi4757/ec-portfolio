@@ -1665,6 +1665,110 @@ Plan: 0 to add, 3 to change, 0 to destroy.
 
 A revert and an apply of the three definitions. The change stores nothing new.
 
+## Cognito user pool (code only)
+
+`cognito.tf` defines the Amazon Cognito user pool that Store and Admin sign-in
+will use ([ADR-002](../../../docs/adr/ADR-002-cognito-authentication.md)).
+**Nothing is created in AWS yet**, and no application reads it: the API and the
+frontends keep the current JWT sign-in until later changes, each with its own
+approval.
+
+| Address | What it is |
+|---|---|
+| `aws_cognito_user_pool.demo` | `ec-portfolio-demo-users`: Essentials tier, deletion protection, email as the sign-in name, MFA required with TOTP only, the password as the only first factor, Cognito's own email sender |
+| `aws_cognito_user_pool_domain.demo` | prefix domain `ec-portfolio-demo` with managed login (version 2) |
+| `aws_cognito_user_pool_client.app["store"]` / `["admin"]` | public clients: no secret, OAuth authorization code grant only, scopes `openid` and `email`, Cognito users only, SDK flow `ALLOW_USER_AUTH` only, refresh token rotation |
+| `aws_cognito_managed_login_branding.app["store"]` / `["admin"]` | Cognito's default managed login style, one per client |
+| `aws_cognito_user_group.admin` | the `admin` group: one of the three conditions for administrator access |
+
+| Client | Callback URL | Sign-out URL | Access / ID token | Refresh token |
+|---|---|---|---|---|
+| store | `https://demo.yoonec.dev/auth/callback` | `https://demo.yoonec.dev/` | 60 minutes | 480 minutes, rotated |
+| admin | `https://admin.yoonec.dev/auth/callback` | `https://admin.yoonec.dev/` | 30 minutes | 60 minutes, rotated |
+
+- Refresh token rotation needs `ALLOW_REFRESH_TOKEN_AUTH` off, so the clients
+  list `explicit_auth_flows = ["ALLOW_USER_AUTH"]` explicitly: left out, Cognito
+  turns on `ALLOW_REFRESH_TOKEN_AUTH`, `ALLOW_USER_SRP_AUTH` and
+  `ALLOW_CUSTOM_AUTH`, and the provider keeps them (the attribute is optional
+  and computed). Tokens are refreshed through the token endpoint's
+  `refresh_token` grant. A rotated refresh token keeps the first one's expiry.
+- PKCE is what the frontends send with the authorization code grant; this
+  configuration does not make Cognito require it. `ALLOW_USER_AUTH` also lets a
+  caller sign in through the SDK (`InitiateAuth`), outside OAuth and PKCE, still
+  with the password and TOTP. The API is to reject those tokens by `scope` and
+  `client_id` (ADR-002).
+- MFA is required for every user while the first checks run (TOTP only; SMS and
+  email MFA need SNS or SES, which are not granted). `CreateUserPool`,
+  `UpdateUserPool` and `SetUserPoolMfaConfig` are all in the existing grants, so
+  no grant changes. Administrator rights are enabled only after TOTP and a
+  second sign-in with it are confirmed (ADR-002).
+
+- Grants: only what `ECPortfolioTerraformApplyCognito` and the Plan read allow
+  ([Cognito user pool permissions](../access/README.md#cognito-user-pool-permissions)).
+  The tag keys are the four the role's conditions accept (`Project`,
+  `Environment` and `Owner` from `default_tags`, plus `Name`). The role cannot
+  delete any of these resources, so each has `prevent_destroy`; a replacement
+  stops at plan time.
+- No user, password or group membership is managed here. Administrator
+  accounts and their `admin` membership are created by hand, each with its own
+  approval, so no credential reaches the state.
+- Self sign-up is closed (`allow_admin_create_user_only = true`) until the first
+  checks on the Demo pass. Opening it is an in-place update.
+- A precondition keeps each client's callback and sign-out URLs on that
+  client's own HTTPS custom domain (`domain.tf`): no `localhost`, plain HTTP,
+  wildcard or other host.
+- Outputs: `cognito_user_pool_id`, `cognito_issuer`,
+  `cognito_managed_login_url` and `cognito_app_client_ids`. None is secret.
+- Cost: none expected at Demo scale. The Essentials tier has a monthly free
+  allowance of active users; the domain, managed login and Cognito's email
+  sender carry no charge (estimate from the public price list, not measured).
+
+### Apply
+
+Only through the reviewed create window of the Access root
+([Order after merge](../access/README.md#order-after-merge-8), steps 4 to 10),
+after its steps 1 to 3. Expected, not from a real plan:
+
+```
+Plan: 7 to add, 0 to change, 0 to destroy.
+```
+
+The seven addresses above, plus the four new outputs. Any change to an
+existing resource, a replacement or a destroy is a STOP. Before the window,
+`aws cognito-idp describe-user-pool-domain --domain ec-portfolio-demo` (read
+only) must show the prefix is free; a taken prefix would fail the apply after
+the pool exists.
+
+### Not verified offline
+
+- That managed login signs users in with a password while the clients list
+  only `ALLOW_USER_AUTH`. A change of the flows is an in-place
+  `UpdateUserPoolClient`; `ALLOW_REFRESH_TOKEN_AUTH` stays excluded.
+- Whether the provider sends `mfa_configuration = "ON"` in `CreateUserPool` or
+  sets it afterwards with `SetUserPoolMfaConfig`. Both are granted.
+- How managed login handles a new user's first sign-in while MFA is required
+  (Cognito's documentation says it may issue tokens before MFA is set up).
+- That the prefix `ec-portfolio-demo` is free (checked right before the window).
+- Everything the Access root lists as not verified for the grants themselves.
+
+### Tests
+
+`scripts/cognito.test.py` (CI: "Test the Cognito user pool configuration")
+reads `cognito.tf` and checks the resource types, `prevent_destroy`, the pool
+and client settings, the SDK flows against rotation, the tag keys, the URLs and
+the token lifetimes against the grants and ADR-002. Each of its broken variants
+of the real source must fail with the problem it was written for, among them
+the flow list of the first version of this change (`ALLOW_REFRESH_TOKEN_AUTH`
+with rotation on) and a client that leaves the list out. `terraform fmt` and an
+offline `terraform validate` with provider 6.62.0 pass.
+
+### Rollback
+
+Until an application uses the pool, nothing depends on it: a revert removes it
+from the code, and the plan then fails on `prevent_destroy` instead of deleting
+it. An unused pool costs nothing. Deleting it needs deletion protection turned
+off and the administrator's own access, with its own approval.
+
 ## Local validation
 
 Run static checks in the isolated code worktree without AWS credentials or runtime input files:
@@ -1673,6 +1777,7 @@ Run static checks in the isolated code worktree without AWS credentials or runti
 node --test functions/frontend-spa-rewrite.test.mjs
 ../../runtime/demo/deploy-frontends.test.sh
 ../../runtime/demo/publish-api-image.test.sh
+python3 -I -B scripts/cognito.test.py
 terraform init -backend=false -input=false -lockfile=readonly
 terraform fmt -check -recursive
 terraform validate
