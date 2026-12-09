@@ -8,6 +8,7 @@ import org.springframework.context.annotation.Configuration
 import org.springframework.context.annotation.Lazy
 import org.springframework.core.env.Environment
 import org.springframework.core.env.Profiles
+import org.springframework.web.client.RestClient
 
 /**
  * The Cognito sign-in path, present only when `app.auth.cognito.enabled=true`
@@ -32,6 +33,14 @@ class CognitoSecurityConfig {
             userIdentityService = userIdentityService
         )
     }
+
+    /** Its address was checked by [CognitoProperties.validate] in [cognitoAuthenticator]. */
+    @Bean
+    fun cognitoUserInfoClient(
+        properties: CognitoProperties,
+        cognitoAuthenticator: CognitoAuthenticator,
+        restClientBuilder: RestClient.Builder
+    ): CognitoUserInfoClient = CognitoUserInfoClient(properties.resolvedUserInfoUri, restClientBuilder)
 
     companion object {
         val DEPLOYED_PROFILES: Profiles = Profiles.of("demo | prod")

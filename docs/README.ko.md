@@ -302,7 +302,7 @@ docs              아키텍처 설계, ADR, 구성도
 
 ### 진행 중
 
-- Amazon Cognito 인증: 인증 설계 방침을 Auth0에서 Amazon Cognito로 바꾸고 착수했습니다. Terraform이 Cognito user pool을 생성·조회하기 위한 IAM 권한 설계와 Demo의 Cognito 리소스(user pool, Store / Admin App Client 등) Terraform 정의를 main에 Merge했습니다(둘 다 AWS 미적용, user pool 미생성). Demo의 Cognito 리소스 정의는 Spot 중단 시 복구 결함 수정(#138)을 먼저 적용하기 위해 일시적으로 Demo root에서 빼 두었습니다(`infra/terraform/demo/deferred/`). 설계는 [ADR-002](adr/ADR-002-cognito-authentication.md)에 정리했습니다. API의 Cognito access token 검증과 ID 대응표(`user_identities`)는 feature flag(기본 off) 뒤에 구현했으며, Demo에서는 비활성입니다(회원가입·이메일 인증·계정 복구 화면은 후속). 현재 인증은 자체 JWT입니다
+- Amazon Cognito 인증: 인증 설계 방침을 Auth0에서 Amazon Cognito로 바꾸고 착수했습니다. Terraform이 Cognito user pool을 생성·조회하기 위한 IAM 권한 설계와 Demo의 Cognito 리소스(user pool, Store / Admin App Client 등) Terraform 정의를 main에 Merge했습니다(둘 다 AWS 미적용, user pool 미생성). Demo의 Cognito 리소스 정의는 Spot 중단 시 복구 결함 수정(#138)을 먼저 적용하기 위해 일시적으로 Demo root에서 빼 두었습니다(`infra/terraform/demo/deferred/`). 설계는 [ADR-002](adr/ADR-002-cognito-authentication.md)에 정리했습니다. API의 Cognito access token 검증, ID 대응표(`user_identities`), 회원 등록과 이메일 주소 동기화 API는 feature flag(기본 off) 뒤에 구현했으며, Demo에서는 비활성입니다(회원가입·이메일 인증·계정 복구 화면은 후속). 현재 인증은 자체 JWT입니다
 
 ### 계획
 

@@ -137,5 +137,6 @@ class CognitoTestTokens : AutoCloseable {
         const val ISSUER = "https://cognito-idp.ap-northeast-1.amazonaws.com/ap-northeast-1_TestPool1"
         const val STORE_CLIENT_ID = "storeclient0000000000000001"
         const val ADMIN_CLIENT_ID = "adminclient0000000000000001"
+        const val MANAGED_LOGIN_URL = "https://ec-portfolio-demo.auth.ap-northeast-1.amazoncognito.com"
     }
 }

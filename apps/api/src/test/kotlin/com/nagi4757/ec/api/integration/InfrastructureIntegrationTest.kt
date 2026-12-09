@@ -121,12 +121,12 @@ class InfrastructureIntegrationTest @Autowired constructor(
     }
 
     @Test
-    fun `applies Flyway migrations V1 through V14 and initializes existing products`() {
+    fun `applies Flyway migrations V1 through V15 and initializes existing products`() {
         val appliedVersions = flyway.info().applied()
             .mapNotNull { it.version?.version }
 
         assertThat(appliedVersions).containsExactly(
-            "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14"
+            "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15"
         )
         val existingStock = jdbcTemplate.queryForList(
             "SELECT stock_quantity FROM products WHERE id IN (1, 2, 3) ORDER BY id",
@@ -222,6 +222,41 @@ class InfrastructureIntegrationTest @Autowired constructor(
             }
         } finally {
             legacyDatabase.stop()
+        }
+    }
+
+    @Test
+    fun `V15 keeps every stored password hash and only lets a new row omit one`() {
+        val v14Database = MariaDBContainer<Nothing>("mariadb:10.11")
+        v14Database.start()
+        try {
+            val dataSource = DriverManagerDataSource(v14Database.jdbcUrl, v14Database.username, v14Database.password)
+            Flyway.configure().dataSource(dataSource).target(MigrationVersion.fromVersion("14")).load().migrate()
+            val jdbc = JdbcTemplate(dataSource)
+            val hash = "\$2a\$10\$abcdefghijklmnopqrstuuMRpZ7OQ6XkD4vXnU8ZxZbQ7mGqFQe2a"
+            jdbc.update("INSERT INTO users (email, password_hash, name, role) VALUES ('v14@example.test', ?, 'V14', 'ADMIN')", hash)
+            org.junit.jupiter.api.assertThrows<DataIntegrityViolationException> {
+                jdbc.update("INSERT INTO users (email, password_hash, name, role) VALUES ('none@example.test', NULL, 'None', 'USER')")
+            }
+
+            val result = Flyway.configure().dataSource(dataSource).target(MigrationVersion.fromVersion("15")).load().migrate()
+
+            assertThat(result.migrationsExecuted).isEqualTo(1)
+            assertThat(
+                jdbc.queryForMap("SELECT password_hash, name, role FROM users WHERE email = 'v14@example.test'")
+            ).isEqualTo(mapOf("password_hash" to hash, "name" to "V14", "role" to "ADMIN"))
+            jdbc.update("INSERT INTO users (email, password_hash, name, role) VALUES ('none@example.test', NULL, 'None', 'USER')")
+            assertThat(
+                jdbc.queryForObject(
+                    """
+                    SELECT CONCAT(IS_NULLABLE, ':', COLUMN_TYPE) FROM information_schema.COLUMNS
+                    WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'users' AND COLUMN_NAME = 'password_hash'
+                    """.trimIndent(),
+                    String::class.java
+                )
+            ).isEqualTo("YES:varchar(255)")
+        } finally {
+            v14Database.stop()
         }
     }
 
@@ -408,7 +443,7 @@ class InfrastructureIntegrationTest @Autowired constructor(
                 .load()
                 .migrate()
 
-            assertThat(migrationResult.migrationsExecuted).isEqualTo(9)
+            assertThat(migrationResult.migrationsExecuted).isEqualTo(10)
             assertThat(legacyJdbcTemplate.queryForObject(
                 "SELECT status FROM orders LIMIT 1",
                 String::class.java

@@ -28,10 +28,10 @@ class CognitoAuthenticator(
     private val userIdentityService: UserIdentityService
 ) {
     sealed interface Result {
-        data class Authenticated(val principal: JwtUserClaims) : Result
+        class Authenticated(val principal: JwtUserClaims, val token: VerifiedCognitoToken) : Result
 
         /** A valid Cognito token whose identity is not linked to any user. */
-        data object NotLinked : Result
+        class NotLinked(val token: VerifiedCognitoToken) : Result
 
         /** Not a valid Cognito access token. Never retried as a legacy token. */
         data object Rejected : Result
@@ -58,17 +58,24 @@ class CognitoAuthenticator(
             log.debug("Cognito access token rejected: the issuer or subject is not a valid identity")
             return Result.Rejected
         }
-        val user = userIdentityService.findLinkedUser(identity) ?: return Result.NotLinked
+        val client = if (jwt.getClaimAsString(CognitoAccessTokenDecoder.CLIENT_ID_CLAIM) == properties.adminClientId) {
+            CognitoClient.ADMIN
+        } else {
+            CognitoClient.STORE
+        }
+        val verified = VerifiedCognitoToken(identity, client, token)
+        val user = userIdentityService.findLinkedUser(identity) ?: return Result.NotLinked(verified)
         return Result.Authenticated(
-            JwtUserClaims(userId = user.userId, email = user.email, role = effectiveRole(user, jwt).name)
+            JwtUserClaims(userId = user.userId, email = user.email, role = effectiveRole(user, jwt, client).name),
+            verified
         )
     }
 
-    private fun effectiveRole(user: LinkedUser, jwt: Jwt): UserRole {
+    private fun effectiveRole(user: LinkedUser, jwt: Jwt, client: CognitoClient): UserRole {
         val inAdminGroup = jwt.getClaimAsStringList(CognitoAccessTokenDecoder.GROUPS_CLAIM)
             .orEmpty()
             .contains(CognitoAccessTokenDecoder.ADMIN_GROUP)
-        val viaAdminClient = jwt.getClaimAsString(CognitoAccessTokenDecoder.CLIENT_ID_CLAIM) == properties.adminClientId
+        val viaAdminClient = client == CognitoClient.ADMIN
         return if (user.role == UserRole.ADMIN && inAdminGroup && viaAdminClient) UserRole.ADMIN else UserRole.USER
     }
 
