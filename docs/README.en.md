@@ -302,7 +302,7 @@ Deployment and operations: [infra/runtime/demo/README.md](../infra/runtime/demo/
 
 ### In progress
 
-- Amazon Cognito authentication: the authentication design moved from Auth0 to Amazon Cognito and work has started. The IAM permissions Terraform needs to create and read a Cognito user pool and the Terraform definition of the Demo Cognito resources (the user pool, the Store and Admin app clients and the rest) are merged to main; neither is applied to AWS and no user pool exists yet. The Demo Cognito definition is moved out of the Demo root for now (`infra/terraform/demo/deferred/`), so that the fix for the Spot interruption recovery defect (#138) can be applied first. The design is in [ADR-002](adr/ADR-002-cognito-authentication.md). The API currently uses its own JWT
+- Amazon Cognito authentication: the authentication design moved from Auth0 to Amazon Cognito and work has started. The IAM permissions Terraform needs to create and read a Cognito user pool and the Terraform definition of the Demo Cognito resources (the user pool, the Store and Admin app clients and the rest) are merged to main; neither is applied to AWS and no user pool exists yet. The Demo Cognito definition is moved out of the Demo root for now (`infra/terraform/demo/deferred/`), so that the fix for the Spot interruption recovery defect (#138) can be applied first. The design is in [ADR-002](adr/ADR-002-cognito-authentication.md). The API's validation of Cognito access tokens and the identity table (`user_identities`) are implemented behind a feature flag that is off by default, and off on the Demo (the sign-up, email verification and account recovery screens follow later). The API currently uses its own JWT
 
 ### Planned
 
@@ -321,7 +321,7 @@ Other open work is tracked in [GitHub Issues](https://github.com/nagi4757/ec-por
 - [Demo AWS Architecture](architecture/aws-demo.md) — the current Demo environment, runtime automation details, operations record and cost
 - [Production AWS Architecture](architecture/aws-production.md) — the target design for a production service; not built
 - [ADR-001](adr/ADR-001-cost-optimized-demo-aws.md) — why the original single-EC2 demo had no ALB, ECS or NAT Gateway (ECS was later adopted on EC2 Spot)
-- [ADR-002](adr/ADR-002-cognito-authentication.md) — the move to Amazon Cognito sign-in: the internal ID kept, three conditions for administrator access, token validation and storage, transition and rollback
+- [ADR-002](adr/ADR-002-cognito-authentication.md) — the move to Amazon Cognito sign-in: the internal ID kept, three conditions for administrator access, token validation and storage, sign-up and account recovery, transition and rollback
 - [Phase 5F-3c boot smoke](phase5f3c-boot-smoke.md) — the record of the boot-time convergence verified on the real host
 - [Access Terraform](../infra/terraform/access/README.md) — Terraform Plan / Apply permissions and guardrails
 - [Runtime deployment](../infra/runtime/demo/README.md) / [Terraform](../infra/terraform/demo/README.md) — operations procedures and infrastructure

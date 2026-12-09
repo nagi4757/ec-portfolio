@@ -2,8 +2,8 @@
 
 <!-- markdownlint-disable MD013 MD060 -->
 
-- Status: Accepted (design). Implementation in progress: the Demo Terraform resources are code only; nothing is created in AWS.
-- Date: 2026-12-09
+- Status: Accepted (design). Implementation in progress: the Demo Terraform resources are code only and nothing is created in AWS. The API's Cognito token validation and the `user_identities` table are implemented behind a flag that is off by default (`app.auth.cognito.enabled`).
+- Date: 2026-12-09 (sign-up, email verification, account recovery and account settings added the same day)
 - Decision owners: Architect / Backend / Infra
 
 ## Context
@@ -20,7 +20,8 @@ Password storage, sign-up, email verification, password reset and MFA are all ou
 - A Cognito identity maps to a user through a new table `user_identities` (`user_id`, `issuer`, `subject`, `created_at`) with `UNIQUE (issuer, subject)` and `UNIQUE (user_id, issuer)`. One Cognito user links to at most one internal user, and a link cannot be created twice concurrently.
 - The authenticated principal keeps its current shape (`userId`, `email`, `role`), so controllers and services do not change.
 - **No automatic linking by email.** A matching email address never links an existing account. During the transition, an administrator links an existing user to a Cognito user only after both sides prove ownership: a valid legacy sign-in and a valid Cognito sign-in of the same person.
-- A Cognito user without a link gets `401` with `IDENTITY_NOT_LINKED`, except on the registration endpoint. Registration creates a `USER` only, and requires `email_verified = true`.
+- A Cognito user without a link gets `401` with `IDENTITY_NOT_LINKED`, except on the registration endpoint. Registration creates a `USER` only, and requires a verified email address. Cognito access tokens carry neither `email` nor `email_verified`, so the API reads both from the Cognito UserInfo endpoint with the caller's access token (the token has the `openid` and `email` scopes) and never from the access token; see "Sign-up, account recovery and account settings".
+- The principal's email address and role come from the `users` row on every request, never from the token. `GET /api/user/auth/me` reports the database role; what a request may do is decided by the effective role (`ADMIN` only under the three conditions below, `USER` otherwise).
 - `users.password_hash` is `NOT NULL` today. A Cognito-only user has no local password, so the column becomes nullable only after legacy sign-in explicitly rejects a missing hash. Until then, registration through Cognito is not opened.
 
 ### Administrator access
@@ -99,6 +100,49 @@ There are two ways to get tokens from these clients, and they are not equally pr
 
 Self sign-up is the final state, with email verification required and `USER` as the only role it can produce. It stays closed while the first checks on the Demo run; opening it is an in-place setting change. Because sign-up is pool wide, the Admin client's managed login offers it as well once it is open; the three conditions above keep such a user out of the Admin API.
 
+### Sign-up, account recovery and account settings
+
+Cognito does this work wherever it can: the API and the database never hold a Cognito password, a verification code or a reset code, and the API adds no endpoint that signs a user in or skips a Cognito check. The pool settings already in Terraform are reused: the email address is the sign-in name (`username_attributes = ["email"]`), the address is verified by code (`auto_verified_attributes = ["email"]`), a new address takes effect only once verified (`attributes_require_verification_before_update = ["email"]`), recovery is by verified email only (`account_recovery_setting`), messages go out through `COGNITO_DEFAULT`, and the clients hide whether an account exists (`prevent_user_existence_errors = "ENABLED"`).
+
+| Function | Where | Notes |
+|---|---|---|
+| Sign-up (新規会員登録), email code (メールアドレス認証), resend (認証コード再送信), wrong or expired code | Managed login (`/signup`) | Self sign-up stays off until the Demo checks pass, and opening it is approved on its own. An unconfirmed user cannot sign in, so they get no token. |
+| First sign-in after sign-up | Managed login, then the Store's callback | TOTP is registered at the first sign-in (`mfa_configuration = "ON"`). The Store then calls the registration endpoint once (below). |
+| Forgotten password (パスワードをお忘れの方), new password and its confirmation, sign-in again | Managed login (forgot password) | A code goes to the verified address. No password is ever sent by email. The answer is the same whether or not the account exists. TOTP is expected to stay registered through a reset (checked on the Demo). |
+| Forgotten login ID (ログインIDをお忘れの方) | A Store guidance page | The login ID is the email address, so there is no separate ID to send. The page tells the user to try the addresses they use and to look for the registration or order emails. It never looks up an account or reveals whether an address is registered. |
+| Registered address no longer known or reachable | Support procedure, by an administrator | The requester proves ownership with facts only the owner holds (an order number together with its details) through a separate channel. The administrator never tells an unverified requester the registered address. A change of the address is an administrator action with approval, recorded and notified to the old address when it still works. No automation. |
+| Email change (メールアドレス変更) | Store account page, Cognito user API | `UpdateUserAttributes` sends a code to the new address, and `VerifyUserAttribute` confirms it. Until then the old address stays the sign-in name. The Store then asks the API to refresh `users.email` (below). `issuer`, `sub` and `users.id` do not change, so orders and ownership are untouched. |
+| Password change (パスワード変更) | Store account page, Cognito user API | `ChangePassword` needs the current password. |
+| Sign-out (ログアウト) | Store | As in "Sessions and sign-in lifetime": revoke, clear memory, logout endpoint. |
+
+- **Account page scope.** `UpdateUserAttributes`, `VerifyUserAttribute` and `ChangePassword` accept only an access token with the `aws.cognito.signin.user.admin` scope. The Store client therefore needs that scope added to its OAuth scopes: a separate, approved Terraform change. The Admin client does not get it. The API still requires `openid`, so a token from the SDK path (`aws.cognito.signin.user.admin` only) stays rejected. A stolen Store token could start an email change. Finishing it needs a code sent to the new address, and signing in afterwards still needs the TOTP device. Memory-only tokens and their short lifetime limit the exposure.
+- **Registration and email refresh (API, follow-up).** These are two endpoints for an authenticated Cognito user. Both read `email` and `email_verified` from UserInfo and refuse anything that is not verified.
+  - Registration creates a `USER` and links `(issuer, sub)` in one transaction. Its prerequisite is `users.password_hash` becoming nullable, after legacy sign-in rejects a missing hash (above).
+  - If the address already belongs to a `users` row, registration refuses with a conflict and points to the administrator-controlled linking. It never links. The answer tells only the verified owner of that address that an account exists.
+  - Refresh updates `users.email` of the linked user only.
+- **Rate limits and existence.** Cognito limits the code and reset requests per user and answers `LimitExceededException`. The pool-wide budget is tighter: `COGNITO_DEFAULT` sends at most 50 messages a day per AWS account, a quota that cannot be raised and resets at 09:00 UTC. Sign-up, resend, reset and email change all draw on it, so anyone can exhaust it. Before self sign-up opens, decide on Amazon SES (`DEVELOPER`, a verified sender on the project's domain) and on bot protection for the managed login domain (AWS WAF). Both need new resources and IAM permissions, approved separately; this change adds none.
+- **Languages.** Managed login shows Japanese or Korean when the Store passes `lang=ja` or `lang=ko` (it keeps the choice in a cookie). Its texts cannot be edited. The pool has one verification message template, so the email subject and body are written in both Japanese and Korean. A custom message trigger (Lambda) could choose one language, but it would not receive the user's language choice and would need its own approval. The Store's own pages (guidance, account page, completion and error messages) use the Store's i18n in Japanese and Korean.
+- **The Admin client and sign-up.** Self sign-up is a pool setting, so once it is open the Admin client's managed login offers sign-up too. Two things are kept apart:
+  - *What is shown.* The Admin app links only to sign-in. Hiding the sign-up page per client is not verified offline. A pre sign-up trigger that refuses sign-ups through the Admin client (`callerContext.clientId`) is the option if it must be blocked; it needs Lambda and IAM, approved separately.
+  - *What is allowed.* A user who signs up through the Admin client is an ordinary customer account. The three conditions for `ADMIN` are not relaxed, and no sign-up path sets the role, the group or the link.
+
+### Verification
+
+| Check | Offline (tests, no AWS) | Demo, after the pool exists |
+|---|---|---|
+| Access token rules: issuer, RS256 only, `exp` / `nbf`, `token_use`, `client_id`, `scope`, `aud`, no fallback to HS256 | Mock JWKS, test-signed tokens | Real Store / Admin tokens; SDK-path tokens refused |
+| Identity mapping: unlinked user, duplicate link, concurrent link, case-sensitive `sub`, no link by email | Unit tests, MariaDB (Testcontainers) | Linking procedure (P3) |
+| `ADMIN` only with the DB role, the group and the Admin client; Store token on the admin API; another user's order | Unit tests, MariaDB | Real tokens, group membership set by hand |
+| Legacy HS256 and the flag off | Unit tests | Flag off on the Demo first |
+| Sign-up, verification code, resend, wrong and expired code, duplicate address | — (Cognito) | Managed login, sign-up opened for the check only |
+| Unconfirmed account blocked | — | Sign-in refused before confirmation |
+| Password reset for an unknown address, reset, old password refused, new one accepted, TOTP kept | — | Managed login |
+| Email change with verification, `users.email` refreshed, orders and `users.id` unchanged | Registration / refresh endpoint tests (follow-up) | Store account page |
+| No privilege from sign-up, also through the Admin client | Unit tests (effective role) | Sign-up through both clients |
+| Japanese and Korean pages and messages | Store i18n tests (follow-up) | `lang=ja` / `lang=ko`, the bilingual template |
+
+Mock checks do not show that Cognito integration works: real tokens, the SDK and refresh paths, and the managed login flows are verified on the Demo.
+
 ### Transition and rollback
 
 Both sign-in paths run side by side behind feature flags that are off by default, and each step is enabled on its own:
@@ -117,7 +161,7 @@ Both sign-in paths run side by side behind feature flags that are off by default
 
 ## Consequences
 
-- Password storage, verification email, password reset and MFA move to Cognito.
+- Password storage, verification email, password reset, email change and MFA move to Cognito. Each code has a single home, Cognito.
 - Two decoders run side by side until P5, kept apart by issuer and tested for each rejection path.
 - The frontends gain a redirect-based sign-in and lose tokens in `localStorage`.
 - The API needs the issuer and the client IDs as configuration (Terraform outputs). It needs no Cognito grant at runtime: MFA is required by the pool, and the administrator check is a one-off read with an administrator's own access.
