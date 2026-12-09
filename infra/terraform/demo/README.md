@@ -1667,11 +1667,18 @@ A revert and an apply of the three definitions. The change stores nothing new.
 
 ## Cognito user pool (code only)
 
-`cognito.tf` defines the Amazon Cognito user pool that Store and Admin sign-in
+`deferred/cognito.tf` defines the Amazon Cognito user pool that Store and Admin sign-in
 will use ([ADR-002](../../../docs/adr/ADR-002-cognito-authentication.md)).
 **Nothing is created in AWS yet**, and no application reads it: the API and the
 frontends keep the current JWT sign-in until later changes, each with its own
 approval.
+
+**Deferred.** `cognito.tf` and its four outputs are kept in
+[`deferred/`](deferred/README.md), outside the root, until the runtime fix of
+#138 is applied. Every plan of the root from main would otherwise create the
+pool, which is on hold, and `-target` is not used. The files are unchanged and
+the addresses below stay the same; reverting the commit that moved them
+restores them before the steps under Apply.
 
 | Address | What it is |
 |---|---|
@@ -1754,13 +1761,15 @@ the pool exists.
 ### Tests
 
 `scripts/cognito.test.py` (CI: "Test the Cognito user pool configuration")
-reads `cognito.tf` and checks the resource types, `prevent_destroy`, the pool
+reads `deferred/cognito.tf` and checks the resource types, `prevent_destroy`, the pool
 and client settings, the SDK flows against rotation, the tag keys, the URLs and
 the token lifetimes against the grants and ADR-002. Each of its broken variants
 of the real source must fail with the problem it was written for, among them
 the flow list of the first version of this change (`ALLOW_REFRESH_TOKEN_AUTH`
-with rotation on) and a client that leaves the list out. `terraform fmt` and an
-offline `terraform validate` with provider 6.62.0 pass.
+with rotation on) and a client that leaves the list out. While the files are
+deferred it also requires that no `.tf` file of the root declares or refers to
+a Cognito resource. `terraform fmt` and an offline `terraform validate` with
+provider 6.62.0 pass.
 
 ### Rollback
 
