@@ -1698,10 +1698,11 @@ approval.
   with the password and TOTP. The API is to reject those tokens by `scope` and
   `client_id` (ADR-002).
 - MFA is required for every user while the first checks run (TOTP only; SMS and
-  email MFA need SNS or SES, which are not granted). `CreateUserPool`,
-  `UpdateUserPool` and `SetUserPoolMfaConfig` are all in the existing grants, so
-  no grant changes. Administrator rights are enabled only after TOTP and a
-  second sign-in with it are confirmed (ADR-002).
+  email MFA need SNS or SES, which are not granted). `CreateUserPool` (in the
+  create document, so only during the create window), `UpdateUserPool` and
+  `SetUserPoolMfaConfig` are all in the reviewed grants, so no grant changes.
+  Administrator rights are enabled only after TOTP and a second sign-in with it
+  are confirmed (ADR-002).
 
 - Grants: only what `ECPortfolioTerraformApplyCognito` and the Plan read allow
   ([Cognito user pool permissions](../access/README.md#cognito-user-pool-permissions)).

@@ -3197,12 +3197,12 @@ The policy has two documents. `scripts/cognito-policy.test.sh` reads both from
 this README and checks their digests and shape.
 
 - The base document, the block below. It is the only version of the policy and
-  its default at all times except the create window. Apart from the tagged
-  create itself, none of its statements works on a user pool that does not
-  already carry both project tags.
-- The create document: the base document plus the statement
-  `TagDemoUserPoolOnCreate`
-  ([below](#create-window-statement-tagdemouserpooloncreate)). It is a version
+  its default at all times except the create window. It does not allow
+  `CreateUserPool`, and none of its statements works on a user pool that does
+  not already carry both project tags.
+- The create document: the base document plus the two statements
+  `CreateDemoUserPool` and `TagDemoUserPoolOnCreate`
+  ([below](#create-window-statements)). It is a version
   of the policy only during the create window (steps 6 to 8 of the order
   below), which opens right before the Demo apply that creates the user pool
   and closes as soon as that apply ends, whatever its result.
@@ -3212,26 +3212,13 @@ tells the documents apart by their canonical SHA-256, never by a version ID.
 
 | Document | `scripts/policy-gate.sh canonical` (placeholder included) | Statements | Actions | Non-whitespace characters (filled, of 6,144) |
 | --- | --- | ---: | ---: | ---: |
-| base | `3733d846a3b3b7c9915956161bad0355dcc04f637779c5eb5491939a7838b46e` | 5 | 21 | 1,908 |
+| base | `7d47c50b92bb2617c7a129fc9eb82cec4b53ac769c2e6cec0c10a3dbd22b58b8` | 4 | 20 | 1,663 |
 | create | `fc9b1e93bfd8451a95ad9287eb31b8bbc55dfaab6772fa5549fb1edcd99c925b` | 6 | 21 | 2,258 |
 
 ```json
 {
   "Version": "2012-10-17",
   "Statement": [
-    {
-      "Sid": "CreateDemoUserPool",
-      "Effect": "Allow",
-      "Action": "cognito-idp:CreateUserPool",
-      "Resource": "*",
-      "Condition": {
-        "StringEquals": {
-          "aws:RequestedRegion": "ap-northeast-1",
-          "aws:RequestTag/Project": "ec-portfolio",
-          "aws:RequestTag/Environment": "demo"
-        }
-      }
-    },
     {
       "Sid": "TagDemoUserPool",
       "Effect": "Allow",
@@ -3323,6 +3310,22 @@ the Service Authorization Reference for `cognito-idp`.
 - `CreateUserPool` and `DescribeUserPoolDomain` have no resource-level
   permission, so their resource is `*`. The conditions bind them to the region
   and, for the create, to the project tags.
+- `CreateDemoUserPool`, the create itself, is only in the create document.
+  Outside the create window the role cannot create a user pool at all: another
+  create fails closed with an AccessDenied on `CreateUserPool`, whatever
+  Cognito does with its tags, and needs the same reviewed window.
+  - AWS provider 6.62.0 calls `CreateUserPool` only to create the pool. Its
+    read, update and import of `aws_cognito_user_pool` do not, so every later
+    Demo plan and apply works with the base document. A replacement would need
+    the create again; `prevent_destroy` and the missing `DeleteUserPool` stop
+    one before that.
+  - No other policy of `ECPortfolioTerraformApply` allows `CreateUserPool`. In
+    the discovery of 2026-12-09 (the inline policy and the default version of
+    the 18 customer managed policies, 130 statements), no statement matches
+    it, wildcards and `NotAction` included, and the permission set has no AWS
+    managed policy and no boundary. Step 5 of the order below checks this again
+    against the current state, and step 8 checks the closed window with a
+    policy simulation.
 - `TagResource`:
   - A `CreateUserPool` that carries `UserPoolTags` also needs `TagResource`:
     the Service Authorization Reference lists it among the actions of the
@@ -3340,9 +3343,7 @@ the Service Authorization Reference for `cognito-idp`.
     another user pool of the account and bring it into scope, and the tags
     would stay, because `UntagResource` is not granted. It is therefore only in
     the create document, which is the default only during the create window
-    (steps 6 to 8 of the order below). Outside that window another create is
-    expected to fail closed when Cognito authorizes its tags, and needs the
-    same reviewed window.
+    (steps 6 to 8 of the order below).
 - `ManageDemoUserPool` creates and updates the pool, its MFA configuration, the
   domain, the app clients, the group and the managed login branding.
 - The reads are those of the Plan document below. The managed login branding
@@ -3370,27 +3371,45 @@ it evaluates for the `TagResource` of a `CreateUserPool` (granted here on
 `userpool/*`). A miss fails closed with an AccessDenied in the first
 credentialed Demo plan or apply, which is a STOP.
 
-#### Create window statement `TagDemoUserPoolOnCreate`
+#### Create window statements
 
-Added to the base document only for the create window:
+Added to the base document only for the create window. The create document is
+the base document with these two statements appended to its `Statement` list:
 
 ```json
-{
-  "Sid": "TagDemoUserPoolOnCreate",
-  "Effect": "Allow",
-  "Action": "cognito-idp:TagResource",
-  "Resource": "arn:aws:cognito-idp:ap-northeast-1:<ACCOUNT_ID>:userpool/*",
-  "Condition": {
-    "StringEquals": {
-      "aws:RequestTag/Project": "ec-portfolio",
-      "aws:RequestTag/Environment": "demo"
-    },
-    "ForAllValues:StringEquals": {
-      "aws:TagKeys": ["Environment", "Name", "Owner", "Project"]
+[
+  {
+    "Sid": "CreateDemoUserPool",
+    "Effect": "Allow",
+    "Action": "cognito-idp:CreateUserPool",
+    "Resource": "*",
+    "Condition": {
+      "StringEquals": {
+        "aws:RequestedRegion": "ap-northeast-1",
+        "aws:RequestTag/Project": "ec-portfolio",
+        "aws:RequestTag/Environment": "demo"
+      }
+    }
+  },
+  {
+    "Sid": "TagDemoUserPoolOnCreate",
+    "Effect": "Allow",
+    "Action": "cognito-idp:TagResource",
+    "Resource": "arn:aws:cognito-idp:ap-northeast-1:<ACCOUNT_ID>:userpool/*",
+    "Condition": {
+      "StringEquals": {
+        "aws:RequestTag/Project": "ec-portfolio",
+        "aws:RequestTag/Environment": "demo"
+      },
+      "ForAllValues:StringEquals": {
+        "aws:TagKeys": ["Environment", "Name", "Owner", "Project"]
+      }
     }
   }
-}
+]
 ```
+
+The canonical SHA-256 does not depend on the order of the statements.
 
 ### Plan read (`policy_plan_cognito.tf`)
 
@@ -3451,6 +3470,14 @@ print the recorded digest.
      the window itself cannot make the saved plan stale.
    - The policy reads back as step 2 left it: one version, `<base digest>`,
      still attached to `ECPortfolioTerraformApply` (discovery 19 / 7).
+   - No other policy of `ECPortfolioTerraformApply` allows `CreateUserPool`.
+     The inline policy from that discovery and the default version document
+     of each customer managed policy it references
+     (`aws iam get-policy-version` output) are passed to
+     `scripts/cognito-policy.test.sh`, which then also fails if any statement
+     in them allows `cognito-idp:CreateUserPool`, wildcards and `NotAction`
+     included. A finding is a STOP: closing the window would not take the
+     create away.
 6. The window opens: the administrator adds the create document from merged
    `main` as a new version and makes it the default in the same call
    (`aws iam create-policy-version --set-as-default`). Read back: two versions,
@@ -3478,6 +3505,19 @@ print the recorded digest.
      it.
    - Read back: one version, the default, with `<base digest>`, still attached
      to `ECPortfolioTerraformApply` (discovery 19 / 7).
+   - A policy simulation, read only, as supplementary evidence:
+     `aws iam simulate-principal-policy` for the Apply reserved role
+     (`--policy-source-arn`), action `cognito-idp:CreateUserPool`, resource
+     `*`, with the context of the Demo create (`aws:RequestedRegion`
+     `ap-northeast-1`, `aws:RequestTag/Project` `ec-portfolio`,
+     `aws:RequestTag/Environment` `demo`). Expected: `EvalDecision`
+     `implicitDeny` with an empty `MissingContextValues`. Anything else is a
+     STOP, an `implicitDeny` that lists a missing context value included. As
+     a control that the context is complete, `aws iam simulate-custom-policy`
+     with the create document and the same context returns `allowed`. The
+     simulation reads the policies IAM stores, not what every endpoint
+     enforces yet, so it replaces neither the wait nor the check of step 9.
+     No user pool is created to test.
    - List every user pool of `ap-northeast-1` again, all pages, with the tags of
      each. After a success, exactly one pool is expected: the one in the Demo
      state, with exactly the tags of the Demo provider. After a failure before
