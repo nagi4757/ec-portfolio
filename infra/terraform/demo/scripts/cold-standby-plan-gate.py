@@ -145,6 +145,48 @@ P3C_BACKSTOP_UNKNOWN = {"/arn", "/id", "/start_time", "/end_time"}
 P3C_BACKSTOP_COMPUTED = ("arn", "id", "start_time", "end_time")
 # Asia/Tokyo hours in which the service may be opening, open or closing (day-open 07:15 to day-close 22:00).
 P3C_SERVICE_HOURS = range(7, 22)
+# P3-c1: the first definition update on the P3-c state (Issue #138). origin_guard retries an association refused only
+# because the EIP still names the interrupted Spot's deleted interface, and hands an On-Demand that is running and
+# proven while the EIP is unheld to od_standby, which adopts it. The two definitions change by exactly these states
+# and branches; every other state, the other three machines and every other resource stay as stored.
+P3C1_GUARD = 'aws_sfn_state_machine.runtime["origin_guard"]'
+P3C1_STANDBY = 'aws_sfn_state_machine.runtime["od_standby"]'
+P3C1_ADDED = {P3C1_GUARD: {"ClassifyAssociateError", "ReadAdoptReady", "AdoptChoice", "BootstrapAdopt", "FenceRequestAdopt", "RequestAdopt"},
+              P3C1_STANDBY: {"AdoptGate", "ReadAdoptReady", "AdoptChoice", "AdoptDeclined", "AdoptPath", "AdoptMode"}}
+P3C1_CHANGED = {P3C1_GUARD: {"Associate", "Dispatch", "Reconcile", "OrphanRecheck"}, P3C1_STANDBY: {"PathChoice", "Supervision"}}
+# The one branch each changed Choice gains, by its Next.
+P3C1_BRANCHES = {P3C1_GUARD: {"Dispatch": "FenceRequestAdopt", "Reconcile": "ReadAdoptReady"},
+                 P3C1_STANDBY: {"PathChoice": "AdoptMode", "Supervision": "AdoptGate"}}
+# Associate keeps its three named retries and its fail-closed catch-all. Step Functions names every EC2 error code
+# Ec2.Ec2Exception here, so the one new catch passes its Error and Cause to a classifier that retries only the
+# reviewed stale-interface refusal of a Spot that is going or gone, and fails everything else.
+P3C1_RETRIED = ["Ec2.InvalidNetworkInterfaceID.NotFoundException", "Ec2.RequestLimitExceededException", "Ec2.ThrottlingException"]
+P3C1_EC2_ERROR = "Ec2.Ec2Exception"
+P3C1_CLASSIFIER = "ClassifyAssociateError"
+P3C1_STALE_CAUSE = (r"/^The networkInterface ID 'eni-[0-9a-f]{8,17}' does not exist \(Service: Ec2, Status Code: 400, Request ID: "
+                    r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\)( \(SDK Attempt Count: [0-9]+\))?$/")
+P3C1_CLASSIFIED = ("$associateError = 'Ec2.Ec2Exception'", "$contains($associateCause, " + P3C1_STALE_CAUSE + ")",
+                   "$count($addresses) = 1 and $addresses[0].NetworkInterfaceId = $eni",
+                   "$not($eni in $instances[InstanceId=$target].NetworkInterfaces.NetworkInterfaceId) and $holder != $target",
+                   "($holder = '' or $instances[InstanceId=$holder][0].State.Name in ['shutting-down','terminated'])")
+# An orphaned failover-prep is judged from the later of the recorded start and an adoption, no longer the start alone.
+P3C1_ORPHAN = {"Reconcile": "$tickDay", "OrphanRecheck": "$orphanDay"}
+P3C1_SINCE_BEFORE = "$millis()>=$number({day}.odStartedAt.N)+"
+P3C1_SINCE_AFTER = "$millis()>=$max([$number({day}.odStartedAt.N), $exists({day}.adoptedAt.N) ? $number({day}.adoptedAt.N) : 0])+"
+# The only calls the new states make, each with the bounded retry every such call has (None: no retry): control-table
+# reads and transactions and the child start. No EC2, SSM, Auto Scaling or RDS call arrives through them.
+P3C1_APIS = {"arn:aws:states:::dynamodb:getItem": [{"ErrorEquals": ["States.TaskFailed"], "IntervalSeconds": 2, "MaxAttempts": 2, "BackoffRate": 2}],
+             "arn:aws:states:::aws-sdk:dynamodb:transactWriteItems": [{"ErrorEquals": ["DynamoDb.TransactionCanceledException"], "IntervalSeconds": 1, "MaxAttempts": 2,
+                                                                       "BackoffRate": 2, "JitterStrategy": "FULL"}],
+             "arn:aws:states:::aws-sdk:sfn:startExecution": None}
+# The desired image SHA is rewritten outside Terraform (day-open, every failover). The only runtime drift p3c1 accepts
+# beyond the allow-list is that parameter written again with the same SHA: its version up, nothing else. The
+# last-known-good parameter may not drift. The SHA must match the last-known-good one and the task definition running.
+P3C1_DESIRED = "aws_ssm_parameter.deploy_desired_image_sha"
+P3C1_LAST_GOOD = "aws_ssm_parameter.deploy_last_known_good_image_sha"
+P3C1_TASK = "aws_ecs_task_definition.api"
+# The desired parameter as read back from AWS right before the plan: <40-hex SHA>@<version>.
+P3C1_READ_BACK = re.compile(r"([0-9a-f]{40})@([1-9][0-9]{0,9})")
 USAGE = ("usage: cold-standby-plan-gate.sh p3a <saved.tfplan> <plan.json> <approved-account-sha256>\n"
          "       cold-standby-plan-gate.sh p3a2 <saved.tfplan> <plan.json> <approved-account-sha256>\n"
          "       cold-standby-plan-gate.sh p3a3 <saved.tfplan> <plan.json> <approved-account-sha256>\n"
@@ -156,6 +198,7 @@ USAGE = ("usage: cold-standby-plan-gate.sh p3a <saved.tfplan> <plan.json> <appro
          "       cold-standby-plan-gate.sh p3a8 <saved.tfplan> <plan.json> <approved-account-sha256>\n"
          "       cold-standby-plan-gate.sh p3c <saved.tfplan> <plan.json> <approved-account-sha256>\n"
          "       cold-standby-plan-gate.sh p3r <saved.tfplan> <plan.json> <approved-account-sha256>\n"
+         "       cold-standby-plan-gate.sh p3c1 <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>\n"
          "       cold-standby-plan-gate.sh verify <saved.tfplan> <saved-plan-sha256> <source-commit>")
 
 
@@ -1059,8 +1102,9 @@ def reviewed(source, address, change, label):
     values_check(source["resources"][address], change.get("after"), change.get("after_unknown", {}), source["expressions"][address.split("[")[0]], label + " " + address)
 
 
-def cutover_common(plan, rendered, grants, label):
-    """The state every cutover plan starts from: every definition and document the reviewed source, P3-c0 applied, one EIP writer."""
+def cutover_common(plan, rendered, grants, label, updating=frozenset()):
+    """The state every cutover plan starts from: every definition and document the reviewed source, P3-c0 applied, one EIP writer.
+    A definition the mode itself updates (`updating`) is judged by the mode against the definition it replaces."""
     plan_format_check(plan)
     changes = indexed(plan.get("resource_changes", []), label + " changes")
     managed = {address: value for address, value in changes.items() if value.get("mode") == "managed"}
@@ -1074,7 +1118,8 @@ def cutover_common(plan, rendered, grants, label):
         check(stored.get("name") == name and versions == [P3A3_VERSION_AFTER] * 3 and stored.get("content") == rendered["resources"][address]["content"], label + " document " + address)
     for address in P3C0_MACHINES:
         definition = rendered["resources"][address]["definition"]
-        check(strict_json(prior_managed[address].get("values", {}).get("definition") or "null") == strict_json(definition), label + " machine definition " + address)
+        if address not in updating:
+            check(strict_json(prior_managed[address].get("values", {}).get("definition") or "null") == strict_json(definition), label + " machine definition " + address)
         check(eip_writer(definition) == (address == 'aws_sfn_state_machine.runtime["origin_guard"]'), label + " EIP writer " + address)
     for address in P3C0_POLICIES:
         check(strict_json(prior_managed[address].get("values", {}).get("policy") or "null") == strict_json(grants["resources"][address]["policy"]), label + " P3-c0 grant not applied " + address)
@@ -1204,6 +1249,131 @@ def validate_p3r(plan, rendered, grants, cutover, ignores=None):
             "scope": "saved-plan gate only; set maintenance first and apply outside 07:15-08:00 and 09:50-10:00"}
 
 
+def p3c1_states(definition, side):
+    states = definition.get("States") if isinstance(definition, dict) else None
+    check(isinstance(states, dict) and bool(states), "P3C1 definition shape " + side)
+    return states
+
+
+def p3c1_reviewed(address, states):
+    """What the gate reads in the new content itself: the new states call only control-table and child-start APIs, with
+    the usual bounded retry, and fail closed, and Associate hands an Ec2.Ec2Exception only to the classifier, which retries nothing but the reviewed
+    stale-interface refusal and fails everything else."""
+    for name in sorted(P3C1_ADDED[address]):
+        state = states[name]
+        if state.get("Type") == "Task":
+            check(state.get("Resource") in P3C1_APIS and state.get("Retry") == P3C1_APIS[state.get("Resource")]
+                  and state.get("Catch") == [{"ErrorEquals": ["States.ALL"], "Next": "Failure"}],
+                  "P3C1 added task " + address + " " + name)
+        else:
+            check(state.get("Type") in ("Choice", "Pass", "Succeed"), "P3C1 added state type " + address + " " + name)
+    if address != P3C1_GUARD:
+        return
+    catch = states["Associate"].get("Catch")
+    check(isinstance(catch, list) and len(catch) == 3 and catch[0] == {"ErrorEquals": P3C1_RETRIED, "Next": "AssociateFailure"}
+          and catch[2] == {"ErrorEquals": ["States.ALL"], "Next": "Failure"} and isinstance(catch[1], dict) and set(catch[1]) == {"ErrorEquals", "Assign", "Next"}
+          and catch[1]["ErrorEquals"] == [P3C1_EC2_ERROR] and catch[1]["Next"] == P3C1_CLASSIFIER
+          and isinstance(catch[1]["Assign"], dict) and set(catch[1]["Assign"]) == {"associateError", "associateCause"}, "P3C1 associate catch")
+    classifier = states[P3C1_CLASSIFIER]
+    choices = classifier.get("Choices")
+    check(set(classifier) == {"Type", "Choices", "Default"} and classifier["Type"] == "Choice" and classifier["Default"] == "Failure"
+          and isinstance(choices, list) and len(choices) == 1 and isinstance(choices[0], dict) and set(choices[0]) == {"Condition", "Next"}
+          and choices[0]["Next"] == "AssociateFailure" and isinstance(choices[0]["Condition"], str)
+          and all(part in choices[0]["Condition"] for part in P3C1_CLASSIFIED), "P3C1 associate classifier")
+
+
+def p3c1_previous(address, definition):
+    """The definition the reviewed one replaces: without the new states, each new Choice branch and the Ec2.Ec2Exception
+    catch, and with the orphan quiet time counted from the start alone."""
+    document = json.loads(json.dumps(definition))
+    states = document["States"]
+    for name in P3C1_ADDED[address]:
+        del states[name]
+    for name, target in P3C1_BRANCHES[address].items():
+        choices = states[name].get("Choices")
+        check(isinstance(choices, list) and sum(isinstance(choice, dict) and choice.get("Next") == target for choice in choices) == 1, "P3C1 new branch " + address + " " + name)
+        states[name]["Choices"] = [choice for choice in choices if choice.get("Next") != target]
+    if address == P3C1_GUARD:
+        states["Associate"]["Catch"] = [entry for entry in states["Associate"]["Catch"] if entry.get("ErrorEquals") != [P3C1_EC2_ERROR]]
+        for name, day in P3C1_ORPHAN.items():
+            after, before = P3C1_SINCE_AFTER.format(day=day), P3C1_SINCE_BEFORE.format(day=day)
+            check(sum(after in choice.get("Condition", "") for choice in states[name]["Choices"]) == 1, "P3C1 orphan quiet time " + name)
+            for choice in states[name]["Choices"]:
+                choice["Condition"] = choice["Condition"].replace(after, before)
+    return document
+
+
+def p3c1_running_image(values):
+    """The image SHA of the API task definition in the refreshed state: the tag of its one `api` container."""
+    definitions = strict_json(values.get("container_definitions") or "null")
+    images = [entry.get("image") for entry in definitions if isinstance(entry, dict) and entry.get("name") == "api"] if isinstance(definitions, list) else []
+    check(len(images) == 1 and isinstance(images[0], str) and re.fullmatch(r"[^:]+:[0-9a-f]{40}", images[0]) is not None, "P3C1 running image")
+    return images[0].rsplit(":", 1)[1]
+
+
+def p3c1_desired(plan, prior_managed, read_back):
+    """The desired image parameter: in the refreshed state the SHA and version read back from AWS right before the plan,
+    and the SHA of the last-known-good parameter and of the running task definition. At most one drift of it, the same
+    SHA written again (version up, nothing else, bound to the refreshed state). Returns the plan without that drift."""
+    match = P3C1_READ_BACK.fullmatch(read_back) if isinstance(read_back, str) else None
+    check(match is not None, "P3C1 desired read-back format")
+    desired = prior_managed[P3C1_DESIRED].get("values", {})
+    check(desired.get("value") == match[1] and type(desired.get("version")) is int and desired["version"] == int(match[2]), "P3C1 desired read-back")
+    check(desired["value"] == prior_managed[P3C1_LAST_GOOD].get("values", {}).get("value") == p3c1_running_image(prior_managed[P3C1_TASK].get("values", {})), "P3C1 desired image")
+    drifts = [drift for drift in plan.get("resource_drift", []) if isinstance(drift, dict) and drift.get("address") == P3C1_DESIRED]
+    check(len(drifts) <= 1, "P3C1 desired drift duplicate")
+    for drift in drifts:
+        change = drift.get("change", {})
+        before, after = change.get("before"), change.get("after")
+        check(change.get("actions") == ["update"] and not change.get("after_unknown") and not change.get("importing") and not drift.get("previous_address")
+              and isinstance(before, dict) and isinstance(after, dict) and set(before) == set(after) and p3a2_changed_keys(before, after) == {"version"}
+              and after == desired and type(before.get("version")) is int and before["version"] < after["version"], "P3C1 desired drift")
+    return {**plan, "resource_drift": [drift for drift in plan.get("resource_drift", []) if not (isinstance(drift, dict) and drift.get("address") == P3C1_DESIRED)]}
+
+
+def validate_p3c1(plan, rendered, grants, read_back, ignores=None):
+    """0 add / 2 change / 0 destroy on the P3-c state: origin_guard and od_standby update in place, definition only,
+    from exactly the definitions they replace to the reviewed source. Every other resource no-op, and no drift beyond
+    the allow-list except the desired image parameter written again with the same SHA it was read back with."""
+    changes, managed, prior, prior_managed = cutover_common(plan, rendered, grants, "P3C1", updating=set(P3C1_ADDED))
+    actions = {address: value.get("change", {}).get("actions") for address, value in managed.items()}
+    changed = {address for address, action in actions.items() if action != ["no-op"]}
+    check(changed == set(P3C1_ADDED), "P3C1 exact updates")
+    check(set(managed) == set(prior_managed), "P3C1 all prior resources represented")
+    for address, resource in prior_managed.items():
+        if address in changed:
+            continue
+        change = managed[address]["change"]
+        check(change.get("before") == change.get("after") == resource.get("values"), "P3C1 existing changed " + address)
+        check(not change.get("after_unknown") and not managed[address].get("previous_address") and not change.get("importing"), "P3C1 existing unknown/moved")
+    # The state P3-c left: the legacy four at the production interlock values, the new schedules and rules on, the
+    # night backstop, and the group's desired_capacity owned by the runtime.
+    accepted = legacy_interlock(rendered["resources"]['aws_sfn_state_machine.runtime["day_open"]']["definition"])
+    for address in P3C_LEGACY:
+        values = prior_managed[address].get("values", {})
+        check((values.get("state"), values.get("schedule_expression")) == accepted["production"][address], "P3C1 legacy schedule " + address)
+    for address in P3C_NEW:
+        check(prior_managed[address].get("values", {}).get("state") == "ENABLED", "P3C1 schedule/rule not ENABLED " + address)
+    check(P3C_BACKSTOP in prior_managed, "P3C1 backstop missing")
+    check((group_ignores() if ignores is None else ignores) == ["[desired_capacity]"], "P3C1 group desired owner")
+    for address in sorted(P3C1_ADDED):
+        before, after = p3a3_update(managed, prior, address, set())
+        check(p3a2_changed_keys(before, after) == {"definition"}, "P3C1 machine changed fields " + address)
+        old, new = strict_json(before["definition"]), strict_json(after["definition"])
+        check(new == strict_json(rendered["resources"][address]["definition"]), "P3C1 machine reviewed definition " + address)
+        old_states, new_states = p3c1_states(old, "before"), p3c1_states(new, "after")
+        check(set(new_states) - set(old_states) == P3C1_ADDED[address] and set(old_states) <= set(new_states), "P3C1 added states " + address)
+        check({name for name in old_states if old_states[name] != new_states[name]} == P3C1_CHANGED[address], "P3C1 changed states " + address)
+        p3c1_reviewed(address, new_states)
+        check(p3c1_previous(address, new) == old, "P3C1 definition changes beyond the reviewed states " + address)
+    cutover_tail(plan, managed, "P3C1")
+    drift_check(p3c1_desired(plan, prior_managed, read_back), {})
+    desired = prior_managed[P3C1_DESIRED]["values"]
+    return {"result": "PASS", "mode": "p3c1", "creates": 0, "changes": len(changed), "destroys": 0,
+            "desired_image_sha": desired["value"], "desired_version": desired["version"],
+            "scope": "saved-plan gate only; apply still requires separate approval"}
+
+
 def regular_file(value, code):
     path = Path(value)
     check(path.is_file() and not path.is_symlink(), code)
@@ -1236,7 +1406,7 @@ def source_commit():
     return commit
 
 
-def gate(saved_value, plan_value, approved_account_sha, mode="p3a"):
+def gate(saved_value, plan_value, approved_account_sha, mode="p3a", read_back=None):
     saved = regular_file(saved_value, "PG0 saved plan is not a regular file")
     path = regular_file(plan_value, "PG0 plan JSON is not a regular file")
     saved_sha, plan_sha = sha(saved), sha(path)
@@ -1264,6 +1434,8 @@ def gate(saved_value, plan_value, approved_account_sha, mode="p3a"):
         result = validate_p3c(plan, exporter.export(context), exporter.export_grants(context), exporter.export_cutover(context))
     elif mode == "p3r":
         result = validate_p3r(plan, exporter.export(context), exporter.export_grants(context), exporter.export_cutover(context, backstop=False))
+    elif mode == "p3c1":
+        result = validate_p3c1(plan, exporter.export(context), exporter.export_grants(context), read_back)
     else:
         result = validate(plan, exporter.export(context))
     check(sha(saved) == saved_sha and sha(path) == plan_sha, "PG0 plan changed during the gate")
@@ -1284,11 +1456,17 @@ def verify(saved_value, saved_sha, commit):
 
 
 def main(argv):
-    if len(argv) != 5 or argv[1] not in ("p3a", "p3a2", "p3a3", "p3a4", "p3a5", "p3a6", "p3c0", "p3a7", "p3a8", "p3c", "p3r", "verify"):
+    # p3c1 alone takes a fifth argument: the desired image parameter read back right before the plan.
+    if len(argv) < 2 or argv[1] not in ("p3a", "p3a2", "p3a3", "p3a4", "p3a5", "p3a6", "p3c0", "p3a7", "p3a8", "p3c", "p3r", "p3c1", "verify") or len(argv) != (6 if argv[1] == "p3c1" else 5):
         print(USAGE, file=sys.stderr)
         return 2
     try:
-        result = verify(*argv[2:]) if argv[1] == "verify" else gate(*argv[2:], mode=argv[1])
+        if argv[1] == "verify":
+            result = verify(*argv[2:])
+        elif argv[1] == "p3c1":
+            result = gate(*argv[2:5], mode="p3c1", read_back=argv[5])
+        else:
+            result = gate(*argv[2:], mode=argv[1])
         print(json.dumps(result, sort_keys=True))
         return 0
     except (Rejected, ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as error:

@@ -187,7 +187,8 @@ EventBridge Scheduler と EventBridge が 5 つの Step Functions workflow を�
 - **自動 failover / failback**: 2026-12-07 に、Spot を待てない時刻の起動で On-Demand host を自動で起動して origin とし、1 時間後の 11:00 の tick から手動の操作なしで Spot へ戻りました。
 - **初めての本番 Spot 中断（2026-12-08）**: 10:01 の中断警告を受けて On-Demand host を起動し、10:05 に EIP を移して origin とし、11:30〜11:34 に新しい Spot へ戻しました。いずれも手動の操作はありません。EIP がどの host にも関連付いていない時間は、観測で 52 秒以上、推定で約 1.5 分です。利用者側への影響は計測していません。周辺の実行 5 件が `FAILED` で終了して通知し、その修正は同日 18:08 に AWS へ適用し、19:39 の convergence plan は `No changes` でした（[開発状況](#開発状況とロードマップ)）。
 - **2 回目の本番 Spot 中断（2026-12-08 18:08）**: #115 の適用（18:08:22〜18:08:30）の直後、18:08:31 に中断警告を受けました。On-Demand host を起動して 18:11 に EIP を移して origin とし、19:30 の tick から 19:31〜19:32 に新しい Spot へ戻しました。手動の操作はなく、18:00 から convergence plan までの実行はすべて `SUCCEEDED` で終了しました。適用と中断の時刻は重なっていますが、因果関係は確認していません。EIP が関連付いていない時間と利用者側への影響は計測していません。
-- **3 回目の本番 Spot 中断（2026-12-09）**: 09:19:12 の中断警告を受けて On-Demand host を起動し、09:21:50 に EIP を移して origin とし、10:30 の tick から 10:31:41 に新しい Spot へ戻しました（On-Demand host は 10:32:37 に停止）。手動の操作はなく、当日の `origin-guard` / `od-standby` の実行はすべて `SUCCEEDED` で終了しました。後継 Spot の起動は容量不足で 1 回失敗し、7 秒後の再試行で成功しました。EIP が関連付いていない時間は約 35 秒（実測）です。Spot host の draining で API の task が警告の直後に停止したため、API の不在は約 2 分 33 秒（推定）です。failback は EIP の再関連付けだけで切り替えました。外部からの HTTP probe はしておらず、利用者側の実際の停止時間は計測していません（[記録](docs/architecture/aws-demo.md#2026-12-09)）。
+- **3 回目の本番 Spot 中断（2026-12-09）**: 09:19:12 の中断警告を受けて On-Demand host を起動し、09:21:50 に EIP を移して origin とし、10:30 の tick から 10:31:41 に新しい Spot へ戻しました（On-Demand host は 10:32:37 に停止）。手動の操作はなく、当日 12:01 までの `origin-guard` / `od-standby` の実行はすべて `SUCCEEDED` で終了しました。後継 Spot の起動は容量不足で 1 回失敗し、7 秒後の再試行で成功しました。EIP が関連付いていない時間は約 35 秒（実測）です。Spot host の draining で API の task が警告の直後に停止したため、API の不在は約 2 分 33 秒（推定）です。failback は EIP の再関連付けだけで切り替えました。外部からの HTTP probe はしておらず、利用者側の実際の停止時間は計測していません（[記録](docs/architecture/aws-demo.md#2026-12-09)）。
+- **4 回目の本番 Spot 中断（2026-12-09 13:21）**: failover の EIP 関連付けが、終了中の Spot host のネットワークインターフェースと重なって 1 回失敗し、再試行されないまま `origin-guard` と `od-standby` が `FAILED` で終了して通知しました。復旧は手動の操作なしで 13:33 に完了しましたが、`degraded` からの復旧経路が readiness 済みの On-Demand host をいったん停止して再起動したため遅れました。EIP が関連付いていない時間は約 9 分（実測）、API の不在は約 12 分（推定）です。修正（確認済みの形式のエラーに限った再試行と、準備済みの On-Demand host の再利用）は review 中で、AWS には未適用です（[#138](https://github.com/nagi4757/ec-portfolio/issues/138)、[記録](docs/architecture/aws-demo.md#2026-12-09)）。
 
 ## CI/CD とセキュリティ
 
@@ -286,7 +287,7 @@ docs              アーキテクチャ設計、ADR、構成図
 - 認証・商品・カテゴリ・検索・カート・注文、Checkout と決済 orchestration、Refund orchestration と server-side reconcile
 - AWS Demo 環境の Terraform 化、GitHub OIDC、build-only CI、migration guard と release state 管理
 - ECS on EC2 Spot と Valkey sidecar、origin TLS state の S3 永続化
-- On-Demand cold standby と、Step Functions / DynamoDB による runtime 制御（5 workflow）。定時運用、自動 failover / failback、本番の Spot 中断（3 回）からの復旧を確認（[本番での実績](#本番での実績)）
+- On-Demand cold standby と、Step Functions / DynamoDB による runtime 制御（5 workflow）。定時運用、自動 failover / failback、本番の Spot 中断（4 回）からの復旧を確認（[本番での実績](#本番での実績)）
 - 独自ドメイン（`demo.yoonec.dev` / `admin.yoonec.dev` / `api.yoonec.dev`）: 2026-12-07 に適用し、HTTPS、API の応答、CORS を確認
 - 計測用 ECS stack の container 定義を本番と共通化（2026-12-08）
 - Store / Admin の日本語・韓国語表示: 2026-12-09 に Demo へ配信し、Store と Admin の各 7 画面で表示言語と異なる文字がないことを実画面で確認（[#117](https://github.com/nagi4757/ec-portfolio/issues/117)）
@@ -311,7 +312,9 @@ docs              アーキテクチャ設計、ADR、構成図
 
 ### 既知の課題
 
-現在、README に記載が必要な既知の不具合はありません。未解決の課題は [GitHub Issues](https://github.com/nagi4757/ec-portfolio/issues) で管理しています。
+- Spot 中断の failover で、EIP の関連付けが中断された Spot host のネットワークインターフェースの削除と重なると再試行されず、`degraded` からの復旧が準備済みの On-Demand host を停止・再起動します（2026-12-09 13:21 に発生）。修正は review 中で、AWS には未適用です（[#138](https://github.com/nagi4757/ec-portfolio/issues/138)）。
+
+そのほかの未解決の課題は [GitHub Issues](https://github.com/nagi4757/ec-portfolio/issues) で管理しています。
 
 ## 技術ドキュメント
 

@@ -740,7 +740,7 @@
       "Type": "Choice",
       "Choices": [
         {
-          "Condition": "{% $mode.state.S='failover-prep' and $holder!='${od_instance_id}' and $exists($tickDay.odStartedAt.N) and $millis()>=$number($tickDay.odStartedAt.N)+4800000 %}",
+          "Condition": "{% $mode.state.S='failover-prep' and $holder!='${od_instance_id}' and $exists($tickDay.odStartedAt.N) and $millis()>=$max([$number($tickDay.odStartedAt.N), $exists($tickDay.adoptedAt.N) ? $number($tickDay.adoptedAt.N) : 0])+4800000 %}",
           "Next": "BootstrapOrphan"
         },
         {
@@ -778,6 +778,10 @@
         {
           "Condition": "{% $mode.state.S='spot-active' and $instances[InstanceId='${od_instance_id}'][0].State.Name='running' and $exists($tickDay.failbackUntil.N) and $millis()<$number($tickDay.failbackUntil.N) %}",
           "Next": "FailbackOwnsOd"
+        },
+        {
+          "Condition": "{% $mode.state.S='degraded' and $holder='' and $instances[InstanceId='${od_instance_id}'][0].State.Name='running' and $db.DbInstanceStatus='available' and $exists($tickDay.odStartedAt.N) and $exists($tickDay.odDeadline.N) and $number($tickDay.odDeadline.N)-$millis()>=1200000 and ($not($exists($tickDay.adopts.N)) or $number($tickDay.adopts.N)<1) and ($mode.scope.S='rehearsal' or ($number($fromMillis($millis(),'[F1]','+0900'))<=5 and $fromMillis($millis(),'[H01]:[m01]','+0900')>='07:00' and $fromMillis($millis(),'[H01]:[m01]','+0900')<'21:40')) %}",
+          "Next": "ReadAdoptReady"
         },
         {
           "Condition": "{% $instances[InstanceId='${od_instance_id}'][0].State.Name='running' and $not($mode.state.S in ['failover-prep','od-active','failback']) %}",
@@ -1155,6 +1159,10 @@
     "Dispatch": {
       "Type": "Choice",
       "Choices": [
+        {
+          "Condition": "{% $dispatch='adopt' %}",
+          "Next": "FenceRequestAdopt"
+        },
         {
           "Condition": "{% $dispatch='orphan' %}",
           "Next": "OrphanSnapshot"
@@ -2046,6 +2054,16 @@
         },
         {
           "ErrorEquals": [
+            "Ec2.Ec2Exception"
+          ],
+          "Assign": {
+            "associateError": "{% $type($states.errorOutput.Error)='string' ? $states.errorOutput.Error : '' %}",
+            "associateCause": "{% $type($states.errorOutput.Cause)='string' ? $states.errorOutput.Cause : '' %}"
+          },
+          "Next": "ClassifyAssociateError"
+        },
+        {
+          "ErrorEquals": [
             "States.ALL"
           ],
           "Next": "Failure"
@@ -2055,6 +2073,16 @@
         "attempts": 0
       },
       "TimeoutSeconds": 60
+    },
+    "ClassifyAssociateError": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Condition": "{% ($eni := $substringBefore($substringAfter($associateCause, \"The networkInterface ID '\"), \"'\"); $associateError = 'Ec2.Ec2Exception' and $contains($associateCause, /^The networkInterface ID 'eni-[0-9a-f]{8,17}' does not exist \\(Service: Ec2, Status Code: 400, Request ID: [0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\\)( \\(SDK Attempt Count: [0-9]+\\))?$/) and $count($addresses) = 1 and $addresses[0].NetworkInterfaceId = $eni and $eni != '${od_eni_id}' and $not($eni in $instances[InstanceId=$target].NetworkInterfaces.NetworkInterfaceId) and $holder != $target and $holder != '${od_instance_id}' and ($holder = '' or $instances[InstanceId=$holder][0].State.Name in ['shutting-down','terminated'])) %}",
+          "Next": "AssociateFailure"
+        }
+      ],
+      "Default": "Failure"
     },
     "AssociateFailure": {
       "Type": "Pass",
@@ -5263,7 +5291,7 @@
       "Type": "Choice",
       "Choices": [
         {
-          "Condition": "{% $holder!='${od_instance_id}' and $exists($orphanDay.odStartedAt.N) and $millis()>=$number($orphanDay.odStartedAt.N)+4800000 %}",
+          "Condition": "{% $holder!='${od_instance_id}' and $exists($orphanDay.odStartedAt.N) and $millis()>=$max([$number($orphanDay.odStartedAt.N), $exists($orphanDay.adoptedAt.N) ? $number($orphanDay.adoptedAt.N) : 0])+4800000 %}",
           "Next": "OrphanDegraded"
         }
       ],
@@ -5427,6 +5455,212 @@
           "MaxAttempts": 2,
           "BackoffRate": 2,
           "JitterStrategy": "FULL"
+        }
+      ],
+      "TimeoutSeconds": 60
+    },
+    "ReadAdoptReady": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:getItem",
+      "Arguments": {
+        "TableName": "${table_name}",
+        "Key": {
+          "pk": {
+            "S": "ready#${od_instance_id}"
+          }
+        },
+        "ConsistentRead": true
+      },
+      "Next": "AdoptChoice",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "States.TaskFailed"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 2,
+          "BackoffRate": 2
+        }
+      ],
+      "Assign": {
+        "adoptReady": "{% $exists($states.result.Item) ? $states.result.Item : {} %}"
+      },
+      "TimeoutSeconds": 60,
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "Failure"
+        }
+      ]
+    },
+    "AdoptChoice": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Condition": "{% $adoptReady.instanceId.S='${od_instance_id}' and $exists($adoptReady.readyAt.N) and $number($adoptReady.readyAt.N)>=$number($tickDay.odStartedAt.N) and $number($adoptReady.readyAt.N)>=$toMillis($instances[InstanceId='${od_instance_id}'][0].LaunchTime) and $adoptReady.sha.S=$liveSha and $adoptReady.taskDefinition.S=$tdArn %}",
+          "Next": "BootstrapAdopt"
+        }
+      ],
+      "Default": "BootstrapStop"
+    },
+    "BootstrapAdopt": {
+      "Type": "Pass",
+      "Assign": {
+        "dispatch": "adopt"
+      },
+      "Next": "BootstrapGate"
+    },
+    "FenceRequestAdopt": {
+      "Type": "Task",
+      "Comment": "Atomic arming/mode/maintenance and lease fence; TTL is never authorization.",
+      "Resource": "arn:aws:states:::aws-sdk:dynamodb:transactWriteItems",
+      "Arguments": {
+        "TransactItems": [
+          {
+            "ConditionCheck": {
+              "TableName": "${table_name}",
+              "Key": {
+                "pk": {
+                  "S": "maintenance"
+                }
+              },
+              "ConditionExpression": "attribute_not_exists(pk)"
+            }
+          },
+          {
+            "ConditionCheck": {
+              "TableName": "${table_name}",
+              "Key": {
+                "pk": {
+                  "S": "mode"
+                }
+              },
+              "ConditionExpression": "attribute_exists(enabled) AND enabled = :yes AND #scope = :scope AND approvalRef = :approval AND (#scope = :production OR (#scope = :rehearsal AND armedUntil = :armedUntil AND armedUntil > :nowUtc)) AND #state IN (:s0) AND :currentRedrive = :zero AND :writeUntil > :nowMs",
+              "ExpressionAttributeNames": {
+                "#scope": "scope",
+                "#state": "state"
+              },
+              "ExpressionAttributeValues": {
+                ":yes": {
+                  "Bool": true
+                },
+                ":scope": {
+                  "S": "{% $mode.scope.S %}"
+                },
+                ":approval": {
+                  "S": "{% $mode.approvalRef.S %}"
+                },
+                ":production": {
+                  "S": "production"
+                },
+                ":rehearsal": {
+                  "S": "rehearsal"
+                },
+                ":armedUntil": {
+                  "S": "{% $exists($mode.armedUntil.S) ? $mode.armedUntil.S : '' %}"
+                },
+                ":nowUtc": {
+                  "S": "{% $fromMillis($millis()) %}"
+                },
+                ":currentRedrive": {
+                  "N": "{% $string($exists($states.context.Execution.RedriveCount) ? $states.context.Execution.RedriveCount : 0) %}"
+                },
+                ":zero": {
+                  "N": "0"
+                },
+                ":writeUntil": {
+                  "N": "{% $string($writeUntil) %}"
+                },
+                ":nowMs": {
+                  "N": "{% $string($millis()) %}"
+                },
+                ":s0": {
+                  "S": "degraded"
+                }
+              }
+            }
+          },
+          {
+            "Update": {
+              "TableName": "${table_name}",
+              "Key": {
+                "pk": {
+                  "S": "lock#runtime"
+                }
+              },
+              "UpdateExpression": "SET lastWrite = :label, lastWriteAt = :now",
+              "ConditionExpression": "#owner = :owner AND lockToken = :token AND expiresAt > :minExpiry AND writeUntil = :writeUntil AND writeUntil > :now AND redriveCount = :zero AND :currentRedrive = :zero",
+              "ExpressionAttributeNames": {
+                "#owner": "owner"
+              },
+              "ExpressionAttributeValues": {
+                ":owner": {
+                  "S": "{% $states.context.Execution.Id %}"
+                },
+                ":token": {
+                  "S": "{% $token %}"
+                },
+                ":minExpiry": {
+                  "N": "{% $string($millis() + ${write_margin_ms}) %}"
+                },
+                ":writeUntil": {
+                  "N": "{% $string($writeUntil) %}"
+                },
+                ":now": {
+                  "N": "{% $string($millis()) %}"
+                },
+                ":zero": {
+                  "N": "0"
+                },
+                ":label": {
+                  "S": "FenceRequestAdopt"
+                },
+                ":currentRedrive": {
+                  "N": "{% $string($exists($states.context.Execution.RedriveCount) ? $states.context.Execution.RedriveCount : 0) %}"
+                }
+              }
+            }
+          }
+        ]
+      },
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "Failure"
+        }
+      ],
+      "Next": "RequestAdopt",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "DynamoDb.TransactionCanceledException"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 2,
+          "BackoffRate": 2,
+          "JitterStrategy": "FULL"
+        }
+      ],
+      "TimeoutSeconds": 60
+    },
+    "RequestAdopt": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:sfn:startExecution",
+      "Arguments": {
+        "StateMachineArn": "{% ($assert(($exists($states.context.Execution.RedriveCount) ? $states.context.Execution.RedriveCount : 0)=0 and $millis()<$writeUntil,'Redriven or expired write Task'); \"${od_standby_arn}\") %}",
+        "Input": "{% $string({\"trigger\":\"manual\",\"scheduledTime\":'manual-' & $states.context.Execution.Id & '-RequestAdopt',\"action\":\"supervise\",\"reason\":\"unheld-od-adopt\"}) %}"
+      },
+      "Next": "Release",
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "Failure"
         }
       ],
       "TimeoutSeconds": 60

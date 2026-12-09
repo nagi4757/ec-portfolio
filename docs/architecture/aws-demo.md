@@ -492,6 +492,26 @@ Not confirmed:
 - The outage seen by users. No external probe was run, and the read role cannot read the CloudFront metrics.
 - The Spring start time and the API stop time on the On-Demand host.
 
+- **Fourth production Spot interruption (13:21), recovered with a delay** ([#138](https://github.com/nagi4757/ec-portfolio/issues/138)).
+
+| Time (JST) | Event |
+|---|---|
+| 13:21:34 | Spot interruption warning; `od-standby` starts the failover |
+| 13:21:42 | On-Demand host started (the day's second start) |
+| 13:23:04 | On-Demand host readiness passed; the promotion child starts |
+| 13:23:56–13:24:18 | Spot host terminated by the group |
+| 13:24:10–13:24:11 | Elastic IP association failed once (the address still named the terminating Spot host's network interface); `origin-guard` `FAILED`, mode `degraded` |
+| 13:29:58 | `od-standby` reached the end of its promotion wait: `FAILED` |
+| 13:30:07 | The 13:30 tick stopped the ready On-Demand host (`degraded` with no Elastic IP holder) |
+| 13:30:53 | On-Demand host started again (the day's third start) |
+| 13:33:22 | Elastic IP associated to the On-Demand host (`od-active` at 13:33:33) |
+
+Two executions ended `FAILED` and alerted. Recovery completed without a manual step. Three Spot launches between 13:24:01 and 13:24:22 failed for lack of capacity, and the launch at 13:24:32 succeeded; this was independent of the workflow failures.
+
+Measured: the Elastic IP had no association for about 9 minutes (it lost the Spot host between 13:24:06 and 13:24:21 and was associated at 13:33:22). Estimated: the API was absent for about 12 minutes, from the Spot host's drain (assumed at the same point as in the morning) to the association. With three starts used, failback was not selected, and the day ran on the On-Demand host until day-close.
+
+Causes, confirmed from the execution histories: with the AWS SDK integration every EC2 error is named `Ec2.Ec2Exception`, so the catch that should have retried the association did not match. The recovery from `degraded` stopped and restarted an On-Demand host that had already passed its readiness. The fix (a retry limited to the observed error, and adoption of the ready On-Demand host) is described in the [Demo root README](../../infra/terraform/demo/README.md#phase-6c-5c-p3-c1-the-spot-interruption-of-2026-12-09-1321); it is not applied yet.
+
 ### Verified only offline
 
 - The runtime changes applied on 2026-12-08 (no `FAILED` or SNS alert for non-failure events, the failback lease race, no early recovery of an On-Demand host that a prepare is starting) pass 442 ASL replay tests and 1,018 mutants; their production effect is confirmed in normal operation.
