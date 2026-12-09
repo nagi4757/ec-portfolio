@@ -200,7 +200,7 @@ export default function OrderDetailPage() {
                 {order.shippingAddress ? (
                     <address style={{ fontStyle: 'normal', lineHeight: 1.7 }}>
                         <div>{order.shippingAddress.recipientName}</div>
-                        <div>〒{order.shippingAddress.postalCode}</div>
+                        <div>{t('address.postalCode', { postalCode: order.shippingAddress.postalCode })}</div>
                         <div>
                             {order.shippingAddress.prefecture} {order.shippingAddress.city}
                         </div>
@@ -219,17 +219,17 @@ export default function OrderDetailPage() {
                         <div style={{ flex: 1 }}>
                             <div style={{ fontWeight: 600 }}>{item.name}</div>
                             <div style={{ color: '#555', fontSize: 14 }}>
-                                {t('store.money.amount', { amount: item.price })} × {item.quantity}
+                                {t('money.JPY', { amount: item.price })} × {item.quantity}
                             </div>
                         </div>
-                        <div style={{ fontWeight: 700 }}>{t('store.money.amount', { amount: item.lineAmount })}</div>
+                        <div style={{ fontWeight: 700 }}>{t('money.JPY', { amount: item.lineAmount })}</div>
                     </div>
                 ))}
             </div>
 
             <div style={{ marginTop: 20, borderTop: '1px solid #eee', paddingTop: 16, textAlign: 'right' }}>
                 <span style={{ fontSize: 18, fontWeight: 700 }}>
-                    {t('store.order.total', { amount: t('store.money.amount', { amount: order.totalAmount }) })}
+                    {t('store.order.total', { amount: t('money.JPY', { amount: order.totalAmount }) })}
                 </span>
             </div>
 

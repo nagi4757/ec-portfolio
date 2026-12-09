@@ -83,7 +83,7 @@ export default function ProductDetailPage() {
                 <div>
                     <h1 style={{ marginTop: 0 }}>{data.name}</h1>
                     <div style={{ fontSize: 20, fontWeight: 700, margin: '8px 0 16px' }}>
-                        {t('store.money.amount', { amount: data.price })}
+                        {t('money.JPY', { amount: data.price })}
                     </div>
                     <div style={{ marginBottom: 12, color: data.stockQuantity === 0 ? 'crimson' : '#2f855a' }}>
                         {data.stockQuantity === 0

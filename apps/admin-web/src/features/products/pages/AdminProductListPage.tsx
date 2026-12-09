@@ -89,7 +89,7 @@ export default function AdminProductListPage() {
                             <tr key={p.id}>
                                 <td>{p.id}</td>
                                 <td>{p.name}</td>
-                                <td>{p.price.toLocaleString()}</td>
+                                <td>{t('money.JPY', { amount: p.price })}</td>
                                 <td>
                                     {p.stockQuantity === 0
                                         ? t('admin.product.outOfStock')

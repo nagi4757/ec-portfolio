@@ -136,7 +136,7 @@ export default function CartPage() {
                             <div key={item.productId} style={row}>
                                 <div style={{ flex: 1 }}>
                                     <div style={{ fontWeight: 600 }}>{item.name}</div>
-                                    <div style={{ color: '#555', fontSize: 14 }}>{t('store.money.amount', { amount: item.price })}</div>
+                                    <div style={{ color: '#555', fontSize: 14 }}>{t('money.JPY', { amount: item.price })}</div>
                                     {!item.available ? (
                                         <>
                                             <div style={{ color: 'crimson', fontSize: 13, fontWeight: 600 }}>
@@ -169,7 +169,7 @@ export default function CartPage() {
                                 </div>
 
                                 <div style={lineAmount}>
-                                    {t('store.money.amount', { amount: item.lineAmount })}
+                                    {t('money.JPY', { amount: item.lineAmount })}
                                 </div>
 
                                 <button onClick={() => removeItem(item.productId)}>{t('store.cart.remove')}</button>
@@ -180,7 +180,7 @@ export default function CartPage() {
                     <div style={{ marginTop: 20, borderTop: '1px solid #eee', paddingTop: 14 }}>
                         <div>{t('store.cart.totalQuantity', { count: cart?.totalQuantity ?? 0 })}</div>
                         <div style={{ fontSize: 20, fontWeight: 700 }}>
-                            {t('store.cart.totalAmount', { amount: t('store.money.amount', { amount: cart?.totalAmount ?? 0 }) })}
+                            {t('store.cart.totalAmount', { amount: t('money.JPY', { amount: cart?.totalAmount ?? 0 }) })}
                         </div>
                         <div style={{ marginTop: 10, display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                             <button onClick={clearCart}>{t('store.cart.clear')}</button>

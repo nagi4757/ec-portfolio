@@ -1,5 +1,6 @@
 import { readdirSync, readFileSync } from 'node:fs'
 import { join, relative } from 'node:path'
+import i18next from 'i18next'
 import { describe, expect, it } from 'vitest'
 import { commonResources } from '@ec/i18n'
 import { storeJa } from '@/i18n/locales/ja'
@@ -9,13 +10,14 @@ import { storeKo } from '@/i18n/locales/ko'
 // both locales define the same keys, and no component hardcodes UI text.
 
 const SOURCE_ROOT = join(process.cwd(), 'src')
-const KEY_NAMESPACES = ['store', 'actions', 'language']
+const KEY_NAMESPACES = ['store', 'actions', 'language', 'money', 'address']
 // The brand name reads the same in every locale.
 const ALLOWED_JSX_TEXT = new Set(['EC Store'])
 // Text between a closing '>' (not an arrow) and the next '<'. Code-like characters end
 // the match so that a generic type followed by an expression is not taken for text.
 const JSX_TEXT = /(?<![=-])>\s*([^<>{}()=;\s][^<>{}()=;]*?)\s*</g
-const LOCALE_SCRIPT = /[぀-ヿ㐀-鿿가-힣ᄀ-ᇿ㄰-㆏]/
+// Includes the CJK symbols block, so a hardcoded postal mark (〒) is caught too.
+const LOCALE_SCRIPT = /[\u3000-\u303f぀-ヿ㐀-鿿가-힣ᄀ-ᇿ㄰-㆏]/
 
 const bundles = {
     ja: { ...commonResources.ja, ...storeJa },
@@ -34,6 +36,16 @@ function flatten(node: unknown, prefix = ''): Map<string, unknown> {
         entries.set(prefix, node)
     }
     return entries
+}
+
+async function translator(locale: keyof typeof bundles) {
+    const instance = i18next.createInstance()
+    await instance.init({
+        resources: { [locale]: { translation: bundles[locale] } },
+        lng: locale,
+        interpolation: { escapeValue: false },
+    })
+    return instance.t
 }
 
 function placeholders(text: unknown): string[] {
@@ -94,6 +106,32 @@ describe('store translation resources', () => {
     })
 })
 
+// Guards issue #133: an amount reads in the currency it is in, whatever the reader's
+// language. The store sells in yen only (the API's CHECKOUT_CURRENCY).
+describe('amount and postal code formats', () => {
+    it('show yen amounts in yen in every locale', async () => {
+        expect((await translator('ja'))('money.JPY', { amount: 1200 })).toBe('1,200円')
+        expect((await translator('ko'))('money.JPY', { amount: 1200 })).toBe('1,200엔')
+    })
+
+    it('format the postal code for each locale', async () => {
+        expect((await translator('ja'))('address.postalCode', { postalCode: '920-0000' })).toBe('〒920-0000')
+        expect((await translator('ko'))('address.postalCode', { postalCode: '920-0000' })).toBe('우편번호 920-0000')
+    })
+
+    it('format amounts only under money.<currency code>', () => {
+        for (const locale of ['ja', 'ko'] as const) {
+            const amountKeys = [...flat[locale]]
+                .filter(([, text]) => /\{\{\s*amount\s*,\s*number/.test(String(text)))
+                .map(([key]) => key)
+            expect(amountKeys.length, locale).toBeGreaterThan(0)
+            for (const key of amountKeys) {
+                expect(key, `${locale}: ${key}`).toMatch(/^money\.[A-Z]{3}$/)
+            }
+        }
+    })
+})
+
 describe('store components', () => {
     it('contain no hardcoded Japanese or Korean text', () => {
         const offending = files.flatMap(({ name, code }) =>
@@ -126,6 +164,12 @@ describe('store components', () => {
         expect(offending).toEqual([])
     })
 
+    it('format amounts through the money resources, not the browser locale', () => {
+        const offending = files.filter(({ code }) => /\.toLocaleString\(/.test(code)).map(({ name }) => name)
+
+        expect(offending).toEqual([])
+    })
+
     it('flag hardcoded text when it is reintroduced', () => {
         const sample = withoutComments([
             '// 한국어 comment is ignored',
@@ -136,6 +180,7 @@ describe('store components', () => {
 
         expect(LOCALE_SCRIPT.test(sample.split('\n')[0])).toBe(false)
         expect(LOCALE_SCRIPT.test(sample.split('\n')[1])).toBe(true)
+        expect(LOCALE_SCRIPT.test('<div>〒{postalCode}</div>')).toBe(true)
         expect([...sample.matchAll(JSX_TEXT)].map((m) => m[1]))
             .toEqual(['상품 목록', 'Loading...'])
     })

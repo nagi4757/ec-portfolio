@@ -1,8 +1,5 @@
 export const storeJa = {
     store: {
-        money: {
-            amount: '{{amount, number}}円',
-        },
         navigation: {
             cart: 'カート',
             myOrders: '注文履歴',
