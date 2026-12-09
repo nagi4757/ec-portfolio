@@ -14,7 +14,8 @@ export default function AdminLayout({ children }: Props) {
     const user = authStore.getUser()
 
     function handleLogout() {
-        authStore.clear()
+        // A Cognito sign-out leaves for the managed login logout and comes back to '/'.
+        void authStore.signOut()
         navigate('/login', { replace: true })
     }
 

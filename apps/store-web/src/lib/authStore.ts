@@ -1,3 +1,7 @@
+import { cognitoMember, cognitoSession } from '@/lib/cognitoAuth'
+
+// The legacy sign-in keeps its token and user in localStorage. A Cognito
+// sign-in keeps both in memory (cognitoAuth) and takes precedence here.
 const TOKEN_KEY = 'store_access_token'
 const USER_KEY = 'store_user'
 
@@ -13,6 +17,8 @@ export const authStore = {
         return localStorage.getItem(TOKEN_KEY)
     },
     getUser(): AuthUser | null {
+        const member = cognitoMember.get()
+        if (member) return member
         try {
             const raw = localStorage.getItem(USER_KEY)
             const user: unknown = raw ? JSON.parse(raw) : null
@@ -36,6 +42,11 @@ export const authStore = {
         localStorage.removeItem(USER_KEY)
     },
     isLoggedIn(): boolean {
-        return !!this.getToken()
+        return cognitoMember.get() !== null || !!this.getToken()
+    },
+    /** Signs out of whichever sign-in is active. A Cognito sign-out leaves the page. */
+    async signOut() {
+        this.clear()
+        if (cognitoSession?.isSignedIn()) await cognitoSession.signOut()
     },
 }

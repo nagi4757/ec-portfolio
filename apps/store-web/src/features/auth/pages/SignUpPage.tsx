@@ -4,8 +4,15 @@ import { authApi } from '@/features/auth/api'
 import { authStore } from '@/lib/authStore'
 import { ApiError } from '@/lib/api'
 import { useTranslation } from 'react-i18next'
+import CognitoSignUp from '@/features/auth/components/CognitoSignUp'
+import { cognitoSession } from '@/lib/cognitoAuth'
 
+// With Cognito sign-in on, new members sign up through managed login (ADR-002, P2).
 export default function SignUpPage() {
+    return cognitoSession ? <CognitoSignUp session={cognitoSession} /> : <LegacySignUpForm />
+}
+
+function LegacySignUpForm() {
     const navigate = useNavigate()
     const { t } = useTranslation()
     const [name, setName] = useState('')

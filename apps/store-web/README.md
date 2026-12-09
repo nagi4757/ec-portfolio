@@ -27,6 +27,45 @@ VITE_API_BASE_URL=https://api.example.invalid
 - Restart the dev server after changing env files. For production, set the value before building (for example in this app's ignored `.env.production.local`) and rebuild; changing the server environment cannot update an existing bundle.
 - The dev proxy is not included in `dist`. An empty production base requires a separately provided same-origin `/api` reverse proxy. Otherwise configure an explicit API origin.
 
+## Cognito sign-in (feature flag, off by default)
+
+`VITE_AUTH_COGNITO_ENABLED=true` turns on Amazon Cognito sign-in (ADR-002, step P2). With the flag off, or with a malformed value, the legacy screens stay as they are.
+
+| Variable | Value |
+|---|---|
+| `VITE_AUTH_COGNITO_ENABLED` | `true` to turn it on; anything else is off |
+| `VITE_COGNITO_MANAGED_LOGIN_URL` | `https://<prefix>.auth.<region>.amazoncognito.com` (Terraform output `cognito_managed_login_url`) |
+| `VITE_COGNITO_CLIENT_ID` | the Store app client ID (`cognito_app_client_ids.store`) |
+| `VITE_COGNITO_ACCOUNT_SETTINGS_ENABLED` | `true` requests `aws.cognito.signin.user.admin` for the account page. Turn it on only after that scope is added to the Store app client, which is a separate, approved Terraform change. |
+
+The callback URL is `<origin>/auth/callback` and the sign-out URL is `<origin>/`, as registered on the app client. The app client accepts only the custom domain, so the local dev server (`http://127.0.0.1:5174`) cannot complete a real sign-in.
+
+### Pages
+
+| Function | Where |
+|---|---|
+| Sign-in (`/login`) | Managed login. The page explains that the login ID is the email address. Until existing members are linked (P3), the legacy form stays below it. |
+| Sign-up (`/signup`), email code and resend | Managed login (`/signup`). After the first sign-in, `/auth/callback` asks for a name and calls `POST /api/user/auth/registration`. The email address comes from Cognito through the API, never from this page. |
+| Forgotten login ID (`/help/login-id`) | Guidance only. It never looks up an account or says whether an address is registered. |
+| Forgotten password (`/help/password`) | Managed login (`/forgotPassword`). After the reset, the callback says that the reset is done. |
+| Account page (`/mypage`), email change, password change | Email change: `UpdateUserAttributes`, then `VerifyUserAttribute`, then `POST /api/user/auth/email-sync`. Password change: `ChangePassword`. Both need the account settings scope; without it the pages say that the function is unavailable. Passwords and codes go to Cognito only. |
+| Sign-out | The header and the account page |
+
+### How the session works
+
+The shared package `packages/auth` (`@ec/auth`) does the OIDC work for both apps:
+
+- Sign-in uses the authorization code grant with PKCE (S256), `state` and `nonce`, through `oidc-client-ts`' `OidcClient`. The managed login endpoints come from `VITE_COGNITO_MANAGED_LOGIN_URL`; nothing is discovered at run time.
+- `sessionStorage` holds only the PKCE verifier, `state` and `nonce` of the redirect in flight. They are removed when the callback completes or fails, or when a new sign-in starts.
+- Tokens are kept in memory only, never in `localStorage`, `sessionStorage` or a cookie. A reload goes back through managed login, which signs in again without a password while its one-hour session lasts.
+- The access token is refreshed when less than 60 seconds remain, one request at a time. Cognito rotates the refresh token with no grace period, so a refused or lost refresh is never retried: the session ends and the app shows the sign-in page with a session-expired message.
+- A 401 from the API for a Cognito token ends the session in the same way. The exception is `IDENTITY_NOT_LINKED`, which the callback handles.
+- `returnTo` accepts only a path on this site, not an absolute URL, `//host`, a backslash or a sign-in path.
+- Sign-out works in three steps:
+  1. it revokes the refresh token (`/oauth2/revoke`, up to 3 seconds);
+  2. it clears the tokens in memory;
+  3. it leaves for managed login's `/logout`, which comes back to `/`.
+
 ## API and authentication assumptions
 
 The client sends `Authorization: Bearer <token>` when a saved token exists, and `Content-Type: application/json` for JSON request bodies. It does not enable cross-origin cookie credentials.
@@ -61,6 +100,13 @@ Build runs `tsc -b` before Vite. It checks TypeScript and creates `apps/store-we
 
 - Product list/detail: loading, empty, not-found, and inactive product handling.
 - Signup/login: success, duplicate email, wrong credentials, connection failure, and expired sessions.
+- Cognito, on the Demo once the user pool exists:
+  - Managed login in `ja` and `ko`.
+  - Sign-up and its code, and the first TOTP registration.
+  - The registration on the callback.
+  - The `/signup` and `/forgotPassword` pages keeping PKCE and `state` (not verified offline).
+  - Refresh and its rotation.
+  - Sign-out ending the managed login session.
 - Cart: stock limits, inactive items, removal, and no per-product detail requests.
 - Checkout: required shipping address, order creation, insufficient stock, and failure feedback.
 - Order list/detail: shipping snapshot, legacy null address, permitted cancellation, and 409 feedback.
