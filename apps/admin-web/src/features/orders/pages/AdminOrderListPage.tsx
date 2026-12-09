@@ -114,7 +114,7 @@ export default function AdminOrderListPage() {
                                             </span>
                                         </td>
                                         <td style={{ ...td, fontWeight: 600 }}>
-                                            {t('admin.money.amount', { amount: order.totalAmount })}
+                                            {t('money.JPY', { amount: order.totalAmount })}
                                         </td>
                                         <td style={td}>{order.createdAt ?? '-'}</td>
                                         <td style={td}>

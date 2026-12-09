@@ -171,12 +171,12 @@ export default function CheckoutPage() {
                 {cart.items.map((item) => (
                     <div key={item.productId} style={summaryRowStyle}>
                         <span>{item.name} × {item.quantity}</span>
-                        <strong>{t('store.money.amount', { amount: item.lineAmount })}</strong>
+                        <strong>{t('money.JPY', { amount: item.lineAmount })}</strong>
                     </div>
                 ))}
                 <div style={{ ...summaryRowStyle, borderTop: '1px solid #e5e7eb', paddingTop: 12 }}>
                     <strong>{t('store.checkout.total')}</strong>
-                    <strong>{t('store.money.amount', { amount: cart.totalAmount })}</strong>
+                    <strong>{t('money.JPY', { amount: cart.totalAmount })}</strong>
                 </div>
             </section>
 

@@ -43,7 +43,7 @@ Kotlin / Spring Boot와 React / TypeScript로 구축한 EC 사이트 포트폴�
 | API | <https://api.yoonec.dev> |
 
 - **가동 시간**: API는 평일 08:00~22:00 JST에 가동합니다. 야간과 주말에는 API를 정지합니다. Store / Admin은 S3 + CloudFront이므로 항상 표시되지만, API가 정지된 동안에는 데이터를 불러올 수 없습니다.
-- **표시 언어**: UI 기본값은 일본어이며, Store / Admin 모두 일본어와 한국어를 전환할 수 있습니다. 화면 문구는 모두 ja / ko 번역 리소스에서 표시하며, 키 일치와 하드코딩 여부를 테스트로 확인합니다.
+- **표시 언어**: UI 기본값은 일본어이며, Store / Admin 모두 일본어와 한국어를 전환할 수 있습니다. 화면 문구는 모두 ja / ko 번역 리소스에서 표시하며, 키 일치와 하드코딩 여부를 테스트로 확인합니다. 금액은 표시 언어가 아니라 통화(JPY)에 따라 형식을 정하므로, 한국어에서도 엔으로 표시합니다(예: 1,200円 / 1,200엔).
 - **도메인**: 3개의 CloudFront distribution에 독자 도메인을 설정했습니다. CloudFront 기본 도메인(`*.cloudfront.net`)도 유효하며, frontend의 API 호출과 runtime end-to-end 확인에는 이쪽을 사용합니다.
 - **릴리스 반영**: DB migration을 포함한 release는 안전 확인을 위해 수동 release 대상이 되므로, Demo 반영이 main보다 늦어질 수 있습니다.
 

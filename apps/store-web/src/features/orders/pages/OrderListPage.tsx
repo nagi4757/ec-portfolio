@@ -75,7 +75,7 @@ export default function OrderListPage() {
                                 <div style={{ marginTop: 8, display: 'flex', justifyContent: 'space-between', fontSize: 14, color: '#555', gap: 8, flexWrap: 'wrap' }}>
                                     <span>{order.createdAt ?? '-'}</span>
                                     <span style={{ fontWeight: 700, color: '#111' }}>
-                                        {t('store.money.amount', { amount: order.totalAmount })}
+                                        {t('money.JPY', { amount: order.totalAmount })}
                                     </span>
                                 </div>
                             </div>

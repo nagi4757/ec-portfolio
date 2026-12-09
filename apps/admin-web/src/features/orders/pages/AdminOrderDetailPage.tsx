@@ -174,7 +174,7 @@ export default function AdminOrderDetailPage() {
                 </div>
                 <div>
                     <div style={label}>{t('admin.order.columns.totalAmount')}</div>
-                    <div style={{ fontWeight: 700 }}>{t('admin.money.amount', { amount: order.totalAmount })}</div>
+                    <div style={{ fontWeight: 700 }}>{t('money.JPY', { amount: order.totalAmount })}</div>
                 </div>
                 <div>
                     <div style={label}>{t('admin.order.columns.changeStatus')}</div>
@@ -233,7 +233,7 @@ export default function AdminOrderDetailPage() {
                 {order.shippingAddress ? (
                     <address style={{ fontStyle: 'normal', lineHeight: 1.7 }}>
                         <div>{order.shippingAddress.recipientName}</div>
-                        <div>〒{order.shippingAddress.postalCode}</div>
+                        <div>{t('address.postalCode', { postalCode: order.shippingAddress.postalCode })}</div>
                         <div>{order.shippingAddress.prefecture} {order.shippingAddress.city}</div>
                         <div>{order.shippingAddress.addressLine1}</div>
                         {order.shippingAddress.addressLine2 && <div>{order.shippingAddress.addressLine2}</div>}
@@ -261,9 +261,9 @@ export default function AdminOrderDetailPage() {
                             <tr key={item.productId} style={{ borderBottom: '1px solid #eee' }}>
                                 <td style={td}>{item.productId}</td>
                                 <td style={td}>{item.name}</td>
-                                <td style={td}>{t('admin.money.amount', { amount: item.price })}</td>
+                                <td style={td}>{t('money.JPY', { amount: item.price })}</td>
                                 <td style={td}>{item.quantity}</td>
-                                <td style={{ ...td, fontWeight: 600 }}>{t('admin.money.amount', { amount: item.lineAmount })}</td>
+                                <td style={{ ...td, fontWeight: 600 }}>{t('money.JPY', { amount: item.lineAmount })}</td>
                             </tr>
                         ))}
                     </tbody>

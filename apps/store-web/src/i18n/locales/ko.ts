@@ -1,8 +1,5 @@
 export const storeKo = {
     store: {
-        money: {
-            amount: '{{amount, number}}원',
-        },
         navigation: {
             cart: '장바구니',
             myOrders: '내 주문',
