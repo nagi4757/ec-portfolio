@@ -8,13 +8,19 @@ What the checks hold, and why:
   - Only the resource types the Apply role may create and update ("Cognito user pool permissions" in
     infra/terraform/access/README.md), nowhere else in the Demo root, each with prevent_destroy because
     the role has no delete permission. No Cognito user, membership or data source in Terraform.
-  - The pool: Essentials tier, deletion protection, TOTP as the only MFA factor, Cognito's own email
-    sender, no Lambda trigger, and tag keys within the role's aws:TagKeys condition.
+  - The pool: Essentials tier, deletion protection, MFA required with TOTP as the only factor, the
+    password as the only first factor, Cognito's own email sender, no Lambda trigger, and tag keys within
+    the role's aws:TagKeys condition.
   - The clients: public (no secret), authorization code only, openid/email scopes, Cognito users only,
-    token revocation and refresh token rotation, no password flow, and callback and sign-out URLs that
-    are exact HTTPS URLs on the client's own custom domain.
+    token revocation and refresh token rotation, and callback and sign-out URLs that are exact HTTPS URLs
+    on the client's own custom domain.
+  - The SDK flows: listed explicitly (left out, Cognito turns on ALLOW_REFRESH_TOKEN_AUTH and the provider
+    keeps it), ALLOW_USER_AUTH only, and never ALLOW_REFRESH_TOKEN_AUTH while rotation is on: Cognito
+    requires that flow off for rotation. Head f9f558b listed exactly that flow with rotation on.
+  - Token lifetimes per client: Store at most 60 / 60 / 480 minutes, Admin at most 30 / 30 / 60, each
+    refresh lifetime longer than the access and ID lifetimes.
 A broken variant is the real source with one exact text edit (at each place the text occurs); each one
-must fail.
+must fail, and with the problem it was written for.
 """
 import re
 import sys
@@ -29,6 +35,8 @@ ALLOWED_TYPES = {"aws_cognito_user_pool", "aws_cognito_user_pool_domain", "aws_c
                  "aws_cognito_managed_login_branding", "aws_cognito_user_group"}
 ALLOWED_TAG_KEYS = {"Project", "Environment", "Owner", "Name"}
 CLIENTS = {"store", "admin"}
+# Upper bounds per client, in minutes: access, ID, refresh (ADR-002).
+TOKEN_LIMITS = {"store": (60, 60, 480), "admin": (30, 30, 60)}
 
 
 def blocks(text, header=r'(resource|data|locals|lifecycle|precondition|[a-z_]+)(\s+"[^"]*")*'):
@@ -142,8 +150,11 @@ def check(source, other_sources, common_tags):
         for key, value in expect.items():
             if attribute(pool, key) != value:
                 problems.append("user pool: %s must be %s" % (key, value))
-        if attribute(pool, "mfa_configuration") not in ('"OPTIONAL"', '"ON"'):
-            problems.append("user pool: mfa_configuration must be OPTIONAL or ON")
+        if attribute(pool, "mfa_configuration") != '"ON"':
+            problems.append("user pool: MFA must be required (mfa_configuration = \"ON\")")
+        policy = nested(pool, "sign_in_policy")
+        if len(policy) != 1 or strings(attribute(policy[0], "allowed_first_auth_factors")) != ["PASSWORD"]:
+            problems.append("user pool: the password must be the only first sign-in factor")
         totp = nested(pool, "software_token_mfa_configuration")
         if len(totp) != 1 or attribute(totp[0], "enabled") != "true":
             problems.append("user pool: TOTP MFA must be enabled")
@@ -185,16 +196,25 @@ def check(source, other_sources, common_tags):
             problems.append("%s: scopes must be openid and email only, got %s" % (where, sorted(scopes)))
         if strings(attribute(client, "supported_identity_providers")) != ["COGNITO"]:
             problems.append("%s: only Cognito users may sign in" % where)
-        flows = set(strings(attribute(client, "explicit_auth_flows")))
-        if "ALLOW_REFRESH_TOKEN_AUTH" not in flows or flows & {"ALLOW_USER_PASSWORD_AUTH",
-                                                              "ALLOW_ADMIN_USER_PASSWORD_AUTH", "ALLOW_CUSTOM_AUTH"}:
-            problems.append("%s: explicit_auth_flows must refresh and must not allow password or custom auth" % where)
+        rotation = nested(client, "refresh_token_rotation")
+        rotating = len(rotation) == 1 and attribute(rotation[0], "feature") == '"ENABLED"'
+        if not rotating:
+            problems.append("%s: refresh token rotation must be enabled" % where)
+        listed = attribute(client, "explicit_auth_flows")
+        flows = set(strings(listed))
+        if listed is None or not flows:
+            problems.append("%s: explicit_auth_flows must be listed; left out, Cognito turns on "
+                            "ALLOW_REFRESH_TOKEN_AUTH and the provider keeps it" % where)
+        if rotating and "ALLOW_REFRESH_TOKEN_AUTH" in flows:
+            problems.append("%s: ALLOW_REFRESH_TOKEN_AUTH is incompatible with refresh token rotation" % where)
+        if flows and flows != {"ALLOW_USER_AUTH"}:
+            problems.append("%s: ALLOW_USER_AUTH must be the only SDK flow, got %s" % (where, sorted(flows)))
+        for key in ("access_token", "id_token", "refresh_token"):
+            if attribute(client, "%s_validity" % key) != "each.value.%s_minutes" % key:
+                problems.append("%s: %s_validity must come from local.cognito_app_clients" % (where, key))
         if attribute(client, "callback_urls") != "[each.value.callback_url]" or \
                 attribute(client, "logout_urls") != "[each.value.logout_url]":
             problems.append("%s: callback and sign-out URLs must come from local.cognito_app_clients" % where)
-        rotation = nested(client, "refresh_token_rotation")
-        if len(rotation) != 1 or attribute(rotation[0], "feature") != '"ENABLED"':
-            problems.append("%s: refresh token rotation must be enabled" % where)
         units = nested(client, "token_validity_units")
         if len(units) != 1 or any(attribute(units[0], key) != '"minutes"'
                                   for key in ("access_token", "id_token", "refresh_token")):
@@ -220,15 +240,21 @@ def check(source, other_sources, common_tags):
             expected = "https://${local.custom_domain_hostnames.%s}%s" % (name, path)
             if not value or value.group(1) != expected:
                 problems.append("client %s: %s must be %s" % (name, key, expected))
-        minutes = re.search(r"(?m)^\s*refresh_token_minutes\s*=\s*(\d+)\s*$", entry)
-        if not minutes or not 60 <= int(minutes.group(1)) <= 480:
-            problems.append("client %s: refresh token lifetime must be 60 to 480 minutes" % name)
-        elif name == "admin" and int(minutes.group(1)) > 60:
-            problems.append("client admin: refresh token lifetime must be at most 60 minutes")
-    for key in ("cognito_access_token_minutes", "cognito_id_token_minutes"):
-        value = re.search(r"(?m)^\s*%s\s*=\s*(\d+)\s*$" % key, source)
-        if not value or not 5 <= int(value.group(1)) <= 60:
-            problems.append("%s must be 5 to 60 minutes" % key)
+        minutes = {}
+        for key in ("access_token_minutes", "id_token_minutes", "refresh_token_minutes"):
+            value = re.search(r"(?m)^\s*%s\s*=\s*(\d+)\s*$" % key, entry)
+            minutes[key] = int(value.group(1)) if value else None
+        if None in minutes.values():
+            problems.append("client %s: access, ID and refresh token lifetimes must be literal minutes" % name)
+            continue
+        access, id_token, refresh = (minutes[key] for key in ("access_token_minutes", "id_token_minutes",
+                                                              "refresh_token_minutes"))
+        limits = TOKEN_LIMITS.get(name)
+        if limits and not (5 <= access <= limits[0] and 5 <= id_token <= limits[1] and 60 <= refresh <= limits[2]):
+            problems.append("client %s: token lifetimes %d / %d / %d exceed %d / %d / %d minutes"
+                            % ((name, access, id_token, refresh) + limits))
+        if refresh <= max(access, id_token):
+            problems.append("client %s: the refresh token must outlive the access and ID tokens" % name)
     code = "\n".join(line for line in source.splitlines() if not line.lstrip().startswith("#"))
     if re.search(r"localhost|127\.0\.0\.1|http://|\*\.", code):
         problems.append("a local, plain HTTP or wildcard URL in cognito.tf")
@@ -254,37 +280,60 @@ def real_inputs():
     return source, others, tags
 
 
-# One exact text edit each, applied to the real source; every one must make check() fail.
+# One exact text edit each, applied to the real source: (old, new, occurrences, the problem it must raise).
+FLOWS = 'explicit_auth_flows           = ["ALLOW_USER_AUTH"]'
+STORE_URLS = ('      callback_url          = "https://${local.custom_domain_hostnames.store}/auth/callback"\n'
+              '      logout_url            = "https://${local.custom_domain_hostnames.store}/"\n')
 BROKEN = {
-    "prevent_destroy off": ("prevent_destroy = true", "prevent_destroy = false", 5),
-    "deletion protection off": ('deletion_protection = "ACTIVE"', 'deletion_protection = "INACTIVE"', 1),
-    "Lite tier": ('user_pool_tier      = "ESSENTIALS"', 'user_pool_tier      = "LITE"', 1),
-    "MFA off": ('mfa_configuration = "OPTIONAL"', 'mfa_configuration = "OFF"', 1),
-    "TOTP off": ("software_token_mfa_configuration {\n    enabled = true", "software_token_mfa_configuration {\n    enabled = false", 1),
-    "SES sender": ('email_sending_account = "COGNITO_DEFAULT"', 'email_sending_account = "DEVELOPER"', 1),
-    "unverified email change": ('attributes_require_verification_before_update = ["email"]', "attributes_require_verification_before_update = []", 1),
-    "extra tag key": ("Name = local.cognito_user_pool_name", "Name = local.cognito_user_pool_name\n    Team = \"x\"", 1),
-    "client secret": ("generate_secret                      = false", "generate_secret                      = true", 1),
-    "implicit grant": ('allowed_oauth_flows                  = ["code"]', 'allowed_oauth_flows                  = ["code", "implicit"]', 1),
-    "admin scope": ('allowed_oauth_scopes                 = ["email", "openid"]', 'allowed_oauth_scopes                 = ["aws.cognito.signin.user.admin", "email", "openid"]', 1),
-    "external IdP": ('supported_identity_providers         = ["COGNITO"]', 'supported_identity_providers         = ["COGNITO", "Google"]', 1),
-    "password flow": ('explicit_auth_flows           = ["ALLOW_REFRESH_TOKEN_AUTH"]', 'explicit_auth_flows           = ["ALLOW_REFRESH_TOKEN_AUTH", "ALLOW_USER_PASSWORD_AUTH"]', 1),
-    "no revocation": ("enable_token_revocation       = true", "enable_token_revocation       = false", 1),
-    "existence errors": ('prevent_user_existence_errors = "ENABLED"', 'prevent_user_existence_errors = "LEGACY"', 1),
-    "rotation off": ('feature                    = "ENABLED"', 'feature                    = "DISABLED"', 1),
-    "hour units": ('access_token  = "minutes"', 'access_token  = "hours"', 1),
-    "no precondition": ("\n    precondition {", "\n    dynamic_precondition_removed {", 1),
-    "localhost callback": ('callback_url          = "https://${local.custom_domain_hostnames.store}/auth/callback"', 'callback_url          = "http://localhost:5173/auth/callback"', 1),
-    "cross-domain callback": ('callback_url          = "https://${local.custom_domain_hostnames.admin}/auth/callback"', 'callback_url          = "https://${local.custom_domain_hostnames.store}/auth/callback"', 1),
-    "wildcard logout": ('logout_url            = "https://${local.custom_domain_hostnames.store}/"', 'logout_url            = "https://*.yoonec.dev/"', 1),
-    "long admin refresh": ("      refresh_token_minutes = 60\n", "      refresh_token_minutes = 480\n", 1),
-    "day-long access token": ("cognito_access_token_minutes = 60", "cognito_access_token_minutes = 1440", 1),
-    "third client": ("  cognito_app_clients = {\n", "  cognito_app_clients = {\n    mobile = {\n      callback_url          = \"https://${local.custom_domain_hostnames.store}/auth/callback\"\n      logout_url            = \"https://${local.custom_domain_hostnames.store}/\"\n      refresh_token_minutes = 480\n    }\n", 1),
-    "custom domain": ("managed_login_version = 2\n", "managed_login_version = 2\n  certificate_arn       = \"arn:aws:acm:us-east-1:000000000000:certificate/x\"\n", 1),
-    "group role": ('  precedence   = 0\n', '  precedence   = 0\n  role_arn     = "arn:aws:iam::000000000000:role/x"\n', 1),
-    "user in Terraform": ("\n# Managed login needs a style", "\nresource \"aws_cognito_user\" \"admin\" {\n  user_pool_id = aws_cognito_user_pool.demo.id\n  username     = \"admin\"\n}\n\n# Managed login needs a style", 1),
-    "group membership in Terraform": ("\n# Managed login needs a style", "\nresource \"aws_cognito_user_in_group\" \"admin\" {\n  user_pool_id = aws_cognito_user_pool.demo.id\n  group_name   = \"admin\"\n  username     = \"admin\"\n}\n\n# Managed login needs a style", 1),
-    "Lambda trigger": ("  email_configuration {\n", "  lambda_config {\n    pre_sign_up = \"arn:aws:lambda:ap-northeast-1:000000000000:function:x\"\n  }\n\n  email_configuration {\n", 1),
+    # The compatibility defect of head f9f558b, and the ways back to it.
+    "f9f558b: refresh flow with rotation": (FLOWS, 'explicit_auth_flows           = ["ALLOW_REFRESH_TOKEN_AUTH"]', 1, "incompatible with refresh token rotation"),
+    "refresh flow added": (FLOWS, 'explicit_auth_flows           = ["ALLOW_REFRESH_TOKEN_AUTH", "ALLOW_USER_AUTH"]', 1, "incompatible with refresh token rotation"),
+    "flows left to the default": ("  " + FLOWS + "\n", "", 1, "left out, Cognito turns on ALLOW_REFRESH_TOKEN_AUTH"),
+    "empty flow list": (FLOWS, "explicit_auth_flows           = []", 1, "left out, Cognito turns on ALLOW_REFRESH_TOKEN_AUTH"),
+    "SRP flow": (FLOWS, 'explicit_auth_flows           = ["ALLOW_USER_AUTH", "ALLOW_USER_SRP_AUTH"]', 1, "must be the only SDK flow"),
+    "password flow": (FLOWS, 'explicit_auth_flows           = ["ALLOW_USER_AUTH", "ALLOW_USER_PASSWORD_AUTH"]', 1, "must be the only SDK flow"),
+    "custom auth flow": (FLOWS, 'explicit_auth_flows           = ["ALLOW_CUSTOM_AUTH", "ALLOW_USER_AUTH"]', 1, "must be the only SDK flow"),
+    "rotation off": ('feature                    = "ENABLED"', 'feature                    = "DISABLED"', 1, "rotation must be enabled"),
+    # The pool.
+    "prevent_destroy off": ("prevent_destroy = true", "prevent_destroy = false", 5, "prevent_destroy = true missing"),
+    "deletion protection off": ('deletion_protection = "ACTIVE"', 'deletion_protection = "INACTIVE"', 1, "deletion_protection must be"),
+    "Lite tier": ('user_pool_tier      = "ESSENTIALS"', 'user_pool_tier      = "LITE"', 1, "user_pool_tier must be"),
+    "MFA optional": ('mfa_configuration = "ON"', 'mfa_configuration = "OPTIONAL"', 1, "MFA must be required"),
+    "MFA off": ('mfa_configuration = "ON"', 'mfa_configuration = "OFF"', 1, "MFA must be required"),
+    "TOTP off": ("software_token_mfa_configuration {\n    enabled = true", "software_token_mfa_configuration {\n    enabled = false", 1, "TOTP MFA must be enabled"),
+    "email OTP first factor": ('allowed_first_auth_factors = ["PASSWORD"]', 'allowed_first_auth_factors = ["EMAIL_OTP", "PASSWORD"]', 1, "the only first sign-in factor"),
+    "passkey first factor": ('allowed_first_auth_factors = ["PASSWORD"]', 'allowed_first_auth_factors = ["PASSWORD", "WEB_AUTHN"]', 1, "the only first sign-in factor"),
+    "no sign-in policy": ("  sign_in_policy {\n", "  sign_in_policy_removed {\n", 1, "the only first sign-in factor"),
+    "SES sender": ('email_sending_account = "COGNITO_DEFAULT"', 'email_sending_account = "DEVELOPER"', 1, "COGNITO_DEFAULT"),
+    "unverified email change": ('attributes_require_verification_before_update = ["email"]', "attributes_require_verification_before_update = []", 1, "must be verified before"),
+    "extra tag key": ("Name = local.cognito_user_pool_name", "Name = local.cognito_user_pool_name\n    Team = \"x\"", 1, "aws:TagKeys"),
+    "Lambda trigger": ("  email_configuration {\n", "  lambda_config {\n    pre_sign_up = \"arn:aws:lambda:ap-northeast-1:000000000000:function:x\"\n  }\n\n  email_configuration {\n", 1, "lambda_config"),
+    # The clients.
+    "client secret": ("generate_secret                      = false", "generate_secret                      = true", 1, "generate_secret must be"),
+    "implicit grant": ('allowed_oauth_flows                  = ["code"]', 'allowed_oauth_flows                  = ["code", "implicit"]', 1, "authorization code is the only"),
+    "admin scope": ('allowed_oauth_scopes                 = ["email", "openid"]', 'allowed_oauth_scopes                 = ["aws.cognito.signin.user.admin", "email", "openid"]', 1, "scopes must be openid and email"),
+    "external IdP": ('supported_identity_providers         = ["COGNITO"]', 'supported_identity_providers         = ["COGNITO", "Google"]', 1, "only Cognito users"),
+    "no revocation": ("enable_token_revocation       = true", "enable_token_revocation       = false", 1, "enable_token_revocation must be"),
+    "existence errors": ('prevent_user_existence_errors = "ENABLED"', 'prevent_user_existence_errors = "LEGACY"', 1, "prevent_user_existence_errors must be"),
+    "hour units": ('access_token  = "minutes"', 'access_token  = "hours"', 1, "units must all be minutes"),
+    "fixed access lifetime": ("access_token_validity  = each.value.access_token_minutes", "access_token_validity  = 60", 1, "access_token_validity must come from"),
+    "no precondition": ("\n    precondition {", "\n    dynamic_precondition_removed {", 1, "URL precondition is missing"),
+    "localhost callback": (STORE_URLS.split("\n")[0], '      callback_url          = "http://localhost:5173/auth/callback"', 1, "callback_url must be"),
+    "cross-domain callback": ('callback_url          = "https://${local.custom_domain_hostnames.admin}/auth/callback"', 'callback_url          = "https://${local.custom_domain_hostnames.store}/auth/callback"', 1, "callback_url must be"),
+    "wildcard logout": ('logout_url            = "https://${local.custom_domain_hostnames.store}/"', 'logout_url            = "https://*.yoonec.dev/"', 1, "logout_url must be"),
+    "third client": ("  cognito_app_clients = {\n", "  cognito_app_clients = {\n    mobile = {\n" + STORE_URLS + "      access_token_minutes  = 60\n      id_token_minutes      = 60\n      refresh_token_minutes = 480\n    }\n", 1, "app clients must be exactly"),
+    # Token lifetimes.
+    "Admin access 60 minutes": ("      access_token_minutes  = 30\n", "      access_token_minutes  = 60\n", 1, "client admin: token lifetimes"),
+    "Admin ID 60 minutes": ("      id_token_minutes      = 30\n", "      id_token_minutes      = 60\n", 1, "client admin: token lifetimes"),
+    "Admin refresh 8 hours": ("      refresh_token_minutes = 60\n", "      refresh_token_minutes = 480\n", 1, "client admin: token lifetimes"),
+    "Store access 1 day": ("      access_token_minutes  = 60\n", "      access_token_minutes  = 1440\n", 1, "client store: token lifetimes"),
+    "Store refresh 1 day": ("      refresh_token_minutes = 480\n", "      refresh_token_minutes = 1440\n", 1, "client store: token lifetimes"),
+    "Store refresh no longer than access": ("      refresh_token_minutes = 480\n", "      refresh_token_minutes = 60\n", 1, "must outlive the access and ID tokens"),
+    # Outside the grants.
+    "custom domain": ("managed_login_version = 2\n", "managed_login_version = 2\n  certificate_arn       = \"arn:aws:acm:us-east-1:000000000000:certificate/x\"\n", 1, "custom domain is not part"),
+    "group role": ('  precedence   = 0\n', '  precedence   = 0\n  role_arn     = "arn:aws:iam::000000000000:role/x"\n', 1, "with no IAM role"),
+    "user in Terraform": ("\n# Managed login needs a style", "\nresource \"aws_cognito_user\" \"admin\" {\n  user_pool_id = aws_cognito_user_pool.demo.id\n  username     = \"admin\"\n}\n\n# Managed login needs a style", 1, "not granted to the Apply role: aws_cognito_user"),
+    "group membership in Terraform": ("\n# Managed login needs a style", "\nresource \"aws_cognito_user_in_group\" \"admin\" {\n  user_pool_id = aws_cognito_user_pool.demo.id\n  group_name   = \"admin\"\n  username     = \"admin\"\n}\n\n# Managed login needs a style", 1, "not granted to the Apply role: aws_cognito_user_in_group"),
 }
 
 
@@ -295,14 +344,15 @@ class CognitoTest(unittest.TestCase):
 
     def test_broken_variants_fail(self):
         source, others, tags = real_inputs()
-        for label, (old, new, count) in BROKEN.items():
+        for label, (old, new, count, expected) in BROKEN.items():
             self.assertEqual(source.count(old), count, "variant %r no longer matches the source" % label)
             # A text that occurs more than once is broken at each occurrence on its own.
             starts = [match.start() for match in re.finditer(re.escape(old), source)]
             for number, start in enumerate(starts, 1):
                 with self.subTest(label, occurrence=number):
-                    broken = source[:start] + new + source[start + len(old):]
-                    self.assertNotEqual(check(broken, others, tags), [], label)
+                    problems = check(source[:start] + new + source[start + len(old):], others, tags)
+                    self.assertTrue(any(expected in problem for problem in problems),
+                                    "%s: expected %r among %s" % (label, expected, problems))
 
     def test_cognito_outside_cognito_tf_fails(self):
         source, others, tags = real_inputs()

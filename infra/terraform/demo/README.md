@@ -1675,16 +1675,33 @@ approval.
 
 | Address | What it is |
 |---|---|
-| `aws_cognito_user_pool.demo` | `ec-portfolio-demo-users`: Essentials tier, deletion protection, email as the sign-in name, TOTP MFA optional, Cognito's own email sender |
+| `aws_cognito_user_pool.demo` | `ec-portfolio-demo-users`: Essentials tier, deletion protection, email as the sign-in name, MFA required with TOTP only, the password as the only first factor, Cognito's own email sender |
 | `aws_cognito_user_pool_domain.demo` | prefix domain `ec-portfolio-demo` with managed login (version 2) |
-| `aws_cognito_user_pool_client.app["store"]` / `["admin"]` | public clients: no secret, authorization code with PKCE, scopes `openid` and `email`, Cognito users only |
+| `aws_cognito_user_pool_client.app["store"]` / `["admin"]` | public clients: no secret, OAuth authorization code grant only, scopes `openid` and `email`, Cognito users only, SDK flow `ALLOW_USER_AUTH` only, refresh token rotation |
 | `aws_cognito_managed_login_branding.app["store"]` / `["admin"]` | Cognito's default managed login style, one per client |
 | `aws_cognito_user_group.admin` | the `admin` group: one of the three conditions for administrator access |
 
 | Client | Callback URL | Sign-out URL | Access / ID token | Refresh token |
 |---|---|---|---|---|
 | store | `https://demo.yoonec.dev/auth/callback` | `https://demo.yoonec.dev/` | 60 minutes | 480 minutes, rotated |
-| admin | `https://admin.yoonec.dev/auth/callback` | `https://admin.yoonec.dev/` | 60 minutes | 60 minutes, rotated |
+| admin | `https://admin.yoonec.dev/auth/callback` | `https://admin.yoonec.dev/` | 30 minutes | 60 minutes, rotated |
+
+- Refresh token rotation needs `ALLOW_REFRESH_TOKEN_AUTH` off, so the clients
+  list `explicit_auth_flows = ["ALLOW_USER_AUTH"]` explicitly: left out, Cognito
+  turns on `ALLOW_REFRESH_TOKEN_AUTH`, `ALLOW_USER_SRP_AUTH` and
+  `ALLOW_CUSTOM_AUTH`, and the provider keeps them (the attribute is optional
+  and computed). Tokens are refreshed through the token endpoint's
+  `refresh_token` grant. A rotated refresh token keeps the first one's expiry.
+- PKCE is what the frontends send with the authorization code grant; this
+  configuration does not make Cognito require it. `ALLOW_USER_AUTH` also lets a
+  caller sign in through the SDK (`InitiateAuth`), outside OAuth and PKCE, still
+  with the password and TOTP. The API is to reject those tokens by `scope` and
+  `client_id` (ADR-002).
+- MFA is required for every user while the first checks run (TOTP only; SMS and
+  email MFA need SNS or SES, which are not granted). `CreateUserPool`,
+  `UpdateUserPool` and `SetUserPoolMfaConfig` are all in the existing grants, so
+  no grant changes. Administrator rights are enabled only after TOTP and a
+  second sign-in with it are confirmed (ADR-002).
 
 - Grants: only what `ECPortfolioTerraformApplyCognito` and the Plan read allow
   ([Cognito user pool permissions](../access/README.md#cognito-user-pool-permissions)).
@@ -1724,13 +1741,13 @@ the pool exists.
 
 ### Not verified offline
 
-- That managed login signs users in with a password while the clients allow
-  only `ALLOW_REFRESH_TOKEN_AUTH`. If not, `ALLOW_USER_AUTH` is added in place.
-- That Cognito accepts a refresh token lifetime equal to the access token
-  lifetime (the Admin client, 60 and 60 minutes). Cognito documents 60 minutes
-  to 10 years for refresh tokens and no ordering rule. A rejection would fail
-  the create after the pool exists, which the Access root handles as a partial
-  success.
+- That managed login signs users in with a password while the clients list
+  only `ALLOW_USER_AUTH`. A change of the flows is an in-place
+  `UpdateUserPoolClient`; `ALLOW_REFRESH_TOKEN_AUTH` stays excluded.
+- Whether the provider sends `mfa_configuration = "ON"` in `CreateUserPool` or
+  sets it afterwards with `SetUserPoolMfaConfig`. Both are granted.
+- How managed login handles a new user's first sign-in while MFA is required
+  (Cognito's documentation says it may issue tokens before MFA is set up).
 - That the prefix `ec-portfolio-demo` is free (checked right before the window).
 - Everything the Access root lists as not verified for the grants themselves.
 
@@ -1738,9 +1755,12 @@ the pool exists.
 
 `scripts/cognito.test.py` (CI: "Test the Cognito user pool configuration")
 reads `cognito.tf` and checks the resource types, `prevent_destroy`, the pool
-and client settings, the tag keys, the URLs and the token lifetimes against the
-grants and ADR-002. Each of its broken variants of the real source must fail.
-`terraform fmt` and an offline `terraform validate` with provider 6.62.0 pass.
+and client settings, the SDK flows against rotation, the tag keys, the URLs and
+the token lifetimes against the grants and ADR-002. Each of its broken variants
+of the real source must fail with the problem it was written for, among them
+the flow list of the first version of this change (`ALLOW_REFRESH_TOKEN_AUTH`
+with rotation on) and a client that leaves the list out. `terraform fmt` and an
+offline `terraform validate` with provider 6.62.0 pass.
 
 ### Rollback
 

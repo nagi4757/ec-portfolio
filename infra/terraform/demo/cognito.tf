@@ -29,23 +29,27 @@ locals {
   # signs up there still gets no administrator rights (ADR-002).
   cognito_self_sign_up_enabled = false
 
-  # Token lifetimes, in minutes. Cognito accepts 5 minutes to 1 day for access
-  # and ID tokens and 60 minutes to 10 years for refresh tokens.
-  cognito_access_token_minutes = 60
-  cognito_id_token_minutes     = 60
-
   # One public client per frontend. The callback and sign-out URLs are exact
   # HTTPS URLs on that frontend's custom domain (domain.tf); the precondition
   # on the client keeps them there.
+  #
+  # Token lifetimes are in minutes. Cognito accepts 5 minutes to 1 day for
+  # access and ID tokens and 60 minutes to 10 years for refresh tokens. With
+  # rotation a new refresh token keeps the expiry of the first one, so the
+  # refresh lifetime is the longest a sign-in lasts without a new sign-in.
   cognito_app_clients = {
     store = {
       callback_url          = "https://${local.custom_domain_hostnames.store}/auth/callback"
       logout_url            = "https://${local.custom_domain_hostnames.store}/"
+      access_token_minutes  = 60
+      id_token_minutes      = 60
       refresh_token_minutes = 480
     }
     admin = {
       callback_url          = "https://${local.custom_domain_hostnames.admin}/auth/callback"
       logout_url            = "https://${local.custom_domain_hostnames.admin}/"
+      access_token_minutes  = 30
+      id_token_minutes      = 30
       refresh_token_minutes = 60
     }
   }
@@ -91,14 +95,22 @@ resource "aws_cognito_user_pool" "demo" {
     temporary_password_validity_days = 3
   }
 
-  # TOTP is the only factor: SMS and email MFA need SNS or SES, neither of
-  # which the Apply role is granted. The MFA setting is pool wide, so it is
-  # optional here; administrators are required to have TOTP by the API, not
-  # by the pool (ADR-002).
-  mfa_configuration = "OPTIONAL"
+  # MFA is required for every user, with TOTP as the only factor: SMS and
+  # email MFA need SNS or SES, neither of which the Apply role is granted.
+  # Managed login asks a user without a TOTP device to set one up. The MFA
+  # setting is pool wide; whether it stays required once Store self sign-up
+  # opens is decided then (ADR-002).
+  mfa_configuration = "ON"
 
   software_token_mfa_configuration {
     enabled = true
+  }
+
+  # Choice-based sign-in (ALLOW_USER_AUTH on the clients) offers the password
+  # only: no email or SMS one-time password and no passkey. Cognito offers no
+  # one-time password while MFA is required in any case.
+  sign_in_policy {
+    allowed_first_auth_factors = ["PASSWORD"]
   }
 
   # Cognito's own sender, within its daily quota. SES is not granted.
@@ -127,9 +139,10 @@ resource "aws_cognito_user_pool_domain" "demo" {
   }
 }
 
-# Public clients: no secret, authorization code with PKCE only, no implicit
-# grant. The scopes leave out aws.cognito.signin.user.admin, so a token from
-# these clients cannot call the user pool's self-service APIs.
+# Public clients: no secret. In OAuth they allow only the authorization code
+# grant (no implicit grant), and the frontends add PKCE to it. Nothing in this
+# configuration makes Cognito require PKCE, and the SDK path below does not
+# use it at all. The OAuth scopes leave out aws.cognito.signin.user.admin.
 resource "aws_cognito_user_pool_client" "app" {
   for_each = local.cognito_app_clients
 
@@ -144,19 +157,26 @@ resource "aws_cognito_user_pool_client" "app" {
   callback_urls                        = [each.value.callback_url]
   logout_urls                          = [each.value.logout_url]
 
-  # Sign-in happens on the managed login pages; the client itself only
-  # refreshes. Not verified offline: that managed login signs in with a
-  # password under this setting. If it does not, adding ALLOW_USER_AUTH is an
-  # in-place UpdateUserPoolClient.
-  explicit_auth_flows           = ["ALLOW_REFRESH_TOKEN_AUTH"]
+  # The SDK sign-in flows (InitiateAuth). Set explicitly: left out, Cognito
+  # turns on ALLOW_REFRESH_TOKEN_AUTH, ALLOW_USER_SRP_AUTH and
+  # ALLOW_CUSTOM_AUTH, and the provider keeps them without a diff (the
+  # attribute is optional and computed). ALLOW_REFRESH_TOKEN_AUTH is
+  # incompatible with refresh token rotation below, so it is never listed;
+  # tokens are refreshed through the token endpoint's refresh_token grant.
+  # ALLOW_USER_AUTH is choice-based sign-in, which the pool's sign-in policy
+  # limits to the password. It also opens an SDK path outside OAuth and PKCE
+  # that still needs the password and TOTP; its tokens carry the scope
+  # aws.cognito.signin.user.admin instead of the OAuth scopes (ADR-002).
+  # Not verified offline: that managed login signs in under this setting.
+  explicit_auth_flows           = ["ALLOW_USER_AUTH"]
   prevent_user_existence_errors = "ENABLED"
   enable_token_revocation       = true
 
   read_attributes  = ["email", "email_verified"]
   write_attributes = ["email"]
 
-  access_token_validity  = local.cognito_access_token_minutes
-  id_token_validity      = local.cognito_id_token_minutes
+  access_token_validity  = each.value.access_token_minutes
+  id_token_validity      = each.value.id_token_minutes
   refresh_token_validity = each.value.refresh_token_minutes
 
   token_validity_units {
@@ -166,7 +186,8 @@ resource "aws_cognito_user_pool_client" "app" {
   }
 
   # Every refresh returns a new refresh token and invalidates the old one at
-  # once, with no grace period for reuse.
+  # once, with no grace period for reuse. Concurrent refreshes and a lost
+  # response are handled by the frontends (verified when they are built).
   refresh_token_rotation {
     feature                    = "ENABLED"
     retry_grace_period_seconds = 0
