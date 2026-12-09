@@ -289,6 +289,7 @@ docs              아키텍처 설계, ADR, 구성도
 - 독자 도메인(`demo.yoonec.dev` / `admin.yoonec.dev` / `api.yoonec.dev`): 2026-12-07에 적용하고 HTTPS, API 응답, CORS를 확인
 - 계측용 ECS stack의 container 정의를 운영과 공통화(2026-12-08)
 - Store / Admin 일본어·한국어 표시: 2026-12-09 Demo에 배포하고, Store와 Admin 각 7개 화면에서 표시 언어와 다른 문자가 없음을 실제 화면으로 확인([#117](https://github.com/nagi4757/ec-portfolio/issues/117))
+- 금액과 우편번호 표시([#133](https://github.com/nagi4757/ec-portfolio/issues/133)): 2026-12-09 Demo에 배포하고, Store 상품 목록·상세, 주문 내역·상세에서 금액이 ja `円` / ko `엔`, 주문 상세의 우편번호가 ja `〒` / ko `우편번호`로 표시됨을 실제 화면으로 확인. Admin 금액 표시는 로컬 mock 환경에서만 확인
 - plan gate mutation test 병렬화와 8 shard 분할로 CI 단축(260.1분 → 7.9~9.9분, 약 96~97%, 실측. mutant 397개 유지)
 
 ### 운영 미확인

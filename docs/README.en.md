@@ -289,6 +289,7 @@ Deployment and operations: [infra/runtime/demo/README.md](../infra/runtime/demo/
 - Custom domains (`demo.yoonec.dev` / `admin.yoonec.dev` / `api.yoonec.dev`): applied on 2026-12-07; HTTPS, API responses and CORS confirmed
 - Shared container definitions for the measurement ECS stack and production (2026-12-08)
 - Japanese and Korean Store / Admin UI: deployed to the Demo on 2026-12-09; on the live site, seven Store and seven Admin screens show no text in the other language ([#117](https://github.com/nagi4757/ec-portfolio/issues/117))
+- Amount and postal code display ([#133](https://github.com/nagi4757/ec-portfolio/issues/133)): deployed to the Demo on 2026-12-09; on the live site, amounts in the Store product list and detail and the order history and detail read ja `円` / ko `엔`, and the postal code in the order detail reads ja `〒` / ko `우편번호`. The Admin amounts were checked only against a local mock
 - Faster CI by parallel and sharded plan gate mutation tests (260.1 → 7.9–9.9 minutes, about 96–97%, measured; all 397 mutants kept)
 
 ### Not yet seen in production
