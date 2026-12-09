@@ -111,7 +111,7 @@ After `CONFIRMED`, in this order. Each step is recorded before the next one star
 - Cognito is not rolled back. Once both codes are confirmed, the change goes forward. Moving the address back would be a second change, with its own risks.
 - After a retry limit, the request becomes `FAILED` and raises an alert. An administrator finishes it with option 4.
 - `email-sync` is not the recovery mechanism. It reads UserInfo with the member's own token, when the member calls it. So it repairs none of these cases:
-  - the member does not sign in again (after the global sign-out, the old token can no longer read UserInfo);
+  - the member does not sign in again (after the global sign-out, the old token is also expected to lose UserInfo; checked on the Demo);
   - the Cognito call failed, or its result is unknown (UserInfo still shows the old address);
   - the global sign-out or the notice is missing;
   - the address now belongs to another member (`409`).
