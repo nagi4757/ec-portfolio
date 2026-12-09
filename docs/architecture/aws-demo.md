@@ -451,6 +451,47 @@ Not confirmed:
 - The effect on users. It was not measured.
 - The other #115 paths (an unassociated Elastic IP read, a transaction conflict retry, a health failure right after an interruption notice) in production.
 
+### 2026-12-09
+
+- **07:15 day-open** (finished 07:55) and the **08:00 ready-check** succeeded without a manual step.
+- **Third production Spot interruption.**
+
+| Time (JST) | Event |
+|---|---|
+| 09:01:18 | Rebalance recommendation (`od-standby` `event-ignored`, no change) |
+| 09:19:12 | Spot interruption warning (`event.time`) |
+| 09:19:16.8 | The container instance became `DRAINING` and the API task began to stop (stopped at 09:19:19.2) |
+| 09:19:20.2 | On-Demand host start requested |
+| 09:20:33–09:20:34 | On-Demand host readiness (local) passed |
+| 09:20:46–09:21:46 | Stabilization wait (60 s) |
+| 09:21:15 | Spot host terminated |
+| 09:21:48.6–09:21:49.9 | Elastic IP associated to the On-Demand host (`od-active` at 09:22:00) |
+| 09:22:02–09:22:03 | End-to-end check through CloudFront passed |
+| 09:23:28 | Replacement Spot launch failed (`There is no Spot capacity available that matches your request.`) and alerted |
+| 09:23:35 | Replacement Spot host launched; Spring Boot started at 09:27:56 (72 s) |
+| 10:30:06 | Failback started from the 10:30 origin-guard tick |
+| 10:31:38.9–10:31:40.6 | Elastic IP reassociated to the new Spot host without a disassociation (`spot-active` at 10:31:50.8) |
+| 10:32:07–10:32:08 | End-to-end check through CloudFront passed |
+| 10:32:12–10:32:37 | On-Demand host stopped |
+
+No step was manual. Every `origin-guard` and `od-standby` execution of the day up to 12:01 ended `SUCCEEDED` (24 and 22). At 10:38 and 12:01: `mode` `spot-active`, the Elastic IP on the new Spot host, the On-Demand host stopped, ECS service 1/1, RDS available, no maintenance or lock, the desired image SHA equal to the last-known-good one, and API readiness HTTP 200.
+
+Measured from the AWS records:
+
+- From the start of the API task stop to the association: 153.1 s; to the end-to-end pass through CloudFront: 166.2 s.
+- From the On-Demand start request to its readiness pass: about 74 s. The readiness recheck interval is 30 s, so the host became ready between 09:19:53 and 09:20:33.
+- The Elastic IP had no association for about 35 s (09:21:15–09:21:49.9; the termination time has one-second precision).
+- The failback took 94.3 s from its start to the reassociation, 60 s of it the stabilization wait. The On-Demand host served until the reassociation.
+
+Estimated: in the failover the API was absent for about 153 s, from the task stop to the association. The ECS agent on the Spot host drains on an interruption notice (`ECS_ENABLE_SPOT_INSTANCE_DRAINING=true`), and there is no other container instance to take the task. In the failback only the moment of the reassociation is affected. No external HTTP probe was run, so the outage seen by users is not measured.
+
+The failback ran at the 10:30 tick and not at 10:00 because it needs one hour of On-Demand operation (the host started at 09:19:19). At 10:33:57 the new Spot host received a rebalance recommendation; it was ignored by design, and no interruption followed by 12:01. The candidate improvements (the Spot draining, the On-Demand start, the stabilization wait and the readiness recheck interval) are tracked in #124; none is implemented.
+
+Not confirmed:
+
+- The outage seen by users. No external probe was run, and the read role cannot read the CloudFront metrics.
+- The Spring start time and the API stop time on the On-Demand host.
+
 ### Verified only offline
 
 - The runtime changes applied on 2026-12-08 (no `FAILED` or SNS alert for non-failure events, the failback lease race, no early recovery of an On-Demand host that a prepare is starting) pass 442 ASL replay tests and 1,018 mutants; their production effect is confirmed in normal operation.
