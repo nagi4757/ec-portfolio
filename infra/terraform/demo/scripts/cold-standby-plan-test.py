@@ -3562,14 +3562,56 @@ def p3c1_source(address, edit):
     return source
 
 
+# The desired image parameter as the runtime keeps it: written again every day with the same SHA. Synthetic values.
+P3C1_SHA = "1234567890abcdef1234567890abcdef12345678"
+P3C1_READ_BACK = P3C1_SHA + "@31"
+DESIRED = "aws_ssm_parameter.deploy_desired_image_sha"
+LAST_GOOD = "aws_ssm_parameter.deploy_last_known_good_image_sha"
+TASK = "aws_ecs_task_definition.api"
+
+
+def ssm_values(name, value, version):
+    """The attributes AWS provider 6.62.0 plans for a String parameter (the keys of the real refresh), with synthetic values."""
+    return {"allowed_pattern": "^[0-9a-f]{40}$", "arn": "arn:aws:ssm:ap-northeast-1:000000000000:parameter" + name, "data_type": "text",
+            "description": "MOCK", "has_value_wo": None, "id": name, "insecure_value": None, "key_id": "", "name": name, "overwrite": None,
+            "region": "ap-northeast-1", "tags": {"Name": "MOCK"}, "tags_all": {"Name": "MOCK"}, "tier": "Standard", "type": "String",
+            "value": value, "value_wo": None, "value_wo_version": None, "version": version}
+
+
+def running(plan, containers):
+    bind_refreshed(plan, TASK, {**after(plan, TASK), "container_definitions": json.dumps(containers)})
+
+
+def desired_drift(plan, before=None, after=None, change=None):
+    """The daily rewrite observed by the refresh: the stored parameter one version back, now the refreshed one."""
+    refreshed = copy.deepcopy(prior_entry(plan, DESIRED)["values"])
+    item = {"address": DESIRED, "mode": "managed", "type": "aws_ssm_parameter", "change": {
+        "actions": ["update"], "before": {**refreshed, "version": refreshed["version"] - 1, **(before or {})}, "after": {**refreshed, **(after or {})}, "after_unknown": {}}}
+    item["change"].update(change or {})
+    return item
+
+
+def other_drift(plan, address):
+    """A refresh drift of another resource, bound to its refreshed state: a parameter one version back."""
+    values = copy.deepcopy(prior_entry(plan, address)["values"])
+    before = {**values, "version": values["version"] - 1} if "version" in values else copy.deepcopy(values)
+    return {"address": address, "mode": "managed", "type": address.split(".")[0], "change": {
+        "actions": ["update"], "before": before, "after": values, "after_unknown": {}}}
+
+
 def p3c1_plan(rendered=None, stored=None):
     """P3-c1 on the converged P3-c state: origin_guard and od_standby alone update, from the stored definitions to the
-    reviewed source, in place and definition only; everything else no-op."""
+    reviewed source, in place and definition only; everything else no-op. The desired and last-known-good image
+    parameters and the running task definition hold the same SHA."""
     plan = p3c_converged()
     for address in (GUARD, STANDBY):
         values = {**after(plan, address), "definition": p3c1_stored(address, stored)}
         bind_refreshed(plan, address, values)
         resource(plan, address)["change"].update(actions=["update"], after={**values, "definition": (rendered or RENDERED_LIVE)["resources"][address]["definition"]}, after_unknown={})
+    bind_refreshed(plan, DESIRED, ssm_values("/ec-portfolio/demo/deploy/desired-image-sha", P3C1_SHA, 31))
+    bind_refreshed(plan, LAST_GOOD, ssm_values("/ec-portfolio/demo/deploy/last-known-good-image-sha", P3C1_SHA, 12))
+    bind_refreshed(plan, "aws_ssm_parameter.deploy_pending_migration_image_sha", ssm_values("/ec-portfolio/demo/deploy/pending-migration-image-sha", "none", 3))
+    running(plan, [{"name": "api", "image": "000000000000.dkr.ecr.ap-northeast-1.amazonaws.com/ec-portfolio-demo-api:" + P3C1_SHA}, {"name": "valkey", "image": "valkey/valkey:8"}])
     p3a3_sync(plan)
     return plan
 
@@ -3577,23 +3619,23 @@ def p3c1_plan(rendered=None, stored=None):
 class P3c1Tests(CutoverCase):
     """validate_p3c1 on the exact 0 / 2 / 0 plan over the converged P3-c state."""
 
-    def reject(self, mutate, prefix, rendered=None, stored=None, ignores=None, sync=True):
+    def reject(self, mutate, prefix, rendered=None, stored=None, ignores=None, sync=True, read_back=P3C1_READ_BACK):
         plan = p3c1_plan(rendered, stored)
         mutate(plan)
         if sync:
             p3a3_sync(plan)
-        self.judge(lambda: G.validate_p3c1(plan, rendered or RENDERED_LIVE, GRANTS, ignores), prefix)
+        self.judge(lambda: G.validate_p3c1(plan, rendered or RENDERED_LIVE, GRANTS, read_back, ignores), prefix)
 
     def test_exact_plan_passes_with_and_without_allowed_drift(self):
         plan = p3c1_plan()
-        result = G.validate_p3c1(plan, RENDERED_LIVE, GRANTS)
+        result = G.validate_p3c1(plan, RENDERED_LIVE, GRANTS, P3C1_READ_BACK)
         self.assertEqual((result["mode"], result["creates"], result["changes"], result["destroys"]), ("p3c1", 0, 2, 0))
         actions = [r["change"]["actions"] for r in plan["resource_changes"]]
         self.assertEqual((actions.count(["update"]), sum(a not in (["update"], ["no-op"]) for a in actions)), (2, 0))
         plan["resource_drift"] = [backstop_drift(plan)]
-        self.assertEqual(G.validate_p3c1(plan, RENDERED_LIVE, GRANTS)["result"], "PASS")
+        self.assertEqual(G.validate_p3c1(plan, RENDERED_LIVE, GRANTS, P3C1_READ_BACK)["result"], "PASS")
         # The origin moved by the runtime: only the allow-listed EIP fields.
-        self.assertEqual(G.validate_p3c1(self.eip_drift(), RENDERED_LIVE, GRANTS)["result"], "PASS")
+        self.assertEqual(G.validate_p3c1(self.eip_drift(), RENDERED_LIVE, GRANTS, P3C1_READ_BACK)["result"], "PASS")
 
     @staticmethod
     def eip_drift(**before):
@@ -3619,8 +3661,8 @@ class P3c1Tests(CutoverCase):
         self.assertEqual([entry["MaxAttempts"] for entry in G.P3C1_APIS["arn:aws:states:::dynamodb:getItem"] + G.P3C1_APIS["arn:aws:states:::aws-sdk:dynamodb:transactWriteItems"]], [2, 2])
 
     def test_every_mode_stays_exact(self):
-        self.judge(lambda: G.validate_p3c1(p3c_converged(), RENDERED_LIVE, GRANTS), "P3C1 exact updates")
-        self.judge(lambda: G.validate_p3c1(p3c_plan(), RENDERED_LIVE, GRANTS), "P3C1 exact updates")
+        self.judge(lambda: G.validate_p3c1(p3c_converged(), RENDERED_LIVE, GRANTS, P3C1_READ_BACK), "P3C1 exact updates")
+        self.judge(lambda: G.validate_p3c1(p3c_plan(), RENDERED_LIVE, GRANTS, P3C1_READ_BACK), "P3C1 exact updates")
         self.judge(lambda: G.validate_p3c(p3c1_plan(), RENDERED_LIVE, GRANTS, CUTOVER), "P3C machine definition " + GUARD)
         self.judge(lambda: G.validate_p3r(p3c1_plan(), RENDERED, GRANTS, ROLLBACK, []), "P3R machine definition " + GUARD)
         self.judge(lambda: G.validate_p3a8(p3c1_plan(), RENDERED, GRANTS), "P3A8 exact updates")
@@ -3787,14 +3829,90 @@ class P3c1Tests(CutoverCase):
             values = self.change(plan, OPEN)["before"]
             plan["resource_drift"] = [{"address": OPEN, "mode": "managed", "type": "aws_sfn_state_machine", "change": {"actions": ["update"], "before": {**values, "definition": "{}"}, "after": values, "after_unknown": {}}}]
         self.reject(machine_drift, "PG4 unexpected drift")
-        # The day's desired image is written outside Terraform; the existing allow-list does not hold it, so a plan
-        # that observes it is refused rather than accepted here.
-        def desired_drift(plan):
-            address = "aws_ssm_parameter.deploy_desired_image_sha"
-            values = self.change(plan, address)["before"]
-            plan["resource_drift"] = [{"address": address, "mode": "managed", "type": "aws_ssm_parameter", "change": {"actions": ["update"], "before": {**values, "version": 1}, "after": values, "after_unknown": {}}}]
-        self.reject(desired_drift, "PG4 unexpected drift")
-        self.judge(lambda: G.validate_p3c1(self.eip_drift(public_ipv4_pool="other"), RENDERED_LIVE, GRANTS), "PG4 unexpected drift fields")
+        # The last-known-good image parameter is held neither by the allow-list nor by the desired rule of p3c1
+        # (test_the_desired_image_parameter): a plan that observes it rewritten, even with the same SHA, is refused.
+        def last_good_drift(plan):
+            values = self.change(plan, LAST_GOOD)["before"]
+            plan["resource_drift"] = [{"address": LAST_GOOD, "mode": "managed", "type": "aws_ssm_parameter", "change": {"actions": ["update"], "before": {**values, "version": 1}, "after": values, "after_unknown": {}}}]
+        self.reject(last_good_drift, "PG4 unexpected drift")
+        self.judge(lambda: G.validate_p3c1(self.eip_drift(public_ipv4_pool="other"), RENDERED_LIVE, GRANTS, P3C1_READ_BACK), "PG4 unexpected drift fields")
+
+    def test_the_desired_image_parameter(self):
+        """The one runtime drift p3c1 accepts beyond the allow-list: the desired image parameter written again with the
+        same SHA (version up), read back right before the plan, equal to the last-known-good one and the running image."""
+        def passes(plan, read_back=P3C1_READ_BACK):
+            return G.validate_p3c1(plan, RENDERED_LIVE, GRANTS, read_back)
+        plan = p3c1_plan()
+        plan["resource_drift"] = [desired_drift(plan)]
+        result = passes(plan)
+        self.assertEqual((result["result"], result["desired_image_sha"], result["desired_version"]), ("PASS", P3C1_SHA, 31))
+        self.assertEqual(self.change(plan, DESIRED)["actions"], ["no-op"])
+        # Alongside the allow-listed drift: the backstop's next start and the EIP moved by the runtime.
+        plan = self.eip_drift()
+        plan["resource_drift"] += [backstop_drift(plan), desired_drift(plan)]
+        self.assertEqual(passes(plan)["result"], "PASS")
+        # Several daily rewrites since the last refresh.
+        plan = p3c1_plan()
+        plan["resource_drift"] = [desired_drift(plan, before={"version": 20})]
+        self.assertEqual(passes(plan)["result"], "PASS")
+
+        def drift(**before):
+            return lambda p: p["resource_drift"].append(desired_drift(p, before=before))
+        refused = {
+            "another SHA": (drift(value="0" * 40), "P3C1 desired drift"),
+            "version down": (drift(version=32), "P3C1 desired drift"),
+            "the same version": (drift(version=31), "P3C1 desired drift"),
+            "a version that is not a number": (drift(version="30"), "P3C1 desired drift"),
+            "tags": (drift(version=30, tags={"Name": "other"}), "P3C1 desired drift"),
+            "type": (drift(version=30, type="SecureString"), "P3C1 desired drift"),
+            "tier": (drift(version=30, tier="Advanced"), "P3C1 desired drift"),
+            "description": (drift(version=30, description="other"), "P3C1 desired drift"),
+            "allowed pattern": (drift(version=30, allowed_pattern=".*"), "P3C1 desired drift"),
+            "a key only before": (drift(version=30, extra="x"), "P3C1 desired drift"),
+            "unknown": (lambda p: p["resource_drift"].append(desired_drift(p, change={"after_unknown": {"value": True}})), "P3C1 desired drift"),
+            "another action": (lambda p: p["resource_drift"].append(desired_drift(p, change={"actions": ["delete", "create"]})), "P3C1 desired drift"),
+            "imported": (lambda p: p["resource_drift"].append(desired_drift(p, change={"importing": {"id": "x"}})), "P3C1 desired drift"),
+            "moved": (lambda p: p["resource_drift"].append({**desired_drift(p), "previous_address": "aws_ssm_parameter.old"}), "P3C1 desired drift"),
+            "not the refreshed state": (lambda p: p["resource_drift"].append(desired_drift(p, after={"version": 32})), "P3C1 desired drift"),
+            "twice": (lambda p: p["resource_drift"].extend([desired_drift(p), desired_drift(p)]), "P3C1 desired drift duplicate"),
+            "the last-known-good": (lambda p: p["resource_drift"].append(other_drift(p, LAST_GOOD)), "PG4 unexpected drift"),
+            "the pending migration": (lambda p: p["resource_drift"].append(other_drift(p, "aws_ssm_parameter.deploy_pending_migration_image_sha")), "PG4 unexpected drift"),
+            "the API service": (lambda p: p["resource_drift"].append(other_drift(p, "aws_ecs_service.api")), "PG4 unexpected drift"),
+            "planned update": (lambda p: self.change(p, DESIRED).update(actions=["update"]), "P3C1 exact updates"),
+            "replaced": (lambda p: self.change(p, DESIRED).update(actions=["delete", "create"]), "P3C1 exact updates"),
+            "deleted": (lambda p: self.change(p, DESIRED).update(actions=["delete"], after=None), "P3C1 exact updates"),
+            "planned unknown": (lambda p: self.change(p, DESIRED).update(after_unknown={"value": True}), "P3C1 existing unknown/moved"),
+            "planned other value": (lambda p: self.change(p, DESIRED)["after"].update(value="0" * 40), "P3C1 existing changed"),
+            "last-known-good another SHA": (lambda p: bind_refreshed(p, LAST_GOOD, {**after(p, LAST_GOOD), "value": "0" * 40}), "P3C1 desired image"),
+            "another running image": (lambda p: running(p, [{"name": "api", "image": "repo/api:" + "0" * 40}]), "P3C1 desired image"),
+            "no api container": (lambda p: running(p, [{"name": "valkey", "image": "valkey:8"}]), "P3C1 running image"),
+            "two api containers": (lambda p: running(p, [{"name": "api", "image": "repo/api:" + P3C1_SHA}] * 2), "P3C1 running image"),
+            "a tag that is not a SHA": (lambda p: running(p, [{"name": "api", "image": "repo/api:latest"}]), "P3C1 running image"),
+            "a digest instead of a tag": (lambda p: running(p, [{"name": "api", "image": "repo/api@sha256:" + "0" * 64}]), "P3C1 running image"),
+            "no definitions": (lambda p: bind_refreshed(p, TASK, {**after(p, TASK), "container_definitions": "{}"}), "P3C1 running image"),
+            "a version that is not a number in the state": (lambda p: bind_refreshed(p, DESIRED, {**after(p, DESIRED), "version": "31"}), "P3C1 desired read-back"),
+        }
+        for label, (mutate, prefix) in refused.items():
+            with self.subTest(label):
+                self.reject(mutate, prefix)
+        read_backs = {
+            "another SHA": ("0" * 40 + "@31", "P3C1 desired read-back"),
+            "another version": (P3C1_SHA + "@30", "P3C1 desired read-back"),
+            "a later version": (P3C1_SHA + "@32", "P3C1 desired read-back"),
+            "empty": ("", "P3C1 desired read-back format"),
+            "no version": (P3C1_SHA, "P3C1 desired read-back format"),
+            "version zero": (P3C1_SHA + "@0", "P3C1 desired read-back format"),
+            "a short SHA": (P3C1_SHA[:7] + "@31", "P3C1 desired read-back format"),
+            "upper case": (P3C1_SHA.upper() + "@31", "P3C1 desired read-back format"),
+            "trailing space": (P3C1_SHA + "@31 ", "P3C1 desired read-back format"),
+            "none": (None, "P3C1 desired read-back format"),
+        }
+        for label, (read_back, prefix) in read_backs.items():
+            with self.subTest("read-back " + label):
+                self.reject(lambda p: None, prefix, read_back=read_back)
+                plan = p3c1_plan()
+                plan["resource_drift"] = [desired_drift(plan)]
+                self.judge(lambda: passes(plan, read_back), prefix)
 
     def test_entry_point_and_mode_separation(self):
         entry = EntryTests("test_p3a3_mode_runs_its_own_validation")
@@ -3803,9 +3921,17 @@ class P3c1Tests(CutoverCase):
             plan = p3c1_plan()
             entry.show_plan = plan
             saved, path = entry.files(temporary, plan)
-            code, out, err = entry.call("p3c1", str(saved), str(path), ACCOUNT_SHA)
+            code, out, err = entry.call("p3c1", str(saved), str(path), ACCOUNT_SHA, P3C1_READ_BACK)
             self.assertEqual(code, 0, err)
-            self.assertEqual({k: json.loads(out)[k] for k in ("mode", "creates", "changes", "destroys")}, {"mode": "p3c1", "creates": 0, "changes": 2, "destroys": 0})
+            self.assertEqual({k: json.loads(out)[k] for k in ("mode", "creates", "changes", "destroys", "desired_image_sha", "desired_version")},
+                             {"mode": "p3c1", "creates": 0, "changes": 2, "destroys": 0, "desired_image_sha": P3C1_SHA, "desired_version": 31})
+            code, out, err = entry.call("p3c1", str(saved), str(path), ACCOUNT_SHA, P3C1_SHA + "@30")
+            self.assertEqual(code, 1)
+            self.assertIn("REJECT P3C1 desired read-back", err)
+            # p3c1 alone takes the read-back, and always.
+            self.assertEqual(entry.call("p3c1", str(saved), str(path), ACCOUNT_SHA)[0], 2)
+            self.assertEqual(entry.call("p3c", str(saved), str(path), ACCOUNT_SHA, P3C1_READ_BACK)[0], 2)
+            self.assertEqual(entry.call("verify", str(saved), "a" * 64, "b" * 40, P3C1_READ_BACK)[0], 2)
             for other, refusal in (("p3c", "REJECT P3C machine definition"), ("p3a8", "REJECT P3A8 exact updates")):
                 code, out, err = entry.call(other, str(saved), str(path), ACCOUNT_SHA)
                 self.assertEqual(code, 1)
@@ -3814,10 +3940,10 @@ class P3c1Tests(CutoverCase):
             plan = p3c_converged()
             entry.show_plan = plan
             saved, path = entry.files(temporary, plan)
-            code, out, err = entry.call("p3c1", str(saved), str(path), ACCOUNT_SHA)
+            code, out, err = entry.call("p3c1", str(saved), str(path), ACCOUNT_SHA, P3C1_READ_BACK)
             self.assertEqual(code, 1)
             self.assertIn("REJECT P3C1 exact updates", err)
-        self.assertIn("cold-standby-plan-gate.sh p3c1 <saved.tfplan> <plan.json> <approved-account-sha256>", G.USAGE)
+        self.assertIn("cold-standby-plan-gate.sh p3c1 <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>", G.USAGE)
 
 
 class CutoverDriftTests(CutoverCase):
@@ -3927,8 +4053,22 @@ SCOPE_MUTATIONS = [
     ("cutover: an updated machine skips the source", '        if address not in updating:\n', '        if False:\n'),
     ("p3c1: every machine judged as updated", 'updating=set(P3C1_ADDED))', 'updating=set(P3C0_MACHINES))'),
     ("p3c1: the mode has no entry", 'elif mode == "p3c1":', 'elif mode == "never":'),
-    ("p3c1: the drift check skipped", '    cutover_tail(plan, managed, "P3C1")\n    drift_check(plan, {})\n', '    cutover_tail(plan, managed, "P3C1")\n'),
-    ("p3c1: the mode accepts the mirrors", '    drift_check(plan, {})\n    return {"result": "PASS", "mode": "p3c1"', '    drift_check(plan, P3A7_DRIFT_RULES)\n    return {"result": "PASS", "mode": "p3c1"'),
+    ("p3c1: the drift check skipped", '    drift_check(p3c1_desired(plan, prior_managed, read_back), {})\n', '    p3c1_desired(plan, prior_managed, read_back)\n'),
+    ("p3c1: the mode accepts the mirrors", 'drift_check(p3c1_desired(plan, prior_managed, read_back), {})', 'drift_check(p3c1_desired(plan, prior_managed, read_back), P3A7_DRIFT_RULES)'),
+    ("p3c1: the desired drift not taken out", 'drift_check(p3c1_desired(plan, prior_managed, read_back), {})', 'drift_check(plan, {})'),
+    ("p3c1: every drift taken out with the desired one", 'if not (isinstance(drift, dict) and drift.get("address") == P3C1_DESIRED)]}', 'if False]}'),
+    ("p3c1: the desired drift may change the SHA", 'p3a2_changed_keys(before, after) == {"version"}', 'p3a2_changed_keys(before, after) <= {"version", "value"}'),
+    ("p3c1: the desired drift may change more", 'p3a2_changed_keys(before, after) == {"version"}', '"version" in p3a2_changed_keys(before, after)'),
+    ("p3c1: the desired version may go down", ' and type(before.get("version")) is int and before["version"] < after["version"], "P3C1 desired drift")', ', "P3C1 desired drift")'),
+    ("p3c1: the desired drift not bound to the state", '\n              and after == desired and ', '\n              and '),
+    ("p3c1: the desired drift any action", 'check(change.get("actions") == ["update"] and not change.get("after_unknown") and not change.get("importing") and not drift.get("previous_address")\n',
+     'check(not change.get("after_unknown") and not change.get("importing") and not drift.get("previous_address")\n'),
+    ("p3c1: the desired drift unknown", 'and not change.get("after_unknown") and not change.get("importing") and not drift.get("previous_address")\n', 'and not change.get("importing") and not drift.get("previous_address")\n'),
+    ("p3c1: the desired drift moved", ' and not drift.get("previous_address")\n              and isinstance(before, dict)', '\n              and isinstance(before, dict)'),
+    ("p3c1: the read-back version ignored", ' and type(desired.get("version")) is int and desired["version"] == int(match[2]), "P3C1 desired read-back")', ', "P3C1 desired read-back")'),
+    ("p3c1: the last-known-good not compared", 'check(desired["value"] == prior_managed[P3C1_LAST_GOOD].get("values", {}).get("value") == p3c1_running_image', 'check(desired["value"] == p3c1_running_image'),
+    ("p3c1: the running image not compared", '.get("value") == p3c1_running_image(prior_managed[P3C1_TASK].get("values", {})), "P3C1 desired image")', '.get("value"), "P3C1 desired image")'),
+    ("p3c1: the running image any tag", 're.fullmatch(r"[^:]+:[0-9a-f]{40}", images[0])', 're.fullmatch(r"[^:]+:.+", images[0])'),
     ("p3c1: the new content not read", '        p3c1_reviewed(address, new_states)\n', ''),
     ("p3c1: the previous keeps the new catch", 'if entry.get("ErrorEquals") != [P3C1_EC2_ERROR]]', 'if True]'),
     ("p3c1: the previous keeps the new branches", 'if choice.get("Next") != target]', 'if True]'),

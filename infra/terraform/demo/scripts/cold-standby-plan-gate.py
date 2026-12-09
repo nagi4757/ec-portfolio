@@ -179,6 +179,14 @@ P3C1_APIS = {"arn:aws:states:::dynamodb:getItem": [{"ErrorEquals": ["States.Task
              "arn:aws:states:::aws-sdk:dynamodb:transactWriteItems": [{"ErrorEquals": ["DynamoDb.TransactionCanceledException"], "IntervalSeconds": 1, "MaxAttempts": 2,
                                                                        "BackoffRate": 2, "JitterStrategy": "FULL"}],
              "arn:aws:states:::aws-sdk:sfn:startExecution": None}
+# The desired image SHA is rewritten outside Terraform (day-open, every failover). The only runtime drift p3c1 accepts
+# beyond the allow-list is that parameter written again with the same SHA: its version up, nothing else. The
+# last-known-good parameter may not drift. The SHA must match the last-known-good one and the task definition running.
+P3C1_DESIRED = "aws_ssm_parameter.deploy_desired_image_sha"
+P3C1_LAST_GOOD = "aws_ssm_parameter.deploy_last_known_good_image_sha"
+P3C1_TASK = "aws_ecs_task_definition.api"
+# The desired parameter as read back from AWS right before the plan: <40-hex SHA>@<version>.
+P3C1_READ_BACK = re.compile(r"([0-9a-f]{40})@([1-9][0-9]{0,9})")
 USAGE = ("usage: cold-standby-plan-gate.sh p3a <saved.tfplan> <plan.json> <approved-account-sha256>\n"
          "       cold-standby-plan-gate.sh p3a2 <saved.tfplan> <plan.json> <approved-account-sha256>\n"
          "       cold-standby-plan-gate.sh p3a3 <saved.tfplan> <plan.json> <approved-account-sha256>\n"
@@ -190,7 +198,7 @@ USAGE = ("usage: cold-standby-plan-gate.sh p3a <saved.tfplan> <plan.json> <appro
          "       cold-standby-plan-gate.sh p3a8 <saved.tfplan> <plan.json> <approved-account-sha256>\n"
          "       cold-standby-plan-gate.sh p3c <saved.tfplan> <plan.json> <approved-account-sha256>\n"
          "       cold-standby-plan-gate.sh p3r <saved.tfplan> <plan.json> <approved-account-sha256>\n"
-         "       cold-standby-plan-gate.sh p3c1 <saved.tfplan> <plan.json> <approved-account-sha256>\n"
+         "       cold-standby-plan-gate.sh p3c1 <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>\n"
          "       cold-standby-plan-gate.sh verify <saved.tfplan> <saved-plan-sha256> <source-commit>")
 
 
@@ -1295,10 +1303,38 @@ def p3c1_previous(address, definition):
     return document
 
 
-def validate_p3c1(plan, rendered, grants, ignores=None):
+def p3c1_running_image(values):
+    """The image SHA of the API task definition in the refreshed state: the tag of its one `api` container."""
+    definitions = strict_json(values.get("container_definitions") or "null")
+    images = [entry.get("image") for entry in definitions if isinstance(entry, dict) and entry.get("name") == "api"] if isinstance(definitions, list) else []
+    check(len(images) == 1 and isinstance(images[0], str) and re.fullmatch(r"[^:]+:[0-9a-f]{40}", images[0]) is not None, "P3C1 running image")
+    return images[0].rsplit(":", 1)[1]
+
+
+def p3c1_desired(plan, prior_managed, read_back):
+    """The desired image parameter: in the refreshed state the SHA and version read back from AWS right before the plan,
+    and the SHA of the last-known-good parameter and of the running task definition. At most one drift of it, the same
+    SHA written again (version up, nothing else, bound to the refreshed state). Returns the plan without that drift."""
+    match = P3C1_READ_BACK.fullmatch(read_back) if isinstance(read_back, str) else None
+    check(match is not None, "P3C1 desired read-back format")
+    desired = prior_managed[P3C1_DESIRED].get("values", {})
+    check(desired.get("value") == match[1] and type(desired.get("version")) is int and desired["version"] == int(match[2]), "P3C1 desired read-back")
+    check(desired["value"] == prior_managed[P3C1_LAST_GOOD].get("values", {}).get("value") == p3c1_running_image(prior_managed[P3C1_TASK].get("values", {})), "P3C1 desired image")
+    drifts = [drift for drift in plan.get("resource_drift", []) if isinstance(drift, dict) and drift.get("address") == P3C1_DESIRED]
+    check(len(drifts) <= 1, "P3C1 desired drift duplicate")
+    for drift in drifts:
+        change = drift.get("change", {})
+        before, after = change.get("before"), change.get("after")
+        check(change.get("actions") == ["update"] and not change.get("after_unknown") and not change.get("importing") and not drift.get("previous_address")
+              and isinstance(before, dict) and isinstance(after, dict) and set(before) == set(after) and p3a2_changed_keys(before, after) == {"version"}
+              and after == desired and type(before.get("version")) is int and before["version"] < after["version"], "P3C1 desired drift")
+    return {**plan, "resource_drift": [drift for drift in plan.get("resource_drift", []) if not (isinstance(drift, dict) and drift.get("address") == P3C1_DESIRED)]}
+
+
+def validate_p3c1(plan, rendered, grants, read_back, ignores=None):
     """0 add / 2 change / 0 destroy on the P3-c state: origin_guard and od_standby update in place, definition only,
     from exactly the definitions they replace to the reviewed source. Every other resource no-op, and no drift beyond
-    the allow-list."""
+    the allow-list except the desired image parameter written again with the same SHA it was read back with."""
     changes, managed, prior, prior_managed = cutover_common(plan, rendered, grants, "P3C1", updating=set(P3C1_ADDED))
     actions = {address: value.get("change", {}).get("actions") for address, value in managed.items()}
     changed = {address for address, action in actions.items() if action != ["no-op"]}
@@ -1331,8 +1367,10 @@ def validate_p3c1(plan, rendered, grants, ignores=None):
         p3c1_reviewed(address, new_states)
         check(p3c1_previous(address, new) == old, "P3C1 definition changes beyond the reviewed states " + address)
     cutover_tail(plan, managed, "P3C1")
-    drift_check(plan, {})
+    drift_check(p3c1_desired(plan, prior_managed, read_back), {})
+    desired = prior_managed[P3C1_DESIRED]["values"]
     return {"result": "PASS", "mode": "p3c1", "creates": 0, "changes": len(changed), "destroys": 0,
+            "desired_image_sha": desired["value"], "desired_version": desired["version"],
             "scope": "saved-plan gate only; apply still requires separate approval"}
 
 
@@ -1368,7 +1406,7 @@ def source_commit():
     return commit
 
 
-def gate(saved_value, plan_value, approved_account_sha, mode="p3a"):
+def gate(saved_value, plan_value, approved_account_sha, mode="p3a", read_back=None):
     saved = regular_file(saved_value, "PG0 saved plan is not a regular file")
     path = regular_file(plan_value, "PG0 plan JSON is not a regular file")
     saved_sha, plan_sha = sha(saved), sha(path)
@@ -1397,7 +1435,7 @@ def gate(saved_value, plan_value, approved_account_sha, mode="p3a"):
     elif mode == "p3r":
         result = validate_p3r(plan, exporter.export(context), exporter.export_grants(context), exporter.export_cutover(context, backstop=False))
     elif mode == "p3c1":
-        result = validate_p3c1(plan, exporter.export(context), exporter.export_grants(context))
+        result = validate_p3c1(plan, exporter.export(context), exporter.export_grants(context), read_back)
     else:
         result = validate(plan, exporter.export(context))
     check(sha(saved) == saved_sha and sha(path) == plan_sha, "PG0 plan changed during the gate")
@@ -1418,11 +1456,17 @@ def verify(saved_value, saved_sha, commit):
 
 
 def main(argv):
-    if len(argv) != 5 or argv[1] not in ("p3a", "p3a2", "p3a3", "p3a4", "p3a5", "p3a6", "p3c0", "p3a7", "p3a8", "p3c", "p3r", "p3c1", "verify"):
+    # p3c1 alone takes a fifth argument: the desired image parameter read back right before the plan.
+    if len(argv) < 2 or argv[1] not in ("p3a", "p3a2", "p3a3", "p3a4", "p3a5", "p3a6", "p3c0", "p3a7", "p3a8", "p3c", "p3r", "p3c1", "verify") or len(argv) != (6 if argv[1] == "p3c1" else 5):
         print(USAGE, file=sys.stderr)
         return 2
     try:
-        result = verify(*argv[2:]) if argv[1] == "verify" else gate(*argv[2:], mode=argv[1])
+        if argv[1] == "verify":
+            result = verify(*argv[2:])
+        elif argv[1] == "p3c1":
+            result = gate(*argv[2:5], mode="p3c1", read_back=argv[5])
+        else:
+            result = gate(*argv[2:], mode=argv[1])
         print(json.dumps(result, sort_keys=True))
         return 0
     except (Rejected, ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as error:

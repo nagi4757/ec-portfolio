@@ -1715,18 +1715,20 @@ The address was on no host for about 9 minutes (measured: it lost the Spot host 
 
    When any condition fails, the generic stop runs as before. A request that no longer qualifies ends `adopt-declined` with no write. A failed adoption ends `degraded`, still counted, so the next run stops the host as before. An orphaned `failover-prep` is now judged from the later of the start and the adoption. `day-close` at 22:00 and the failback condition `starts<3` are unchanged.
 
+   **Known limit.** A failed adoption is one outcome, whatever failed: the host's new readiness, or the promotion (for example the P0 retries exhausted while the interrupted host's interface lingers). Both end `degraded` with the adoption counted, so the next tick stops a host that may have been able to serve. With the day's three starts used, nothing starts it again that day. This change does not tell the two apart; a test holds the current behavior.
+
 The definitions call no new API. They read and write only existing control-table keys (`ready#`, `day#`), and they start the child execution. `scripts/runtime-iam.test.py` passes with no IAM change. `day-open`, `ready-check` and `day-close` do not change.
 
 ### Tests
 
-- `scripts/runtime-asl.test.mjs`: the mock now throws EC2 errors as `Ec2.Ec2Exception` with the AWS message as the cause, and the replay applies a catch's `Assign`. 554 tests (488 before). The new ones include the 12-09 13:24 replay, each refusal of the classifier, an outcome taken behind the error, AccessDenied, 15 other causes, exhaustion, and a lease or maintenance change during the wait. They also cover the 13:30 replay; each adoption condition unmet (the host is then stopped as before); the 20-minute margin and the window edges; a failed adoption; duplicate and racing requests; a foreign or expired lease; `day-close` during an adoption; the orphan window; and the failback at `starts=3`. 29 of the new tests fail on the previous definitions.
+- `scripts/runtime-asl.test.mjs`: the mock now throws EC2 errors as `Ec2.Ec2Exception` with the AWS message as the cause, and the replay applies a catch's `Assign`. 555 tests (488 before). The new ones include the 12-09 13:24 replay, each refusal of the classifier, an outcome taken behind the error, AccessDenied, 15 other causes, exhaustion, and a lease or maintenance change during the wait. They also cover the 13:30 replay; each adoption condition unmet (the host is then stopped as before); the 20-minute margin and the window edges; a failed adoption, by its new readiness or by its promotion; duplicate and racing requests; a foreign or expired lease; `day-close` during an adoption; the orphan window; and the failback at `starts=3`. 30 of the new tests fail on the previous definitions.
 - `scripts/runtime-asl.mutation.mjs`: 1104/1104 killed (1059 before). 28 were written for this change, among them a relaxed cause pattern, a retry for the target's interface or a running holder, a retry bound raised or removed, a skipped re-read, an adoption with no daily cap, not counted in its transaction, starting the On-Demand host, skipping readiness, at any time or without the margin, and a failback at `starts=3`.
-- `scripts/cold-standby-plan-test.py`: the `p3c1` plan gate mode below, on synthetic plans and on mutants of each of its checks.
+- `scripts/cold-standby-plan-test.py`: the `p3c1` plan gate mode below, its rule for the desired image parameter included, on synthetic plans and on mutants of each of its checks.
 
 ### Plan gate (`p3c1`)
 
 ```bash
-scripts/cold-standby-plan-gate.sh p3c1 "$PRIVATE_DIR/p3c1.tfplan" "$PRIVATE_DIR/p3c1.plan.json" <sha256 of the 12-digit account id>
+scripts/cold-standby-plan-gate.sh p3c1 "$PRIVATE_DIR/p3c1.tfplan" "$PRIVATE_DIR/p3c1.plan.json" <sha256 of the 12-digit account id> <desired image SHA>@<its version>
 scripts/cold-standby-plan-gate.sh verify "$PRIVATE_DIR/p3c1.tfplan" <saved_plan_sha256> <source_commit>
 ```
 
@@ -1738,9 +1740,17 @@ The mode accepts only the following plan, and the other modes are unchanged:
 - the new states call only the control-table and child-start APIs, with their usual bounded retry, and fail closed. The classifier fails anything it does not match;
 - the state P3-c left (the legacy schedules at the production values, the new schedules and rules on, the backstop, `desired_capacity` owned by the runtime). The other three definitions, the documents and the P3-c0 grants match the reviewed source;
 - every other resource and output no-op;
-- no drift beyond the existing allow-list.
+- no drift beyond the existing allow-list, but for the desired image parameter below.
 
-**Known limit.** The desired image SHA parameter is written outside Terraform. The existing allow-list does not hold its drift, so the gate refuses a plan that observes it, as the convergence plans of 2026-12-08 did. This change does not widen the allow-list. How to judge that drift is decided before the plan.
+**The desired image parameter.** `day-open` and every failover write the desired image SHA parameter again outside Terraform, with the same SHA, so its version moves between plans: the convergence plan of 2026-12-08 observed it, in `version` only. `p3c1`, and no other mode, accepts that one drift; the shared allow-list is unchanged. Its last argument is the parameter as read from AWS right before the plan, `<SHA>@<version>`. The drift is accepted only when all of these hold:
+
+- it is `aws_ssm_parameter.deploy_desired_image_sha`, at most once, an `update` with no unknown value, no move and no import;
+- only `version` differs, and it goes up. The SHA is the same before and after: a SHA that changed since the state was written is refused and needs its own review;
+- it ends at the refreshed parameter, whose SHA and version are the ones read back. A write between the read and the plan, such as a failover, makes the gate refuse; the plan is then taken again;
+- the refreshed SHA is also the last-known-good parameter's and the image tag of the API task definition;
+- the parameter is no-op in the plan, as is every resource but the two machines.
+
+A drift of the last-known-good parameter, of the pending migration parameter, or of any other resource outside the allow-list is still refused. The gate never writes the parameter.
 
 ### Plan delta
 
@@ -1750,7 +1760,7 @@ Expected, not from a real plan:
 Plan: 0 to add, 2 to change, 0 to destroy.
 ```
 
-`aws_sfn_state_machine.runtime["origin_guard"]` and `["od_standby"]`, in place, in `definition` only. The Cognito files must first be out of the root (#139); otherwise the plan also creates the user pool. Any other change, a replacement or a destroy stops the apply.
+`aws_sfn_state_machine.runtime["origin_guard"]` and `["od_standby"]`, in place, in `definition` only. The Cognito files are out of the root since #139 (`deferred/`), so the plan creates no user pool. Any other change, a replacement or a destroy stops the apply.
 
 ### Not verified
 
