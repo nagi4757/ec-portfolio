@@ -52,17 +52,71 @@ class CognitoRegistrationIntegrationTest @Autowired constructor(
     private val userIdentityService: UserIdentityService
 ) {
     private val emails = mutableListOf<String>()
+    private val products = mutableListOf<Long>()
 
     @AfterEach
     fun cleanup() {
         emails.forEach { email ->
             jdbcTemplate.queryForList("SELECT id FROM users WHERE email = ?", Long::class.java, email).forEach { userId ->
                 jdbcTemplate.update("DELETE FROM user_identities WHERE user_id = ?", userId)
+                jdbcTemplate.update(
+                    "DELETE FROM payment_attempts WHERE order_id IN (SELECT id FROM orders WHERE user_id = ?)", userId
+                )
+                jdbcTemplate.update(
+                    "DELETE FROM order_items WHERE order_id IN (SELECT id FROM orders WHERE user_id = ?)", userId
+                )
                 jdbcTemplate.update("DELETE FROM orders WHERE user_id = ?", userId)
                 jdbcTemplate.update("DELETE FROM users WHERE id = ?", userId)
             }
         }
         emails.clear()
+        products.forEach { jdbcTemplate.update("DELETE FROM products WHERE id = ?", it) }
+        products.clear()
+    }
+
+    @Test
+    fun `a new member signs up, buys from the catalog and, signed in again, is the same member`() {
+        val member = cognitoUser()
+        val other = cognitoUser()
+        val userId = register(member.token).andExpect { status { isCreated() } }.userId()
+        register(other.token).andExpect { status { isCreated() } }
+        val productId = newProduct(stock = 5)
+
+        mockMvc.get("/api/public/products/$productId").andExpect { status { isOk() } }
+        mockMvc.post("/api/user/cart/items") {
+            header("Authorization", "Bearer ${member.token}")
+            contentType = MediaType.APPLICATION_JSON
+            content = """{"productId":$productId,"quantity":2}"""
+        }.andExpect { status { is2xxSuccessful() } }
+        val orderId = mockMvc.post("/api/user/checkout") {
+            header("Authorization", "Bearer ${member.token}")
+            header("Idempotency-Key", "journey-${UUID.randomUUID()}")
+            contentType = MediaType.APPLICATION_JSON
+            content = CHECKOUT_BODY
+        }.andExpect {
+            status { isCreated() }
+            jsonPath("$.outcome") { value("PAID") }
+        }.userId()
+
+        assertThat(
+            jdbcTemplate.queryForObject("SELECT user_id FROM orders WHERE id = ?", Long::class.java, orderId)
+        ).isEqualTo(userId)
+        assertThat(
+            jdbcTemplate.queryForObject("SELECT stock_quantity FROM products WHERE id = ?", Int::class.java, productId)
+        ).isEqualTo(3)
+        mockMvc.get("/api/user/orders/$orderId") { header("Authorization", "Bearer ${member.token}") }
+            .andExpect { status { isOk() } }
+        mockMvc.get("/api/user/orders/$orderId") { header("Authorization", "Bearer ${other.token}") }
+            .andExpect { status { isNotFound() } }
+
+        // A later sign-in is a new token for the same identity: the same member, nothing registered twice.
+        val again = tokens.sign(tokens.claims(subject = member.subject, clientId = STORE_CLIENT_ID))
+        mockMvc.get("/api/user/auth/me") { header("Authorization", "Bearer $again") }
+            .andExpect { status { isOk() } }
+            .also { assertThat(it.userId()).isEqualTo(userId) }
+        mockMvc.get("/api/user/orders/$orderId") { header("Authorization", "Bearer $again") }
+            .andExpect { status { isOk() } }
+        assertThat(identitiesOf(member.subject)).isEqualTo(1)
     }
 
     @Test
@@ -302,6 +356,18 @@ class CognitoRegistrationIntegrationTest @Autowired constructor(
     private fun org.springframework.test.web.servlet.MvcResult.userId(): Long =
         Regex("\"id\"\\s*:\\s*(\\d+)").find(response.contentAsString)?.groupValues?.get(1)?.toLong() ?: -1
 
+    private fun newProduct(stock: Int): Long {
+        val name = "journey-${UUID.randomUUID()}"
+        jdbcTemplate.update(
+            "INSERT INTO products (name, price, stock_quantity, image_url, description) VALUES (?, 1000, ?, NULL, NULL)",
+            name,
+            stock
+        )
+        return requireNotNull(
+            jdbcTemplate.queryForObject("SELECT id FROM products WHERE name = ?", Long::class.java, name)
+        ).also { products += it }
+    }
+
     private fun usersWithEmail(email: String): Int =
         requireNotNull(jdbcTemplate.queryForObject("SELECT COUNT(*) FROM users WHERE email = ?", Int::class.java, email))
 
@@ -324,6 +390,11 @@ class CognitoRegistrationIntegrationTest @Autowired constructor(
         val redis = GenericContainer<Nothing>("redis:7").apply {
             withExposedPorts(6379)
         }
+
+        private val CHECKOUT_BODY = """
+            {"shippingAddress":{"recipientName":"山田 太郎","postalCode":"100-0001","prefecture":"東京都",
+            "city":"千代田区","addressLine1":"千代田1-1","phoneNumber":"03-1234-5678"},"paymentMethodId":"mock:success"}
+        """.trimIndent()
 
         private val tokens = CognitoTestTokens()
         private val userInfo = CognitoTestUserInfo()
