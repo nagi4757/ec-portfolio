@@ -27,17 +27,23 @@ export const cognitoSession: CognitoSession | null = config.status === 'enabled'
     })
     : null
 
-// The member behind the session, as the API reported it. Memory only, like the tokens.
-let member: AuthUser | null = null
-cognitoSession?.subscribe((event) => {
-    if (event === 'expired' || event === 'signedOut') member = null
-})
-
-export const cognitoMember = {
-    get(): AuthUser | null {
-        return cognitoSession?.isSignedIn() ? member : null
-    },
-    set(user: AuthUser) {
-        member = user
-    },
+/**
+ * The member behind the session, as the API reported it. Memory only, like the tokens. An answer
+ * that arrives after the session ended is dropped, so it cannot bring a member back.
+ */
+export function createCognitoMember(session: CognitoSession | null) {
+    let member: AuthUser | null = null
+    session?.subscribe((event) => {
+        if (event === 'expired' || event === 'signedOut') member = null
+    })
+    return {
+        get(): AuthUser | null {
+            return session?.isSignedIn() ? member : null
+        },
+        set(user: AuthUser) {
+            if (session?.isSignedIn()) member = user
+        },
+    }
 }
+
+export const cognitoMember = createCognitoMember(cognitoSession)

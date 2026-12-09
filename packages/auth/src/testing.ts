@@ -64,7 +64,11 @@ export class FakeCognito {
     private gate: Promise<void> | null = null
     private release: (() => void) | null = null
 
-    constructor(private readonly config: CognitoConfig = TEST_CONFIG) {}
+    private readonly config: CognitoConfig
+
+    constructor(config: CognitoConfig = TEST_CONFIG) {
+        this.config = config
+    }
 
     /** Holds every token answer until `open()`. */
     hold() {
