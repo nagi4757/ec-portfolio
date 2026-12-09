@@ -11,6 +11,7 @@ import org.springframework.security.oauth2.jwt.Jwt
 import org.springframework.security.oauth2.jwt.JwtClaimNames
 import org.springframework.security.oauth2.jwt.JwtDecoder
 import org.springframework.security.oauth2.jwt.JwtException
+import org.springframework.security.oauth2.jwt.JwtValidationException
 
 /**
  * Authenticates Cognito access tokens and maps them to internal users (ADR-002).
@@ -48,7 +49,7 @@ class CognitoAuthenticator(
         val jwt = try {
             decoder.decode(token)
         } catch (e: JwtException) {
-            log.debug("Cognito access token rejected: {}", e.message)
+            log.debug("Cognito access token rejected: {}", rejectionReason(e))
             return Result.Rejected
         }
         val identity = runCatching {
@@ -70,6 +71,13 @@ class CognitoAuthenticator(
         val viaAdminClient = jwt.getClaimAsString(CognitoAccessTokenDecoder.CLIENT_ID_CLAIM) == properties.adminClientId
         return if (user.role == UserRole.ADMIN && inAdminGroup && viaAdminClient) UserRole.ADMIN else UserRole.USER
     }
+
+    /**
+     * The validators' own descriptions, or else only the exception type: a
+     * parser's message can quote parts of the token, which is never logged.
+     */
+    private fun rejectionReason(e: JwtException): String =
+        (e as? JwtValidationException)?.errors?.joinToString { it.description.orEmpty() } ?: e.javaClass.simpleName
 
     private companion object {
         val log = LoggerFactory.getLogger(CognitoAuthenticator::class.java)

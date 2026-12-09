@@ -1,6 +1,8 @@
 package com.nagi4757.ec.api.common.security.cognito
 
+import com.nagi4757.ec.api.auth.application.AuthService
 import com.nagi4757.ec.api.auth.domain.model.ExternalIdentity
+import com.nagi4757.ec.api.auth.domain.model.User
 import com.nagi4757.ec.api.auth.domain.model.LinkedUser
 import com.nagi4757.ec.api.auth.domain.model.UserRole
 import com.nagi4757.ec.api.auth.domain.repository.UserIdentityRepository
@@ -63,6 +65,9 @@ class CognitoAuthenticationSecurityTest(
 
     @MockitoBean
     private lateinit var orderService: OrderService
+
+    @MockitoBean
+    private lateinit var authService: AuthService
 
     // Normal tokens
 
@@ -289,6 +294,70 @@ class CognitoAuthenticationSecurityTest(
         verifyNoInteractions(userIdentityRepository)
     }
 
+    // The role reported to the frontend is the one the request is authorized with
+
+    @Test
+    fun `me reports ADMIN only for a token that meets all three conditions`() {
+        val subject = linked(ADMIN_ID, "admin@example.test", UserRole.ADMIN)
+        storedUser(ADMIN_ID, "admin@example.test", UserRole.ADMIN)
+
+        mapOf(
+            tokens.claims(subject = subject, clientId = ADMIN_CLIENT_ID, groups = listOf("admin")) to "ADMIN",
+            tokens.claims(subject = subject, clientId = STORE_CLIENT_ID, groups = listOf("admin")) to "USER",
+            tokens.claims(subject = subject, clientId = ADMIN_CLIENT_ID) to "USER"
+        ).forEach { (claims, role) ->
+            get(ME_PATH, tokens.sign(claims)).andExpect {
+                status { isOk() }
+                jsonPath("$.id") { value(ADMIN_ID) }
+                jsonPath("$.role") { value(role) }
+            }
+        }
+    }
+
+    @Test
+    fun `me never reports ADMIN for a database USER in the admin group`() {
+        val subject = linked(USER_ID, "user@example.test", UserRole.USER)
+        storedUser(USER_ID, "user@example.test", UserRole.USER)
+
+        get(ME_PATH, tokens.sign(tokens.claims(subject = subject, clientId = ADMIN_CLIENT_ID, groups = listOf("admin"))))
+            .andExpect { jsonPath("$.role") { value("USER") } }
+    }
+
+    // Malformed tokens and issuers
+
+    @Test
+    fun `a groups claim that is not a list does not make an administrator`() {
+        val subject = linked(ADMIN_ID, "admin@example.test", UserRole.ADMIN)
+        val claims = JWTClaimsSet.Builder(tokens.claims(subject = subject, clientId = ADMIN_CLIENT_ID))
+            .claim("cognito:groups", "admin")
+            .build()
+
+        get(ADMIN_PATH, tokens.sign(claims)).andExpect { status { isUnauthorized() } }
+        verifyNoInteractions(userIdentityRepository)
+    }
+
+    @Test
+    fun `an issuer that differs from the configured one in any character takes the legacy path and is rejected`() {
+        val subject = linked(USER_ID, "user@example.test", UserRole.USER)
+
+        listOf("$ISSUER/", ISSUER.uppercase(), "$ISSUER ", ISSUER.replace("https://", "http://")).forEach { issuer ->
+            expectRejected(tokens.sign(tokens.claims(subject = subject, issuer = issuer)))
+        }
+    }
+
+    @Test
+    fun `malformed bearer values are rejected without reaching either decoder's lookup`() {
+        listOf("a.b.c", "not-a-jwt", "e30.e30.", "${tokens.sign(tokens.claims())}.extra").forEach { token ->
+            expectRejected(token)
+        }
+    }
+
+    private fun storedUser(userId: Long, email: String, role: UserRole) {
+        `when`(authService.getById(userId)).thenReturn(
+            User(id = userId, email = email, passwordHash = "test-only-password-hash", name = "Test", role = role)
+        )
+    }
+
     private fun linked(userId: Long, email: String, role: UserRole): String {
         val subject = "4f1c2b7e-0000-4000-8000-${userId.toString().padStart(12, '0')}"
         `when`(userIdentityRepository.findLinkedUser(ExternalIdentity(ISSUER, subject)))
@@ -351,6 +420,7 @@ class CognitoAuthenticationSecurityTest(
         private const val USER_PATH = "/api/user/cognito-ping"
         private const val ADMIN_PATH = "/api/admin/cognito-ping"
         private const val PUBLIC_PATH = "/api/public/cognito-ping"
+        private const val ME_PATH = "/api/user/auth/me"
         private const val USER_ID = 7L
         private const val ADMIN_ID = 9L
         private const val OTHER_USERS_ORDER_ID = 501L

@@ -10,8 +10,10 @@ import java.net.URI
  * Cognito path.
  *
  * @property issuer the user pool's issuer, compared exactly with `iss`.
- * @property jwkSetUri where the signing keys are read; empty means the pool's
- *   own `<issuer>/.well-known/jwks.json`. Only local tests set it.
+ * @property jwkSetUri where the signing keys are read. Empty, as in every
+ *   deployment, means the pool's own `<issuer>/.well-known/jwks.json`. Only
+ *   tests set it: [validate] accepts it on the loopback address only, and never
+ *   in a deployed profile.
  * @property audience the only `aud` value accepted when a token carries one;
  *   empty means a token with `aud` is rejected (Cognito access tokens carry none
  *   unless resource binding is used, which ADR-002 does not use).
@@ -28,7 +30,8 @@ data class CognitoProperties(
     val resolvedJwkSetUri: String
         get() = jwkSetUri.ifBlank { "$issuer/.well-known/jwks.json" }
 
-    fun validate() {
+    /** @param deployed whether a deployed profile (`demo`, `prod`) is active. */
+    fun validate(deployed: Boolean) {
         check(enabled) { "app.auth.cognito.enabled is false" }
         check(ISSUER.matches(issuer)) {
             "app.auth.cognito.issuer must be https://cognito-idp.<region>.amazonaws.com/<user pool ID>"
@@ -39,23 +42,21 @@ data class CognitoProperties(
         check(storeClientId != adminClientId) {
             "the Store and Admin app client IDs must differ"
         }
-        check(isAllowedJwkSetUri(resolvedJwkSetUri)) {
-            "app.auth.cognito.jwk-set-uri must be https (http only on the loopback address, for tests)"
+        if (jwkSetUri.isNotBlank()) {
+            check(!deployed) { "app.auth.cognito.jwk-set-uri is for tests and must not be set in a deployed profile" }
+            check(isLoopbackHttpUri(jwkSetUri)) { "app.auth.cognito.jwk-set-uri must be on the loopback address" }
         }
     }
 
-    private fun isAllowedJwkSetUri(value: String): Boolean {
-        val uri = runCatching { URI(value) }.getOrNull() ?: return false
-        return when (uri.scheme) {
-            "https" -> !uri.host.isNullOrBlank()
-            "http" -> uri.host in LOOPBACK_HOSTS
-            else -> false
+    companion object {
+        /** A test override: http or https on the loopback address, nothing else. */
+        fun isLoopbackHttpUri(value: String): Boolean {
+            val uri = runCatching { URI(value) }.getOrNull() ?: return false
+            return uri.scheme in setOf("http", "https") && uri.host in LOOPBACK_HOSTS && uri.userInfo == null
         }
-    }
 
-    private companion object {
-        val ISSUER = Regex("""https://cognito-idp\.[a-z]{2}(-[a-z]+)+-\d\.amazonaws\.com/[a-z]{2}(-[a-z]+)+-\d_[A-Za-z0-9]+""")
-        val CLIENT_ID = Regex("""[A-Za-z0-9]{1,128}""")
-        val LOOPBACK_HOSTS = setOf("127.0.0.1", "localhost")
+        private val ISSUER = Regex("""https://cognito-idp\.[a-z]{2}(-[a-z]+)+-\d\.amazonaws\.com/[a-z]{2}(-[a-z]+)+-\d_[A-Za-z0-9]+""")
+        private val CLIENT_ID = Regex("""[A-Za-z0-9]{1,128}""")
+        private val LOOPBACK_HOSTS = setOf("127.0.0.1", "localhost", "[::1]")
     }
 }

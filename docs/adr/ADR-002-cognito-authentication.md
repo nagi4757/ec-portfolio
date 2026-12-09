@@ -21,7 +21,7 @@ Password storage, sign-up, email verification, password reset and MFA are all ou
 - The authenticated principal keeps its current shape (`userId`, `email`, `role`), so controllers and services do not change.
 - **No automatic linking by email.** A matching email address never links an existing account. During the transition, an administrator links an existing user to a Cognito user only after both sides prove ownership: a valid legacy sign-in and a valid Cognito sign-in of the same person.
 - A Cognito user without a link gets `401` with `IDENTITY_NOT_LINKED`, except on the registration endpoint. Registration creates a `USER` only, and requires a verified email address. Cognito access tokens carry neither `email` nor `email_verified`, so the API reads both from the Cognito UserInfo endpoint with the caller's access token (the token has the `openid` and `email` scopes) and never from the access token; see "Sign-up, account recovery and account settings".
-- The principal's email address and role come from the `users` row on every request, never from the token. `GET /api/user/auth/me` reports the database role; what a request may do is decided by the effective role (`ADMIN` only under the three conditions below, `USER` otherwise).
+- The principal's email address and role come from the `users` row on every request, never from the token. What a request may do is decided by the effective role (`ADMIN` only under the three conditions below, `USER` otherwise), and `GET /api/user/auth/me` reports that role: the stored role, lowered to what the sign-in grants. A Store token of an administrator therefore shows `USER`, so the Admin app hides its pages for it. The reported role is for display only; the API checks the role on every request. (For legacy tokens the rule changes nothing unless the stored role changed after sign-in: a promotion then shows the token's role until the next sign-in.)
 - `users.password_hash` is `NOT NULL` today. A Cognito-only user has no local password, so the column becomes nullable only after legacy sign-in explicitly rejects a missing hash. Until then, registration through Cognito is not opened.
 
 ### Administrator access
@@ -57,8 +57,15 @@ Spring Security OAuth2 Resource Server, with the Cognito JWKS:
 - `exp` and `nbf`, with at most 60 seconds of clock skew.
 - `token_use = "access"`. ID tokens are rejected.
 - `client_id`: the Store or Admin client, and the Admin client only on `/api/admin/**`.
-- `scope`: must contain `openid`. Tokens issued through the OAuth authorization code grant carry the requested OAuth scopes (`openid email`). Tokens issued through the SDK path (below) carry `aws.cognito.signin.user.admin` instead, so the API rejects them.
+- `scope`: must contain `openid`. Tokens issued through the OAuth authorization code grant carry the requested OAuth scopes (`openid email`). Tokens issued through the SDK path (below), and tokens refreshed from such a session, carry `aws.cognito.signin.user.admin` instead, so the API rejects them. The check tells the two paths apart and nothing more: it does not show that the code was exchanged with PKCE.
+- Claim types: `iss`, `sub`, `token_use`, `client_id` and `scope` must be strings and `cognito:groups` a list of strings. A token with other types is rejected rather than converted.
 - `aud`: Cognito access tokens carry no `aud` unless resource binding is used. Resource binding needs a resource server, which is not part of this change, so the API checks `client_id` as the audience, and if an `aud` is present it must equal the configured value.
+
+**Signing keys.** The JWKS address is the pool's own `<issuer>/.well-known/jwks.json`. A different address can be configured for tests only: it must be on the loopback address, and the API refuses to start with one under the `demo` or `prod` profile. Keys are fetched through Nimbus' JWK source rather than Spring Security's default, which fetches the JWKS again for every unknown `kid`:
+- The key set is cached for 5 minutes.
+- A token with a `kid` that is not in the cache fetches the set again, at most twice in 30 seconds. A Cognito key rotation is therefore picked up on its first token, or within 30 seconds if tokens with unknown key IDs used the allowance first. Other such tokens are refused without a request, and the cached keys keep working.
+- Each fetch has 3-second connect and read timeouts, a 50 KiB limit and no retry. When the JWKS cannot be read, the tokens that need it are rejected (401). No key set is used after it expires.
+- Rejections are logged at debug level with the validator's reason or the exception type only, never the token or its claims.
 
 **The legacy HS256 tokens and the Cognito RS256 tokens are separate paths.** A resolver chooses the decoder from the token's issuer before any signature is checked. A Cognito token that fails validation is rejected; it never falls back to the legacy decoder, and a legacy token is never accepted as a Cognito one. The legacy path keeps its current checks.
 
@@ -130,7 +137,9 @@ Cognito does this work wherever it can: the API and the database never hold a Co
 
 | Check | Offline (tests, no AWS) | Demo, after the pool exists |
 |---|---|---|
-| Access token rules: issuer, RS256 only, `exp` / `nbf`, `token_use`, `client_id`, `scope`, `aud`, no fallback to HS256 | Mock JWKS, test-signed tokens | Real Store / Admin tokens; SDK-path tokens refused |
+| Access token rules: issuer, RS256 only, `exp` / `nbf`, `token_use`, `client_id`, `scope`, `aud`, claim types, no fallback to HS256 | Mock JWKS, test-signed tokens | Real Store / Admin tokens; SDK-path tokens and their refreshed tokens refused |
+| JWKS: cache, unknown `kid` rate limit, key rotation, timeout and error answers, no token in logs | Local JWKS endpoint that counts requests | The API reaches the pool's JWKS from the Demo host |
+| `GET /api/user/auth/me` reports the effective role | Unit tests | Admin app with real Store / Admin tokens |
 | Identity mapping: unlinked user, duplicate link, concurrent link, case-sensitive `sub`, no link by email | Unit tests, MariaDB (Testcontainers) | Linking procedure (P3) |
 | `ADMIN` only with the DB role, the group and the Admin client; Store token on the admin API; another user's order | Unit tests, MariaDB | Real tokens, group membership set by hand |
 | Legacy HS256 and the flag off | Unit tests | Flag off on the Demo first |

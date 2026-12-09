@@ -6,6 +6,8 @@ import org.springframework.boot.context.properties.EnableConfigurationProperties
 import org.springframework.context.annotation.Bean
 import org.springframework.context.annotation.Configuration
 import org.springframework.context.annotation.Lazy
+import org.springframework.core.env.Environment
+import org.springframework.core.env.Profiles
 
 /**
  * The Cognito sign-in path, present only when `app.auth.cognito.enabled=true`
@@ -20,13 +22,18 @@ class CognitoSecurityConfig {
     @Lazy(false)
     fun cognitoAuthenticator(
         properties: CognitoProperties,
-        userIdentityService: UserIdentityService
+        userIdentityService: UserIdentityService,
+        environment: Environment
     ): CognitoAuthenticator {
-        properties.validate()
+        properties.validate(deployed = environment.acceptsProfiles(DEPLOYED_PROFILES))
         return CognitoAuthenticator(
             properties = properties,
             decoder = CognitoAccessTokenDecoder.create(properties),
             userIdentityService = userIdentityService
         )
+    }
+
+    companion object {
+        val DEPLOYED_PROFILES: Profiles = Profiles.of("demo | prod")
     }
 }
