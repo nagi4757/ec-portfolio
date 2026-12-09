@@ -57,6 +57,7 @@ enum class ApiErrorCode(
         "Idempotency key was reused with a different request"
     ),
     EMAIL_ALREADY_EXISTS(HttpStatus.CONFLICT, "Email already exists"),
+    SIGN_UP_CLOSED(HttpStatus.FORBIDDEN, "Sign-up through this endpoint is closed"),
     INVALID_CREDENTIALS(HttpStatus.UNAUTHORIZED, "Invalid credentials"),
     IDENTITY_NOT_LINKED(
         HttpStatus.UNAUTHORIZED,

@@ -165,6 +165,7 @@ Cognito does this work wherever it can: the API and the database never hold a Co
 | Identity mapping: unlinked user, duplicate link, concurrent link, case-sensitive `sub`, no link by email | Unit tests, MariaDB (Testcontainers) | Linking procedure (P3) |
 | `ADMIN` only with the DB role, the group and the Admin client; Store token on the admin API; another user's order | Unit tests, MariaDB | Real tokens, group membership set by hand |
 | Legacy HS256 and the flag off | Unit tests | Flag off on the Demo first |
+| Legacy answers (#146): one `401` and one BCrypt verification for an unknown address, a member without a password and a wrong password; closed sign-up answers `403` for every address | Unit tests, MariaDB (Testcontainers) | Sign-up closed on the Demo with P2 |
 | Legacy `ADMIN` off: sign-in refused, issued `ADMIN` tokens refused, `USER` unchanged, start-up refused without Cognito or with a value that is not a boolean; Cognito `ADMIN` needs the role, the group and the Admin client | Unit tests, MariaDB (Testcontainers) | Turned off on the Demo after the Admin Cognito sign-in is checked |
 | Sign-up, verification code, resend, wrong and expired code, duplicate address | — (Cognito) | Managed login, sign-up opened for the check only |
 | Unconfirmed account blocked | — | Sign-in refused before confirmation |
@@ -194,6 +195,10 @@ Both sign-in paths run side by side behind feature flags that are off by default
   - Off, the legacy sign-in refuses a user whose role is `ADMIN` after the password check, with the same `401 INVALID_CREDENTIALS` as a wrong password. A legacy token whose `role` claim is `ADMIN` authenticates nothing, whenever it was issued: every protected endpoint answers `401`. Legacy `USER` sign-in and tokens do not change.
   - Off needs `app.auth.cognito.enabled=true`; with both off no administrator could sign in, so the API refuses to start. A value Spring cannot read as a boolean also stops the start-up.
   - The order is: the Admin frontend's Cognito sign-in is checked on the Demo, then legacy `ADMIN` is turned off, then the Admin frontend flag is turned on for everyone.
+- **What the legacy endpoints tell an unauthenticated caller (#146).**
+  - Sign-in: an unknown address, a member without a password (Cognito only), a wrong password and a refused administrator (legacy `ADMIN` off) get the same `401 INVALID_CREDENTIALS`. Each runs exactly one BCrypt verification at the encoder's cost: an address without a usable hash is checked against a random hash made by the same encoder at start-up. The time is equalized by doing the same work, not by waiting. Only the database lookup still differs, which is small next to BCrypt; it is not measured.
+  - Sign-up: open, it answers `409 EMAIL_ALREADY_EXISTS` for a registered address, because it signs the new member in at once and cannot answer the same without a confirmation step. `app.auth.legacy.signup-enabled` (`APP_AUTH_LEGACY_SIGNUP_ENABLED`, on by default) closes it once new members sign up through Cognito (P2): every address then gets the same `403 SIGN_UP_CLOSED`, before any lookup.
+  - There is no limit on the number of attempts; that is tracked with the rate limit in #121.
 - **Rollback limits.** Existing users keep their password and can always return to legacy sign-in until P5. A user who registered through Cognito has no local password: if Cognito sign-in is turned off, that user cannot sign in until it is turned on again. Their orders and data stay keyed on `users.id` either way.
 
 ## Consequences

@@ -29,6 +29,7 @@ class AuthPublicController(
         ApiErrorCode.VALIDATION_FAILED,
         ApiErrorCode.MALFORMED_REQUEST,
         ApiErrorCode.EMAIL_ALREADY_EXISTS,
+        ApiErrorCode.SIGN_UP_CLOSED,
         ApiErrorCode.USER_CREATION_FAILED
     )
     fun signUp(@Valid @RequestBody req: AuthRequest.SignUp): AuthResponse =
