@@ -165,6 +165,7 @@ Cognito does this work wherever it can: the API and the database never hold a Co
 | Identity mapping: unlinked user, duplicate link, concurrent link, case-sensitive `sub`, no link by email | Unit tests, MariaDB (Testcontainers) | Linking procedure (P3) |
 | `ADMIN` only with the DB role, the group and the Admin client; Store token on the admin API; another user's order | Unit tests, MariaDB | Real tokens, group membership set by hand |
 | Legacy HS256 and the flag off | Unit tests | Flag off on the Demo first |
+| Legacy `ADMIN` off: sign-in refused, issued `ADMIN` tokens refused, `USER` unchanged, start-up refused without Cognito or with a value that is not a boolean; Cognito `ADMIN` needs the role, the group and the Admin client | Unit tests, MariaDB (Testcontainers) | Turned off on the Demo after the Admin Cognito sign-in is checked |
 | Sign-up, verification code, resend, wrong and expired code, duplicate address | — (Cognito) | Managed login, sign-up opened for the check only |
 | Unconfirmed account blocked | — | Sign-in refused before confirmation |
 | Password reset for an unknown address, reset, old password refused, new one accepted, TOTP kept | — | Managed login |
@@ -189,6 +190,10 @@ Both sign-in paths run side by side behind feature flags that are off by default
 | P5 | after an observation period, the legacy code is removed (separate change) | revert of that change |
 
 - **Legacy `ADMIN` during the transition.** A legacy administrator token does not meet the new MFA requirement. Once the Admin frontend signs in through Cognito (P2), legacy `ADMIN` access is disabled first, ahead of the rest of P4, so the old path cannot bypass the new policy.
+  - The switch is `app.auth.legacy.admin-enabled` (`APP_AUTH_LEGACY_ADMIN_ENABLED`), on by default.
+  - Off, the legacy sign-in refuses a user whose role is `ADMIN` after the password check, with the same `401 INVALID_CREDENTIALS` as a wrong password. A legacy token whose `role` claim is `ADMIN` authenticates nothing, whenever it was issued: every protected endpoint answers `401`. Legacy `USER` sign-in and tokens do not change.
+  - Off needs `app.auth.cognito.enabled=true`; with both off no administrator could sign in, so the API refuses to start. A value Spring cannot read as a boolean also stops the start-up.
+  - The order is: the Admin frontend's Cognito sign-in is checked on the Demo, then legacy `ADMIN` is turned off, then the Admin frontend flag is turned on for everyone.
 - **Rollback limits.** Existing users keep their password and can always return to legacy sign-in until P5. A user who registered through Cognito has no local password: if Cognito sign-in is turned off, that user cannot sign in until it is turned on again. Their orders and data stay keyed on `users.id` either way.
 
 ## Consequences
