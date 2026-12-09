@@ -1665,6 +1665,104 @@ Plan: 0 to add, 3 to change, 0 to destroy.
 
 A revert and an apply of the three definitions. The change stores nothing new.
 
+## Phase 6C-5c P3-c1: the Spot interruption of 2026-12-09 13:21
+
+The fourth Spot interruption in production, the second of the day ([#138](https://github.com/nagi4757/ec-portfolio/issues/138)). The failover's association of the Elastic IP failed once and was not retried, so `origin-guard` and `od-standby` ended `FAILED` and alerted. The recovery from `degraded` then stopped the On-Demand host that had passed its readiness, and started it again at the next run. The address was on no host for about 9 minutes, and the restart used the day's third start. This change fixes both in the definitions of `origin-guard` and `od-standby`. Merged code is not applied until a separately approved plan and apply.
+
+### What was observed
+
+From the executions' histories and the group's activity (times JST):
+
+| Time | Observed |
+| --- | --- |
+| 13:21:34 | Spot interruption warning; `od-standby` starts the failover |
+| 13:21:42 | On-Demand host started (the day's second start) |
+| 13:23:04 | On-Demand readiness passed and attested; the `promote-od` child (`origin-guard`) starts |
+| 13:23:56–13:24:18 | the group terminates the interrupted Spot host |
+| 13:24:08 | the address reads with no `InstanceId`, but still associated with the network interface of the Spot host being terminated |
+| 13:24:10–13:24:11 | `Associate` (`AllowReassociation`) fails once: `Failure`, `degraded`, `origin-guard` `FAILED` |
+| 13:29:58 | `od-standby` reaches the end of its promotion wait: `FAILED` |
+| 13:30:07 | the 13:30 tick: `degraded` with no holder, so `Reconcile` stops the ready On-Demand host (`BootstrapStop`) |
+| 13:30:53 | another `od-standby` starts it again (`RecordStart`, the day's third start) |
+| 13:33:22 | `promote-od` associates the address with the On-Demand host (`od-active` at 13:33:33) |
+
+The failed call returned the error `Ec2.Ec2Exception` with the cause `The networkInterface ID 'eni-…' does not exist (Service: Ec2, Status Code: 400, Request ID: …) (SDK Attempt Count: 1)`. The interface it named was the Spot host's, the one the address was still associated with, not the On-Demand host's. With the AWS SDK integration, Step Functions names every EC2 error `Ec2.Ec2Exception`, and the error code is in neither the error nor the cause. The `Associate` catch named `Ec2.InvalidNetworkInterfaceID.NotFoundException`, so it did not match, and `States.ALL` ended the run. The morning's interruption (09:19) associated 33 s after the Spot host had gone, when the association was already released.
+
+The address was on no host for about 9 minutes (measured: it lost the Spot host between 13:24:06 and 13:24:21 and was associated at 13:33:22). The API was absent for about 12 minutes by estimate (from the drain of the Spot host's task, assumed at the same point as in the morning, to 13:33:22). After 13:33 the day ran on the On-Demand host: with three starts used, failback is not selected (`starts<3`), and the host ran until `day-close`.
+
+### The change
+
+1. **P0: the association retried when the address still names the interrupted Spot's interface.** `Associate` keeps its three named catches and its catch-all. A new catch takes `Ec2.Ec2Exception`, keeps its error and cause, and passes them to `ClassifyAssociateError`. That state sends the error to the existing retry (`AssociateFailure`) only when all of these hold; everything else goes to `Failure` as before:
+
+   - the error is `Ec2.Ec2Exception` and the cause is exactly the observed message: `The networkInterface ID 'eni-…' does not exist (Service: Ec2, Status Code: 400, Request ID: …)`, with or without ` (SDK Attempt Count: N)`;
+   - the interface it names is the one the last read of the address showed, which is neither the target's nor the On-Demand host's;
+   - that read's holder is neither the target nor the On-Demand host, and is either no instance or an instance `shutting-down` or `terminated`.
+
+   AccessDenied, an invalid request, any other message, and a missing or non-string cause are not retried. The retry is the existing loop: at most 8 attempts, 15 s apart. Before each attempt `StableSnapshot` reads the address and the target again, and `AssociationNeeded` makes no association if the address is already on the target. The lease, owner and mode checks are unchanged. A lease taken or maintenance set during the wait ends the retry without an association, and the address stays unassociated until the next run, as before.
+
+   The three named EC2 catches (two on `Associate`, plus `Ec2.InsufficientInstanceCapacityException` on `StartOd`) are kept unchanged. They have never been seen to match, they cannot widen a retry, and this fix does not need them removed. A static test fixes the exact set.
+
+2. **P1: an unheld On-Demand host adopted, not stopped.** Just before its generic stop, `Reconcile` sends an origin-guard run to adoption when all of these hold:
+
+   - mode `degraded`, and the address on no host;
+   - the On-Demand host `running` and RDS `available`;
+   - today's start recorded (`odStartedAt`), and at least 20 minutes left before `odDeadline`;
+   - no adoption yet today (at most one a day);
+   - within the hours a prepare may start (weekdays 07:00–21:40 JST; any time in a rehearsal);
+   - the On-Demand readiness recorded for this start: after `odStartedAt` and after the host's launch, for the desired image SHA and the current task definition.
+
+   `origin-guard` then asks `od-standby` (`supervise`, reason `unheld-od-adopt`) under its lease. `od-standby` checks the same conditions again, plus no standby hold. One transaction then moves the mode from `degraded` to `failover-prep` and records the adoption on the day (`adoptedAt`, `adopts`). It commits only if no adoption was recorded, the start is unchanged and the deadline is still 20 minutes away, and it also checks that the readiness item is unchanged. The existing path follows: a new local readiness check, `promote-od`, the end-to-end check, `od-active`. No `StartInstances` call and no `RecordStart` (`day.starts` unchanged), and no desired or last-known-good image write.
+
+   When any condition fails, the generic stop runs as before. A request that no longer qualifies ends `adopt-declined` with no write. A failed adoption ends `degraded`, still counted, so the next run stops the host as before. An orphaned `failover-prep` is now judged from the later of the start and the adoption. `day-close` at 22:00 and the failback condition `starts<3` are unchanged.
+
+The definitions call no new API. They read and write only existing control-table keys (`ready#`, `day#`), and they start the child execution. `scripts/runtime-iam.test.py` passes with no IAM change. `day-open`, `ready-check` and `day-close` do not change.
+
+### Tests
+
+- `scripts/runtime-asl.test.mjs`: the mock now throws EC2 errors as `Ec2.Ec2Exception` with the AWS message as the cause, and the replay applies a catch's `Assign`. 554 tests (488 before). The new ones include the 12-09 13:24 replay, each refusal of the classifier, an outcome taken behind the error, AccessDenied, 15 other causes, exhaustion, and a lease or maintenance change during the wait. They also cover the 13:30 replay; each adoption condition unmet (the host is then stopped as before); the 20-minute margin and the window edges; a failed adoption; duplicate and racing requests; a foreign or expired lease; `day-close` during an adoption; the orphan window; and the failback at `starts=3`. 29 of the new tests fail on the previous definitions.
+- `scripts/runtime-asl.mutation.mjs`: 1104/1104 killed (1059 before). 28 were written for this change, among them a relaxed cause pattern, a retry for the target's interface or a running holder, a retry bound raised or removed, a skipped re-read, an adoption with no daily cap, not counted in its transaction, starting the On-Demand host, skipping readiness, at any time or without the margin, and a failback at `starts=3`.
+- `scripts/cold-standby-plan-test.py`: the `p3c1` plan gate mode below, on synthetic plans and on mutants of each of its checks.
+
+### Plan gate (`p3c1`)
+
+```bash
+scripts/cold-standby-plan-gate.sh p3c1 "$PRIVATE_DIR/p3c1.tfplan" "$PRIVATE_DIR/p3c1.plan.json" <sha256 of the 12-digit account id>
+scripts/cold-standby-plan-gate.sh verify "$PRIVATE_DIR/p3c1.tfplan" <saved_plan_sha256> <source_commit>
+```
+
+The mode accepts only the following plan, and the other modes are unchanged:
+
+- exactly two in-place updates, `aws_sfn_state_machine.runtime["origin_guard"]` and `["od_standby"]`, each in `definition` only;
+- each new definition is the reviewed source;
+- each stored definition is the reviewed one with this change undone: the added states, branches and catch removed, and the orphan time from the start alone. Nothing else may differ;
+- the new states call only the control-table and child-start APIs, with their usual bounded retry, and fail closed. The classifier fails anything it does not match;
+- the state P3-c left (the legacy schedules at the production values, the new schedules and rules on, the backstop, `desired_capacity` owned by the runtime). The other three definitions, the documents and the P3-c0 grants match the reviewed source;
+- every other resource and output no-op;
+- no drift beyond the existing allow-list.
+
+**Known limit.** The desired image SHA parameter is written outside Terraform. The existing allow-list does not hold its drift, so the gate refuses a plan that observes it, as the convergence plans of 2026-12-08 did. This change does not widen the allow-list. How to judge that drift is decided before the plan.
+
+### Plan delta
+
+Expected, not from a real plan:
+
+```
+Plan: 0 to add, 2 to change, 0 to destroy.
+```
+
+`aws_sfn_state_machine.runtime["origin_guard"]` and `["od_standby"]`, in place, in `definition` only. The Cognito files must first be out of the root (#139); otherwise the plan also creates the user pool. Any other change, a replacement or a destroy stops the apply.
+
+### Not verified
+
+- In production. No interruption is forced.
+- The cause format comes from one observation (2026-12-09 13:24). Any other format fails closed, as before.
+- Whether the three kept named catches ever match.
+- With P0, the time without the address depends on how long the interrupted host's interface takes to go. The retries cover at most about 2 minutes (8 attempts, 15 s apart).
+
+### Rollback
+
+A revert and an apply of the two definitions. The adoption's `adoptedAt` and `adopts` on the day item are not read by the previous definitions.
+
 ## Cognito user pool (code only)
 
 `cognito.tf` defines the Amazon Cognito user pool that Store and Admin sign-in

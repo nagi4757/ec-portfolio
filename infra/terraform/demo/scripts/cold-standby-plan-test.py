@@ -1042,8 +1042,8 @@ class EntryTests(unittest.TestCase):
         return types.SimpleNamespace(returncode=self.show_exit, stdout=json.dumps(self.show_plan).encode(), stderr=b"")
 
     def call(self, *argv, demo=None):
-        """Every mode except p3c is judged against the source it was planned from: before the cutover the new
-        schedules and rules are DISABLED there. demo= runs the gate on another source tree instead."""
+        """Every mode before the cutover is judged against the source it was planned from, where the new schedules
+        and rules are DISABLED; p3c and p3c1 against today's. demo= runs the gate on another source tree instead."""
         stdout, stderr = io.StringIO(), io.StringIO()
         live_export = G.exporter.export
         with contextlib.ExitStack() as stack:
@@ -1052,7 +1052,7 @@ class EntryTests(unittest.TestCase):
             stack.enter_context(mock.patch.object(sys, "stderr", stderr))
             if demo is not None:
                 stack.enter_context(mock.patch.object(G.exporter, "DEMO", demo))
-            elif argv[:1] != ("p3c",):
+            elif argv[:1] not in (("p3c",), ("p3c1",)):
                 stack.enter_context(mock.patch.object(G.exporter, "export", side_effect=lambda *a, **k: inert(live_export(*a, **k))))
             code = G.main(["cold-standby-plan-gate.py", *argv])
         return code, stdout.getvalue(), stderr.getvalue()
@@ -2639,6 +2639,7 @@ def suite():
                                unittest.defaultTestLoader.loadTestsFromTestCase(P3a8Tests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(P3cTests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(P3rTests),
+                               unittest.defaultTestLoader.loadTestsFromTestCase(P3c1Tests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(CutoverDriftTests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(EntryTests)])
 
@@ -3509,6 +3510,316 @@ class P3rTests(CutoverCase):
             self.assertIn("REJECT P3C exact actions", err)
 
 
+# P3-c1: origin_guard and od_standby update on the P3-c state (Issue #138). The stored definitions are built here by
+# their own edits, not read from the gate, and anchored to main's render: a gate that undoes the change wrongly cannot
+# agree with them by construction.
+STANDBY = 'aws_sfn_state_machine.runtime["od_standby"]'
+CLOSE = 'aws_sfn_state_machine.runtime["day_close"]'
+# sha256 of the canonical JSON (sorted keys, no spaces) of each definition rendered with fixture_context(): the stored
+# ones from main 63853c8, the one P3-c1 replaces, and the reviewed ones of this change. The next change to either
+# template moves its own anchors here; until then a render that moves fails this transition's tests.
+P3C1_MAIN = {GUARD: "2d7e6b23f2bc40a0ee7736eb3fb906bebdd81e8970ccbea36e511b2b9334a615",
+             STANDBY: "48d7c12ca82f41021fcbecf0eaae66299a81cfb0402c37e9e663f4d0f80a9793"}
+P3C1_REVIEWED = {GUARD: "37f5defe247fba995d8abb04edbb5c9b3834a5488c322704c1786da2a94341f6",
+                 STANDBY: "af4751888a5dc31fcc593d31e531593d8f637fc482d6559c7ac95055557fa15e"}
+
+
+def canonical_digest(definition):
+    return hashlib.sha256(json.dumps(json.loads(definition), sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def p3c1_stored(address, edit=None):
+    """What the P3-c state holds before P3-c1: the reviewed source without the adoption states and branches, without
+    the Ec2.Ec2Exception catch, and with the orphan quiet time from the start alone; then any further edit."""
+    document = json.loads(RENDERED_LIVE["resources"][address]["definition"])
+    states = document["States"]
+    if address == GUARD:
+        for name in ("ClassifyAssociateError", "ReadAdoptReady", "AdoptChoice", "BootstrapAdopt", "FenceRequestAdopt", "RequestAdopt"):
+            del states[name]
+        states["Dispatch"]["Choices"] = [c for c in states["Dispatch"]["Choices"] if c["Condition"] != "{% $dispatch='adopt' %}"]
+        states["Reconcile"]["Choices"] = [c for c in states["Reconcile"]["Choices"] if "$mode.state.S='degraded' and $holder='' and " not in c["Condition"]]
+        states["Associate"]["Catch"] = [c for c in states["Associate"]["Catch"] if "Assign" not in c]
+        for name, day in (("Reconcile", "$tickDay"), ("OrphanRecheck", "$orphanDay")):
+            for c in states[name]["Choices"]:
+                c["Condition"] = c["Condition"].replace("$max([$number(%s.odStartedAt.N), $exists(%s.adoptedAt.N) ? $number(%s.adoptedAt.N) : 0])" % (day, day, day),
+                                                        "$number(%s.odStartedAt.N)" % day)
+    else:
+        for name in ("AdoptGate", "ReadAdoptReady", "AdoptChoice", "AdoptDeclined", "AdoptPath", "AdoptMode"):
+            del states[name]
+        states["PathChoice"]["Choices"] = [c for c in states["PathChoice"]["Choices"] if c["Condition"] != "{% $path='adopt' %}"]
+        states["Supervision"]["Choices"] = [c for c in states["Supervision"]["Choices"] if c["Condition"] != "{% $request.reason='unheld-od-adopt' %}"]
+    if edit:
+        edit(address, document)
+    return json.dumps(document)
+
+
+def p3c1_source(address, edit):
+    """A render of a changed source: the plan is made to match it, so only the gate's own content checks can refuse."""
+    source = copy.deepcopy(RENDERED_LIVE)
+    definition = json.loads(source["resources"][address]["definition"])
+    edit(definition["States"])
+    source["resources"][address]["definition"] = json.dumps(definition)
+    return source
+
+
+def p3c1_plan(rendered=None, stored=None):
+    """P3-c1 on the converged P3-c state: origin_guard and od_standby alone update, from the stored definitions to the
+    reviewed source, in place and definition only; everything else no-op."""
+    plan = p3c_converged()
+    for address in (GUARD, STANDBY):
+        values = {**after(plan, address), "definition": p3c1_stored(address, stored)}
+        bind_refreshed(plan, address, values)
+        resource(plan, address)["change"].update(actions=["update"], after={**values, "definition": (rendered or RENDERED_LIVE)["resources"][address]["definition"]}, after_unknown={})
+    p3a3_sync(plan)
+    return plan
+
+
+class P3c1Tests(CutoverCase):
+    """validate_p3c1 on the exact 0 / 2 / 0 plan over the converged P3-c state."""
+
+    def reject(self, mutate, prefix, rendered=None, stored=None, ignores=None, sync=True):
+        plan = p3c1_plan(rendered, stored)
+        mutate(plan)
+        if sync:
+            p3a3_sync(plan)
+        self.judge(lambda: G.validate_p3c1(plan, rendered or RENDERED_LIVE, GRANTS, ignores), prefix)
+
+    def test_exact_plan_passes_with_and_without_allowed_drift(self):
+        plan = p3c1_plan()
+        result = G.validate_p3c1(plan, RENDERED_LIVE, GRANTS)
+        self.assertEqual((result["mode"], result["creates"], result["changes"], result["destroys"]), ("p3c1", 0, 2, 0))
+        actions = [r["change"]["actions"] for r in plan["resource_changes"]]
+        self.assertEqual((actions.count(["update"]), sum(a not in (["update"], ["no-op"]) for a in actions)), (2, 0))
+        plan["resource_drift"] = [backstop_drift(plan)]
+        self.assertEqual(G.validate_p3c1(plan, RENDERED_LIVE, GRANTS)["result"], "PASS")
+        # The origin moved by the runtime: only the allow-listed EIP fields.
+        self.assertEqual(G.validate_p3c1(self.eip_drift(), RENDERED_LIVE, GRANTS)["result"], "PASS")
+
+    @staticmethod
+    def eip_drift(**before):
+        """The EIP as the runtime left it (on the On-Demand), observed moved from the Spot."""
+        plan = p3c1_plan()
+        refreshed = {**after(plan, "aws_eip.ec2_origin"), "instance": "i-0fedcba9876543210", "network_interface": "eni-0fedcba9876543210", "public_ipv4_pool": "amazon"}
+        bind_refreshed(plan, "aws_eip.ec2_origin", refreshed)
+        plan["resource_drift"] = [{"address": "aws_eip.ec2_origin", "mode": "managed", "type": "aws_eip", "change": {
+            "actions": ["update"], "before": {**refreshed, "instance": "i-0123456789abcdef0", "network_interface": "eni-0123456789abcdef0", **before}, "after": copy.deepcopy(refreshed), "after_unknown": {}}}]
+        return plan
+
+    def test_the_transition_is_from_main_to_the_reviewed_source(self):
+        for address in (GUARD, STANDBY):
+            self.assertEqual(canonical_digest(p3c1_stored(address)), P3C1_MAIN[address], address)
+            self.assertEqual(canonical_digest(RENDERED_LIVE["resources"][address]["definition"]), P3C1_REVIEWED[address], address)
+            # The gate undoes exactly this change.
+            self.assertEqual(G.p3c1_previous(address, json.loads(RENDERED_LIVE["resources"][address]["definition"])), json.loads(p3c1_stored(address)))
+        # Written out, not read from the gate.
+        self.assertEqual(G.P3C1_RETRIED, ["Ec2.InvalidNetworkInterfaceID.NotFoundException", "Ec2.RequestLimitExceededException", "Ec2.ThrottlingException"])
+        self.assertEqual((G.P3C1_GUARD, G.P3C1_STANDBY), (GUARD, STANDBY))
+        self.assertEqual(set(G.P3C1_APIS), {"arn:aws:states:::dynamodb:getItem", "arn:aws:states:::aws-sdk:dynamodb:transactWriteItems", "arn:aws:states:::aws-sdk:sfn:startExecution"})
+        self.assertIsNone(G.P3C1_APIS["arn:aws:states:::aws-sdk:sfn:startExecution"])
+        self.assertEqual([entry["MaxAttempts"] for entry in G.P3C1_APIS["arn:aws:states:::dynamodb:getItem"] + G.P3C1_APIS["arn:aws:states:::aws-sdk:dynamodb:transactWriteItems"]], [2, 2])
+
+    def test_every_mode_stays_exact(self):
+        self.judge(lambda: G.validate_p3c1(p3c_converged(), RENDERED_LIVE, GRANTS), "P3C1 exact updates")
+        self.judge(lambda: G.validate_p3c1(p3c_plan(), RENDERED_LIVE, GRANTS), "P3C1 exact updates")
+        self.judge(lambda: G.validate_p3c(p3c1_plan(), RENDERED_LIVE, GRANTS, CUTOVER), "P3C machine definition " + GUARD)
+        self.judge(lambda: G.validate_p3r(p3c1_plan(), RENDERED, GRANTS, ROLLBACK, []), "P3R machine definition " + GUARD)
+        self.judge(lambda: G.validate_p3a8(p3c1_plan(), RENDERED, GRANTS), "P3A8 exact updates")
+
+    def test_anything_else_changing_rejects(self):
+        for other in (OPEN, CLOSE, 'aws_sfn_state_machine.runtime["ready_check"]', "aws_ssm_document.od_readiness", "aws_iam_role_policy.runtime_orchestrator",
+                      "aws_iam_role_policy.runtime_eip_writer", "aws_iam_role_policy.scheduler_runtime_control", BACKSTOP, GROUP,
+                      'aws_scheduler_schedule.runtime["ec2_start"]', 'aws_scheduler_schedule.runtime_orchestration["day_close"]', "aws_instance.demo",
+                      "aws_ssm_parameter.deploy_desired_image_sha", "aws_ssm_parameter.deploy_last_known_good_image_sha"):
+            self.reject(lambda p, a=other: self.change(p, a).update(actions=["update"]), "P3C1 exact updates")
+        def create(plan):
+            plan["resource_changes"].append({"address": "aws_sfn_state_machine.extra", "mode": "managed", "type": "aws_sfn_state_machine", "change": {"actions": ["create"], "before": None, "after": {}, "after_unknown": {}}})
+        self.reject(create, "P3C1 exact updates")
+        self.reject(lambda p: self.change(p, "aws_instance.demo").update(actions=["delete"], after=None), "P3C1 exact updates")
+        self.reject(lambda p: self.change(p, GUARD).update(actions=["no-op"]), "P3C1 exact updates")
+        self.reject(lambda p: self.change(p, STANDBY).update(actions=["delete", "create"]), "P3A3 update action")
+        self.reject(lambda p: self.change(p, STANDBY).update(actions=["create", "delete"]), "P3A3 update action")
+        self.reject(lambda p: resource(p, GUARD).update(previous_address='aws_sfn_state_machine.runtime["old"]'), "P3A3 update import/move")
+        self.reject(lambda p: self.change(p, OPEN)["after"].update(definition="{}"), "P3C1 existing changed")
+        self.reject(lambda p: self.change(p, OPEN).update(after_unknown={"definition": True}), "P3C1 existing unknown/moved")
+        self.reject(lambda p: resource(p, "aws_instance.demo").update(previous_address="aws_instance.old"), "P3C1 existing unknown/moved")
+        self.reject(lambda p: p["resource_changes"].remove(resource(p, "aws_instance.demo")), "P3C1 all prior resources represented")
+        self.reject(lambda p: p["resource_changes"].append({"address": "aws_x.unknown", "mode": "managed", "type": "aws_x", "change": {"actions": ["no-op"], "before": {}, "after": {}, "after_unknown": {}}}),
+                    "P3C1 all prior resources represented")
+        self.reject(lambda p: arming_item(p), "P3C1 arming item in Terraform")
+        self.reject(lambda p: arming_item(p, ("create",)), "P3C1 arming item in Terraform")
+
+    def test_the_state_p3c_left_is_required(self):
+        for address, today in LEGACY_TODAY.items():
+            self.reject(lambda p, a=address, t=today: bind_refreshed(p, a, {**after(p, a), "state": t[0], "schedule_expression": t[1]}), "P3C1 legacy schedule " + address)
+        for address in G.P3C_NEW:
+            self.reject(lambda p, a=address: bind_refreshed(p, a, {**after(p, a), "state": "DISABLED"}), "P3C1 schedule/rule not ENABLED " + address)
+        def no_backstop(plan):
+            plan["resource_changes"].remove(resource(plan, BACKSTOP))
+            plan["prior_state"]["values"]["root_module"]["resources"].remove(prior_entry(plan, BACKSTOP))
+        self.reject(no_backstop, "P3C1 backstop missing")
+        self.reject(lambda p: None, "P3C1 group desired owner", ignores=[])
+        self.reject(lambda p: None, "P3C1 group desired owner", ignores=["[desired_capacity]", "[min_size]"])
+        # The other three definitions, the documents and both grants as the reviewed source.
+        for address in (OPEN, CLOSE, 'aws_sfn_state_machine.runtime["ready_check"]'):
+            definition = json.loads(RENDERED_LIVE["resources"][address]["definition"])
+            definition["Comment"] = "another revision"
+            self.reject(lambda p, a=address, d=json.dumps(definition): bind_definition(p, a, d), "P3C1 machine definition " + address)
+        for address in G.P3A3_DOCUMENTS:
+            self.reject(lambda p, a=address: bind_refreshed(p, a, {**after(p, a), "latest_version": "1"}), "P3C1 document " + address)
+        for address in G.P3C0_POLICIES:
+            def narrower(plan, a=address):
+                document = json.loads(after(plan, a)["policy"])
+                document["Statement"] = document["Statement"][:-1]
+                bind_refreshed(plan, a, {**after(plan, a), "policy": json.dumps(document)})
+            self.reject(narrower, "P3C1 P3-c0 grant not applied " + address)
+        def writes_eip(states):
+            states["AdoptPath"] = {"Type": "Task", "Resource": "arn:aws:states:::aws-sdk:ec2:associateAddress", "Arguments": {}, "Next": "BootstrapGate"}
+        self.reject(lambda p: None, "P3C1 EIP writer " + STANDBY, rendered=p3c1_source(STANDBY, writes_eip))
+
+    def test_machine_update_shape(self):
+        self.reject(lambda p: self.change(p, GUARD)["after_unknown"].update(definition=True), "P3A3 update unknown")
+        self.reject(lambda p: self.change(p, STANDBY)["after"].update(publish=True), "P3C1 machine changed fields " + STANDBY)
+        self.reject(lambda p: self.change(p, GUARD)["after"].update(role_arn="arn:aws:iam::000000000000:role/other"), "P3C1 machine changed fields " + GUARD)
+        def already_applied(plan):
+            change = self.change(plan, STANDBY)
+            bind_refreshed(plan, STANDBY, change["after"])
+            change.update(actions=["update"])
+        self.reject(already_applied, "P3C1 machine changed fields " + STANDBY)
+        def unreviewed(plan):
+            definition = json.loads(self.change(plan, GUARD)["after"]["definition"])
+            definition["States"]["WaitRetryAssociate"]["Seconds"] = 5
+            self.change(plan, GUARD)["after"]["definition"] = json.dumps(definition)
+        self.reject(unreviewed, "P3C1 machine reviewed definition " + GUARD)
+
+    def test_the_stored_definitions_are_the_ones_replaced(self):
+        def on(address, edit):
+            return lambda a, d: edit(d["States"]) if a == address else None
+        def timeout(a, d):
+            if a == STANDBY:
+                d["TimeoutSeconds"] += 1
+        self.reject(lambda p: None, "P3C1 definition changes beyond the reviewed states " + STANDBY, stored=timeout)
+        cases = {
+            # P0 already stored without P1, or another retry bound: not the definition this change replaces.
+            "the catch already stored": (GUARD, "P3C1 changed states", lambda s: s.update(Associate=json.loads(json.dumps(json.loads(RENDERED_LIVE["resources"][GUARD]["definition"])["States"]["Associate"])))),
+            "another retry bound": (GUARD, "P3C1 changed states", lambda s: s["RetryAssociate"]["Choices"][0].update(Condition="{% $attempts<20 %}")),
+            "the orphan time already moved": (GUARD, "P3C1 changed states", lambda s: s.update(OrphanRecheck=json.loads(RENDERED_LIVE["resources"][GUARD]["definition"])["States"]["OrphanRecheck"])),
+            "a state missing from the stored one": (STANDBY, "P3C1 added states", lambda s: s.pop("StartOd")),
+            "a state the change would remove": (STANDBY, "P3C1 added states", lambda s: s.update(Extra={"Type": "Succeed"})),
+            "an adoption state stored": (GUARD, "P3C1 added states", lambda s: s.update(ClassifyAssociateError={"Type": "Choice", "Choices": [], "Default": "Failure"})),
+            "the named retries missing": (GUARD, "P3C1 definition changes beyond the reviewed states", lambda s: s["Associate"].update(Catch=s["Associate"]["Catch"][1:])),
+            "the branches in another order": (STANDBY, "P3C1 definition changes beyond the reviewed states", lambda s: s["Supervision"]["Choices"].reverse()),
+            "another reconcile default": (GUARD, "P3C1 definition changes beyond the reviewed states", lambda s: s["Reconcile"].update(Default="Failure")),
+        }
+        for label, (address, prefix, edit) in cases.items():
+            with self.subTest(label):
+                self.reject(lambda p: None, prefix + " " + address, stored=on(address, edit))
+        def stored_text(plan, text):
+            reviewed = self.change(plan, STANDBY)["after"]["definition"]
+            bind_definition(plan, STANDBY, text)
+            self.change(plan, STANDBY)["after"]["definition"] = reviewed
+        for text in ("{}", "[]", "null", '{"States": {}}'):
+            with self.subTest(text):
+                self.reject(lambda p, t=text: stored_text(p, t), "P3C1 definition shape before")
+
+    def test_the_new_content_is_the_reviewed_one(self):
+        cause = G.P3C1_STALE_CAUSE
+        def classifier(edit):
+            return lambda s: edit(s["ClassifyAssociateError"])
+        guard = {
+            "classifier fails open": ("P3C1 associate classifier", classifier(lambda c: c.update(Default="AssociateFailure"))),
+            "classifier retries more": ("P3C1 associate classifier", classifier(lambda c: c["Choices"].append({"Condition": "{% $associateError='Ec2.Ec2Exception' %}", "Next": "AssociateFailure"}))),
+            "classifier to another state": ("P3C1 associate classifier", classifier(lambda c: c["Choices"][0].update(Next="Release"))),
+            "classifier any cause": ("P3C1 associate classifier", classifier(lambda c: c["Choices"][0].update(Condition=c["Choices"][0]["Condition"].replace(cause, "/does not exist/")))),
+            "classifier any error": ("P3C1 associate classifier", classifier(lambda c: c["Choices"][0].update(Condition=c["Choices"][0]["Condition"].replace("$associateError = 'Ec2.Ec2Exception' and ", "")))),
+            "classifier any address": ("P3C1 associate classifier", classifier(lambda c: c["Choices"][0].update(Condition=c["Choices"][0]["Condition"].replace("$addresses[0].NetworkInterfaceId = $eni", "true")))),
+            "classifier the target's interface": ("P3C1 associate classifier", classifier(lambda c: c["Choices"][0].update(Condition=c["Choices"][0]["Condition"].replace(" and $holder != $target", "")))),
+            "classifier a running holder": ("P3C1 associate classifier", classifier(lambda c: c["Choices"][0].update(Condition=c["Choices"][0]["Condition"].replace("['shutting-down','terminated']", "['running','shutting-down','terminated']")))),
+            "classifier another key": ("P3C1 associate classifier", classifier(lambda c: c.update(Comment="x"))),
+            "catch straight to the retry": ("P3C1 associate catch", lambda s: s["Associate"]["Catch"][1].update(Next="AssociateFailure")),
+            "catch-all retried": ("P3C1 associate catch", lambda s: s["Associate"]["Catch"][2].update(Next="AssociateFailure")),
+            "catch before the named ones": ("P3C1 associate catch", lambda s: s["Associate"]["Catch"].insert(0, s["Associate"]["Catch"].pop(1))),
+            "catch another error": ("P3C1 associate catch", lambda s: s["Associate"]["Catch"][1].update(ErrorEquals=["States.TaskFailed"])),
+            "catch assigns more": ("P3C1 associate catch", lambda s: s["Associate"]["Catch"][1]["Assign"].update(attempts="{% 0 %}")),
+            "catch a named one dropped": ("P3C1 associate catch", lambda s: s["Associate"]["Catch"].pop(0)),
+            "a new task starts the On-Demand": ("P3C1 added task", lambda s: s["RequestAdopt"].update(Resource="arn:aws:states:::aws-sdk:ec2:startInstances")),
+            "a new read retried more": ("P3C1 added task", lambda s: s["ReadAdoptReady"]["Retry"][0].update(MaxAttempts=5)),
+            "a new read retried on any error": ("P3C1 added task", lambda s: s["ReadAdoptReady"]["Retry"][0].update(ErrorEquals=["States.ALL"])),
+            "the child start retried": ("P3C1 added task", lambda s: s["RequestAdopt"].update(Retry=[{"ErrorEquals": ["States.TaskFailed"], "IntervalSeconds": 2, "MaxAttempts": 2, "BackoffRate": 2}])),
+            "a transaction without its retry": ("P3C1 added task", lambda s: s["FenceRequestAdopt"].pop("Retry")),
+            "a branch twice": ("P3C1 new branch " + GUARD + " Dispatch", lambda s: s["Dispatch"]["Choices"].append(copy.deepcopy(s["Dispatch"]["Choices"][0]))),
+            "reconcile keeps the start alone": ("P3C1 orphan quiet time Reconcile", lambda s: [c.update(Condition=c["Condition"].replace(
+                "$max([$number($tickDay.odStartedAt.N), $exists($tickDay.adoptedAt.N) ? $number($tickDay.adoptedAt.N) : 0])", "$number($tickDay.odStartedAt.N)")) for c in s["Reconcile"]["Choices"]]),
+            "the recheck keeps the start alone": ("P3C1 changed states " + GUARD, lambda s: s.update(OrphanRecheck=json.loads(p3c1_stored(GUARD))["States"]["OrphanRecheck"])),
+            "an unreviewed state changed": ("P3C1 changed states " + GUARD, lambda s: s["WaitRetryAssociate"].update(Seconds=5)),
+            "a reviewed state changed more": ("P3C1 definition changes beyond the reviewed states " + GUARD, lambda s: s["Dispatch"].update(Default="Failure")),
+        }
+        standby = {
+            "the adoption writes through a new API": ("P3C1 added task", lambda s: s["AdoptMode"].update(Resource="arn:aws:states:::aws-sdk:ssm:putParameter")),
+            "the adoption failure goes on": ("P3C1 added task", lambda s: s["AdoptMode"].update(Catch=[{"ErrorEquals": ["States.ALL"], "Next": "AdoptDeclined"}])),
+            "a new state of another type": ("P3C1 added state type", lambda s: s["AdoptDeclined"].update(Type="Parallel")),
+            "an added state missing": ("P3C1 added states " + STANDBY, lambda s: s.pop("AdoptDeclined")),
+            "another state added": ("P3C1 added states " + STANDBY, lambda s: s.update(AdoptExtra={"Type": "Succeed"})),
+            "a branch dropped": ("P3C1 changed states " + STANDBY, lambda s: s.update(PathChoice=json.loads(p3c1_stored(STANDBY))["States"]["PathChoice"])),
+        }
+        for address, cases in ((GUARD, guard), (STANDBY, standby)):
+            for label, (prefix, edit) in cases.items():
+                with self.subTest(label):
+                    self.reject(lambda p: None, prefix, rendered=p3c1_source(address, edit))
+        self.reject(lambda p: None, "P3C1 definition shape after", rendered=p3c1_source(STANDBY, lambda s: s.clear()))
+
+    def test_planned_values_outputs_and_drift(self):
+        def remove_planned(p):
+            p3a3_sync(p)
+            p["planned_values"]["root_module"]["resources"] = [r for r in p["planned_values"]["root_module"]["resources"] if r["address"] != "aws_instance.demo"]
+        self.reject(remove_planned, "P3C1 planned resource coverage", sync=False)
+        def inconsistent(p):
+            p3a3_sync(p)
+            planned = next(r for r in p["planned_values"]["root_module"]["resources"] if r["address"] == GUARD)
+            planned["values"] = {**planned["values"], "definition": "{}"}
+        self.reject(inconsistent, "P3C1 planned value inconsistency", sync=False)
+        self.reject(lambda p: p["output_changes"]["ecs_spot_launch_template_version"].update(actions=["update"]), "P3C1 output changed")
+        def snapshot(p):
+            p3a3_sync(p)
+            p["planned_values"]["outputs"]["ecs_spot_launch_template_version"] = {"value": 6}
+        self.reject(snapshot, "P3C1 output snapshot changed", sync=False)
+        self.reject(lambda p: p3a7_mirrors(p, (P3A7_ROLE,)), "PG4 unexpected drift")
+        def machine_drift(plan):
+            values = self.change(plan, OPEN)["before"]
+            plan["resource_drift"] = [{"address": OPEN, "mode": "managed", "type": "aws_sfn_state_machine", "change": {"actions": ["update"], "before": {**values, "definition": "{}"}, "after": values, "after_unknown": {}}}]
+        self.reject(machine_drift, "PG4 unexpected drift")
+        # The day's desired image is written outside Terraform; the existing allow-list does not hold it, so a plan
+        # that observes it is refused rather than accepted here.
+        def desired_drift(plan):
+            address = "aws_ssm_parameter.deploy_desired_image_sha"
+            values = self.change(plan, address)["before"]
+            plan["resource_drift"] = [{"address": address, "mode": "managed", "type": "aws_ssm_parameter", "change": {"actions": ["update"], "before": {**values, "version": 1}, "after": values, "after_unknown": {}}}]
+        self.reject(desired_drift, "PG4 unexpected drift")
+        self.judge(lambda: G.validate_p3c1(self.eip_drift(public_ipv4_pool="other"), RENDERED_LIVE, GRANTS), "PG4 unexpected drift fields")
+
+    def test_entry_point_and_mode_separation(self):
+        entry = EntryTests("test_p3a3_mode_runs_its_own_validation")
+        entry.setUp()
+        with tempfile.TemporaryDirectory() as temporary:
+            plan = p3c1_plan()
+            entry.show_plan = plan
+            saved, path = entry.files(temporary, plan)
+            code, out, err = entry.call("p3c1", str(saved), str(path), ACCOUNT_SHA)
+            self.assertEqual(code, 0, err)
+            self.assertEqual({k: json.loads(out)[k] for k in ("mode", "creates", "changes", "destroys")}, {"mode": "p3c1", "creates": 0, "changes": 2, "destroys": 0})
+            for other, refusal in (("p3c", "REJECT P3C machine definition"), ("p3a8", "REJECT P3A8 exact updates")):
+                code, out, err = entry.call(other, str(saved), str(path), ACCOUNT_SHA)
+                self.assertEqual(code, 1)
+                self.assertIn(refusal, err)
+        with tempfile.TemporaryDirectory() as temporary:
+            plan = p3c_converged()
+            entry.show_plan = plan
+            saved, path = entry.files(temporary, plan)
+            code, out, err = entry.call("p3c1", str(saved), str(path), ACCOUNT_SHA)
+            self.assertEqual(code, 1)
+            self.assertIn("REJECT P3C1 exact updates", err)
+        self.assertIn("cold-standby-plan-gate.sh p3c1 <saved.tfplan> <plan.json> <approved-account-sha256>", G.USAGE)
+
+
 class CutoverDriftTests(CutoverCase):
     """After P3-c the backstop's start_time moves every night hour; any later plan accepts exactly that."""
 
@@ -3613,6 +3924,20 @@ SCOPE_MUTATIONS = [
     ("p3r: the observation any action", 'drift.get("change", {}).get("actions") == ["update"] and p3a2', 'p3a2'),
     ("cutover: interlock scopes swapped", 'result["production"][address], result["rehearsal"][address] = (match[1], match[2]), (match[3], match[4])', 'result["rehearsal"][address], result["production"][address] = (match[1], match[2]), (match[3], match[4])'),
     ("cutover: EIP writer is only associate", 'r"(?i)(dis)?associateAddress"', 'r"(?i)disassociateAddress"'),
+    ("cutover: an updated machine skips the source", '        if address not in updating:\n', '        if False:\n'),
+    ("p3c1: every machine judged as updated", 'updating=set(P3C1_ADDED))', 'updating=set(P3C0_MACHINES))'),
+    ("p3c1: the mode has no entry", 'elif mode == "p3c1":', 'elif mode == "never":'),
+    ("p3c1: the drift check skipped", '    cutover_tail(plan, managed, "P3C1")\n    drift_check(plan, {})\n', '    cutover_tail(plan, managed, "P3C1")\n'),
+    ("p3c1: the mode accepts the mirrors", '    drift_check(plan, {})\n    return {"result": "PASS", "mode": "p3c1"', '    drift_check(plan, P3A7_DRIFT_RULES)\n    return {"result": "PASS", "mode": "p3c1"'),
+    ("p3c1: the new content not read", '        p3c1_reviewed(address, new_states)\n', ''),
+    ("p3c1: the previous keeps the new catch", 'if entry.get("ErrorEquals") != [P3C1_EC2_ERROR]]', 'if True]'),
+    ("p3c1: the previous keeps the new branches", 'if choice.get("Next") != target]', 'if True]'),
+    ("p3c1: the previous keeps the orphan time", '                choice["Condition"] = choice["Condition"].replace(after, before)\n', '                pass\n'),
+    ("p3c1: the classifier any error", '("$associateError = \'Ec2.Ec2Exception\'", ', '('),
+    ("p3c1: the classifier any cause", '"$contains($associateCause, " + P3C1_STALE_CAUSE + ")",\n', ''),
+    ("p3c1: the classifier a running holder", ',\n                   "($holder = \'\' or $instances[InstanceId=$holder][0].State.Name in [\'shutting-down\',\'terminated\'])")', ')'),
+    ("p3c1: a new task any retry", ' and state.get("Retry") == P3C1_APIS[state.get("Resource")]\n', '\n'),
+    ("p3c1: a new task may start an instance", 'P3C1_APIS = {"arn:aws:states:::dynamodb:getItem": ', 'P3C1_APIS = {"arn:aws:states:::aws-sdk:ec2:startInstances": None, "arn:aws:states:::dynamodb:getItem": '),
     ("the p3a6 mode lets day_close send a command", "P3A6_COMMANDLESS = {'aws_sfn_state_machine.runtime[\"day_close\"]'}", "P3A6_COMMANDLESS = set()"),
     ("the p3a5 mode omits day_close", 'P3A5_COMMANDLESS = P3A4_COMMANDLESS | {\'aws_sfn_state_machine.runtime["day_close"]\'}', 'P3A5_COMMANDLESS = P3A4_COMMANDLESS'),
     ("the p3a5 mode omits the guard", 'return validate_p3a3(plan, rendered, P3A5_COMMANDLESS, "p3a5")', 'return validate_p3a3(plan, rendered, P3A5_COMMANDLESS - P3A4_COMMANDLESS, "p3a5")'),
@@ -3814,7 +4139,7 @@ def mutation_runs(source):
         if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name) or call.func.id != "check" or len(call.args) != 2:
             continue
         code = message_code(call.args[1])
-        if code in selected or code in prefixes or (code or "").startswith(("P3A2 ", "P3A3 ", "P3A6 ", "P3C0 ", "P3A7 ", "P3A8 ", "P3C ", "P3R ", "<label> ", "PG4 removed inline")):
+        if code in selected or code in prefixes or (code or "").startswith(("P3A2 ", "P3A3 ", "P3A6 ", "P3C0 ", "P3A7 ", "P3A8 ", "P3C ", "P3R ", "P3C1 ", "<label> ", "PG4 removed inline")):
             chosen.append((call, code))
     lines = source.splitlines(keepends=True)
     runs = []

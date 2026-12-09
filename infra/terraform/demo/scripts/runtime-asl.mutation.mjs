@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Offline mutations execute real generated JSONata and the strict fixture's atomic DynamoDB condition interpreter.
 import assert from 'node:assert/strict';
-import {bootingOd,odRunningEvent,proofRequested,failbackChild,failbackInput,odStopRequested,failbackParent,failbackParentInput,readDoc,fixture,transform,evaluate,contract,vars,replay,caughtResponseLossFixture,notReady,readyResult,hostFailure,prepareFixture,prepareInput,sent,afterFirstRead,raceSpot,raceFixture,guardSignal,guardPromote,foreignLease,QUIESCE,orphanFixture,reconcile,awsWrites,crossedClose,failingRun,racingPrepares,closeFixture,closeInput,runClose,closing,lostResponse,handoff,odHeldClose,closeHandoff,handoffDecisions,LEASE_HANDOFF,RDS_START_PENDING,rdsStart,rdsPolls,recoveredPromotion,spotRecovered,readers,readerRun,guardNotice,preparesSent,peerFixture,guardPrepare,lateDuplicate,preparing,withHook,interruptedSpot,odStateEvent,guardHealth,failingRefresh} from './runtime-asl.test.mjs';
+import {bootingOd,odRunningEvent,proofRequested,failbackChild,failbackInput,odStopRequested,failbackParent,failbackParentInput,readDoc,fixture,transform,evaluate,contract,vars,replay,caughtResponseLossFixture,notReady,readyResult,hostFailure,prepareFixture,prepareInput,sent,afterFirstRead,raceSpot,raceFixture,guardSignal,guardPromote,foreignLease,QUIESCE,orphanFixture,reconcile,awsWrites,crossedClose,failingRun,racingPrepares,closeFixture,closeInput,runClose,closing,lostResponse,handoff,odHeldClose,closeHandoff,handoffDecisions,LEASE_HANDOFF,RDS_START_PENDING,rdsStart,rdsPolls,recoveredPromotion,spotRecovered,readers,readerRun,guardNotice,preparesSent,peerFixture,guardPrepare,lateDuplicate,preparing,withHook,interruptedSpot,odStateEvent,guardHealth,failingRefresh,promoteOdChild,promoteOdInput,staleEniError,accessDeniedError,ec2Cause,SPOT_ENI,unheldOd,unheldOdAt,adoptRun,adoptRequested,failbackReady} from './runtime-asl.test.mjs';
 const fixed=Date.parse('2026-10-21T09:00:00.000Z'),SPOT='i-00000000000000002';
 const owner='arn:aws:states:ap-northeast-1:111111111111:execution:MOCK:test',token='MOCK-token',until=fixed+8880000;
 const names=['day-open','ready-check','day-close','origin-guard','od-standby'];
@@ -10,8 +10,10 @@ function scrub(tx){for(const item of tx){const v=Object.values(item)[0],expr=(v.
 async function prepared(st){
  const m=fixture();const md=m.store.get('mode');const modeOp=st.Arguments.TransactItems.map(x=>x.ConditionCheck??x.Update).find(x=>x?.Key?.pk?.S==='mode');md.state.S=modeOp.ExpressionAttributeValues[':spotIntent']?'spot-active':modeOp.ExpressionAttributeValues[':s0'].S;
  const mode=structuredClone(md),ctx={Execution:{Id:owner,StartTime:new Date(fixed).toISOString()},State:{EnteredTime:new Date(fixed).toISOString()}};
- const b={mode,request:{trigger:'manual',scheduledTime:'manual-MUTATION',intent:'promote-spot'},token,writeUntil:until,startedAt:fixed,target:SPOT,holder:vars.od_instance_id,liveSha:vars.expected_image_sha,tdArn:'arn:aws:ecs:ap-northeast-1:111111111111:task-definition/ec-portfolio-demo-api:42',promotion:{},launchDay:{},day:{},orphanDay:{odStartedAt:{N:'1000'}},dayKey:'day#2026-10-21',group:{Instances:[{InstanceId:SPOT,LifecycleState:'InService',HealthStatus:'Healthy'}]},event:{},signalTarget:SPOT,signalField:'interruptionAt',states:{context:ctx}};
- m.store.set('day#2026-10-21',{pk:{S:'day#2026-10-21'},odStartedAt:{N:'1000'}});
+ const b={mode,request:{trigger:'manual',scheduledTime:'manual-MUTATION',intent:'promote-spot'},token,writeUntil:until,startedAt:fixed,target:SPOT,holder:vars.od_instance_id,liveSha:vars.expected_image_sha,tdArn:'arn:aws:ecs:ap-northeast-1:111111111111:task-definition/ec-portfolio-demo-api:42',promotion:{},launchDay:{},day:{odStartedAt:{N:'1000'}},orphanDay:{odStartedAt:{N:'1000'}},dayKey:'day#2026-10-21',group:{Instances:[{InstanceId:SPOT,LifecycleState:'InService',HealthStatus:'Healthy'}]},event:{},signalTarget:SPOT,signalField:'interruptionAt',states:{context:ctx}};
+ m.store.set('day#2026-10-21',{pk:{S:'day#2026-10-21'},odStartedAt:{N:'1000'},odDeadline:{N:String(fixed+7200000)}});
+ // AdoptMode binds the proof of this start (ready#OD) and the day's deadline margin.
+ m.store.set('ready#'+vars.od_instance_id,{pk:{S:'ready#'+vars.od_instance_id},instanceId:{S:vars.od_instance_id},sha:{S:vars.expected_image_sha},taskDefinition:{S:b.tdArn},readyAt:{N:'2000'},validUntil:{N:String(fixed+600000)}});
  m.store.set('lock#runtime',{pk:{S:'lock#runtime'},owner:{S:owner},lockToken:{S:token},expiresAt:{N:String(fixed+9600000)},writeUntil:{N:String(until)},redriveCount:{N:'0'}});
  m.store.set('ready#'+SPOT,{pk:{S:'ready#'+SPOT},instanceId:{S:SPOT},sha:{S:vars.expected_image_sha},taskDefinition:{S:b.tdArn},validUntil:{N:String(fixed+600000)}});
  return {m,b,args:await transform(st.Arguments,b,fixed)};
@@ -131,11 +133,13 @@ await behavioral('approval-reset-no-write','origin-guard',()=>fixture({mode:md()
 {
  const od=vars.od_instance_id,guardInput=reconcile(null,'mutation-tick'),first=d=>d.States.Reconcile.Choices[0],recheck=d=>d.States.OrphanRecheck.Choices[0];
  const cleared=m=>m.store.get('mode').state.S==='degraded';const asExpected=async(r,m,mut)=>assert.equal(cleared(m),mut);
+ // The quiet time runs from the later of the recorded start and an adoption (owned_since in the generator).
+ const since=day=>`$max([$number(${day}.odStartedAt.N), $exists(${day}.adoptedAt.N) ? $number(${day}.adoptedAt.N) : 0])`;
  const dropFirst=(part)=>d=>{for(const c of [first(d)]){assert.ok(c.Condition.includes(part),part);c.Condition=c.Condition.replace(part,'true')}};
  const both=(from,to)=>d=>{for(const c of [first(d),recheck(d)]){assert.ok(c.Condition.includes(from),from);c.Condition=c.Condition.split(from).join(to)}};
  await behavioral('orphan-any-mode','origin-guard',()=>{const m=orphanFixture(QUIESCE,{holder:raceSpot,spots:[raceSpot],desired:1});m.store.get('mode').state.S='spot-active';return m},guardInput,d=>{dropFirst("$mode.state.S='failover-prep'")(d);const mo=d.States.OrphanDegraded.Arguments.TransactItems.find(x=>x.Update?.Key.pk.S==='mode').Update;mo.ConditionExpression=mo.ConditionExpression.replace('#state IN (:s0)','#state IN (:s0, :s1)');mo.ExpressionAttributeValues[':s1']={S:'spot-active'}},asExpected);
  await behavioral('orphan-holder-od','origin-guard',()=>orphanFixture(QUIESCE,{holder:od}),guardInput,both(`$holder!='${od}' and `,''),asExpected);
- await behavioral('orphan-no-quiet-time','origin-guard',()=>orphanFixture(1000),guardInput,(d=>{first(d).Condition=first(d).Condition.replace(`$millis()>=$number($tickDay.odStartedAt.N)+${QUIESCE}`,'true');recheck(d).Condition=recheck(d).Condition.replace(`$millis()>=$number($orphanDay.odStartedAt.N)+${QUIESCE}`,'true')}),asExpected);
+ await behavioral('orphan-no-quiet-time','origin-guard',()=>orphanFixture(1000),guardInput,d=>{for(const[c,day] of [[first(d),'$tickDay'],[recheck(d),'$orphanDay']]){const part=`$millis()>=${since(day)}+${QUIESCE}`;assert.ok(c.Condition.includes(part),part);c.Condition=c.Condition.replace(part,'true')}},asExpected);
  await behavioral('orphan-shorter-quiet-time','origin-guard',()=>orphanFixture(2700000),guardInput,d=>{for(const c of [first(d),recheck(d)])c.Condition=c.Condition.replace('+'+QUIESCE,'+2700000')},asExpected);
  await behavioral('orphan-recheck-holder','origin-guard',()=>orphanFixture(QUIESCE,{midHook:async(s,m)=>{if(s==='OrphanSnapshot')m.o.holder=od}}),guardInput,d=>{recheck(d).Condition=recheck(d).Condition.replace(`$holder!='${od}' and `,'')},asExpected);
  await behavioral('orphan-recheck-day','origin-guard',()=>orphanFixture(QUIESCE,{midHook:async(s,m)=>{if(s==='OrphanSnapshot')m.store.get('day#2026-10-21').odStartedAt.N=String(m.now)}}),guardInput,d=>{recheck(d).Condition=`{% true %}`},asExpected);
@@ -372,5 +376,67 @@ await behavioral('approval-reset-no-write','origin-guard',()=>fixture({mode:md()
  await pb('holder-leaving-any','od-standby',inRun(()=>failingRefresh(null),guardHealth),d=>{leaving(d).Condition='{% true %}'},leavingEnded);
  await pb('holder-leaving-before-second-failure','od-standby',inRun(()=>failingRefresh({at:fixed-60000,healthFailures:1}),guardHealth),d=>{const cs=d.States.HealthFailureChoice.Choices,c=leaving(d);cs.splice(cs.indexOf(c),1);cs.unshift(c)},async({m},mut)=>assert.equal(preparesSent(m),mut?0:1));
  await pb('holder-leaving-skips-release','od-standby',inRun(()=>failingRefresh({at:fixed-9000}),guardHealth),d=>{leaving(d).Next='HolderLeaving'},async({m},mut)=>assert.equal(m.store.has('lock#runtime'),mut));
+}
+// 2026-12-09 P0 and P1 (eipRetryAdoptTests in runtime-asl.test.mjs). Each mutant edits the generated definitions and must
+// break the one property its replay names; the unmutated control keeps it. run returns true when the property is broken.
+{
+ const od=vars.od_instance_id,dayKey='day#2026-10-21';
+ const PREPARE_WINDOW_TEXT="($mode.scope.S='rehearsal' or ($number($fromMillis($millis(),'[F1]','+0900'))<=5 and $fromMillis($millis(),'[H01]:[m01]','+0900')>='07:00' and $fromMillis($millis(),'[H01]:[m01]','+0900')<'21:40'))";
+ const calls=(m,state)=>m.calls.filter(x=>x.state===state).length,mode=m=>m.store.get('mode').state.S,day=m=>m.store.get(dayKey);
+ const swap=(st,from,to)=>{const c=st.Choices?st.Choices:[st];let hit=0;for(const x of c){const key=x.Condition!==undefined?'Condition':'ConditionExpression';if(x[key].includes(from)){x[key]=x[key].split(from).join(to);hit++}}assert.ok(hit>0,'mutant text present: '+from)};
+ const reconcileAdopt=d=>d.States.Reconcile.Choices.find(c=>c.Next==='ReadAdoptReady');
+ const dayUpdate=d=>d.States.AdoptMode.Arguments.TransactItems.find(x=>x.Update?.Key.pk.S==='{% $dayKey %}').Update;
+ const readyCheck=d=>d.States.AdoptMode.Arguments.TransactItems.find(x=>x.ConditionCheck?.Key.pk.S==='ready#'+od).ConditionCheck;
+ const dropValue=(op,...keys)=>{for(const k of keys){assert.ok(!new RegExp(k+'(?![A-Za-z0-9_])').test(op.ConditionExpression+' '+(op.UpdateExpression??'')),k);delete op.ExpressionAttributeValues[k]}};
+ async function p0p1(label,run,edit){
+  assert.equal(await run({guard:readDoc('origin-guard'),standby:readDoc('od-standby')}),false,label+': the control keeps the property');controls++;
+  const docs={guard:readDoc('origin-guard'),standby:readDoc('od-standby')};edit(docs);assert.equal(await run(docs),true,label+': the mutant breaks it');killed++;byType['p0p1-'+label]=1;
+ }
+ const promote=async(guard,m)=>{await replay(guard,m,promoteOdInput(),4000);return m};
+ const stale=`The networkInterface ID '${SPOT_ENI}' does not exist`;
+ const retried=(failure,setup)=>async({guard})=>{const m=promoteOdChild({failures:[failure]});setup?.(m);await promote(guard,m);return calls(m,'Associate')>1};
+ const failbackRetried=(eni)=>async({guard})=>{const m=failbackChild();m.o.failures={Associate:[staleEniError(eni)]};m.o.midHook=async(s,x)=>{if(s==='ReReadTarget'){x.o.holder='';x.o.staleEni=eni}};await replay(guard,m,failbackInput(),2000);return calls(m,'Associate')>1};
+ const classify=d=>d.States.ClassifyAssociateError;
+ // P0: what the classification refuses.
+ await p0p1('cause-regex-relaxed',retried({error:'Ec2.Ec2Exception',cause:ec2Cause(stale,500)}),({guard})=>{const c=classify(guard).Choices[0],before=c.Condition;c.Condition=c.Condition.replace(/\$contains\(\$associateCause, \/\^The networkInterface ID.*?\)\?\$\/\)/,()=>'$contains($associateCause, /does not exist/)');assert.notEqual(c.Condition,before)});
+ await p0p1('cause-eni-not-the-address',retried(staleEniError('eni-0123456789abcdef0')),({guard})=>swap(classify(guard),'$addresses[0].NetworkInterfaceId = $eni','true'));
+ await p0p1('cause-eni-of-the-target',failbackRetried(SPOT_ENI),({guard})=>swap(classify(guard),'$not($eni in $instances[InstanceId=$target].NetworkInterfaces.NetworkInterfaceId)','true'));
+ await p0p1('cause-eni-of-od',failbackRetried(vars.od_eni_id),({guard})=>swap(classify(guard),`$eni != '${vars.od_eni_id}'`,'true'));
+ await p0p1('holder-still-running',retried(staleEniError(SPOT_ENI),m=>{m.o.midHook=undefined;m.o.spotState='running'}),({guard})=>swap(classify(guard),"($holder = '' or $instances[InstanceId=$holder][0].State.Name in ['shutting-down','terminated'])",'true'));
+ await p0p1('classify-default-retries',retried(accessDeniedError()),({guard})=>{classify(guard).Default='AssociateFailure'});
+ const exhausted=async({guard})=>{const m=promoteOdChild({failures:Array.from({length:20},()=>staleEniError(SPOT_ENI))});await promote(guard,m);return calls(m,'Associate')!==8};
+ await p0p1('retry-limit-raised',exhausted,({guard})=>swap(guard.States.RetryAssociate,'$attempts<8','$attempts<9'));
+ await p0p1('retry-limit-removed',exhausted,({guard})=>swap(guard.States.RetryAssociate,'$attempts<8','true'));
+ await p0p1('association-needed-skipped',async({guard})=>{const m=promoteOdChild({failures:[staleEniError(SPOT_ENI,{applied:true})]});await promote(guard,m);return calls(m,'Associate')!==1},({guard})=>{guard.States.StableTarget.Choices[0].Next='FenceAssociate'});
+ const replay1209=async({guard})=>{const m=promoteOdChild({failures:[staleEniError(SPOT_ENI)]});await promote(guard,m);return mode(m)!=='od-active'};
+ await p0p1('ec2exception-uncaught',replay1209,({guard})=>{guard.States.Associate.Catch.splice(1,1)});
+ await p0p1('catch-assign-dropped',replay1209,({guard})=>{delete guard.States.Associate.Catch[1].Assign});
+ await p0p1('retry-skips-snapshot',async({guard})=>{const m=promoteOdChild({failures:[staleEniError(SPOT_ENI,{applied:true})]});await promote(guard,m);return calls(m,'Associate')!==1},({guard})=>{guard.States.WaitRetryAssociate.Next='FenceAssociate'});
+
+ // P1: the adoption.
+ const adopted=m=>day(m)?.adopts?.N==='1';
+ const adoptsWith=make=>async({guard,standby})=>{const m=make();await adoptRun(m,{tickDoc:guard,childDoc:standby});return adopted(m)};
+ const bothChoices=(from,to)=>({guard,standby})=>{swap(guard.States.AdoptChoice,from,to);swap(standby.States.AdoptChoice,from,to)};
+ await p0p1('proof-before-start',adoptsWith(()=>unheldOd({odLaunchAt:fixed-700000,ready:{readyAt:{N:String(fixed-660001)}}})),d=>{swap(d.guard.States.AdoptChoice,'$number($adoptReady.readyAt.N)>=$number($tickDay.odStartedAt.N)','true');swap(d.standby.States.AdoptChoice,'$number($adoptReady.readyAt.N)>=$number($day.odStartedAt.N)','true');const c=readyCheck(d.standby);c.ConditionExpression=c.ConditionExpression.replace(' AND readyAt >= :observed','');dropValue(c,':observed')});
+ await p0p1('proof-before-launch',adoptsWith(()=>unheldOd({odLaunchAt:fixed-400000})),bothChoices(`$number($adoptReady.readyAt.N)>=$toMillis($instances[InstanceId='${od}'][0].LaunchTime)`,'true'));
+ await p0p1('proof-of-another-image',adoptsWith(()=>unheldOd({ready:{sha:{S:'b'.repeat(40)}}})),d=>{bothChoices('$adoptReady.sha.S=$liveSha','true')(d);const c=readyCheck(d.standby);c.ConditionExpression=c.ConditionExpression.replace(' AND sha = :sha','');dropValue(c,':sha')});
+ await p0p1('adopt-cap-removed',async({guard,standby})=>{const m=unheldOd({invocations:{OdReadinessRead:[hostFailure()]}});await adoptRun(m,{tickDoc:guard,childDoc:standby});m.now+=1800000;const n=m.writes.length;await adoptRun(m,{tickDoc:guard,childDoc:standby,promote:false});return !!adoptRequested(m,n)},
+  ({guard,standby})=>{swap(reconcileAdopt(guard),'($not($exists($tickDay.adopts.N)) or $number($tickDay.adopts.N)<1)','true');swap(standby.States.AdoptGate,'($not($exists($day.adopts.N)) or $number($day.adopts.N)<1)','true');const u=dayUpdate(standby);u.ConditionExpression=u.ConditionExpression.replace('(attribute_not_exists(adopts) OR adopts < :max) AND ','');dropValue(u,':max')});
+ const gateRead=edit=>async({guard,standby})=>{const m=unheldOd();await replay(guard,m,{trigger:'manual',scheduledTime:'manual-mutant-tick',intent:'reconcile'},1500,'tick');const input=JSON.parse(adoptRequested(m).args.Input);m.o.midHook=async(s,x)=>{if(s==='Bootstrap')edit(x)};await replay(standby,m,input,1500);return day(m).adoptedAt!==undefined};
+ await p0p1('adopt-count-not-in-transaction',gateRead(x=>{x.store.get(dayKey).adopts={N:'1'}}),({standby})=>{const u=dayUpdate(standby);u.ConditionExpression=u.ConditionExpression.replace('(attribute_not_exists(adopts) OR adopts < :max) AND ','');dropValue(u,':max')});
+ await p0p1('adopt-start-not-bound',gateRead(x=>{x.store.get(dayKey).odStartedAt={N:String(x.now)}}),({standby})=>{const u=dayUpdate(standby);u.ConditionExpression=u.ConditionExpression.replace(' AND odStartedAt = :observed','');dropValue(u,':observed')});
+ const sends=(m,checkMode)=>m.writes.filter(x=>x.operation==='sendCommand'&&x.args.Parameters.checkMode[0]===checkMode).length;
+ await p0p1('adopt-starts-od',async({guard,standby})=>{const m=unheldOd();await adoptRun(m,{tickDoc:guard,childDoc:standby});return m.writes.some(x=>x.operation==='startInstances')},({standby})=>{standby.States.AdoptMode.Next='FenceStartOd'});
+ await p0p1('adopt-skips-readiness',async({guard,standby})=>{const m=unheldOd();await adoptRun(m,{tickDoc:guard,childDoc:standby});return sends(m,'local')===0},({standby})=>{standby.States.AdoptMode.Next='AttestOd'});
+ await p0p1('adopt-any-time',async({guard,standby})=>{const m=unheldOdAt('2026-10-24T03:00:00.000Z');const n=m.writes.length;await adoptRun(m,{tickDoc:guard,childDoc:standby});return !!adoptRequested(m,n)},({guard})=>swap(reconcileAdopt(guard),PREPARE_WINDOW_TEXT,'true'));
+ await p0p1('adopt-no-deadline-margin',adoptsWith(()=>unheldOd({day:{odDeadline:{N:String(fixed+1199999)}}})),({guard,standby})=>{swap(reconcileAdopt(guard),'$number($tickDay.odDeadline.N)-$millis()>=1200000','true');swap(standby.States.AdoptGate,'$number($day.odDeadline.N)-$millis()>=1200000','true');const u=dayUpdate(standby);u.ConditionExpression=u.ConditionExpression.replace(' AND odDeadline >= :minDeadline','');dropValue(u,':minDeadline')});
+ await p0p1('adopt-ignores-hold',adoptsWith(()=>unheldOd({hold:true})),({standby})=>{swap(standby.States.AdoptGate,' and $hold=false','');const tx=standby.States.AdoptMode.Arguments.TransactItems;tx.splice(tx.findIndex(x=>x.ConditionCheck?.Key.pk.S==='standby-hold'),1)});
+ await p0p1('adopt-failure-not-owned',async({guard,standby})=>{const m=unheldOd({invocations:{OdReadinessRead:[hostFailure()]}});await adoptRun(m,{tickDoc:guard,childDoc:standby});return mode(m)!=='degraded'},({standby})=>{standby.States.AdoptMode.Assign.ownsMode=false});
+ await p0p1('adopt-request-reaches-refresh',async({standby})=>{const m=unheldOd();m.store.get('mode').state.S='od-active';m.o.holder=od;delete m.o.staleEni;await replay(standby,m,{trigger:'manual',scheduledTime:'manual-stale-adopt',action:'supervise',reason:'unheld-od-adopt'},1500);return m.writes.length>0},({standby})=>{standby.States.Supervision.Choices.shift()});
+ await p0p1('unproved-od-left-running',async({guard,standby})=>{const m=unheldOd();m.store.delete('ready#'+od);const {from}=await adoptRun(m,{tickDoc:guard,childDoc:standby});return !odStopRequested(m,from)},({guard})=>{guard.States.AdoptChoice.Default='Done'});
+ await p0p1('orphan-start-only',async({guard})=>{const m=unheldOd({day:{odStartedAt:{N:String(fixed-18000000)},adoptedAt:{N:String(fixed-600000)},adopts:{N:'1'}}});m.store.get('mode').state.S='failover-prep';await replay(guard,m,reconcile(m,'mutant-orphan'),1500,'guard');return mode(m)==='degraded'},
+  ({guard})=>{for(const[st,d]of[[guard.States.Reconcile.Choices[0],'$tickDay'],[guard.States.OrphanRecheck.Choices[0],'$orphanDay']])swap(st,`$max([$number(${d}.odStartedAt.N), $exists(${d}.adoptedAt.N) ? $number(${d}.adoptedAt.N) : 0])`,`$number(${d}.odStartedAt.N)`)});
+ // starts<3: no failback once the day's starts are spent.
+ await p0p1('failback-after-starts-spent',async({standby})=>{const m=failbackReady(3);await replay(standby,m,failbackParentInput(),2000);return m.trace.includes('SelectFailback')},({standby})=>swap(standby.States.Supervision.Choices.find(c=>c.Next==='SelectFailback'),' and ($not($exists($day.starts.N)) or $number($day.starts.N)<3)',''));
 }
 console.log('RESULT: ASL MUTATION PASS '+killed+'/'+killed+' killed; unmutated controls='+controls+'; '+JSON.stringify(byType)+'; real AWS calls=0');
