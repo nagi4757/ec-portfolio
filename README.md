@@ -322,6 +322,7 @@ docs              アーキテクチャ設計、ADR、構成図
 - [Production AWS Architecture](docs/architecture/aws-production.md) — 本番を想定した目標構成。未構築（英語）
 - [ADR-001](docs/adr/ADR-001-cost-optimized-demo-aws.md) — 当初の単一 EC2 構成で ALB / ECS / NAT Gateway を採用しなかった判断（ECS は後に EC2 Spot 上で採用。英語）
 - [ADR-002](docs/adr/ADR-002-cognito-authentication.md) — Amazon Cognito による認証への移行の設計（内部 ID の維持、管理者権限の 3 条件、トークンの検証と保管、会員登録とアカウント復旧、移行とロールバック。英語）
+- [ADR-003](docs/adr/ADR-003-cognito-account-management.md) — メールアドレス変更とパスワード変更の方式の比較と推奨案（提案中、#145。英語）
 - [Phase 5F-3c boot smoke](docs/phase5f3c-boot-smoke.md) — 起動時の自動収束を実環境で確認した記録（英語）
 - [Access Terraform](infra/terraform/access/README.md) — Terraform の Plan / Apply 権限と guardrail
 - [Runtime deployment](infra/runtime/demo/README.md) / [Terraform](infra/terraform/demo/README.md) — 運用手順とインフラ構成

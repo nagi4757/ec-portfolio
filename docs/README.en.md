@@ -322,6 +322,7 @@ Other open work is tracked in [GitHub Issues](https://github.com/nagi4757/ec-por
 - [Production AWS Architecture](architecture/aws-production.md) — the target design for a production service; not built
 - [ADR-001](adr/ADR-001-cost-optimized-demo-aws.md) — why the original single-EC2 demo had no ALB, ECS or NAT Gateway (ECS was later adopted on EC2 Spot)
 - [ADR-002](adr/ADR-002-cognito-authentication.md) — the move to Amazon Cognito sign-in: the internal ID kept, three conditions for administrator access, token validation and storage, sign-up and account recovery, transition and rollback
+- [ADR-003](adr/ADR-003-cognito-account-management.md) — how email and password changes are done: the options compared and the recommendation (proposed, #145)
 - [Phase 5F-3c boot smoke](phase5f3c-boot-smoke.md) — the record of the boot-time convergence verified on the real host
 - [Access Terraform](../infra/terraform/access/README.md) — Terraform Plan / Apply permissions and guardrails
 - [Runtime deployment](../infra/runtime/demo/README.md) / [Terraform](../infra/terraform/demo/README.md) — operations procedures and infrastructure

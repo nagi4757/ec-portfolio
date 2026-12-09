@@ -322,6 +322,7 @@ docs              아키텍처 설계, ADR, 구성도
 - [Production AWS Architecture](architecture/aws-production.md) — 운영을 상정한 목표 구성. 미구축(영어)
 - [ADR-001](adr/ADR-001-cost-optimized-demo-aws.md) — 초기 단일 EC2 구성에서 ALB / ECS / NAT Gateway를 채택하지 않은 판단(ECS는 이후 EC2 Spot 위에서 채택. 영어)
 - [ADR-002](adr/ADR-002-cognito-authentication.md) — Amazon Cognito 인증 전환 설계(내부 ID 유지, 관리자 권한의 3가지 조건, 토큰 검증과 보관, 회원가입과 계정 복구, 전환과 롤백. 영어)
+- [ADR-003](adr/ADR-003-cognito-account-management.md) — 이메일 주소 변경과 비밀번호 변경 방식의 비교와 권장안(제안 단계, #145. 영어)
 - [Phase 5F-3c boot smoke](phase5f3c-boot-smoke.md) — 기동 시 자동 수렴을 실제 환경에서 확인한 기록(영어)
 - [Access Terraform](../infra/terraform/access/README.md) — Terraform Plan / Apply 권한과 guardrail
 - [Runtime deployment](../infra/runtime/demo/README.md) / [Terraform](../infra/terraform/demo/README.md) — 운영 절차와 인프라 구성
