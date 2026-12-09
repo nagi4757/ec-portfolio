@@ -187,6 +187,7 @@ EventBridge Scheduler와 EventBridge가 5개의 Step Functions workflow를 기�
 - **자동 failover / failback**: 2026-12-07에 Spot을 기다릴 수 없는 시각의 기동에서 On-Demand host를 자동으로 기동해 origin으로 삼았고, 1시간 뒤 11:00 tick부터 수동 조작 없이 Spot으로 돌아왔습니다.
 - **첫 운영 Spot 중단(2026-12-08)**: 10:01 중단 경고를 받아 On-Demand host를 기동하고, 10:05에 EIP를 옮겨 origin으로 삼았으며, 11:30~11:34에 새 Spot으로 되돌렸습니다. 모두 수동 조작은 없었습니다. EIP가 어떤 host에도 연결되지 않은 시간은 관측상 52초 이상, 추정 약 1.5분입니다. 사용자 측 영향은 측정하지 않았습니다. 주변 실행 5건이 `FAILED`로 끝나 알림을 보냈고, 그 수정은 같은 날 18:08에 AWS에 적용했고, 19:39의 convergence plan은 `No changes`였습니다([개발 현황](#개발-현황-및-로드맵)).
 - **두 번째 운영 Spot 중단(2026-12-08 18:08)**: #115 적용(18:08:22~18:08:30) 직후인 18:08:31에 중단 경고를 받았습니다. On-Demand host를 기동하고 18:11에 EIP를 옮겨 origin으로 삼았으며, 19:30 tick부터 19:31~19:32에 새 Spot으로 되돌렸습니다. 수동 조작은 없었고, 18:00부터 convergence plan까지의 실행은 모두 `SUCCEEDED`로 끝났습니다. 적용과 중단의 시각은 겹치지만 인과관계는 확인하지 않았습니다. EIP가 연결되지 않은 시간과 사용자 측 영향은 측정하지 않았습니다.
+- **세 번째 운영 Spot 중단(2026-12-09)**: 09:19:12 중단 경고를 받아 On-Demand host를 기동하고, 09:21:50에 EIP를 옮겨 origin으로 삼았으며, 10:30 tick부터 10:31:41에 새 Spot으로 되돌렸습니다(On-Demand host는 10:32:37에 정지). 수동 조작은 없었고, 당일 `origin-guard` / `od-standby` 실행은 모두 `SUCCEEDED`로 끝났습니다. 후속 Spot 기동은 용량 부족으로 1회 실패했고, 7초 후 재시도에서 성공했습니다. EIP가 연결되지 않은 시간은 약 35초(실측)입니다. Spot host의 draining으로 API task가 경고 직후에 정지했기 때문에, API 부재는 약 2분 33초(추정)입니다. failback은 EIP 재연결만으로 전환했습니다. 외부 HTTP probe는 하지 않았으며, 사용자 측의 실제 중단 시간은 측정하지 않았습니다([기록](architecture/aws-demo.md#2026-12-09)).
 
 ## CI/CD 및 보안
 
@@ -285,7 +286,7 @@ docs              아키텍처 설계, ADR, 구성도
 - 인증·상품·카테고리·검색·장바구니·주문, Checkout과 결제 orchestration, Refund orchestration과 server-side reconcile
 - AWS Demo 환경의 Terraform화, GitHub OIDC, build-only CI, migration guard와 release state 관리
 - ECS on EC2 Spot과 Valkey sidecar, origin TLS state의 S3 영속화
-- On-Demand cold standby와 Step Functions / DynamoDB에 의한 runtime 제어(5 workflow). 정시 운영, 자동 failover / failback, 운영 중 Spot 중단(2회)으로부터의 복구를 확인([운영 실적](#운영-실적))
+- On-Demand cold standby와 Step Functions / DynamoDB에 의한 runtime 제어(5 workflow). 정시 운영, 자동 failover / failback, 운영 중 Spot 중단(3회)으로부터의 복구를 확인([운영 실적](#운영-실적))
 - 독자 도메인(`demo.yoonec.dev` / `admin.yoonec.dev` / `api.yoonec.dev`): 2026-12-07에 적용하고 HTTPS, API 응답, CORS를 확인
 - 계측용 ECS stack의 container 정의를 운영과 공통화(2026-12-08)
 - Store / Admin 일본어·한국어 표시: 2026-12-09 Demo에 배포하고, Store와 Admin 각 7개 화면에서 표시 언어와 다른 문자가 없음을 실제 화면으로 확인([#117](https://github.com/nagi4757/ec-portfolio/issues/117))
