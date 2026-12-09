@@ -301,6 +301,85 @@ describe('Cognito session', () => {
         })
     })
 
+    describe('password reset (account page)', () => {
+        function revokedTokens() {
+            return cognito.requests.filter((request) => request.path === '/oauth2/revoke').map((request) => request.params.get('token'))
+        }
+
+        it('ends this sign-in, revokes the refresh token and opens the reset page with PKCE and state', async () => {
+            const session = await signedIn()
+
+            await session.resetPassword({ returnTo: '/mypage', lang: 'ja' })
+
+            expect(revokedTokens()).toEqual(['refresh-1'])
+            expect(session.isSignedIn()).toBe(false)
+            expect(await session.accessToken()).toBeNull()
+            expect(events).toEqual(['signedIn', 'signedOut'])
+            const reset = lastNavigation()
+            expect(`${reset.origin}${reset.pathname}`).toBe(`${TEST_CONFIG.managedLoginUrl}/forgotPassword`)
+            expect(reset.searchParams.get('client_id')).toBe(TEST_CONFIG.clientId)
+            expect(reset.searchParams.get('redirect_uri')).toBe(TEST_CONFIG.redirectUri)
+            expect(reset.searchParams.get('code_challenge_method')).toBe('S256')
+            expect(reset.searchParams.get('code_challenge')).toBeTruthy()
+            expect(reset.searchParams.get('state')).toBeTruthy()
+            expect(reset.searchParams.get('lang')).toBe('ja')
+            // Only the new redirect state is kept: no token, no earlier state.
+            expect(stateStorage.length).toBe(1)
+        })
+
+        it('comes back as a new sign-in that reports the reset and the page to return to', async () => {
+            const session = await signedIn()
+            await session.resetPassword({ returnTo: '/mypage' })
+            const reset = lastNavigation()
+            cognito.nonce = reset.searchParams.get('nonce') ?? ''
+
+            const state = await session.completeSignIn(`${TEST_CONFIG.redirectUri}?code=code-2&state=${reset.searchParams.get('state')}`)
+
+            expect(state).toEqual({ returnTo: '/mypage', flow: 'forgotPassword' })
+            expect(session.isSignedIn()).toBe(true)
+            expect(events).toEqual(['signedIn', 'signedOut', 'signedIn'])
+        })
+
+        it('waits for a refresh in flight, revokes the newest refresh token and does not come back signed in', async () => {
+            const session = await signedIn()
+            expireSoon()
+            cognito.hold()
+
+            const pending = session.accessToken()
+            const reset = session.resetPassword()
+            cognito.open()
+            await Promise.all([pending, reset])
+
+            expect(revokedTokens()).toEqual(['refresh-2'])
+            expect(session.isSignedIn()).toBe(false)
+            expect(lastNavigation().pathname).toBe('/forgotPassword')
+        })
+
+        it.each(['error', 'hang'] as const)('still opens the reset page when the revocation fails (%s)', async (answer) => {
+            const session = await signedIn(50)
+            cognito.revokeAnswer = answer
+
+            await session.resetPassword()
+
+            expect(session.isSignedIn()).toBe(false)
+            expect(lastNavigation().pathname).toBe('/forgotPassword')
+        })
+
+        it('stays signed in when the reset request cannot be prepared', async () => {
+            const session = await signedIn()
+            const navigations = navigate.mock.calls.length
+            vi.spyOn(stateStorage, 'setItem').mockImplementation(() => {
+                throw new Error('storage full')
+            })
+
+            await expect(session.resetPassword()).rejects.toThrow()
+
+            expect(session.isSignedIn()).toBe(true)
+            expect(revokedTokens()).toEqual([])
+            expect(navigate.mock.calls.length).toBe(navigations)
+        })
+    })
+
     it('reads the scopes of the access token', async () => {
         cognito.scope = 'openid email aws.cognito.signin.user.admin'
         const session = await signedIn()

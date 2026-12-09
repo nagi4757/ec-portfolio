@@ -36,7 +36,7 @@ VITE_API_BASE_URL=https://api.example.invalid
 | `VITE_AUTH_COGNITO_ENABLED` | `true` to turn it on; anything else is off |
 | `VITE_COGNITO_MANAGED_LOGIN_URL` | `https://<prefix>.auth.<region>.amazoncognito.com` (Terraform output `cognito_managed_login_url`) |
 | `VITE_COGNITO_CLIENT_ID` | the Store app client ID (`cognito_app_client_ids.store`) |
-| `VITE_COGNITO_ACCOUNT_SETTINGS_ENABLED` | `true` requests `aws.cognito.signin.user.admin` for the account page. Turn it on only after that scope is added to the Store app client, which is a separate, approved Terraform change. |
+| `VITE_COGNITO_ACCOUNT_SETTINGS_ENABLED` | `true` requests `aws.cognito.signin.user.admin` for the email change. Keep it off: the scope lets a stolen access token replace the TOTP authenticator and the sign-in address, and is not added to the Store app client (ADR-002, #145). |
 
 The callback URL is `<origin>/auth/callback` and the sign-out URL is `<origin>/`, as registered on the app client. The app client accepts only the custom domain, so the local dev server (`http://127.0.0.1:5174`) cannot complete a real sign-in.
 
@@ -48,7 +48,8 @@ The callback URL is `<origin>/auth/callback` and the sign-out URL is `<origin>/`
 | Sign-up (`/signup`), email code and resend | Managed login (`/signup`). After the first sign-in, `/auth/callback` asks for a name and calls `POST /api/user/auth/registration`. The email address comes from Cognito through the API, never from this page. |
 | Forgotten login ID (`/help/login-id`) | Guidance only. It never looks up an account or says whether an address is registered. |
 | Forgotten password (`/help/password`) | Managed login (`/forgotPassword`). After the reset, the callback says that the reset is done. |
-| Account page (`/mypage`), email change, password change | Email change: `UpdateUserAttributes`, then `VerifyUserAttribute`, then `POST /api/user/auth/email-sync`. Password change: `ChangePassword`. Both need the account settings scope; without it the pages say that the function is unavailable. Passwords and codes go to Cognito only. |
+| Account page (`/mypage`), password change (`/mypage/password`) | The password changes through the managed login reset, not with the current password. The page explains the difference, then ends this sign-in (revokes the refresh token, clears the tokens) and opens `/forgotPassword` with PKCE and `state`. The code and the new password go to Cognito only. After the reset the user signs in again and the callback says that the reset is done. Sign-ins on other devices are not ended here; they last until they expire (at most 8 hours). |
+| Email change (`/mypage/email`) | `UpdateUserAttributes`, then `VerifyUserAttribute`, then `POST /api/user/auth/email-sync`. Needs the account settings scope, which is not added (#145): the page says that the function is unavailable. |
 | Sign-out | The header and the account page |
 
 ### How the session works

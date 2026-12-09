@@ -44,6 +44,12 @@ export interface CognitoSession {
     expire(): void
     /** Revokes the refresh token, clears the tokens and ends the managed login session. */
     signOut(): Promise<void>
+    /**
+     * Ends this sign-in (the refresh token is revoked and the tokens are cleared), then opens the
+     * managed login password reset, with PKCE and `state` as for `signIn`. The code and the new
+     * password go to Cognito only. The user signs in again with the new password.
+     */
+    resetPassword(options?: Omit<SignInOptions, 'screen'>): Promise<void>
     subscribe(listener: (event: SessionEvent) => void): () => void
 }
 
@@ -121,6 +127,34 @@ export function createCognitoSession(config: CognitoConfig, deps: CognitoSession
         emit(event)
     }
 
+    async function revokeQuietly(refreshToken: string) {
+        await withTimeout(
+            client.revokeToken(refreshToken, 'refresh_token'),
+            deps.revokeTimeoutMs ?? DEFAULT_REVOKE_TIMEOUT_MS,
+        ).catch(() => undefined)
+    }
+
+    /** Ends the local sign-in after any refresh in flight, so a late answer cannot bring it back. */
+    async function endHere(): Promise<Tokens | null> {
+        if (refreshing) await refreshing
+        const current = tokens
+        end('signedOut')
+        return current
+    }
+
+    async function signInUrl({ returnTo, screen = 'signIn', lang }: SignInOptions): Promise<string> {
+        await purgeState()
+        const state: SignInState = { returnTo: safeReturnTo(returnTo), flow: screen }
+        const request = await client.createSigninRequest({
+            state,
+            nonce: randomValue(),
+            extraQueryParams: lang && LANG.test(lang) ? { lang } : undefined,
+        })
+        const url = new URL(request.url)
+        url.pathname = SCREEN_PATHS[screen]
+        return url.toString()
+    }
+
     async function purgeState() {
         const keys = await stateStore.getAllKeys()
         await Promise.all(keys.map((key) => stateStore.remove(key)))
@@ -176,17 +210,8 @@ export function createCognitoSession(config: CognitoConfig, deps: CognitoSession
         isSignedIn: () => tokens !== null,
         grantedScopes: () => (tokens ? readScopeClaim(tokens.accessToken) : []),
 
-        async signIn({ returnTo, screen = 'signIn', lang } = {}) {
-            await purgeState()
-            const state: SignInState = { returnTo: safeReturnTo(returnTo), flow: screen }
-            const request = await client.createSigninRequest({
-                state,
-                nonce: randomValue(),
-                extraQueryParams: lang && LANG.test(lang) ? { lang } : undefined,
-            })
-            const url = new URL(request.url)
-            url.pathname = SCREEN_PATHS[screen]
-            deps.navigate(url.toString())
+        async signIn(options = {}) {
+            deps.navigate(await signInUrl(options))
         },
 
         completeSignIn(url) {
@@ -213,17 +238,18 @@ export function createCognitoSession(config: CognitoConfig, deps: CognitoSession
         },
 
         async signOut() {
-            if (refreshing) await refreshing
-            const current = tokens
-            end('signedOut')
+            const current = await endHere()
             await purgeState()
-            if (current?.refreshToken) {
-                await withTimeout(
-                    client.revokeToken(current.refreshToken, 'refresh_token'),
-                    deps.revokeTimeoutMs ?? DEFAULT_REVOKE_TIMEOUT_MS,
-                ).catch(() => undefined)
-            }
+            if (current?.refreshToken) await revokeQuietly(current.refreshToken)
             deps.navigate(logoutUrl)
+        },
+
+        async resetPassword(options = {}) {
+            // The request is built first: if that fails, the user stays signed in.
+            const url = await signInUrl({ ...options, screen: 'forgotPassword' })
+            const current = await endHere()
+            if (current?.refreshToken) await revokeQuietly(current.refreshToken)
+            deps.navigate(url)
         },
 
         subscribe(listener) {

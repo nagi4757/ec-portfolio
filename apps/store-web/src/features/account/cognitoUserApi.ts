@@ -11,7 +11,6 @@ export type CognitoUserApiErrorKind =
     | 'emailUnavailable'
     | 'invalidInput'
     | 'notAuthorized'
-    | 'passwordPolicy'
     | 'notSignedIn'
     | 'requestFailed'
 
@@ -37,7 +36,6 @@ const ERROR_KINDS: Record<string, CognitoUserApiErrorKind> = {
     AliasExistsException: 'emailUnavailable',
     InvalidParameterException: 'invalidInput',
     NotAuthorizedException: 'notAuthorized',
-    InvalidPasswordException: 'passwordPolicy',
 }
 
 export function cognitoUserApi(region: string, accessToken: () => Promise<string | null>) {
@@ -78,9 +76,6 @@ export function cognitoUserApi(region: string, accessToken: () => Promise<string
         },
         async verifyEmail(code: string): Promise<void> {
             await call('VerifyUserAttribute', { AttributeName: 'email', Code: code })
-        },
-        async changePassword(previous: string, proposed: string): Promise<void> {
-            await call('ChangePassword', { PreviousPassword: previous, ProposedPassword: proposed })
         },
     }
 }

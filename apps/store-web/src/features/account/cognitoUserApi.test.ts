@@ -39,19 +39,17 @@ describe('cognitoUserApi', () => {
         })
     })
 
-    it('verifies the code and changes the password through their own operations', async () => {
+    it('verifies the code through its own operation', async () => {
         const calls = stubCognito(200, {})
 
         await api.verifyEmail('123456')
-        await api.changePassword('old', 'new')
 
-        const targets = calls.map((call) => (call.init.headers as Record<string, string>)['X-Amz-Target'])
-        expect(targets).toEqual([
-            'AWSCognitoIdentityProviderService.VerifyUserAttribute',
-            'AWSCognitoIdentityProviderService.ChangePassword',
-        ])
+        expect((calls[0].init.headers as Record<string, string>)['X-Amz-Target']).toBe('AWSCognitoIdentityProviderService.VerifyUserAttribute')
         expect(JSON.parse(String(calls[0].init.body))).toEqual({ AttributeName: 'email', Code: '123456', AccessToken: 'access-token' })
-        expect(JSON.parse(String(calls[1].init.body))).toEqual({ PreviousPassword: 'old', ProposedPassword: 'new', AccessToken: 'access-token' })
+    })
+
+    it('has no password operation: a password changes through the managed login reset', () => {
+        expect(Object.keys(api).sort()).toEqual(['requestEmailChange', 'resendEmailCode', 'verifyEmail'])
     })
 
     it.each([
@@ -60,7 +58,6 @@ describe('cognitoUserApi', () => {
         ['LimitExceededException', 'tooManyAttempts'],
         ['AliasExistsException', 'emailUnavailable'],
         ['NotAuthorizedException', 'notAuthorized'],
-        ['InvalidPasswordException', 'passwordPolicy'],
         ['InternalErrorException', 'requestFailed'],
     ])('maps %s to %s', async (type, kind) => {
         stubCognito(400, { __type: type, message: 'details stay out of the page' })
@@ -76,7 +73,7 @@ describe('cognitoUserApi', () => {
         const calls = stubCognito(200, {})
         const signedOut = cognitoUserApi('ap-northeast-1', async () => null)
 
-        await expect(signedOut.changePassword('a', 'b')).rejects.toMatchObject({ kind: 'notSignedIn' })
+        await expect(signedOut.verifyEmail('1')).rejects.toMatchObject({ kind: 'notSignedIn' })
         expect(calls).toHaveLength(0)
     })
 

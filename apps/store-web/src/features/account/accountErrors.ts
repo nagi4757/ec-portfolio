@@ -7,7 +7,6 @@ const MESSAGES: Record<CognitoUserApiErrorKind, string> = {
     emailUnavailable: 'store.account.errors.emailUnavailable',
     invalidInput: 'store.auth.invalidInput',
     notAuthorized: 'store.account.errors.notAuthorized',
-    passwordPolicy: 'store.account.errors.passwordPolicy',
     notSignedIn: 'store.cognito.errors.sessionExpired',
     requestFailed: 'store.cognito.errors.requestFailed',
 }
