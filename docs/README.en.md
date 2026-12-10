@@ -187,7 +187,8 @@ The state list, each workflow's decisions and the detailed operations record are
 - **Automatic failover and failback**: on 2026-12-07, a start at a time when Spot could not be waited for brought up the On-Demand host as the origin automatically, and from the 11:00 tick one hour later the runtime returned to Spot without a manual step.
 - **First Spot interruption in production (2026-12-08)**: after the 10:01 interruption warning, the On-Demand host was started and became the origin when the Elastic IP moved at 10:05; the origin returned to a new Spot host at 11:30–11:34. No step was manual. The Elastic IP had no association for at least 52 seconds (observed), about 1.5 minutes (estimated); the effect on users was not measured. Five nearby executions ended `FAILED` and alerted; their fix was applied to AWS at 18:08 the same day, and the convergence plan at 19:39 reported `No changes` (see [Status and roadmap](#status-and-roadmap)).
 - **Second Spot interruption in production (2026-12-08 18:08)**: the interruption warning came at 18:08:31, right after the #115 apply (18:08:22–18:08:30). The On-Demand host was started and became the origin when the Elastic IP moved at 18:11; from the 19:30 tick, the origin returned to a new Spot host at 19:31–19:32. No step was manual, and every execution from 18:00 to the convergence plan ended `SUCCEEDED`. The apply and the interruption overlap in time; no causal relation was examined. The time the Elastic IP had no association and the effect on users were not measured.
-- **Third Spot interruption in production (2026-12-09)**: after the 09:19:12 interruption warning, the On-Demand host was started and became the origin when the Elastic IP moved at 09:21:50; from the 10:30 tick, the origin returned to a new Spot host at 10:31:41 (the On-Demand host stopped at 10:32:37). No step was manual, and every `origin-guard` / `od-standby` execution of the day ended `SUCCEEDED`. The replacement Spot launch failed once for lack of capacity and succeeded on the retry 7 seconds later. The Elastic IP had no association for about 35 seconds (measured). Because the Spot host's draining stopped the API task right after the warning, the API was absent for about 2 min 33 s (estimated). The failback switched only by reassociating the Elastic IP. No external HTTP probe was run, so the actual outage seen by users was not measured ([record](architecture/aws-demo.md#2026-12-09)).
+- **Third Spot interruption in production (2026-12-09)**: after the 09:19:12 interruption warning, the On-Demand host was started and became the origin when the Elastic IP moved at 09:21:50; from the 10:30 tick, the origin returned to a new Spot host at 10:31:41 (the On-Demand host stopped at 10:32:37). No step was manual, and every `origin-guard` / `od-standby` execution of the day up to 12:01 ended `SUCCEEDED`. The replacement Spot launch failed once for lack of capacity and succeeded on the retry 7 seconds later. The Elastic IP had no association for about 35 seconds (measured). Because the Spot host's draining stopped the API task right after the warning, the API was absent for about 2 min 33 s (estimated). The failback switched only by reassociating the Elastic IP. No external HTTP probe was run, so the actual outage seen by users was not measured ([record](architecture/aws-demo.md#2026-12-09)).
+- **Fourth Spot interruption in production (2026-12-09 13:21)**: the failover's Elastic IP association overlapped with the removal of the terminating Spot host's network interface and failed once. It was not retried, and `origin-guard` and `od-standby` ended `FAILED` and alerted. Recovery completed at 13:33 with no manual step, but late: the recovery from `degraded` stopped the On-Demand host, which had already passed its readiness, and started it again. The Elastic IP had no association for about 9 minutes (measured), and the API was absent for about 12 minutes (estimated). The fix (a retry limited to the observed error, and reuse of the ready On-Demand host) is in review and not applied to AWS ([#138](https://github.com/nagi4757/ec-portfolio/issues/138), [record](architecture/aws-demo.md#2026-12-09)).
 
 ## CI/CD and security
 
@@ -286,7 +287,7 @@ Deployment and operations: [infra/runtime/demo/README.md](../infra/runtime/demo/
 - Auth, products, categories, search, cart, orders, checkout with payment orchestration, refund orchestration with server-side reconcile
 - The AWS Demo environment in Terraform, GitHub OIDC, build-only CI, the migration guard and release state
 - ECS on EC2 Spot with the Valkey sidecar, and the origin TLS state persisted in S3
-- The On-Demand cold standby and the runtime control with Step Functions / DynamoDB (five workflows). Scheduled operation, automatic failover and failback, and recovery from three real Spot interruptions have been seen in production ([Production record](#production-record))
+- The On-Demand cold standby and the runtime control with Step Functions / DynamoDB (five workflows). Scheduled operation, automatic failover and failback, and recovery from four real Spot interruptions have been seen in production ([Production record](#production-record))
 - Custom domains (`demo.yoonec.dev` / `admin.yoonec.dev` / `api.yoonec.dev`): applied on 2026-12-07; HTTPS, API responses and CORS confirmed
 - Shared container definitions for the measurement ECS stack and production (2026-12-08)
 - Japanese and Korean Store / Admin UI: deployed to the Demo on 2026-12-09; on the live site, seven Store and seven Admin screens show no text in the other language ([#117](https://github.com/nagi4757/ec-portfolio/issues/117))
@@ -301,7 +302,7 @@ Deployment and operations: [infra/runtime/demo/README.md](../infra/runtime/demo/
 
 ### In progress
 
-- Amazon Cognito authentication: the authentication design moved from Auth0 to Amazon Cognito and work has started. The IAM permissions Terraform needs to create and read a Cognito user pool and the Terraform definition of the Demo Cognito resources (the user pool, the Store and Admin app clients and the rest) are merged to main; neither is applied to AWS and no user pool exists yet. The design is in [ADR-002](adr/ADR-002-cognito-authentication.md). The API currently uses its own JWT
+- Amazon Cognito authentication: the authentication design moved from Auth0 to Amazon Cognito and work has started. The IAM permissions Terraform needs to create and read a Cognito user pool and the Terraform definition of the Demo Cognito resources (the user pool, the Store and Admin app clients and the rest) are merged to main; neither is applied to AWS and no user pool exists yet. The Demo Cognito definition is moved out of the Demo root for now (`infra/terraform/demo/deferred/`), so that the fix for the Spot interruption recovery defect (#138) can be applied first. The design is in [ADR-002](adr/ADR-002-cognito-authentication.md). The API currently uses its own JWT
 
 ### Planned
 
@@ -311,7 +312,9 @@ Deployment and operations: [infra/runtime/demo/README.md](../infra/runtime/demo/
 
 ### Known issues
 
-No known defect needs a note in this README. Open work is tracked in [GitHub Issues](https://github.com/nagi4757/ec-portfolio/issues).
+- In a Spot interruption failover, an Elastic IP association that overlaps with the removal of the interrupted Spot host's network interface is not retried, and the recovery from `degraded` stops and restarts the ready On-Demand host (seen on 2026-12-09 at 13:21). The fix is in review and not applied to AWS ([#138](https://github.com/nagi4757/ec-portfolio/issues/138)).
+
+Other open work is tracked in [GitHub Issues](https://github.com/nagi4757/ec-portfolio/issues).
 
 ## Documentation
 

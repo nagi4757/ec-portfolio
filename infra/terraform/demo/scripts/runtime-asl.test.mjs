@@ -25,11 +25,13 @@ export function condition(expr,item,values={},names={}){
  const atom=()=>{let t=toks[i];if(t==='('){i++;const v=or();assert.equal(toks[i++],')');return v}if(t==='attribute_exists'||t==='attribute_not_exists'){i++;assert.equal(toks[i++],'(');const name=names[toks[i]]??toks[i];i++;assert.equal(toks[i++],')');return t==='attribute_exists'?item[name]!==undefined:item[name]===undefined}const a=value(),op=toks[i++];if(op==='IN'){assert.equal(toks[i++],'(');const vals=[value()];while(toks[i]===','){i++;vals.push(value())}assert.equal(toks[i++],')');return a!==undefined&&vals.includes(a)}const b=value();if(a===undefined||b===undefined)return false;return op==='='?a===b:op==='<>'?a!==b:op==='>'?a>b:op==='<'?a<b:op==='>='?a>=b:op==='<='?a<=b:(()=>{throw Error('unknown operator '+op)})()};
  const and=()=>{let v=atom();while(toks[i]==='AND'){i++;const r=atom();v=v&&r}return v};const or=()=>{let v=and();while(toks[i]==='OR'){i++;const r=and();v=v||r}return v};const result=or();assert.equal(i,toks.length,'Condition parser consumed whole expression');return result;
 }
+export const eniOf=id=>id===OD?vars.od_eni_id:'eni-'+id.slice(2);
+const op0=resource=>resource.split(':').at(-1);
 export function fixture(options={}){
  const o={now:fixed,mode:{pk:{S:'mode'},enabled:{BOOL:true},scope:{S:'rehearsal'},approvalRef:{S:'MOCK-offline'},armedUntil:{S:new Date(fixed+3600000).toISOString()},state:{S:'off'}},holder:OD,odState:'stopped',odPublic:false,dbStatus:'available',desired:0,spots:[],...options};
  const store=new Map([['mode',clone(o.mode)]]);if(o.maintenance)store.set('maintenance',{pk:{S:'maintenance'}});if(o.hold)store.set('standby-hold',{pk:{S:'standby-hold'}});if(o.day)store.set('day#2026-10-21',clone(o.day));if(o.ready)for(const[id,item]of Object.entries(o.ready))store.set('ready#'+id,clone(item));if(o.lock)store.set('lock#runtime',clone(o.lock));if(o.promotion)store.set('promotion',clone(o.promotion));if(o.instanceRecord)store.set('instance#'+SPOT,clone(o.instanceRecord));
  const m={o,store,writes:[],calls:[],trace:[],now:o.now,changed:false};
- const instance=(id)=>({InstanceId:id,State:{Name:id===OD?o.odState:(o.spotState??'running')},InstanceLifecycle:id===OD?undefined:'spot',IamInstanceProfile:{Arn:id===OD?vars.od_instance_profile_arn:(o.badSpotProfile?'arn:aws:iam::111111111111:instance-profile/foreign':vars.spot_instance_profile_arn)},LaunchTime:new Date(fixed-1800000).toISOString(),...(id===OD&&o.odPublic?{PublicIpAddress:'192.0.2.1'}:id===SPOT&&!o.spotNoPublic?{PublicIpAddress:'192.0.2.2'}:{})});
+ const instance=(id)=>({InstanceId:id,NetworkInterfaces:[{NetworkInterfaceId:eniOf(id)}],State:{Name:id===OD?o.odState:(o.spotState??'running')},InstanceLifecycle:id===OD?undefined:'spot',IamInstanceProfile:{Arn:id===OD?vars.od_instance_profile_arn:(o.badSpotProfile?'arn:aws:iam::111111111111:instance-profile/foreign':vars.spot_instance_profile_arn)},LaunchTime:new Date(id===OD&&o.odLaunchAt?o.odLaunchAt:fixed-1800000).toISOString(),...(id===OD&&o.odPublic?{PublicIpAddress:'192.0.2.1'}:id===SPOT&&!o.spotNoPublic?{PublicIpAddress:'192.0.2.2'}:{})});
  function tx(items){
   const txKeys=items.map(x=>Object.values(x)[0].Key?.pk.S??Object.values(x)[0].Item?.pk.S);assert.equal(new Set(txKeys).size,txKeys.length);
   for(const item of items){const v=Object.values(item)[0],expr=(v.ConditionExpression??'')+' '+(v.UpdateExpression??'');for(const key of Object.keys(v.ExpressionAttributeValues??{}))assert.ok(new RegExp(key+'(?![A-Za-z0-9_])').test(expr),'Unused expression value '+key);for(const key of Object.keys(v.ExpressionAttributeNames??{}))assert.ok(new RegExp(key+'(?![A-Za-z0-9_])').test(expr),'Unused expression name '+key);const check=x=>{if(Array.isArray(x))x.forEach(check);else if(x&&typeof x==='object'){assert.ok(!('BOOL' in x),'SDK AttributeValue requires Bool');Object.values(x).forEach(check)}};check(item);}
@@ -44,7 +46,9 @@ export function fixture(options={}){
  m.call=async(resource,args,state)=>{
   m.calls.push({resource,args,state,attempt:m.attempt??0});
   if(o.midHook)await o.midHook(state,m);if(o.disarmAt===state)store.get('mode').enabled.BOOL=false;
-  if(o.failAt===state)throw Object.assign(Error('mock injected failure'),{awsError:o.error??'States.TaskFailed'});
+  if(o.failAt===state)throw Object.assign(Error('mock injected failure'),{awsError:o.error??'States.TaskFailed',...('cause' in o?{cause:o.cause}:{})});
+  // One scripted failure per call of the state, in order; applied: the write took effect before its error (a lost response).
+  const scripted=o.failures?.[state]?.shift();if(scripted){if(scripted.applied&&op0(resource)==='associateAddress')o.holder=args.InstanceId;throw Object.assign(Error('mock scripted failure'),{awsError:scripted.error,...('cause' in scripted?{cause:scripted.cause}:{})})}
   if(o.conflicts?.[state]>0){o.conflicts[state]--;throw Object.assign(Error('mock cancelled [TransactionConflict]'),{awsError:'DynamoDb.TransactionCanceledException'})}
   const op=resource.split(':').at(-1);
   if(op==='getItem')return store.has(args.Key.pk.S)?{Item:clone(store.get(args.Key.pk.S))}:{};
@@ -54,7 +58,7 @@ export function fixture(options={}){
   }
   if(op==='describeAutoScalingGroups')return {AutoScalingGroups:[{AutoScalingGroupName:vars.asg_name,MinSize:0,MaxSize:2,CapacityRebalance:o.capacityRebalance??false,DesiredCapacity:o.desired,Instances:o.spots.map(id=>({InstanceId:id,LifecycleState:o.spotNeverReady?'Pending':'InService',HealthStatus:'Healthy'}))}]};
   if(op==='describeInstances')return {Reservations:[{Instances:(args.InstanceIds??o.spots).map(instance)}]};
-  if(op==='describeAddresses')return {Addresses:[{AllocationId:vars.eip_allocation_id,PublicIp:'198.51.100.1',...(o.holder?{InstanceId:o.holder}:{})}]};
+  if(op==='describeAddresses')return {Addresses:[{AllocationId:vars.eip_allocation_id,PublicIp:'198.51.100.1',...(o.holder?{InstanceId:o.holder,NetworkInterfaceId:eniOf(o.holder)}:o.staleEni?{NetworkInterfaceId:o.staleEni}:{})}]};
   if(op==='describeNetworkInterfaceAttribute')return {AssociatePublicIpAddress:o.odPublic};
   if(op==='describeDBInstances')return {DbInstances:[{DbInstanceIdentifier:vars.db_instance_identifier,DbInstanceStatus:o.dbStatus}]};
   if(op==='describeServices')return {Services:[{ServiceName:vars.ecs_service_name,TaskDefinition:TD,RunningCount:1}]};
@@ -68,7 +72,7 @@ export function fixture(options={}){
   if(op==='modifyNetworkInterfaceAttribute'){assert.equal(typeof args.AssociatePublicIpAddress,'boolean');o.odPublic=args.AssociatePublicIpAddress;}
   if(op==='startInstances')o.odState='running';
   if(op==='stopInstances')o.odState='stopped';
-  if(op==='associateAddress'&&!o.eipNoChange)o.holder=args.InstanceId;
+  if(op==='associateAddress'&&!o.eipNoChange){o.holder=args.InstanceId;delete o.staleEni}
   if(op==='sendCommand'){assert.equal(args.DocumentVersion,pinnedDocuments[args.DocumentName]);if(Number(args.DocumentVersion)>(o.documentsAt??2))throw Object.assign(Error('mock document version absent'),{awsError:'Ssm.InvalidDocumentVersion'});assert.match(args.Parameters.expectedImageRepository[0],/^111111111111\.dkr\.ecr\.ap-northeast-1\.amazonaws\.com\/ec-portfolio-demo-api$/);assert.equal(args.Parameters.expectedTaskDefinitionArn[0],TD);assert.match(args.Parameters.expectedImageSha[0],/^[a-f0-9]{40}$/);assert.ok(['local','endToEnd'].includes(args.Parameters.checkMode[0]));}if(op==='sendCommand')return {Command:{CommandId:'00000000-0000-0000-0000-000000000001'}};
   if(op==='startExecution'){
    const input=JSON.parse(args.Input);assert.equal(input.trigger,'manual');
@@ -94,7 +98,7 @@ export async function replay(doc,m,input={trigger:'manual',scheduledTime:'manual
    if(state.Assign){const values=await transform(state.Assign,b,m.now);for(const[k,v]of Object.entries(values)){if(v===undefined)throw Error('Undefined Assign '+k);variables[k]=v}}
    stateInput=state.Output?await transform(state.Output,b,m.now):state.Type==='Task'?result:stateInput;
    if(state.End)return {status:'PASS',m};stateName=state.Next;
-  }catch(error){const caught=state.Catch?.find(x=>x.ErrorEquals.includes(error.awsError??'States.QueryEvaluationError')||x.ErrorEquals.includes('States.ALL'));if(caught){stateName=caught.Next;continue}return {status:'ERROR',error:error.message,stateName,m}}
+  }catch(error){const caught=state.Catch?.find(x=>x.ErrorEquals.includes(error.awsError??'States.QueryEvaluationError')||x.ErrorEquals.includes('States.ALL'));if(caught){const errorOutput={Error:error.awsError??'States.QueryEvaluationError',Cause:'cause' in error?error.cause:error.message};let assigned={};if(caught.Assign){assigned=await transform(caught.Assign,{...variables,states:{input:stateInput,context,errorOutput}},m.now);for(const[k,v]of Object.entries(assigned)){if(v===undefined)throw Error('Undefined Assign '+k);variables[k]=v}}(m.caught??=[]).push({state:stateName,next:caught.Next,errorOutput,assigned});stateName=caught.Next;continue}return {status:'ERROR',error:error.message,stateName,m}}
  }
  return {status:'LIMIT',m};
 }
@@ -190,6 +194,7 @@ export async function main(){
  await leaseHandoffTests(test);
  await rdsStartTests(test);
  await interruptionTests(test);
+ await eipRetryAdoptTests(test);
  console.log('RESULT: ASL STATIC/FIXTURE/MOCK PASS tests='+tests+' parsedExpressions='+expressionCount+'; real AWS calls=0; child outcomes are fixture simulations, not AWS verification');
 }
 
@@ -890,6 +895,188 @@ async function interruptionTests(test){
   assert.equal(seen.health.last,'HolderLeaving');assert.equal(seen.duplicate.last,'PrepareOwnedByPeer');assert.equal(seen.pending.last,'PrepareOwnsFailover');
   assert.equal(seen.event.trace.filter(s=>s==='ReadOdPromotion').length,3);assert.ok(seen.event.trace.includes('FailoverMode'));
   assert.equal(preparesSent(m),1);assert.equal(m.o.holder,OD);assert.equal(m.writes.filter(x=>x.operation==='startInstances').length,1);assert.equal(m.store.get('day#2026-10-21').starts.N,'1');assert.equal(m.store.has('lock#runtime'),false)});
+}
+// 2026-12-09 13:24 (P0) and 13:30 (P1). EC2 errors take the shape Step Functions reports for a JSONata AWS SDK integration:
+// Error Ec2.Ec2Exception, and the EC2 message, with no EC2 error code, as Cause. The Request ID is synthetic.
+export const ec2Cause=(message,status=400,attempts=1)=>`${message} (Service: Ec2, Status Code: ${status}, Request ID: f0e1d2c3-b4a5-4697-8899-aabbccddeeff)`+(attempts?` (SDK Attempt Count: ${attempts})`:'');
+export const staleEniError=(eni,extra={})=>({error:'Ec2.Ec2Exception',cause:ec2Cause(`The networkInterface ID '${eni}' does not exist`),...extra});
+export const accessDeniedError=()=>({error:'Ec2.Ec2Exception',cause:ec2Cause('You are not authorized to perform this operation. User: arn:aws:sts::111111111111:assumed-role/ec-portfolio-demo-origin-guard/MOCK is not authorized to perform: ec2:AssociateAddress because no identity-based policy allows the ec2:AssociateAddress action',403)});
+export const SPOT_ENI=eniOf(SPOT);
+// The origin-guard child of a prepare (PromoteOd): failover-prep, OD running with a fresh proof, the Spot holder going away.
+// At ReReadTarget the Spot is gone and the address still names its deleted interface with no instance (the 12-09 StableSnapshot).
+export const promoteOdChild=({failures=[],gone=true,...extra}={})=>{const md=fixture().store.get('mode');md.state.S='failover-prep';md.scope.S='production';delete md.armedUntil;
+ return fixture({mode:md,holder:SPOT,spots:[SPOT],desired:1,spotState:'shutting-down',odState:'running',odPublic:true,
+  instanceRecord:{pk:{S:'instance#'+SPOT},asg:{S:vars.asg_name},firstInServiceAt:{N:String(fixed-3600000)},interruptionAt:{N:String(fixed-240000)}},
+  ready:{[OD]:{pk:{S:'ready#'+OD},instanceId:{S:OD},sha:{S:vars.expected_image_sha},taskDefinition:{S:TD},readyAt:{N:String(fixed-1000)},validUntil:{N:String(fixed+600000)}}},
+  day:{pk:{S:'day#2026-10-21'},odStartedAt:{N:String(fixed-300000)},odDeadline:{N:String(Date.parse('2026-10-21T13:00:00.000Z'))},starts:{N:'2'}},
+  failures:{Associate:failures},
+  midHook:async(state,m)=>{if(gone&&state==='ReReadTarget'&&!m.gone){m.gone=true;m.o.holder='';m.o.staleEni=SPOT_ENI;m.o.spots=[];m.o.desired=0;m.o.spotState='terminated'}},...extra})};
+export const promoteOdInput=()=>({trigger:'manual',scheduledTime:'manual-MOCK-PromoteOd',intent:'promote-od'});
+// 13:30: degraded after that promotion failed, the address held by no instance (still naming the gone interface), and OD
+// running since odLaunchAt with the proof of this start (readyAt after odStartedAt and the LaunchTime). odDeadline is 22:00.
+export const unheldOd=({ready={},day={},...extra}={})=>{const md=fixture().store.get('mode');md.state.S='degraded';md.scope.S='production';delete md.armedUntil;
+ return fixture({mode:md,holder:'',staleEni:SPOT_ENI,spots:[],desired:0,odState:'running',odPublic:true,childNoChange:true,odLaunchAt:fixed-600000,
+  ready:{[OD]:{pk:{S:'ready#'+OD},instanceId:{S:OD},sha:{S:vars.expected_image_sha},taskDefinition:{S:TD},readyAt:{N:String(fixed-420000)},validUntil:{N:String(fixed+180000)},...ready}},
+  day:{pk:{S:'day#2026-10-21'},odStartedAt:{N:String(fixed-660000)},odDeadline:{N:String(Date.parse('2026-10-21T13:00:00.000Z'))},starts:{N:'2'},...day},...extra})};
+// The same state at another clock: the day item under that JST date, the start, proof and launch moved with it. odDeadline
+// lies two hours ahead, past 22:00 at night, only so that the prepare window alone decides.
+export const unheldOdAt=at=>{const m=unheldOd();m.now=Date.parse(at);const d=m.store.get('day#2026-10-21');d.odStartedAt.N=String(m.now-660000);d.odDeadline.N=String(m.now+7200000);m.store.get('ready#'+OD).readyAt.N=String(m.now-420000);m.o.odLaunchAt=m.now-600000;
+ const key='day#'+new Date(m.now+32400000).toISOString().slice(0,10);if(key!=='day#2026-10-21'){m.store.set(key,{...d,pk:{S:key}});m.store.delete('day#2026-10-21')}return m};
+// od-active on OD for over an hour with a healthy Spot InService for 15 minutes: everything a failback needs but the starts.
+export const failbackReady=starts=>{const md=fixture().store.get('mode');md.state.S='od-active';md.scope.S='production';delete md.armedUntil;return fixture({mode:md,odState:'running',odPublic:true,holder:OD,spots:[SPOT],desired:1,day:{pk:{S:'day#2026-10-21'},odDeadline:{N:String(fixed+7200000)},odStartedAt:{N:String(fixed-3600001)},starts:{N:String(starts)},failbacks:{N:'0'}},instanceRecord:{pk:{S:'instance#'+SPOT},firstInServiceAt:{N:String(fixed-900001)}}})};
+export const adoptRequested=(m,from=0)=>m.writes.slice(from).find(x=>x.operation==='startExecution'&&JSON.parse(x.args.Input).reason==='unheld-od-adopt');
+// One origin-guard tick, then the od-standby run it asked for, on the same store. The real promote-od child runs when the
+// parent first reads the address after PromoteOd; by then AWS has finished with the gone interface unless keepStale.
+export async function adoptRun(m,{tickDoc=readDoc('origin-guard'),childDoc=readDoc('od-standby'),keepStale=false,promote=true}={}){
+ const from=m.writes.length,tick=await replay(tickDoc,m,{trigger:'manual',scheduledTime:'manual-adopt-tick-'+m.now,intent:'reconcile'},1500,'adopt-tick-'+m.now);
+ const request=adoptRequested(m,from);if(!request)return {tick,from};
+ const hook=m.o.midHook;m.o.midHook=async(state,x)=>{if(hook)await hook(state,x);if(promote&&state==='ReadOdPromotion'&&!x.promoted){x.promoted=true;if(!keepStale)delete x.o.staleEni;x.promotion=await guardPromote(x)}};
+ const child=await replay(childDoc,m,JSON.parse(request.args.Input),3000,'adopt-child');m.o.midHook=hook;return {tick,child,from};
+}
+async function eipRetryAdoptTests(test){
+ const od=OD,dayKey='day#2026-10-21',guard=readDoc('origin-guard'),standby=readDoc('od-standby');
+ const calls=(m,state)=>m.calls.filter(x=>x.state===state).length,seen=(m,state)=>m.trace.filter(x=>x===state).length;
+ const ops=(m,op,from=0)=>m.writes.slice(from).filter(x=>x.operation===op).length,day=m=>m.store.get(dayKey),mode=m=>m.store.get('mode').state.S;
+ const promote=(m,limit=2000)=>replay(guard,m,promoteOdInput(),limit);
+ const degradedOnce=(r,m,associates=1)=>{assert.equal(r.status,'FAIL',m.trace.slice(-4).join(','));assert.equal(calls(m,'Associate'),associates);assert.equal(mode(m),'degraded');assert.equal(seen(m,'MarkDegraded'),1);assert.ok(!m.store.has('lock#runtime'))};
+
+ // P0: the classification of the one observed EC2 failure. Every other error keeps its path to Failure.
+ await test('P0 static: Ec2.Ec2Exception is caught only at Associate, keeps Error and Cause, and goes only to the classification',()=>{
+  const names=new Map();for(const n of ['day-open','ready-check','day-close','origin-guard','od-standby'])for(const[k,st]of Object.entries(readDoc(n).States))for(const c of st.Catch??[])for(const e of c.ErrorEquals)if(e.startsWith('Ec2.'))names.set(n+'.'+k+':'+e,c);
+  assert.deepEqual([...names.keys()].sort(),['od-standby.StartOd:Ec2.InsufficientInstanceCapacityException','origin-guard.Associate:Ec2.Ec2Exception','origin-guard.Associate:Ec2.InvalidNetworkInterfaceID.NotFoundException','origin-guard.Associate:Ec2.RequestLimitExceededException','origin-guard.Associate:Ec2.ThrottlingException'],'the earlier EC2 names are kept as they were and the only new name is Ec2.Ec2Exception');
+  const c=names.get('origin-guard.Associate:Ec2.Ec2Exception');assert.equal(c.Next,'ClassifyAssociateError');assert.deepEqual(Object.keys(c.Assign).sort(),['associateCause','associateError']);
+  assert.deepEqual(guard.States.Associate.Catch.map(x=>x.Next),['AssociateFailure','ClassifyAssociateError','Failure']);assert.deepEqual(guard.States.Associate.Catch.at(-1).ErrorEquals,['States.ALL']);
+  const k=guard.States.ClassifyAssociateError;assert.equal(k.Choices.length,1);assert.equal(k.Choices[0].Next,'AssociateFailure');assert.equal(k.Default,'Failure');
+  assert.equal(guard.States.RetryAssociate.Choices[0].Condition,'{% $attempts<8 %}');assert.equal(guard.States.RetryAssociate.Default,'Failure');assert.equal(guard.States.WaitRetryAssociate.Next,'StableSnapshot');assert.equal(guard.States.StableTarget.Choices[0].Next,'AssociationNeeded')});
+ await test('P0 R1: a normal promotion (the Spot already gone and the address free) associates once, as before',async()=>{const m=promoteOdChild();m.o.midHook=async(s,x)=>{if(s==='ReReadTarget'){x.o.holder='';x.o.spots=[];x.o.desired=0;x.o.spotState='terminated'}};const r=await promote(m);
+  assert.equal(r.status,'PASS',m.trace.join(','));assert.equal(calls(m,'Associate'),1);assert.equal(seen(m,'ClassifyAssociateError'),0);assert.equal(m.o.holder,od);assert.equal(mode(m),'od-active');assert.equal(m.caught,undefined)});
+ await test('P0 12-09 replay: the gone Spot\'s deleted interface is retried once, with a new snapshot and the same lease, and the address moves to OD',async()=>{
+  const failure=staleEniError(SPOT_ENI),m=promoteOdChild({failures:[failure]});const r=await promote(m);
+  assert.equal(r.status,'PASS',m.trace.join(','));assert.equal(calls(m,'Associate'),2);assert.equal(m.o.holder,od);assert.equal(mode(m),'od-active');assert.equal(seen(m,'MarkDegraded'),0);
+  assert.deepEqual(m.caught.map(c=>[c.state,c.next,c.errorOutput.Error,c.assigned.associateError,c.assigned.associateCause]),[['Associate','ClassifyAssociateError','Ec2.Ec2Exception','Ec2.Ec2Exception',failure.cause]],'the Catch keeps the exact Error and Cause');
+  assert.equal(seen(m,'AssociateFailure'),1);assert.equal(seen(m,'StableSnapshot'),2,'a snapshot before each association, the second after the retry wait');
+  const first=m.trace.indexOf('Associate'),second=m.trace.lastIndexOf('Associate'),between=m.trace.slice(first,second);
+  for(const n of ['Release','Bootstrap','Failure'])assert.ok(!between.includes(n),'no '+n+' between the two associations');assert.ok(between.includes('FenceAssociate'),'the retry passes its own fence');
+  assert.ok(!m.store.has('lock#runtime'))});
+ for(const[label,make,setup]of[
+  ['the error names the On-Demand interface',()=>[staleEniError(vars.od_eni_id)]],
+  ['the error names an interface the address does not name',()=>[staleEniError('eni-0123456789abcdef0')]],
+  ['the address names the On-Demand interface with no instance, and the error names it',()=>[staleEniError(vars.od_eni_id)],m=>{m.o.midHook=async(s,x)=>{if(s==='ReReadTarget'){x.o.holder='';x.o.staleEni=vars.od_eni_id;x.o.spots=[];x.o.desired=0;x.o.spotState='terminated'}}}],
+  ['the holder is a running Spot host, not going away',()=>[staleEniError(SPOT_ENI)],m=>{m.o.midHook=undefined;m.o.spotState='running'}],
+ ])await test('P0 no retry: '+label,async()=>{const m=promoteOdChild({failures:make()});setup?.(m);const r=await promote(m);degradedOnce(r,m);assert.equal(seen(m,'ClassifyAssociateError'),1);assert.equal(seen(m,'AssociateFailure'),0)});
+ await test('P0 failback: the error naming the target Spot\'s own interface is not retried',async()=>{const m=failbackChild();m.o.failures={Associate:[staleEniError(SPOT_ENI)]};m.o.midHook=async(s,x)=>{if(s==='ReReadTarget'){x.o.holder='';x.o.staleEni=SPOT_ENI}};const r=await replay(guard,m,failbackInput(),2000);
+  assert.equal(r.status,'FAIL',m.trace.join(','));assert.equal(calls(m,'Associate'),1);assert.equal(seen(m,'ClassifyAssociateError'),1);assert.equal(seen(m,'AssociateFailure'),0)});
+ await test('P0 failback: the error naming the On-Demand interface (the address on it with no instance) is not retried',async()=>{const m=failbackChild();m.o.failures={Associate:[staleEniError(vars.od_eni_id)]};m.o.midHook=async(s,x)=>{if(s==='ReReadTarget'){x.o.holder='';x.o.staleEni=vars.od_eni_id}};const r=await replay(guard,m,failbackInput(),2000);
+  assert.equal(r.status,'FAIL',m.trace.join(','));assert.equal(calls(m,'Associate'),1);assert.equal(seen(m,'AssociateFailure'),0)});
+ await test('P0 already on OD at entry: no association at all',async()=>{const m=promoteOdChild({gone:false,holder:od,spots:[],desired:0});const r=await promote(m);assert.equal(r.status,'PASS',m.trace.join(','));assert.equal(calls(m,'Associate'),0);assert.equal(mode(m),'od-active')});
+ await test('P0 uncertain outcome: the association took effect behind the error; the retry reads OD as the holder and never associates again',async()=>{const m=promoteOdChild({failures:[staleEniError(SPOT_ENI,{applied:true})]});const r=await promote(m);
+  assert.equal(r.status,'PASS',m.trace.join(','));assert.equal(calls(m,'Associate'),1);assert.equal(seen(m,'StableSnapshot'),2);assert.equal(m.trace.filter(x=>x==='AssociationNeeded').length,2);assert.equal(m.o.holder,od);assert.equal(mode(m),'od-active')});
+ await test('P0 access denied (Ec2.Ec2Exception, 403) is never retried, and its Cause is kept',async()=>{const failure=accessDeniedError(),m=promoteOdChild({failures:[failure]});const r=await promote(m);degradedOnce(r,m);assert.equal(m.caught[0].assigned.associateCause,failure.cause);assert.equal(seen(m,'AssociateFailure'),0)});
+ const stale=`The networkInterface ID '${SPOT_ENI}' does not exist`;
+ for(const[label,failure]of[
+  ['an empty Cause',{error:'Ec2.Ec2Exception',cause:''}],['no Cause',{error:'Ec2.Ec2Exception',cause:undefined}],['a number as Cause',{error:'Ec2.Ec2Exception',cause:400}],
+  ['an allocation that does not exist',{error:'Ec2.Ec2Exception',cause:ec2Cause("The allocation ID 'eipalloc-00000000000000001' does not exist")}],
+  ['an invalid parameter',{error:'Ec2.Ec2Exception',cause:ec2Cause('Value () for parameter networkInterface is invalid. The value cannot be empty')}],
+  ['status 500',{error:'Ec2.Ec2Exception',cause:ec2Cause(stale,500)}],['status 403',{error:'Ec2.Ec2Exception',cause:ec2Cause(stale,403)}],
+  ['another service',{error:'Ec2.Ec2Exception',cause:ec2Cause(stale).replace('Service: Ec2','Service: Ssm')}],
+  ['no Request ID',{error:'Ec2.Ec2Exception',cause:`${stale} (Service: Ec2, Status Code: 400)`}],
+  ['a prefix',{error:'Ec2.Ec2Exception',cause:'Error: '+ec2Cause(stale)}],['a suffix',{error:'Ec2.Ec2Exception',cause:ec2Cause(stale)+' retry'}],
+  ['an upper-case interface ID',{error:'Ec2.Ec2Exception',cause:ec2Cause(stale.replace(SPOT_ENI,SPOT_ENI.toUpperCase()))}],
+  ['"does not exist" alone',{error:'Ec2.Ec2Exception',cause:ec2Cause(`The networkInterface ID '${SPOT_ENI}' was not found; the resource does not exist`)}],
+  ['the same Cause under another Error',{error:'Ec2.SdkClientException',cause:ec2Cause(stale)}],
+  ['a task timeout',{error:'States.Timeout',cause:'Task timed out'}],
+ ])await test('P0 unknown Cause, no retry: '+label,async()=>{const m=promoteOdChild({failures:[failure]});const r=await promote(m);degradedOnce(r,m);assert.equal(seen(m,'AssociateFailure'),0)});
+ await test('P0 the classification accepts the observed Cause with and without the SDK attempt suffix only',async()=>{for(const[cause,ok]of[[ec2Cause(stale),true],[ec2Cause(stale,400,0),true],[ec2Cause(stale,400,3),true],[ec2Cause(stale.replace(SPOT_ENI,'eni-0a1b2c3d')),false]]){const m=promoteOdChild({failures:[{error:'Ec2.Ec2Exception',cause}]});const r=await promote(m);assert.equal(r.status==='PASS',ok,cause)}});
+ await test('P0 exhaustion: the interface still named after 8 attempts ends the run degraded, bounded, with the lease released',async()=>{const m=promoteOdChild({failures:Array.from({length:20},()=>staleEniError(SPOT_ENI))});let t0;const hook=m.o.midHook;m.o.midHook=async(s,x)=>{await hook(s,x);if(s==='Associate'&&t0===undefined)t0=x.now};const r=await promote(m,4000);
+  degradedOnce(r,m,8);assert.equal(seen(m,'AssociateFailure'),8);assert.ok(m.now-t0>=7*15000&&m.now-t0<300000,'about 7 retry waits: '+(m.now-t0));assert.equal(day(m).starts.N,'2')});
+ await test('P0 the lease taken from the run during the retry wait: no second association, and the other lease is kept',async()=>{const m=promoteOdChild({failures:[staleEniError(SPOT_ENI)]});const hook=m.o.midHook;m.o.midHook=async(s,x)=>{await hook(s,x);if(s==='StableReadInstances'&&calls(x,'Associate')===1&&!x.taken){x.taken=true;foreignLease(x,600000)}};const r=await promote(m);
+  assert.equal(r.status,'FAIL');assert.equal(calls(m,'Associate'),1);assert.equal(m.store.get('lock#runtime').owner.S.split(':').pop(),'guard');assert.equal(mode(m),'failover-prep','a run without the lease never marks degraded')});
+ await test('P0 maintenance during the retry wait: the next fence refuses, no second association',async()=>{const m=promoteOdChild({failures:[staleEniError(SPOT_ENI)]});const hook=m.o.midHook;m.o.midHook=async(s,x)=>{await hook(s,x);if(s==='StableReadInstances'&&calls(x,'Associate')===1)x.store.set('maintenance',{pk:{S:'maintenance'}})};const r=await promote(m);assert.equal(r.status,'FAIL');assert.equal(calls(m,'Associate'),1)});
+ await test('P0 a guard tick during the retry loop waits for the lease and writes nothing; the loop keeps its lease and finishes',async()=>{let tick;const m=promoteOdChild({failures:[staleEniError(SPOT_ENI)]});const hook=m.o.midHook;m.o.midHook=async(s,x)=>{await hook(s,x);if(s==='StableReadInstances'&&calls(x,'Associate')===1&&!tick){tick={};const n=x.writes.length,from=x.trace.length;const r=await replay(guard,x,{trigger:'manual',scheduledTime:'manual-competing-promote',intent:'promote-od'},1500,'guard');tick={status:r.status,writes:x.writes.length-n,trace:x.trace.slice(from)}}};const r=await promote(m,4000);
+  assert.equal(r.status,'PASS',m.trace.slice(-5).join(','));assert.equal(tick.writes,0,'the competing run wrote nothing: '+tick.trace.join(','));assert.equal(tick.trace.at(-2),'BootstrapBusy');assert.equal(calls(m,'Associate'),2);assert.equal(m.o.holder,od)});
+
+ // P1: adopting the unheld, proved OD in degraded instead of stopping it.
+ await test('P1 static: the adoption sits just before the stop it replaces, falls back to that stop, and never starts OD or writes the desired image',()=>{
+  const c=guard.States.Reconcile.Choices,i=c.findIndex(x=>x.Next==='ReadAdoptReady');assert.ok(i>0);assert.equal(c[i+1].Next,'BootstrapStop');assert.match(c[i+1].Condition,/\$not\(\$mode\.state\.S in \['failover-prep','od-active','failback'\]\)/);
+  assert.equal(guard.States.AdoptChoice.Default,'BootstrapStop');assert.equal(guard.States.ReadAdoptReady.Next,'AdoptChoice');assert.equal(guard.States.Dispatch.Choices[0].Next,'FenceRequestAdopt');assert.equal(guard.States.FenceRequestAdopt.Arguments.TransactItems[1].ConditionCheck.ExpressionAttributeValues[':s0'].S,'degraded');
+  assert.equal(standby.States.Supervision.Choices[0].Next,'AdoptGate');assert.equal(standby.States.Supervision.Choices[0].Condition,"{% $request.reason='unheld-od-adopt' %}");for(const n of ['AdoptGate','AdoptChoice'])assert.equal(standby.States[n].Default,'AdoptDeclined');assert.equal(standby.States.AdoptDeclined.Type,'Succeed');
+  assert.equal(standby.States.PathChoice.Choices[0].Next,'AdoptMode');
+  const reach=new Set(),q=['AdoptMode'];while(q.length){const n=q.shift();if(reach.has(n))continue;reach.add(n);const st=standby.States[n];q.push(...[st.Next,st.Default,...(st.Choices??[]).map(x=>x.Next),...(st.Catch??[]).map(x=>x.Next)].filter(Boolean))}
+  for(const n of ['StartOd','FenceStartOd','RecordStart','SetDesiredSha','FenceSetDesiredSha','FailoverMode','EnableOdPublic','StopOd','FenceStopOd'])assert.ok(!reach.has(n),'the adoption cannot reach '+n);
+  assert.ok(![...reach].some(n=>/:(startInstances|putParameter|stopInstances|setDesiredCapacity)$/.test(standby.States[n].Resource??'')));assert.ok(reach.has('OdReadiness')&&reach.has('PromoteOd')&&reach.has('OdEndToEnd'));
+  const tx=standby.States.AdoptMode.Arguments.TransactItems,key=x=>Object.values(x)[0].Key.pk.S;assert.deepEqual(tx.map(key),['maintenance','mode','lock#runtime','standby-hold','{% $dayKey %}','ready#'+od]);
+  const up=tx[1].Update;assert.equal(up.ExpressionAttributeValues[':newState'].S,'failover-prep');assert.match(up.ConditionExpression,/#state IN \(:s0\)/);assert.equal(up.ExpressionAttributeValues[':s0'].S,'degraded');
+  assert.equal(tx[4].Update.ConditionExpression,'(attribute_not_exists(adopts) OR adopts < :max) AND odStartedAt = :observed AND odDeadline >= :minDeadline');assert.equal(tx[4].Update.UpdateExpression,'SET adoptedAt = :now ADD adopts :one');assert.equal(tx[4].Update.ExpressionAttributeValues[':max'].N,'1');
+  assert.ok(standby.States.AdoptMode.Assign.ownsMode===true&&standby.States.AdoptMode.Assign.odBootAt)});
+ await test('P1 13:30 replay: the proved OD is adopted, proved again and promoted; no start, no stop, starts and the desired image unchanged',async()=>{const m=unheldOd();const {tick,child,from}=await adoptRun(m);
+  assert.equal(tick.status,'PASS',m.trace.join(','));assert.equal(child.status,'PASS',m.trace.slice(-6).join(','));assert.equal(m.promotion.status,'PASS');
+  for(const op of ['startInstances','stopInstances','putParameter','setDesiredCapacity'])assert.equal(ops(m,op,from),0,op);assert.ok(!odStopRequested(m,from));
+  assert.equal(mode(m),'od-active');assert.equal(m.o.holder,od);assert.ok(!m.store.has('lock#runtime'));
+  assert.equal(day(m).starts.N,'2');assert.equal(day(m).odStartedAt.N,String(fixed-660000));assert.equal(day(m).odDeadline.N,String(Date.parse('2026-10-21T13:00:00.000Z')));assert.equal(day(m).adopts.N,'1');
+  const adoptedAt=Number(day(m).adoptedAt.N);assert.ok(Number(m.store.get('ready#'+od).readyAt.N)>=adoptedAt,'a new proof after the adoption');
+  const w=m.writes.slice(from),first=w.findIndex(x=>x.operation==='sendCommand'),promoteAt=w.findIndex(x=>x.operation==='startExecution'&&JSON.parse(x.args.Input).intent==='promote-od');
+  assert.ok(first>=0&&first<promoteAt&&w[first].args.Parameters.checkMode[0]==='local','the new local readiness comes before the promotion');assert.equal(w.filter(x=>x.operation==='sendCommand').at(-1).args.Parameters.checkMode[0],'endToEnd')});
+ await test('P1 with the day\'s starts spent (3), the proved OD is still adopted, not stopped',async()=>{const m=unheldOd({day:{starts:{N:'3'}}});const {child,from}=await adoptRun(m);assert.equal(child.status,'PASS');assert.equal(mode(m),'od-active');assert.equal(ops(m,'startInstances',from),0);assert.ok(!odStopRequested(m,from));assert.equal(day(m).starts.N,'3')});
+ await test('P1 the address still naming the gone interface at the promotion: the promote-od child retries it (P0)',async()=>{const m=unheldOd();m.o.failures={Associate:[staleEniError(SPOT_ENI)]};const {child}=await adoptRun(m,{keepStale:true});
+  assert.equal(child.status,'PASS',m.trace.slice(-6).join(','));assert.equal(calls(m,'Associate'),2);assert.equal(mode(m),'od-active')});
+ for(const[label,make]of[
+  ['no proof of OD',()=>{const m=unheldOd();m.store.delete('ready#'+od);return m}],
+  // The host running since before the recorded start, so the start alone refuses the older proof.
+  ['a proof before this start',()=>unheldOd({odLaunchAt:fixed-700000,ready:{readyAt:{N:String(fixed-660001)}}})],
+  ['a proof before the host\'s LaunchTime',()=>unheldOd({odLaunchAt:fixed-400000})],
+  ['a proof of another image',()=>unheldOd({ready:{sha:{S:'b'.repeat(40)}}})],
+  ['a proof of another task definition',()=>unheldOd({ready:{taskDefinition:{S:TD.replace(':42',':41')}}})],
+  ['an adoption already today',()=>unheldOd({day:{adopts:{N:'1'}}})],
+  ['the database not available',()=>unheldOd({dbStatus:'stopping'})],
+  ['less than 20 minutes to odDeadline',()=>unheldOd({day:{odDeadline:{N:String(fixed+1199999)}}})],
+  ['no recorded start today',()=>{const m=unheldOd();delete m.store.get(dayKey).odStartedAt;return m}],
+ ])await test('P1 no adoption, the stop as before: '+label,async()=>{const m=make();const {tick,child,from}=await adoptRun(m);assert.equal(tick.status,'PASS',m.trace.join(','));assert.equal(child,undefined);assert.ok(odStopRequested(m,from),'the tick asks for the stop');assert.ok(!m.trace.includes('BootstrapAdopt'))});
+ await test('P1 exactly 20 minutes to odDeadline still adopts (the margin is inclusive)',async()=>{const m=unheldOd({day:{odDeadline:{N:String(fixed+1200000)}}});const t=await replay(guard,m,{trigger:'manual',scheduledTime:'manual-margin',intent:'reconcile'},1500,'tick');assert.equal(t.status,'PASS');assert.ok(adoptRequested(m))});
+ for(const[label,at]of[['21:45 JST','2026-10-21T12:45:00.000Z'],['06:55 JST','2026-10-20T21:55:00.000Z'],['Saturday 12:00 JST','2026-10-24T03:00:00.000Z']])
+  await test('P1 outside the prepare window ('+label+'): no adoption',async()=>{const m=unheldOdAt(at);
+   const {child,from}=await adoptRun(m);assert.equal(child,undefined);assert.ok(odStopRequested(m,from))});
+ await test('P1 21:41 with odDeadline 22:00: nothing is adopted (the window and the margin both refuse)',async()=>{const m=unheldOd();m.now=Date.parse('2026-10-21T12:41:00.000Z');m.store.get('ready#'+od).readyAt.N=String(m.now-420000);m.o.odLaunchAt=m.now-600000;const {child}=await adoptRun(m);assert.equal(child,undefined);assert.ok(!adoptRequested(m))});
+ await test('P1 the adoption\'s new readiness fails: degraded again, adopts kept at 1, and the next tick stops OD instead of adopting',async()=>{const m=unheldOd({invocations:{OdReadinessRead:[hostFailure()]}});const {child,from}=await adoptRun(m);
+  assert.equal(child.status,'FAIL');assert.equal(mode(m),'degraded');assert.equal(day(m).adopts.N,'1');assert.equal(day(m).starts.N,'2');assert.equal(ops(m,'startInstances',from),0);assert.ok(!m.writes.slice(from).some(x=>x.operation==='startExecution'&&JSON.parse(x.args.Input).intent==='promote-od'));assert.ok(!m.store.has('lock#runtime'));
+  m.now+=1800000;const next=await adoptRun(m);assert.equal(next.child,undefined);assert.ok(odStopRequested(m,next.from))});
+ await test('P1 after a failed adoption with the starts spent: the stop, then no start',async()=>{const m=unheldOd({day:{starts:{N:'3'}},invocations:{OdReadinessRead:[hostFailure()]}});await adoptRun(m);m.now+=1800000;const next=await adoptRun(m);assert.ok(odStopRequested(m,next.from));
+  m.o.odState='stopped';const prep=await replay(standby,m,{trigger:'manual',scheduledTime:'manual-after-stop',action:'prepare'},1500);assert.equal(prep.status,'FAIL');assert.equal(ops(m,'startInstances'),0);assert.equal(day(m).starts.N,'3')});
+ // Not a readiness failure but the promotion: the retries of P0 exhausted on the adopted host. The run cannot tell a
+ // transient promotion failure from a host that will not serve, so the next tick stops the host as after any failed
+ // adoption; with the day's starts spent nothing starts it again. The known limit of P1 (README), held here.
+ await test('P1 a promotion failure in the adoption with the starts spent: degraded, adopts kept at 1, the next tick stops OD and nothing starts it',async()=>{const m=unheldOd({day:{starts:{N:'3'}}});m.o.failures={Associate:Array.from({length:8},()=>staleEniError(SPOT_ENI))};
+  const {child,from}=await adoptRun(m,{keepStale:true});assert.equal(child.status,'FAIL');assert.ok(calls(m,'Associate')>1,'the promotion retried');assert.equal(mode(m),'degraded');assert.equal(day(m).adopts.N,'1');assert.equal(day(m).starts.N,'3');assert.equal(ops(m,'startInstances',from),0);
+  m.now+=1800000;const next=await adoptRun(m);assert.equal(next.child,undefined);assert.ok(odStopRequested(m,next.from));
+  m.o.odState='stopped';const prep=await replay(standby,m,{trigger:'manual',scheduledTime:'manual-after-promotion-stop',action:'prepare'},1500);assert.equal(prep.status,'FAIL');assert.equal(ops(m,'startInstances'),0);assert.equal(day(m).starts.N,'3')});
+ await test('P1 a request that no longer qualifies (standby-hold) ends with no lease and no write',async()=>{const m=unheldOd({hold:true});const {tick,child,from}=await adoptRun(m);assert.equal(tick.status,'PASS');assert.equal(child.status,'PASS');assert.equal(m.trace.at(-1),'AdoptDeclined');
+  assert.equal(m.writes.slice(from).filter(x=>x.key&&x.key!=='lock#runtime'&&!x.key.startsWith('run#')).length,0,'only the tick\'s own lease and run record');assert.equal(mode(m),'degraded');assert.equal(day(m).adopts,undefined)});
+ await test('P1 an adoption request goes nowhere else: in od-active it is declined, never refreshed, failed back or stopped',async()=>{const m=unheldOd();m.store.get('mode').state.S='od-active';m.o.holder=od;delete m.o.staleEni;const r=await replay(standby,m,{trigger:'manual',scheduledTime:'manual-stale-adopt',action:'supervise',reason:'unheld-od-adopt'},1500);
+  assert.equal(r.status,'PASS');assert.equal(m.trace.at(-1),'AdoptDeclined');assert.equal(m.writes.length,0)});
+ await test('P1 any other supervise in the adoptable state keeps the earlier stop',async()=>{const m=unheldOd();const r=await replay(standby,m,{trigger:'manual',scheduledTime:'manual-guard-signal',action:'supervise',reason:'guard-signal'},1500);assert.equal(r.status,'PASS',m.trace.join(','));assert.equal(m.o.odState,'stopped');assert.equal(day(m).adopts,undefined)});
+ await test('P1 duplicate requests: a second adoption after the first is declined with no write',async()=>{const m=unheldOd();const first=await adoptRun(m);assert.equal(first.child.status,'PASS');const n=m.writes.length;
+  const r=await replay(standby,m,{trigger:'manual',scheduledTime:'manual-dup-adopt',action:'supervise',reason:'unheld-od-adopt'},1500,'dup');assert.equal(r.status,'PASS');assert.equal(m.trace.at(-1),'AdoptDeclined');assert.equal(m.writes.length,n);assert.equal(day(m).adopts.N,'1')});
+ await test('P1 duplicate requests racing past the gate: only one adoption commits, the other never writes nor degrades',async()=>{const m=unheldOd();const tick=await replay(guard,m,{trigger:'manual',scheduledTime:'manual-race-tick',intent:'reconcile'},1500,'tick');assert.equal(tick.status,'PASS');const input=JSON.parse(adoptRequested(m).args.Input);
+  let inner;const hook=async(s,x)=>{if(s==='Bootstrap'&&!inner){inner={};x.o.midHook=async(s2,y)=>{if(s2==='ReadOdPromotion'&&!y.promoted){y.promoted=true;delete y.o.staleEni;await guardPromote(y)}};inner=await replay(standby,x,{...input,scheduledTime:input.scheduledTime+'-second'},3000,'second');x.o.midHook=undefined}};m.o.midHook=hook;
+  const outer=await replay(standby,m,input,3000,'first');assert.equal(inner.status,'PASS');assert.equal(outer.status,'FAIL');assert.equal(day(m).adopts.N,'1');assert.equal(mode(m),'od-active','the losing run never marks degraded');assert.equal(m.writes.filter(x=>x.operation==='sendCommand'&&x.args.Parameters.checkMode[0]==='local').length,1)});
+ await test('P1 the adoption count changed after the gate read: AdoptMode refuses atomically, nothing changes',async()=>{const m=unheldOd();await replay(guard,m,{trigger:'manual',scheduledTime:'manual-count-tick',intent:'reconcile'},1500,'tick');const input=JSON.parse(adoptRequested(m).args.Input);
+  m.o.midHook=async(s,x)=>{if(s==='Bootstrap')x.store.get(dayKey).adopts={N:'1'}};const n=m.writes.length,r=await replay(standby,m,input,1500);assert.equal(r.status,'FAIL');assert.equal(mode(m),'degraded');assert.equal(day(m).adopts.N,'1');assert.equal(day(m).adoptedAt,undefined);assert.equal(ops(m,'sendCommand',n),0);assert.ok(!m.store.has('lock#runtime'))});
+ await test('P1 a new start recorded after the gate read: AdoptMode refuses (odStartedAt binding)',async()=>{const m=unheldOd();await replay(guard,m,{trigger:'manual',scheduledTime:'manual-start-tick',intent:'reconcile'},1500,'tick');const input=JSON.parse(adoptRequested(m).args.Input);
+  m.o.midHook=async(s,x)=>{if(s==='Bootstrap')x.store.get(dayKey).odStartedAt={N:String(x.now)}};const r=await replay(standby,m,input,1500);assert.equal(r.status,'FAIL');assert.equal(mode(m),'degraded');assert.equal(day(m).adopts,undefined)});
+ await test('P1 a live foreign lease: the adoption waits, then ends with no write and the lease kept; an expired lease is taken over',async()=>{const m=unheldOd();await replay(guard,m,{trigger:'manual',scheduledTime:'manual-lease-tick',intent:'reconcile'},1500,'tick');const input=JSON.parse(adoptRequested(m).args.Input);foreignLease(m,3600000);const n=m.writes.length;
+  const r=await replay(standby,m,input,1500);leaseBusy(r,m);assert.equal(m.writes.length,n);assert.equal(m.store.get('lock#runtime').owner.S.split(':').pop(),'guard');assert.equal(mode(m),'degraded');
+  const s2=unheldOd();await replay(guard,s2,{trigger:'manual',scheduledTime:'manual-stale-tick',intent:'reconcile'},1500,'tick');const in2=JSON.parse(adoptRequested(s2).args.Input);foreignLease(s2,-1);s2.o.midHook=async(s,x)=>{if(s==='ReadOdPromotion'&&!x.promoted){x.promoted=true;delete x.o.staleEni;await guardPromote(x)}};const r2=await replay(standby,s2,in2,3000);assert.equal(r2.status,'PASS',s2.trace.slice(-5).join(','));assert.equal(mode(s2),'od-active')});
+ await test('P1 day-close taking the mode during the adoption: the adoption ends without degrading the close',async()=>{const m=unheldOd();m.o.midHook=async(s,x)=>{if(s==='OdReadinessRead'&&!x.closed){x.closed=true;x.store.get('mode').state.S='day-close'}};const {child,from}=await adoptRun(m);
+  assert.equal(child.status,'FAIL');assert.equal(mode(m),'day-close');assert.ok(!m.writes.slice(from).some(x=>x.operation==='startExecution'&&JSON.parse(x.args.Input).intent==='promote-od'));assert.equal(ops(m,'startInstances',from),0)});
+ await test('P1 orphan: an adoption inside its window is not cleaned up; past adoptedAt + the quiet time it is',async()=>{const at=(adoptedAgo)=>{const m=unheldOd({day:{odStartedAt:{N:String(fixed-18000000)},adoptedAt:{N:String(fixed-adoptedAgo)},adopts:{N:'1'}}});m.store.get('mode').state.S='failover-prep';return m};
+  const inside=at(600000),r=await guardRun(inside,reconcile(inside,'orphan-inside'));assert.equal(r.status,'PASS');assert.ok(!inside.trace.includes('BootstrapOrphan'));assert.equal(mode(inside),'failover-prep');assert.equal(inside.writes.length,0);
+  const past=at(QUIESCE),r2=await guardRun(past,reconcile(past,'orphan-past'));assert.equal(r2.status,'PASS',past.trace.join(','));assert.ok(past.trace.includes('OrphanDegraded'));assert.equal(mode(past),'degraded');
+  const none=unheldOd({day:{odStartedAt:{N:String(fixed-18000000)}}});none.store.get('mode').state.S='failover-prep';await guardRun(none,reconcile(none,'orphan-none'));assert.equal(mode(none),'degraded','without an adoption the start alone decides, as before')});
+ await test('P1 12-09 end to end: the retries exhaust, the next tick adopts the proved OD, and the day ends on it with one start',async()=>{const m=promoteOdChild({failures:Array.from({length:8},()=>staleEniError(SPOT_ENI))});m.o.odLaunchAt=fixed-280000;m.store.get('ready#'+od).readyAt.N=String(fixed-60000);const r=await promote(m,4000);assert.equal(r.status,'FAIL');assert.equal(mode(m),'degraded');
+  m.now+=1800000;m.o.childNoChange=true;m.o.midHook=undefined;const {tick,child,from}=await adoptRun(m);assert.equal(tick.status,'PASS');assert.equal(child.status,'PASS',m.trace.slice(-6).join(','));assert.equal(mode(m),'od-active');assert.equal(m.o.holder,od);assert.equal(day(m).starts.N,'2');assert.equal(ops(m,'startInstances',from),0)});
+
+ // starts<3 keeps OD after the day's starts are spent: no failback without a way back (P1-c is out of scope).
+ await test('failback at day.starts=3: never selected, the OD proof is refreshed instead and no failback is written',async()=>{const m=failbackReady(3);const r=await replay(standby,m,failbackParentInput(),2000);assert.equal(r.status,'PASS',m.trace.join(','));assert.ok(!m.trace.includes('SelectFailback'));assert.ok(m.trace.includes('FallbackOdRefresh'));assert.ok(!m.trace.includes('FailbackMode'));assert.equal(mode(m),'od-active');assert.equal(m.o.holder,od)});
+ await test('failback at day.starts=2 (control): selected',async()=>{const m=failbackReady(2);await replay(standby,m,failbackParentInput(),2000);assert.ok(m.trace.includes('SelectFailback'))});
 }
 // origin-guard on the notice inside another run: conflicts apply to this run only.
 const noticeRunAt=async(m,conflicts)=>{const saved=m.o.conflicts;m.o.conflicts={...conflicts};const r=await noticeRun(m);m.o.conflicts=saved;return r};

@@ -59,7 +59,31 @@ FAILURE_OWNERSHIP = {
 LEASE_HELD_GATES = {'origin-guard':['StableSnapshotGate'],'od-standby':['A1SnapshotGate']}
 # No write can come from a prepare this long after it recorded odStartedAt: od-standby's 2700 s window, the 1800 s window of
 # the origin-guard child it may have started last, and a margin. Every fence refuses a write past its own run's window.
+# An adoption (adopt_unheld_od) owns the On-Demand host from its adoptedAt in the same way, so the window starts at the later one.
 ORPHAN_QUIESCE_MS = 4800000
+# The weekday window in which od-standby may take the On-Demand host into failover-prep (PrepareGate and an adoption).
+PREPARE_WINDOW = "($mode.scope.S='rehearsal' or ($number($fromMillis($millis(),'[F1]','+0900'))<=5 and $fromMillis($millis(),'[H01]:[m01]','+0900')>='07:00' and $fromMillis($millis(),'[H01]:[m01]','+0900')<'21:40'))"
+# 2026-12-09 13:24. With JSONata, an AWS SDK integration reports every EC2 error as Ec2.Ec2Exception; the EC2 error code is in
+# neither Error nor Cause. The Spot holder had been terminated, and the address still named its deleted network interface with
+# no instance (StableSnapshot), so AssociateAddress (AllowReassociation) failed on that interface, with this exact Cause:
+#   The networkInterface ID 'eni-…' does not exist (Service: Ec2, Status Code: 400, Request ID: <uuid>) (SDK Attempt Count: 1)
+# Only that message, for the interface the address names in the latest snapshot, held by no instance or by a Spot host that
+# is going away, and for no interface of the target or the On-Demand host, goes back to the existing bounded retry
+# (AssociateFailure: attempts < 8, StableSnapshot, AssociationNeeded, FenceAssociate). Every other Cause, an access error or an
+# invalid request among them, fails as before. Retrying is not widened to any other EC2 error.
+STALE_HOLDER_ENI_CAUSE = r"/^The networkInterface ID 'eni-[0-9a-f]{8,17}' does not exist \(Service: Ec2, Status Code: 400, Request ID: [0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\)( \(SDK Attempt Count: [0-9]+\))?$/"
+STALE_HOLDER_ENI = ("($eni := $substringBefore($substringAfter($associateCause, \"The networkInterface ID '\"), \"'\");"
+                    " $associateError = 'Ec2.Ec2Exception' and $contains($associateCause, " + STALE_HOLDER_ENI_CAUSE + ")"
+                    " and $count($addresses) = 1 and $addresses[0].NetworkInterfaceId = $eni and $eni != '${od_eni_id}'"
+                    " and $not($eni in $instances[InstanceId=$target].NetworkInterfaces.NetworkInterfaceId)"
+                    " and $holder != $target and $holder != '${od_instance_id}'"
+                    " and ($holder = '' or $instances[InstanceId=$holder][0].State.Name in ['shutting-down','terminated']))")
+# 2026-12-09 13:30. After that failure the mode was degraded, the address held by no instance, and the On-Demand host running
+# with a proof of this start; Reconcile stopped it (BootstrapStop) and the next prepare spent another start. An adoption takes
+# such a host back into failover-prep without starting it, at most once a day and only while the day has this much time left.
+ADOPT_REASON = 'unheld-od-adopt'
+ADOPTS_PER_DAY = 1
+ADOPT_DEADLINE_MARGIN_MS = 1200000
 # The lease hand-off with an origin-guard child (P3-a6). The parent releases its lease, the child takes it at Bootstrap and keeps
 # it through WaitStable (60 s) and, when it moves the address, WaitAddress (10 s); the parent sees the holder before the child
 # releases. Each re-acquire below then waits for that child only: (re-acquire, the state that started the child).
@@ -558,12 +582,13 @@ def harden(b):
  if b.name in ['origin-guard','od-standby']:
   b.add('FailbackOwnsOd',{'Type':'Succeed','Comment':'A failback parent may still stop the On-Demand host or restore to it. No lease, no write.','Output':{'outcome':'failback-owns-od'}})
  if b.name=='origin-guard':orphan_cleanup(b)
+ if b.name in ['origin-guard','od-standby']:adopt_unheld_od(b)
  if b.name=='day-close':close_ownership(b)
  # Failure ownership. The variables exist from Init, so every failure path can read them.
  if b.name=='origin-guard':s['Init']['Assign']['dispatch']=''
  if b.name=='od-standby':
   s['Init']['Assign']['ownsMode']=False
-  for n in ['FailoverMode','FailbackMode']:s[n]['Assign']={'ownsMode':True}
+  for n in ['FailoverMode','FailbackMode','AdoptMode']:s[n].setdefault('Assign',{})['ownsMode']=True
  if b.name!='ready-check':
   for n,state in s.items():
    if state['Type']=='Task' and state['Resource'].split(':')[-1].startswith(('describe','get')) and not n.startswith('Orphan') and n not in ['ReadMode','ReadMaintenance','ReadFailureMode','ReadFailureLease'] and b.name!='day-close':
@@ -667,11 +692,57 @@ def close_ownership(b):
  for n in ['Release','ReleasePark','ReleaseNightWait']:s[n]['Catch']=[{'ErrorEquals':['States.ALL'],'Next':'ReleaseFailed'}]
  b.fail('ReleaseFailed','Runtime.ReleaseFailed','The lease of this close could not be released, for example under maintenance, without arming or past its window. It stays until it expires. See the README.')
 
+def owned_since(day):
+ # The later of the day's recorded start and its adoption: either run may write until ORPHAN_QUIESCE_MS after it.
+ return f"$max([$number({day}.odStartedAt.N), $exists({day}.adoptedAt.N) ? $number({day}.adoptedAt.N) : 0])"
+
+def adopt_unheld_od(b):
+ # See ADOPT_REASON. The On-Demand host qualifies only while the mode is degraded, the address is held by no instance, the
+ # host runs with a proof of this boot (readyAt at or after both odStartedAt and its LaunchTime, for the live image and task
+ # definition), the database is available, the day has ADOPT_DEADLINE_MARGIN_MS before odDeadline, the prepare window is open
+ # and the day has no adoption yet. origin-guard checks this before its stop and asks od-standby; od-standby checks it again
+ # from its own snapshot (and standby-hold) and, holding the lease, moves the mode to failover-prep in one transaction that
+ # also counts the adoption (adopts < ADOPTS_PER_DAY), binds the observed odStartedAt and the proof, and keeps the deadline
+ # margin. It then runs the prepare's own tail: a new OdReadiness, AttestOd, PromoteOd, the end-to-end check. No StartOd,
+ # RecordStart or SetDesiredSha: starts, odStartedAt, odDeadline and the desired image are left as they are. Anything short
+ # of this keeps the earlier path (origin-guard: the stop; od-standby: no lease and no write).
+ s=b.s;od="'${od_instance_id}'"
+ eligible=lambda day:(f"$mode.state.S='degraded' and $holder='' and $instances[InstanceId={od}][0].State.Name='running' and $db.DbInstanceStatus='available'"
+                      f" and $exists({day}.odStartedAt.N) and $exists({day}.odDeadline.N) and $number({day}.odDeadline.N)-$millis()>={ADOPT_DEADLINE_MARGIN_MS}"
+                      f" and ($not($exists({day}.adopts.N)) or $number({day}.adopts.N)<{ADOPTS_PER_DAY}) and "+PREPARE_WINDOW)
+ proved=lambda day:(f"$adoptReady.instanceId.S={od} and $exists($adoptReady.readyAt.N) and $number($adoptReady.readyAt.N)>=$number({day}.odStartedAt.N)"
+                    f" and $number($adoptReady.readyAt.N)>=$toMillis($instances[InstanceId={od}][0].LaunchTime) and $adoptReady.sha.S=$liveSha and $adoptReady.taskDefinition.S=$tdArn")
+ read=lambda nxt:b.read('ReadAdoptReady','dynamodb','getItem',{'TableName':TABLE,'Key':{'pk':S('ready#${od_instance_id}')},'ConsistentRead':True},nxt,{'adoptReady':E('$exists($states.result.Item) ? $states.result.Item : {}')})
+ if b.name=='origin-guard':
+  # Just before the stop it replaces, so every earlier choice keeps its priority and anything else still reaches that stop.
+  i=next(i for i,c in enumerate(s['Reconcile']['Choices']) if c['Next']=='BootstrapStop' and "$not($mode.state.S in ['failover-prep','od-active','failback'])" in c['Condition'])
+  s['Reconcile']['Choices'].insert(i,{'Condition':E(eligible('$tickDay')),'Next':'ReadAdoptReady'})
+  read('AdoptChoice')
+  b.choice('AdoptChoice',[(proved('$tickDay'),'BootstrapAdopt')],'BootstrapStop')
+  b.add('BootstrapAdopt',{'Type':'Pass','Assign':{'dispatch':'adopt'},'Next':'BootstrapGate'})
+  s['Dispatch']['Choices'].insert(0,{'Condition':E("$dispatch='adopt'"),'Next':'RequestAdopt'})
+  b.child('RequestAdopt','${od_standby_arn}',{'action':'supervise','reason':ADOPT_REASON},'Release',['degraded'])
+ if b.name=='od-standby':
+  # An adoption request goes nowhere else: it can never reach a stop, a failback or a refresh of this supervise.
+  s['Supervision']['Choices'].insert(0,{'Condition':E(f"$request.reason='{ADOPT_REASON}'"),'Next':'AdoptGate'})
+  b.choice('AdoptGate',[(eligible('$day')+' and $hold=false','ReadAdoptReady')],'AdoptDeclined')
+  read('AdoptChoice')
+  b.choice('AdoptChoice',[(proved('$day'),'AdoptPath')],'AdoptDeclined')
+  b.add('AdoptDeclined',{'Type':'Succeed','Comment':'The On-Demand host no longer qualifies for an adoption; the next tick decides. No lease, no write.','Output':{'outcome':'adopt-declined'}})
+  b.add('AdoptPath',{'Type':'Pass','Assign':{'path':'adopt','target':'${od_instance_id}'},'Next':'BootstrapGate'})
+  s['PathChoice']['Choices'].insert(0,{'Condition':E("$path='adopt'"),'Next':'AdoptMode'})
+  b.control('AdoptMode',{'Update':{'TableName':TABLE,'Key':{'pk':S('mode')},'UpdateExpression':'SET #state = :newState, updatedAt = :updated','ExpressionAttributeValues':{':newState':S('failover-prep'),':updated':N('$millis()')}}},'OdReadiness',['degraded'],True)
+  tx=s['AdoptMode']['Arguments']['TransactItems']
+  tx.append({'Update':{'TableName':TABLE,'Key':{'pk':S(E('$dayKey'))},'UpdateExpression':'SET adoptedAt = :now ADD adopts :one','ConditionExpression':'(attribute_not_exists(adopts) OR adopts < :max) AND odStartedAt = :observed AND odDeadline >= :minDeadline','ExpressionAttributeValues':{':now':N('$millis()'),':one':{'N':'1'},':max':{'N':str(ADOPTS_PER_DAY)},':observed':N('$number($day.odStartedAt.N)'),':minDeadline':N(f'$millis()+{ADOPT_DEADLINE_MARGIN_MS}')}}})
+  tx.append({'ConditionCheck':{'TableName':TABLE,'Key':{'pk':S('ready#${od_instance_id}')},'ConditionExpression':'#id = :od AND readyAt >= :observed AND sha = :sha AND taskDefinition = :td','ExpressionAttributeNames':{'#id':'instanceId'},'ExpressionAttributeValues':{':od':S('${od_instance_id}'),':observed':N('$number($day.odStartedAt.N)'),':sha':S(E('$liveSha')),':td':S(E('$tdArn'))}}})
+  # OD_BOOT_DEADLINE bounds the new proof from the adoption, as StartOd does from the start.
+  s['AdoptMode']['Assign']={'odBootAt':E('$millis()'),'polls':0,'attempts':0,'odReadinessRechecks':0,'odReadinessLeaseRetries':0}
+
 def orphan_cleanup(b):
  # A prepare that ended without Failure leaves failover-prep, and Reconcile has no branch for it. See "Orphaned failover-prep"
  # in the README. Evidence is what the run can no longer do, because no runtime role can read an execution's status.
  s=b.s;od="'${od_instance_id}'"
- passed=lambda day:f"$holder!={od} and $exists({day}.odStartedAt.N) and $millis()>=$number({day}.odStartedAt.N)+{ORPHAN_QUIESCE_MS}"
+ passed=lambda day:f"$holder!={od} and $exists({day}.odStartedAt.N) and $millis()>="+owned_since(day)+f"+{ORPHAN_QUIESCE_MS}"
  s['Reconcile']['Choices'].insert(0,{'Condition':E("$mode.state.S='failover-prep' and "+passed('$tickDay')),'Next':'BootstrapOrphan'})
  s['Reconcile']['Choices'].append({'Condition':E(f"$mode.state.S='failover-prep' and $holder!={od} and $not($exists($tickDay.odStartedAt.N))"),'Next':'ManualRecoveryRequired'})
  b.fail('ManualRecoveryRequired','Runtime.ManualRecovery','failover-prep with no recorded start today. Nothing proves the prepare has ended, or that a proof of the On-Demand host is from this prepare, so no write was made. See the README.')
@@ -743,7 +814,11 @@ def origin_guard():
  b.read('ReReadTarget','ec2','describeInstances',{'InstanceIds':[E('$target')]},'StableTarget',{'freshTarget':E('$states.result.Reservations[0].Instances[0]')})
  b.choice('StableTarget',[("$freshTarget.InstanceId=$target and (($request.intent in ['park-od','promote-od-early'] and $target='${od_instance_id}' and $freshTarget.State.Name='stopped') or ($freshTarget.State.Name='running' and ($target='${od_instance_id}' or ($freshTarget.InstanceLifecycle='spot' and $freshTarget.IamInstanceProfile.Arn='${spot_instance_profile_arn}'))))",'Associate')],'Failure')
  b.write('Associate','ec2','associateAddress',{'AllocationId':'${eip_allocation_id}','InstanceId':E('$target'),'AllowReassociation':True},'WaitAddress',assign={'attempts':0},catch='AssociateFailure')
- b.s['Associate']['Catch']=[{'ErrorEquals':['Ec2.InvalidNetworkInterfaceID.NotFoundException','Ec2.RequestLimitExceededException','Ec2.ThrottlingException'],'Next':'AssociateFailure'},{'ErrorEquals':['States.ALL'],'Next':'Failure'}]
+ # The first three names are kept as they were: no EC2 error has been observed under them (see STALE_HOLDER_ENI_CAUSE).
+ # Ec2.Ec2Exception keeps its Error and Cause, then only the observed stale-interface failure is retried; anything else fails.
+ cause=lambda k:E(f"$type($states.errorOutput.{k})='string' ? $states.errorOutput.{k} : ''")
+ b.s['Associate']['Catch']=[{'ErrorEquals':['Ec2.InvalidNetworkInterfaceID.NotFoundException','Ec2.RequestLimitExceededException','Ec2.ThrottlingException'],'Next':'AssociateFailure'},{'ErrorEquals':['Ec2.Ec2Exception'],'Assign':{'associateError':cause('Error'),'associateCause':cause('Cause')},'Next':'ClassifyAssociateError'},{'ErrorEquals':['States.ALL'],'Next':'Failure'}]
+ b.choice('ClassifyAssociateError',[(STALE_HOLDER_ENI,'AssociateFailure')],'Failure')
  b.add('AssociateFailure',{'Type':'Pass','Assign':{'attempts':E('$attempts+1')},'Next':'RetryAssociate'})
  b.choice('RetryAssociate',[("$attempts<8",'WaitRetryAssociate')],'Failure');b.wait('WaitRetryAssociate',15,'FenceAssociate')
  m=b.s['FenceAssociate']['Arguments']['TransactItems'][1]['ConditionCheck']
@@ -771,7 +846,7 @@ def od_standby():
  b.add('SelectFailback',{'Type':'Pass','Assign':{'target':E("$group.Instances[LifecycleState='InService' and HealthStatus='Healthy'][0].InstanceId"),'path':'failback'},'Next':'FailbackIdentityRead'})
  b.read('FailbackIdentityRead','ec2','describeInstances',{'InstanceIds':[E('$target')]},'FailbackIdentity',{'candidate':E('$states.result.Reservations[0].Instances[0]')})
  b.choice('FailbackIdentity',[("$candidate.InstanceId=$target and $candidate.State.Name='running' and $candidate.InstanceLifecycle='spot' and $candidate.IamInstanceProfile.Arn='${spot_instance_profile_arn}' and $millis()-$toMillis($candidate.LaunchTime)>=900000",'BootstrapGate')],'Failed')
- b.choice('PrepareGate',[("$hold=false and $db.DbInstanceStatus='available' and $mode.state.S in ['spot-active','degraded'] and $instances[InstanceId='${od_instance_id}'][0].State.Name='stopped' and ($not($exists($day.starts.N)) or $number($day.starts.N)<3) and ($mode.scope.S='rehearsal' or ($number($fromMillis($millis(),'[F1]','+0900'))<=5 and $fromMillis($millis(),'[H01]:[m01]','+0900')>='07:00' and $fromMillis($millis(),'[H01]:[m01]','+0900')<'21:40'))",'PreparePath')],'Failed')
+ b.choice('PrepareGate',[("$hold=false and $db.DbInstanceStatus='available' and $mode.state.S in ['spot-active','degraded'] and $instances[InstanceId='${od_instance_id}'][0].State.Name='stopped' and ($not($exists($day.starts.N)) or $number($day.starts.N)<3) and "+PREPARE_WINDOW,'PreparePath')],'Failed')
  b.add('PreparePath',{'Type':'Pass','Assign':{'path':'prepare','target':'${od_instance_id}'},'Next':'BootstrapGate'})
  b.bootstrap('PathChoice')
  b.choice('PathChoice',[("$path='stop'",'StopOd'),("$path='failback'",'FailbackSmoke')],'FailoverMode')

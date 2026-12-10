@@ -2,6 +2,10 @@
 """The Demo Cognito resources (cognito.tf) against the permissions and the design they depend on.
 Offline and pure: no AWS, no Terraform, no provider, no state.
 
+cognito.tf and its four outputs are kept in deferred/ until the runtime fix of #138 is applied
+(deferred/README.md). The checks read the file there, and also require that nothing Cognito is left in
+the Demo root meanwhile, so no plan of the root creates the pool.
+
     python3 -I -B cognito.test.py    # the real source, then broken variants of it that must fail
 
 What the checks hold, and why:
@@ -29,7 +33,9 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True
 DEMO = Path(__file__).resolve().parent.parent
-SOURCE = DEMO / "cognito.tf"
+SOURCE = DEMO / "deferred" / "cognito.tf"
+DEFERRED_OUTPUTS = DEMO / "deferred" / "cognito-outputs.tf"
+OUTPUT_NAMES = ["cognito_user_pool_id", "cognito_issuer", "cognito_managed_login_url", "cognito_app_client_ids"]
 
 ALLOWED_TYPES = {"aws_cognito_user_pool", "aws_cognito_user_pool_domain", "aws_cognito_user_pool_client",
                  "aws_cognito_managed_login_branding", "aws_cognito_user_group"}
@@ -273,7 +279,8 @@ def check(source, other_sources, common_tags):
 
 def real_inputs():
     source = SOURCE.read_text()
-    others = {path.name: path.read_text() for path in DEMO.glob("*.tf") if path.name != SOURCE.name}
+    # Every .tf file of the root: a cognito.tf there besides the deferred one is a Cognito resource outside it.
+    others = {path.name: path.read_text() for path in DEMO.glob("*.tf") if path != SOURCE}
     locals_text = others["locals.tf"]
     common = re.search(r"(?s)\n  common_tags = \{\n(.*?)\n  \}", locals_text).group(1)
     tags = {key: value.strip('"') for key, value in re.findall(r"(?m)^\s*(\w+)\s*=\s*(\S+)\s*$", common)}
@@ -364,6 +371,17 @@ class CognitoTest(unittest.TestCase):
         for broken in (dict(tags, Project="other"), dict(tags, Environment="prod"), dict(tags, CostCenter="x")):
             with self.subTest(broken):
                 self.assertNotEqual(check(source, others, broken), [])
+
+    def test_deferred_out_of_the_root(self):
+        # While deferred, no file of the root declares or refers to a Cognito resource: a root plan creates no pool.
+        self.assertFalse((DEMO / "cognito.tf").exists())
+        for path in sorted(DEMO.glob("*.tf")):
+            with self.subTest(path.name):
+                self.assertNotIn("aws_cognito_", path.read_text())
+        outputs = DEFERRED_OUTPUTS.read_text()
+        self.assertEqual(re.findall(r'(?m)^output\s+"([^"]+)"', outputs), OUTPUT_NAMES)
+        self.assertEqual(sorted(set(re.findall(r"aws_cognito_\w+\.\w+", outputs))),
+                         ["aws_cognito_user_pool.demo", "aws_cognito_user_pool_client.app", "aws_cognito_user_pool_domain.demo"])
 
     def test_braces_in_strings_and_comments(self):
         text = 'resource "a" "b" {\n  x = "${replace(y, "}", "{")}"\n  # }\n  z {\n    w = 1\n  }\n}\n'
