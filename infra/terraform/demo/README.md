@@ -1773,6 +1773,74 @@ Plan: 0 to add, 2 to change, 0 to destroy.
 
 A revert and an apply of the two definitions. The adoption's `adoptedAt` and `adopts` on the day item are not read by the previous definitions.
 
+## Phase 6C-5c: a holder refresh refused after the holder-loss prepare moved the mode (#152)
+
+On 2026-12-10 at 12:05, the fifth Spot interruption in production, the failover itself ran without a manual step: the P0 retry of P3-c1 associated the address with the On-Demand host. One `od-standby` run, a refresh of the leaving Spot holder, ended `FAILED` and alerted ([#152](https://github.com/nagi4757/ec-portfolio/issues/152)). This change ends that run `SUCCEEDED` when it can prove the race, and keeps every other case on its path to `Failed`. Code only: no gate mode applies it yet (see Apply).
+
+### What was observed
+
+From the executions' histories (times JST):
+
+| Time | Observed |
+| --- | --- |
+| 12:05:38.955 | `origin-guard` records the interruption notice on the Spot holder (`interruptionAt`) and starts the prepare |
+| 12:05:40.835 | an `od-standby` refresh of the holder reads the mode: `spot-active` |
+| 12:05:41.957 | the prepare moves the mode to `failover-prep`, starts the On-Demand host, and releases its lease for the boot wait at 12:05:44 |
+| 12:05:45.210 | the refresh takes the lease; its smoke on the leaving holder fails at 12:05:55.8. The address is still on the holder |
+| 12:05:55.9–12:05:57.2 | `RecordHealthFailure`, which writes only in `spot-active`, is cancelled three times, then `Failure`, the lease released, `FAILED` |
+
+Each cancellation had the cause `Transaction cancelled, please refer cancellation reasons for specific reasons [None, ConditionalCheckFailed, None, None] (Service: DynamoDb, Status Code: 400, Request ID: …) (SDK Attempt Count: 1)`. DynamoDB names one reason per item, in order: maintenance, mode, lease, instance record. Only the mode was refused.
+
+### The change
+
+`RecordHealthFailure` keeps its transaction, its `spot-active` condition, its retry and its catch-all. A new catch takes `DynamoDb.TransactionCanceledException` after the retries, keeps its error and cause, and passes them to `ClassifyRefreshConflict`. Only the exact observed cause, the mode alone refused, goes on; any other reasons (the lease, maintenance, a conflict, another number of items) and every other error go to `Failure` as before.
+
+Then five consistent reads (mode, maintenance, the target's instance record, the address, the lease) and `SupersededChoice`, which requires all of these:
+
+- the mode enabled, with this run's scope and approval (and arming in a rehearsal), and moved to `failover-prep` or `od-active`. `degraded`, `failback` and every other state are refused;
+- no maintenance;
+- the target's record, of the group, with its interruption notice (`interruptionAt`) or terminate hook (`terminatingAt`) recorded no later than now and under 10 minutes old;
+- the address with the target or the On-Demand host. Unassociated or another instance is refused;
+- the execution not redriven and inside its `writeUntil`;
+- the lease still this run's: owner, token, expiry past the write margin, `writeUntil`, `redriveCount` 0.
+
+The run then releases its own lease (the existing fenced release) and ends `refresh-superseded`. It records no failure: `healthFailures` only asks for a prepare from `spot-active`, and the failover that moved the mode already owns the holder. It writes no mode, calls no EC2, Auto Scaling or SSM API and asks for no prepare. A lease another run holds is never touched.
+
+`HealthFailureChoice` and `holder-leaving` are unchanged, interruption notice only. The new path also takes the terminate hook because `origin-guard` treats both as the holder's loss and starts the same prepare (`prepare-owns-failover` takes both too), and the path requires that the mode has already moved.
+
+The definition calls no new API (`dynamodb:getItem`, `ec2:DescribeAddresses` and `dynamodb:TransactWriteItems` are already used by `od-standby`). `scripts/runtime-iam.test.py` passes with no IAM change. Only `od-standby` changes.
+
+### Tests
+
+- `scripts/runtime-asl.test.mjs`: 580 tests (555 before). The mock's cancelled transaction now names one reason per item in the observed cause format. The new tests are the 12-10 replay, the same race with the promotion done (`od-active`, the address on the On-Demand host), with a terminate hook and with a notice just under 10 minutes old, 20 refusals and a static test. The refusals cover the lease refused, alone or with the mode, maintenance with the mode, a conflict, another reason list, another error, a disarm, another approval, `degraded`, `failback`, no notice, a stale or future notice, another group, a third or no address holder, maintenance or another lease after the refusal, past `writeUntil` and a redrive. In each the run fails, nothing is recorded, no prepare is asked, and the fresh reads are reached only on the mode-alone refusal.
+- `scripts/runtime-asl.mutation.mjs`: 1124/1124 killed (1104 before). 12 were written for this change: any cancellation or any reasons classified, `degraded` accepted, the notice, its age or its time unchecked, another group or any address holder accepted (an unassociated one included), the release skipped, the failure recorded, the retry removed. The other 8 are the generic transaction mutants of the new release. The arming, approval, maintenance, lease, `writeUntil` and redrive checks of `SupersededChoice` are repeated by the fenced release, so removing one alone still ends `Failed`; the replay tests above cover them.
+- `scripts/cold-standby-plan-test.py`: 200 tests (198 before). The P3-c1 transition is judged on the source without this change, this change's anchors are pinned, and `p3c1` refuses its plan.
+
+### Plan delta
+
+Expected, not from a real plan:
+
+```
+Plan: 0 to add, 1 to change, 0 to destroy.
+```
+
+`aws_sfn_state_machine.runtime["od_standby"]`, in place, in `definition` only.
+
+### Apply
+
+No gate mode accepts this plan yet: `p3c1` refuses it (a test holds this). A mode of its own, for `od_standby` alone with the rule of `p3c1` for the desired image parameter, is a separate reviewed change, and then a saved plan and an apply each need their own approval.
+
+### Not verified
+
+- In production. It needs another interruption whose holder refresh races the prepare; no interruption is forced.
+- The cause format comes from one execution of 2026-12-10 (its three attempts of this transaction). Any other format fails closed, as before.
+- A race while the address is between hosts (unassociated) still ends `Failed`.
+- The refresh smoke still runs on the leaving holder after the mode moved (`FenceRefreshSpotSmoke` accepts every mode); unchanged here.
+
+### Rollback
+
+A revert and an apply of `od_standby`. No new item or attribute is written.
+
 ## Cognito user pool (code only)
 
 `deferred/cognito.tf` defines the Amazon Cognito user pool that Store and Admin sign-in

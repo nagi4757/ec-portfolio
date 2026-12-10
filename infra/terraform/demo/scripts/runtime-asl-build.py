@@ -30,6 +30,16 @@ TXN_RETRY = [{'ErrorEquals':['DynamoDb.TransactionCanceledException'],'IntervalS
 # A refresh of the Spot holder that fails this soon after its Spot interruption notice was recorded is explained by the notice:
 # the host is going away (two minutes after the notice), and the holder-loss prepare replaces it.
 HOLDER_LEAVING_MS = 600000
+# A caught error's Error or Cause as a string, '' when the output has none: a classifier matches the text, never its absence.
+ERROR_FIELD = lambda k: E(f"$type($states.errorOutput.{k})='string' ? $states.errorOutput.{k} : ''")
+# 2026-12-10 12:05 (#152). A refresh of the Spot holder failed 17 s after its interruption notice, while origin-guard's
+# holder-loss prepare had already moved the mode to failover-prep. RecordHealthFailure (spot-active only) was cancelled on
+# the mode alone, three times (TXN_RETRY), and the run ended Failed and alerted. DynamoDB names one reason per item, in the
+# order of the transaction: maintenance, mode, lease, instance record. The observed Cause:
+#   Transaction cancelled, please refer cancellation reasons for specific reasons [None, ConditionalCheckFailed, None, None] (Service: DynamoDb, Status Code: 400, Request ID: <52 characters>) (SDK Attempt Count: 1)
+# Only that Cause, the mode alone refused, goes on to the fresh reads of SupersededChoice. A refusal of the maintenance or
+# the lease, a conflict and every other error fail as before.
+MODE_ONLY_CANCEL_CAUSE = r"/^Transaction cancelled, please refer cancellation reasons for specific reasons \[None, ConditionalCheckFailed, None, None\] \(Service: DynamoDb, Status Code: 400, Request ID: [A-Z0-9]{52}\)( \(SDK Attempt Count: [0-9]+\))?$/"
 # The exact document version each command runs, kept per document because they can diverge. Never $LATEST or $DEFAULT.
 DOCUMENT_VERSIONS = {'${od_readiness_document_name}':'2','${spot_smoke_document_name}':'2'}
 # What a start of the database reports before it is available. A read just after the request can still return stopped. On
@@ -327,6 +337,33 @@ def harden(b):
   s['HealthFailureChoice']['Choices'].insert(1,{'Condition':E(f"$exists($healthRecord.interruptionAt.N) and $millis()-$number($healthRecord.interruptionAt.N)<{HOLDER_LEAVING_MS}"),'Next':'ReleaseHolderLeaving'})
   b.release('ReleaseHolderLeaving','HolderLeaving')
   b.add('HolderLeaving',{'Type':'Succeed','Comment':'The Spot holder failed its refresh after its interruption notice; the holder-loss prepare replaces it. Failure recorded, lease released.','Output':{'outcome':'holder-leaving'}})
+  # The same refresh failure when the holder-loss failover has already moved the mode (#152, MODE_ONLY_CANCEL_CAUSE): the
+  # failure is not recorded, because healthFailures only asks for a prepare from spot-active. The retry and the fail-closed
+  # catch-all stay. Only the mode-alone refusal is read again, each item consistently: the mode with this run's arming and
+  # approval and moved to failover-prep or od-active (never degraded), no maintenance, the target's interruption notice or
+  # terminate hook recorded no later than now and under HOLDER_LEAVING_MS old, the address with the target or the On-Demand
+  # host, this run's lease unredriven inside writeUntil. Then the fenced release of its own lease, and no other write.
+  # Anything else, an unassociated address included, fails as before.
+  s['RecordHealthFailure']['Catch']=[{'ErrorEquals':['DynamoDb.TransactionCanceledException'],'Assign':{'refreshError':ERROR_FIELD('Error'),'refreshCause':ERROR_FIELD('Cause')},'Next':'ClassifyRefreshConflict'},{'ErrorEquals':['States.ALL'],'Next':'Failure'}]
+  b.choice('ClassifyRefreshConflict',[(f"$refreshError = 'DynamoDb.TransactionCanceledException' and $contains($refreshCause, {MODE_ONLY_CANCEL_CAUSE})",'ReadSupersedeMode')],'Failure')
+  b.read('ReadSupersedeMode','dynamodb','getItem',{'TableName':TABLE,'Key':{'pk':S('mode')},'ConsistentRead':True},'ReadSupersedeMaintenance',{'supersedeMode':E('$exists($states.result.Item) ? $states.result.Item : {}')})
+  b.read('ReadSupersedeMaintenance','dynamodb','getItem',{'TableName':TABLE,'Key':{'pk':S('maintenance')},'ConsistentRead':True},'ReadSupersedeRecord',{'supersedeMaintenance':E('$exists($states.result.Item.pk.S)')})
+  b.read('ReadSupersedeRecord','dynamodb','getItem',{'TableName':TABLE,'Key':{'pk':S(E("'instance#' & $target"))},'ConsistentRead':True},'ReadSupersedeAddress',{'supersedeRecord':E('$exists($states.result.Item) ? $states.result.Item : {}')})
+  b.read('ReadSupersedeAddress','ec2','describeAddresses',{'AllocationIds':['${eip_allocation_id}']},'ReadSupersedeLease',{'supersedeAddresses':E('$states.result.Addresses'),'supersedeHolder':E(ADDRESS_HOLDER)})
+  b.read('ReadSupersedeLease','dynamodb','getItem',{'TableName':TABLE,'Key':{'pk':S('lock#runtime')},'ConsistentRead':True},'SupersededChoice',{'supersedeLease':E('$exists($states.result.Item) ? $states.result.Item : {}')})
+  for n in ['ReadSupersedeMode','ReadSupersedeMaintenance','ReadSupersedeRecord','ReadSupersedeAddress','ReadSupersedeLease']:s[n]['Catch']=[{'ErrorEquals':['States.ALL'],'Next':'Failure'}]
+  signal=lambda f:f"($exists($supersedeRecord.{f}.N) and $number($supersedeRecord.{f}.N)<=$millis() and $millis()-$number($supersedeRecord.{f}.N)<{HOLDER_LEAVING_MS})"
+  superseded=[
+   "$supersedeMode.enabled.BOOL=true and $supersedeMode.scope.S=$mode.scope.S and $supersedeMode.approvalRef.S=$mode.approvalRef.S and ($mode.scope.S='production' or ($supersedeMode.armedUntil.S=$mode.armedUntil.S and $toMillis($supersedeMode.armedUntil.S)>$millis()))",
+   "$supersedeMode.state.S in ['failover-prep','od-active']",
+   "$supersedeMaintenance=false",
+   "$supersedeRecord.pk.S='instance#'&$target and $supersedeRecord.asg.S='${asg_name}' and ("+signal('interruptionAt')+" or "+signal('terminatingAt')+")",
+   "$count($supersedeAddresses)=1 and $supersedeAddresses[0].AllocationId='${eip_allocation_id}' and $supersedeHolder in [$target,'${od_instance_id}']",
+   "($exists($states.context.Execution.RedriveCount) ? $states.context.Execution.RedriveCount : 0)=0 and $redrive=0 and $millis()<$writeUntil",
+   "$supersedeLease.owner.S=$states.context.Execution.Id and $supersedeLease.lockToken.S=$token and $number($supersedeLease.expiresAt.N)>$millis()+${write_margin_ms} and $number($supersedeLease.writeUntil.N)=$writeUntil and $number($supersedeLease.redriveCount.N)=0"]
+  b.choice('SupersededChoice',[(' and '.join('('+x+')' for x in superseded),'ReleaseRefreshSuperseded')],'Failure')
+  b.release('ReleaseRefreshSuperseded','RefreshSuperseded')
+  b.add('RefreshSuperseded',{'Type':'Succeed','Comment':'The Spot holder failed its refresh after its interruption notice or terminate hook, and the holder-loss failover had already moved the mode. Failure not recorded, lease released.','Output':{'outcome':'refresh-superseded'}})
   b.child('RequestHealthFailover','${od_standby_arn}',{'action':'prepare','reason':'health-failed-twice'},'Failure',['spot-active'])
   # Initial plan/liveTD remains exact and host commands require a sufficiently new Agent for ENV_VAR interpolation.
   s['ReadSsmOnline']['Assign']['ssmOnline']=E("$count($states.result.InstanceInformationList[InstanceId='${od_instance_id}' and PingStatus='Online' and ($number($split(AgentVersion,'.')[0])>3 or ($number($split(AgentVersion,'.')[0])=3 and ($number($split(AgentVersion,'.')[1])>3 or ($number($split(AgentVersion,'.')[1])=3 and $number($split(AgentVersion,'.')[2])>=2746))))])=1")
@@ -816,8 +853,7 @@ def origin_guard():
  b.write('Associate','ec2','associateAddress',{'AllocationId':'${eip_allocation_id}','InstanceId':E('$target'),'AllowReassociation':True},'WaitAddress',assign={'attempts':0},catch='AssociateFailure')
  # The first three names are kept as they were: no EC2 error has been observed under them (see STALE_HOLDER_ENI_CAUSE).
  # Ec2.Ec2Exception keeps its Error and Cause, then only the observed stale-interface failure is retried; anything else fails.
- cause=lambda k:E(f"$type($states.errorOutput.{k})='string' ? $states.errorOutput.{k} : ''")
- b.s['Associate']['Catch']=[{'ErrorEquals':['Ec2.InvalidNetworkInterfaceID.NotFoundException','Ec2.RequestLimitExceededException','Ec2.ThrottlingException'],'Next':'AssociateFailure'},{'ErrorEquals':['Ec2.Ec2Exception'],'Assign':{'associateError':cause('Error'),'associateCause':cause('Cause')},'Next':'ClassifyAssociateError'},{'ErrorEquals':['States.ALL'],'Next':'Failure'}]
+ b.s['Associate']['Catch']=[{'ErrorEquals':['Ec2.InvalidNetworkInterfaceID.NotFoundException','Ec2.RequestLimitExceededException','Ec2.ThrottlingException'],'Next':'AssociateFailure'},{'ErrorEquals':['Ec2.Ec2Exception'],'Assign':{'associateError':ERROR_FIELD('Error'),'associateCause':ERROR_FIELD('Cause')},'Next':'ClassifyAssociateError'},{'ErrorEquals':['States.ALL'],'Next':'Failure'}]
  b.choice('ClassifyAssociateError',[(STALE_HOLDER_ENI,'AssociateFailure')],'Failure')
  b.add('AssociateFailure',{'Type':'Pass','Assign':{'attempts':E('$attempts+1')},'Next':'RetryAssociate'})
  b.choice('RetryAssociate',[("$attempts<8",'WaitRetryAssociate')],'Failure');b.wait('WaitRetryAssociate',15,'FenceAssociate')

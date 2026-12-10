@@ -3682,16 +3682,35 @@ P3C1_MAIN = {GUARD: "2d7e6b23f2bc40a0ee7736eb3fb906bebdd81e8970ccbea36e511b2b933
              STANDBY: "48d7c12ca82f41021fcbecf0eaae66299a81cfb0402c37e9e663f4d0f80a9793"}
 P3C1_REVIEWED = {GUARD: "37f5defe247fba995d8abb04edbb5c9b3834a5488c322704c1786da2a94341f6",
                  STANDBY: "af4751888a5dc31fcc593d31e531593d8f637fc482d6559c7ac95055557fa15e"}
+# The next change, to od_standby alone (#152): the refresh-superseded states and the RecordHealthFailure cancellation catch,
+# on the definition P3-c1 applied. The P3-c1 transition is judged on the source without them. No gate mode applies this
+# change yet: p3c1 refuses its plan (test_p3c1_refuses_the_next_change), and its apply waits for a reviewed mode of its own.
+SUPERSEDED_STATES = ("ClassifyRefreshConflict", "ReadSupersedeMode", "ReadSupersedeMaintenance", "ReadSupersedeRecord", "ReadSupersedeAddress",
+                     "ReadSupersedeLease", "SupersededChoice", "ReleaseRefreshSuperseded", "RefreshSuperseded")
+SUPERSEDED_REVIEWED = {STANDBY: "f62eac3d1416d0254f52a4e10e5d2e0313151b615e3c9af2fedd3e88596ac0ac"}
 
 
 def canonical_digest(definition):
     return hashlib.sha256(json.dumps(json.loads(definition), sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def p3c1_stored(address, edit=None):
-    """What the P3-c state holds before P3-c1: the reviewed source without the adoption states and branches, without
-    the Ec2.Ec2Exception catch, and with the orphan quiet time from the start alone; then any further edit."""
-    document = json.loads(RENDERED_LIVE["resources"][address]["definition"])
+def without_superseded(address, definition):
+    """The definition P3-c1 applied: the reviewed source without the #152 states and catch (od_standby only)."""
+    document = json.loads(definition)
+    if address == STANDBY:
+        states = document["States"]
+        for name in SUPERSEDED_STATES:
+            del states[name]
+        catch = states["RecordHealthFailure"]["Catch"]
+        assert [entry["Next"] for entry in catch] == ["ClassifyRefreshConflict", "Failure"], catch
+        states["RecordHealthFailure"]["Catch"] = catch[1:]
+    return json.dumps(document)
+
+
+def p3c1_stored(address, edit=None, source=None):
+    """What the P3-c state holds before P3-c1: the reviewed source (or `source`) without the adoption states and branches,
+    without the Ec2.Ec2Exception catch, and with the orphan quiet time from the start alone; then any further edit."""
+    document = json.loads(RENDERED_LIVE["resources"][address]["definition"] if source is None else source)
     states = document["States"]
     if address == GUARD:
         for name in ("ClassifyAssociateError", "ReadAdoptReady", "AdoptChoice", "BootstrapAdopt", "FenceRequestAdopt", "RequestAdopt"):
@@ -3809,10 +3828,33 @@ class P3c1Tests(CutoverCase):
 
     def test_the_transition_is_from_main_to_the_reviewed_source(self):
         for address in (GUARD, STANDBY):
-            self.assertEqual(canonical_digest(p3c1_stored(address)), P3C1_MAIN[address], address)
-            self.assertEqual(canonical_digest(RENDERED_LIVE["resources"][address]["definition"]), P3C1_REVIEWED[address], address)
+            applied = without_superseded(address, RENDERED_LIVE["resources"][address]["definition"])
+            self.assertEqual(canonical_digest(p3c1_stored(address, source=applied)), P3C1_MAIN[address], address)
+            self.assertEqual(canonical_digest(applied), P3C1_REVIEWED[address], address)
             # The gate undoes exactly this change.
-            self.assertEqual(G.p3c1_previous(address, json.loads(RENDERED_LIVE["resources"][address]["definition"])), json.loads(p3c1_stored(address)))
+            self.assertEqual(G.p3c1_previous(address, json.loads(applied)), json.loads(p3c1_stored(address, source=applied)))
+
+    def test_the_next_change_moves_its_own_anchors(self):
+        """#152 changes od_standby alone, from the definition P3-c1 applied by exactly its states and catch."""
+        live = RENDERED_LIVE["resources"]
+        self.assertEqual(canonical_digest(live[GUARD]["definition"]), P3C1_REVIEWED[GUARD])
+        self.assertEqual(canonical_digest(live[STANDBY]["definition"]), SUPERSEDED_REVIEWED[STANDBY])
+        self.assertEqual(canonical_digest(without_superseded(STANDBY, live[STANDBY]["definition"])), P3C1_REVIEWED[STANDBY])
+
+    def test_p3c1_refuses_the_next_change(self):
+        """The plan of #152 on the P3-c1 state: origin_guard no-op, od_standby from the definition P3-c1 applied to the
+        reviewed source. It is not P3-c1's transition, so the gate refuses it."""
+        plan = p3c1_plan()
+        for address in (GUARD, STANDBY):
+            live = RENDERED_LIVE["resources"][address]["definition"]
+            values = {**after(plan, address), "definition": without_superseded(address, live)}
+            bind_refreshed(plan, address, values)
+            if address == STANDBY:
+                resource(plan, address)["change"].update(actions=["update"], after={**values, "definition": live}, after_unknown={})
+            else:
+                resource(plan, address)["change"].update(actions=["no-op"])
+        p3a3_sync(plan)
+        self.judge(lambda: G.validate_p3c1(plan, RENDERED_LIVE, GRANTS, P3C1_READ_BACK), "P3C1 exact updates")
         # Written out, not read from the gate.
         self.assertEqual(G.P3C1_RETRIED, ["Ec2.InvalidNetworkInterfaceID.NotFoundException", "Ec2.RequestLimitExceededException", "Ec2.ThrottlingException"])
         self.assertEqual((G.P3C1_GUARD, G.P3C1_STANDBY), (GUARD, STANDBY))

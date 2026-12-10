@@ -9,6 +9,8 @@ import {createRequire} from 'node:module';
 const here=path.dirname(fileURLToPath(import.meta.url));
 const jsonata=createRequire(import.meta.url)(path.resolve(here,'vendor/jsonata.min.js'));
 const fixed=Date.parse('2026-10-21T09:00:00.000Z');
+// A cancelled transaction's Cause as Step Functions reports it (2026-12-10): one reason per item, in order. The Request ID is synthetic.
+export const cancelCause=(reasons,attempt=1)=>`Transaction cancelled, please refer cancellation reasons for specific reasons [${reasons.join(', ')}] (Service: DynamoDb, Status Code: 400, Request ID: MOCKREQUEST${'0'.repeat(41)}) (SDK Attempt Count: ${attempt})`;
 export const vars={table_name:'ec-portfolio-demo-runtime-control',timeout_seconds:9000,rehearsal_arming_max_ms:14400000,lease_ms:9600000,write_window_ms:8880000,write_margin_ms:120000,asg_name:'ec-portfolio-demo-ecs-spot',db_instance_identifier:'ec-portfolio-demo',od_instance_id:'i-00000000000000001',od_eni_id:'eni-00000000000000001',eip_allocation_id:'eipalloc-00000000000000001',spot_instance_profile_arn:'arn:aws:iam::111111111111:instance-profile/ec-portfolio-demo-ecs-spot',od_instance_profile_arn:'arn:aws:iam::111111111111:instance-profile/ec-portfolio-demo-ec2',ecs_cluster_arn:'arn:aws:ecs:ap-northeast-1:111111111111:cluster/ec-portfolio-demo',ecs_service_name:'ec-portfolio-demo-api',desired_image_parameter:'/ec-portfolio/demo/deploy/desired-image-sha',od_readiness_document_name:'ec-portfolio-demo-od-readiness',spot_smoke_document_name:'ec-portfolio-demo-spot-smoke',origin_guard_arn:'arn:aws:states:ap-northeast-1:111111111111:stateMachine:ec-portfolio-demo-origin-guard',od_standby_arn:'arn:aws:states:ap-northeast-1:111111111111:stateMachine:ec-portfolio-demo-od-standby',cloudfront_domain:'d0000000000000.cloudfront.net',expected_image_repository:'111111111111.dkr.ecr.ap-northeast-1.amazonaws.com/ec-portfolio-demo-api',expected_image_sha:'a'.repeat(40),scheduler_group_name:'ec-portfolio-demo-runtime',name_prefix:'ec-portfolio-demo'};
 export const readDoc=(name,over={})=>JSON.parse(fs.readFileSync(path.join(here,'../state-machines',name+'.asl.json'),'utf8').replace(/\$\{([a-z_]+)\}/g,(_,key)=>{const table={...vars,...over};assert.ok(key in table,'Unknown template var '+key);return table[key]}));
 const names=['day-open','ready-check','day-close','origin-guard','od-standby'];
@@ -35,7 +37,9 @@ export function fixture(options={}){
  function tx(items){
   const txKeys=items.map(x=>Object.values(x)[0].Key?.pk.S??Object.values(x)[0].Item?.pk.S);assert.equal(new Set(txKeys).size,txKeys.length);
   for(const item of items){const v=Object.values(item)[0],expr=(v.ConditionExpression??'')+' '+(v.UpdateExpression??'');for(const key of Object.keys(v.ExpressionAttributeValues??{}))assert.ok(new RegExp(key+'(?![A-Za-z0-9_])').test(expr),'Unused expression value '+key);for(const key of Object.keys(v.ExpressionAttributeNames??{}))assert.ok(new RegExp(key+'(?![A-Za-z0-9_])').test(expr),'Unused expression name '+key);const check=x=>{if(Array.isArray(x))x.forEach(check);else if(x&&typeof x==='object'){assert.ok(!('BOOL' in x),'SDK AttributeValue requires Bool');Object.values(x).forEach(check)}};check(item);}
-  for(const item of items){const[k,v]=Object.entries(item)[0],key=v.Key?.pk.S??v.Item?.pk.S;assert.ok(key,'DDB exact key');const stored=store.get(key)??{};if(v.ConditionExpression&&!condition(v.ConditionExpression,stored,v.ExpressionAttributeValues,v.ExpressionAttributeNames))throw Object.assign(Error('conditional failure '+key),{awsError:'DynamoDb.TransactionCanceledException'})}
+  // DynamoDB evaluates every item and names a reason for each in the Cause, so a refusal of several items shows them all.
+  const reasons=items.map(item=>{const v=Object.values(item)[0],key=v.Key?.pk.S??v.Item?.pk.S;assert.ok(key,'DDB exact key');return v.ConditionExpression&&!condition(v.ConditionExpression,store.get(key)??{},v.ExpressionAttributeValues,v.ExpressionAttributeNames)?'ConditionalCheckFailed':'None'});
+  if(reasons.includes('ConditionalCheckFailed'))throw Object.assign(Error('conditional failure '+reasons.join(',')),{awsError:'DynamoDb.TransactionCanceledException',cause:cancelCause(reasons)});
   for(const item of items){const[k,v]=Object.entries(item)[0],key=v.Key?.pk.S??v.Item?.pk.S;if(k==='ConditionCheck')continue;if(k==='Put')store.set(key,clone(v.Item));else if(k==='Delete')store.delete(key);else if(k==='Update'){
     const obj=clone(store.get(key)??{pk:{S:key}}),names=v.ExpressionAttributeNames??{},values=v.ExpressionAttributeValues??{},expr=v.UpdateExpression;
     const set=expr.match(/SET (.*?)(?: ADD |$)/)?.[1];if(set)for(const part of set.split(/,(?![^()]*\))/)){const[field,val]=part.trim().split(/\s*=\s*/);if(val.startsWith('if_not_exists')){const fallback=val.match(/,\s*(:\w+)\)/)[1];if(obj[names[field]??field]===undefined)obj[names[field]??field]=clone(values[fallback]);}else obj[names[field]??field]=clone(values[val])}
@@ -812,6 +816,11 @@ export const odStateEvent=(m,state='running')=>({trigger:'event',scheduledTime:n
 export const guardHealth=()=>({trigger:'manual',scheduledTime:'manual-guard-RefreshHolder',action:'supervise',reason:'guard-health'});
 // A refresh of the Spot holder whose smoke fails.
 export const failingRefresh=(notice={})=>{const m=raceFixture([readyResult()],{},{holder:raceSpot,commandFailAt:['RefreshSpotSmoke']});return notice===null?m:interruptedSpot(m,notice)};
+// 2026-12-10 12:05 (#152): the holder-loss prepare moves the mode to failover-prep after this refresh read it, and releases its
+// lease for the boot wait; the refresh takes the lease, its smoke on the leaving holder fails 17 s after the notice, and
+// RecordHealthFailure is refused on the mode alone. move runs once, at the refresh's Bootstrap.
+export const supersededRefresh=(notice={at:fixed-17000},move=x=>preparing(x,x.now))=>withHook(failingRefresh(notice),async(s,x)=>{if(s==='Bootstrap'&&!x.moved){x.moved=true;move(x)}});
+export const MODE_ONLY_REFUSED=['None','ConditionalCheckFailed','None','None'];
 const noWrites=(m,from=0)=>assert.deepEqual(m.writes.slice(from),[]);
 const ended=(r,m,state)=>assert.equal(r.status==='PASS'&&m.trace.at(-1)===state,true,m.trace.slice(-5).join(','));
 
@@ -878,6 +887,68 @@ async function interruptionTests(test){
  await test('holder leaving: a second failure after the notice still asks for a prepare, the way back if the holder-loss prepare failed',async()=>{const m=failingRefresh({at:fixed-60000,healthFailures:1});const r=await replay(readDoc('od-standby'),m,guardHealth(),1500);assert.ok(!m.trace.includes('HolderLeaving'));assert.equal(m.store.get('instance#'+raceSpot).healthFailures.N,'2');assert.equal(preparesSent(m),1)});
  for(const[label,make,prepares]of[['without a notice the first failure fails',()=>failingRefresh(null),0],['a notice 10 minutes old no longer explains it',()=>failingRefresh({at:fixed-600000}),0],['without a notice a second failure still asks for a prepare',()=>{const m=failingRefresh(null);m.store.get('instance#'+raceSpot).healthFailures={N:'1'};return m},1]])
   await test('holder leaving: '+label,async()=>{const m=make();const r=await replay(readDoc('od-standby'),m,guardHealth(),1500);assert.equal(r.status,'FAIL');assert.ok(!m.trace.includes('HolderLeaving'));assert.equal(preparesSent(m),prepares)});
+
+ // 3d. The same refresh failure when the holder-loss prepare has already moved the mode (#152).
+ {
+  const run=(m,label='refresh')=>replay(readDoc('od-standby'),m,guardHealth(),1500,label);
+  const marked=m=>withHook(m,async(s,x)=>{if(s==='RecordHealthFailure'&&x.mark===undefined)x.mark=x.writes.length});
+  const writesAfter=m=>m.writes.slice(m.mark).map(w=>w.operation+(w.key?' '+w.key:''));
+  const failures=m=>m.store.get('instance#'+raceSpot)?.healthFailures?.N??'0';
+  const superseded=(r,m,state)=>{ended(r,m,'RefreshSuperseded');assert.equal(m.calls.filter(x=>x.state==='RecordHealthFailure').length,3,'the retry is kept');
+   assert.deepEqual((m.caught??[]).map(c=>[c.state,c.next,c.errorOutput.Error,c.assigned.refreshError,c.assigned.refreshCause]),[['RecordHealthFailure','ClassifyRefreshConflict','DynamoDb.TransactionCanceledException','DynamoDb.TransactionCanceledException',cancelCause(MODE_ONLY_REFUSED)]],'the Catch keeps the exact Error and Cause');
+   assert.equal(failures(m),'0','no failure is recorded');assert.equal(m.store.get('mode').state.S,state,'the mode is not written');assert.equal(m.store.has('lock#runtime'),false,'its own lease is released');
+   assert.deepEqual(writesAfter(m),['ddb:Delete lock#runtime'],'the release is the only write after the refusal');assert.equal(preparesSent(m),0)};
+  await test('12-10 replay: a refresh refused on the mode alone after the holder-loss prepare moved it ends refresh-superseded, with no failure recorded and only its own lease released',async()=>{const m=marked(supersededRefresh());const r=await run(m);superseded(r,m,'failover-prep')});
+  for(const[label,notice,move,state]of[
+   ['the promotion already done: od-active and the address on the On-Demand host',{at:fixed-17000},x=>{preparing(x,x.now);x.store.get('mode').state.S='od-active';x.o.holder=OD},'od-active'],
+   ['an ASG terminate hook as the notice',{at:fixed-17000,field:'terminatingAt'},undefined,'failover-prep'],
+   ['a notice just under 10 minutes old at the read',{at:fixed-600000+15000},undefined,'failover-prep']])
+   await test('refresh superseded: '+label,async()=>{const m=marked(supersededRefresh(notice,move));const r=await run(m);superseded(r,m,state)});
+  // Every other case keeps its path to Failed: the classification refuses any other Cause, and the fresh reads refuse any
+  // other state. Nothing is recorded, nothing is asked of a prepare, and a lease another run holds is left to it.
+  const refused=(r,m)=>{assert.equal(r.status,'FAIL',m.trace.slice(-6).join(','));assert.ok(!m.trace.includes('ReleaseRefreshSuperseded')&&!m.trace.includes('RefreshSuperseded'));assert.equal(failures(m),'0');assert.equal(preparesSent(m),0)};
+  const at=(m,state,fn)=>withHook(m,async(s,x)=>{if(s===state&&!x.edited){x.edited=true;fn(x)}});
+  const scripted=reasons=>m=>{m.o.failures={RecordHealthFailure:[0,1,2].map(()=>({error:'DynamoDb.TransactionCanceledException',cause:cancelCause(reasons)}))};return m};
+  const guardLease=m=>assert.equal(m.store.get('lock#runtime').owner.S.split(':').pop(),'guard');
+  for(const[label,make,reread,check]of[
+   ['the lease alone refused, the mode not moved',()=>at(failingRefresh({at:fixed-17000}),'RecordHealthFailure',x=>foreignLease(x,600000)),false,guardLease],
+   ['the mode and the lease refused together',()=>at(supersededRefresh(),'RecordHealthFailure',x=>foreignLease(x,600000)),false,guardLease],
+   ['the maintenance and the mode refused together',()=>at(supersededRefresh(),'RecordHealthFailure',x=>x.store.set('maintenance',{pk:{S:'maintenance'}})),false],
+   ['a conflict on the mode, not a refusal',()=>scripted(['None','TransactionConflict','None','None'])(supersededRefresh()),false],
+   ['the reasons of a transaction of another shape',()=>scripted(['None','ConditionalCheckFailed','None'])(supersededRefresh()),false],
+   ['any other error',()=>{const m=supersededRefresh();m.o.failAt='RecordHealthFailure';m.o.error='States.Timeout';return m},false],
+   ['a disarm, refused on the mode alone like the move',()=>at(failingRefresh({at:fixed-17000}),'RecordHealthFailure',x=>{x.store.get('mode').enabled.BOOL=false}),true],
+   ['another approval',()=>at(supersededRefresh(),'RecordHealthFailure',x=>{x.store.get('mode').approvalRef.S='MOCK-other'}),true],
+   ['degraded',()=>supersededRefresh(undefined,x=>{preparing(x,x.now);x.store.get('mode').state.S='degraded'}),true],
+   ['failback',()=>supersededRefresh(undefined,x=>{preparing(x,x.now);x.store.get('mode').state.S='failback'}),true],
+   ['no notice on the target',()=>supersededRefresh(null),true],
+   ['a notice 10 minutes old',()=>supersededRefresh({at:fixed-600000}),true],
+   ['a notice later than now',()=>supersededRefresh({at:fixed+60000}),true],
+   ['a record of another group',()=>{const m=supersededRefresh();m.store.get('instance#'+raceSpot).asg.S='ec-portfolio-demo-other';return m},true],
+   ['the address with a third instance',()=>supersededRefresh(undefined,x=>{preparing(x,x.now);x.o.holder='i-0000000000000000f'}),true],
+   ['the address unassociated',()=>supersededRefresh(undefined,x=>{preparing(x,x.now);x.o.holder=''}),true],
+   ['maintenance after the refusal',()=>at(supersededRefresh(),'ReadSupersedeMode',x=>x.store.set('maintenance',{pk:{S:'maintenance'}})),true],
+   ['the lease taken over after the refusal',()=>at(supersededRefresh(),'ReadSupersedeLease',x=>foreignLease(x,600000)),true,guardLease],
+   ['past writeUntil',()=>at(supersededRefresh(),'ReadSupersedeLease',x=>{x.now=fixed+vars.write_window_ms+1;x.store.get('instance#'+raceSpot).interruptionAt.N=String(x.now-1000)}),true],
+   ['a redriven execution',()=>at(supersededRefresh(),'ReadSupersedeMode',x=>{x.o.redrive=1}),true]])
+   await test('refresh superseded refused: '+label,async()=>{const m=make();const r=await run(m);refused(r,m);assert.equal(m.trace.includes('SupersededChoice'),reread,'the fresh reads are reached only on the mode-alone refusal');check?.(m)});
+  await test('refresh superseded static: the transaction, its retry and HealthFailureChoice are kept; only a cancellation reaches the classification; the new states only read and release',()=>{
+   const d=readDoc('od-standby'),s=d.States,record=s.RecordHealthFailure;
+   assert.deepEqual(record.Arguments.TransactItems.map(x=>Object.keys(x)[0]+' '+Object.values(x)[0].Key.pk.S),['ConditionCheck maintenance','ConditionCheck mode','Update lock#runtime',"Update {% 'instance#' & $target %}"],'the reason positions the classification names');
+   assert.deepEqual(record.Retry,[{ErrorEquals:['DynamoDb.TransactionCanceledException'],IntervalSeconds:1,MaxAttempts:2,BackoffRate:2,JitterStrategy:'FULL'}]);
+   assert.deepEqual(record.Catch.map(c=>[c.ErrorEquals,c.Next,Object.keys(c.Assign??{}).sort()]),[[['DynamoDb.TransactionCanceledException'],'ClassifyRefreshConflict',['refreshCause','refreshError']],[['States.ALL'],'Failure',[]]]);
+   assert.ok(record.Arguments.TransactItems[1].ConditionCheck.ConditionExpression.includes('#state IN (:s0)')&&record.Arguments.TransactItems[1].ConditionCheck.ExpressionAttributeValues[':s0'].S==='spot-active','the mode condition is kept');
+   assert.deepEqual([s.ClassifyRefreshConflict.Choices.map(c=>c.Next),s.ClassifyRefreshConflict.Default,s.SupersededChoice.Choices.map(c=>c.Next),s.SupersededChoice.Default],[['ReadSupersedeMode'],'Failure',['ReleaseRefreshSuperseded'],'Failure']);
+   assert.deepEqual([s.HealthFailureChoice.Choices.map(c=>c.Next),s.HealthFailureChoice.Default],[['FenceRequestHealthFailover','ReleaseHolderLeaving'],'Failure']);assert.ok(!s.HealthFailureChoice.Choices[1].Condition.includes('terminatingAt'),'HealthFailureChoice is unchanged');
+   const added=['ClassifyRefreshConflict','ReadSupersedeMode','ReadSupersedeMaintenance','ReadSupersedeRecord','ReadSupersedeAddress','ReadSupersedeLease','SupersededChoice','ReleaseRefreshSuperseded','RefreshSuperseded'];
+   const into=n=>Object.entries(s).filter(([k,v])=>!added.includes(k)&&(v.Next===n||v.Default===n||(v.Choices??[]).some(c=>c.Next===n)||(v.Catch??[]).some(c=>c.Next===n))).map(([k])=>k);
+   assert.deepEqual(into('ClassifyRefreshConflict'),['RecordHealthFailure'],'reached only from the refused record');for(const n of added.slice(1))assert.deepEqual(into(n),[],n+' is reached only through the classification');
+   const get='arn:aws:states:::dynamodb:getItem';
+   assert.deepEqual(added.filter(n=>s[n].Type==='Task').map(n=>s[n].Resource),[get,get,get,'arn:aws:states:::aws-sdk:ec2:describeAddresses',get,'arn:aws:states:::aws-sdk:dynamodb:transactWriteItems'],'reads and the release only');
+   assert.deepEqual(s.ReleaseRefreshSuperseded.Arguments.TransactItems.map(x=>Object.keys(x)[0]+' '+Object.values(x)[0].Key.pk.S),['ConditionCheck maintenance','ConditionCheck mode','Delete lock#runtime'],'the fenced release deletes only its own lease');
+   for(const n of added.filter(n=>s[n].Type==='Task'&&n!=='ReleaseRefreshSuperseded'))assert.deepEqual(s[n].Catch,[{ErrorEquals:['States.ALL'],Next:'Failure'}],n);
+   assert.deepEqual(s.RefreshSuperseded.Output,{outcome:'refresh-superseded'})});
+ }
 
  // 4. The day in its observed order, with every run that failed on 12-08 now ending as designed: origin-guard records the notice
  // while the event run's Bootstrap conflicts with its FencePrepare, a refresh of the leaving holder fails, the event run
