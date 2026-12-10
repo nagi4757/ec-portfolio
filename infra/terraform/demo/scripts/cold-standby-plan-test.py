@@ -81,8 +81,8 @@ def make_plan(rendered):
     # omit it from planned_values and resource_changes entirely.
     plan["prior_state"]["values"]["root_module"]["resources"].append({"address": "data.aws_caller_identity.current", "mode": "data", "values": {"account_id": "000000000000"}})
     plan["configuration"]["root_module"]["resources"].append({"address": "data.aws_caller_identity.current", "mode": "data", "provider_config_key": "aws"})
-    plan["configuration"]["provider_config"] = {"aws": {"full_name": "registry.terraform.io/hashicorp/aws", "expressions": {
-        "region": {"references": ["local.aws_region"]}, "default_tags": [{"tags": {"references": ["local.common_tags"]}}]}}}
+    plan["configuration"]["root_module"]["resources"] += copy.deepcopy(ACM_CONFIGURATION)
+    plan["configuration"]["provider_config"] = copy.deepcopy(PROVIDER_CONFIG)
     plan["timestamp"] = "2026-10-21T00:00:01Z"
     return plan
 
@@ -98,6 +98,19 @@ def after(plan, address):
 def synchronize(plan):
     data = [r for r in plan["planned_values"]["root_module"]["resources"] if r.get("mode") == "data"]
     plan["planned_values"]["root_module"]["resources"] = [{"address": r["address"], "mode": r["mode"], "type": r["type"], "values": r["change"].get("after")} for r in plan["resource_changes"]] + data
+
+
+# The provider configurations and the us-east-1 ACM resource blocks (#107) as
+# the 2026-12-10 saved plan of main 7b1db8b has them, written out here rather
+# than taken from the gate.
+PROVIDER_CONFIG = {
+    "aws": {"name": "aws", "full_name": "registry.terraform.io/hashicorp/aws", "version_constraint": "~> 6.62.0", "expressions": {
+        "default_tags": [{"tags": {"references": ["local.common_tags"]}}], "region": {"references": ["local.aws_region"]}}},
+    "aws.us_east_1": {"name": "aws", "full_name": "registry.terraform.io/hashicorp/aws", "alias": "us_east_1", "version_constraint": "~> 6.62.0", "expressions": {
+        "default_tags": [{"tags": {"references": ["local.common_tags"]}}], "region": {"constant_value": "us-east-1"}}}}
+ACM_BLOCKS = ("aws_acm_certificate.custom_domain", "aws_acm_certificate_validation.custom_domain")
+ACM_CONFIGURATION = [{"address": address, "mode": "managed", "type": address.split(".")[0], "name": "custom_domain", "provider_config_key": "aws.us_east_1",
+                      "for_each_expression": {"references": ["local.custom_domain_hostnames"]}} for address in ACM_BLOCKS]
 
 
 def configuration(plan, address):
@@ -426,6 +439,152 @@ class FixtureTests(unittest.TestCase):
         with self.assertRaises(G.Rejected):
             G.context_from_plan(PLAN, hashlib.sha256(b"111111111111").hexdigest())
         self.reject(lambda p: p["planned_values"]["root_module"]["resources"].append({"address": "data.aws_caller_identity.current", "mode": "data", "values": {"account_id": "111111111111"}}), "PG0", context=True)
+
+
+def without_us_east_1(plan):
+    """The provider layout before #107: no alias and no ACM resource block."""
+    del plan["configuration"]["provider_config"]["aws.us_east_1"]
+    plan["configuration"]["root_module"]["resources"] = [r for r in plan["configuration"]["root_module"]["resources"] if r["address"] not in ACM_BLOCKS]
+
+
+class ProviderConfigTests(unittest.TestCase):
+    """PG0: the default AWS provider and the us-east-1 alias of #107, accepted only
+    in the reviewed shape and only for the two ACM resource blocks."""
+
+    def accepted(self, mutate=lambda plan: None):
+        plan = copy.deepcopy(PLAN)
+        mutate(plan)
+        self.assertEqual(G.context_from_plan(plan, ACCOUNT_SHA), G.exporter.fixture_context())
+        return plan
+
+    def rejected(self, mutate, code, approved=ACCOUNT_SHA):
+        global FIXTURE_CHECKS
+        FIXTURE_CHECKS += 1
+        plan = copy.deepcopy(PLAN)
+        mutate(plan)
+        with self.assertRaises(G.Rejected) as caught:
+            G.context_from_plan(plan, approved)
+        self.assertEqual(str(caught.exception), code)
+
+    @staticmethod
+    def alias(update=None, drop=(), expressions=None, drop_expressions=()):
+        def mutate(plan):
+            config = plan["configuration"]["provider_config"]["aws.us_east_1"]
+            config.update(update or {})
+            for key in drop:
+                config.pop(key)
+            if expressions or drop_expressions:
+                config["expressions"].update(expressions or {})
+                for key in drop_expressions:
+                    config["expressions"].pop(key)
+        return mutate
+
+    @staticmethod
+    def default(update=None, expressions=None, drop_expressions=()):
+        def mutate(plan):
+            config = plan["configuration"]["provider_config"]["aws"]
+            config.update(update or {})
+            config["expressions"].update(expressions or {})
+            for key in drop_expressions:
+                config["expressions"].pop(key)
+        return mutate
+
+    @staticmethod
+    def bind(address, key):
+        return lambda plan: configuration(plan, address).update(provider_config_key=key)
+
+    def test_default_provider_and_exact_us_east_1_alias_accepted(self):
+        plan = self.accepted()
+        self.assertEqual(plan["configuration"]["provider_config"], PROVIDER_CONFIG)
+        self.assertEqual({r["address"] for r in plan["configuration"]["root_module"]["resources"] if r["provider_config_key"] == "aws.us_east_1"}, set(ACM_BLOCKS))
+        self.assertEqual(G.validate(copy.deepcopy(PLAN), RENDERED)["result"], "PASS")
+
+    def test_configuration_without_the_alias_still_accepted(self):
+        plan = self.accepted(without_us_east_1)
+        self.assertFalse([key for key in plan["configuration"]["provider_config"] if key.startswith("aws.")])
+        self.assertEqual(G.validate(plan, RENDERED)["result"], "PASS")
+
+    def test_unknown_alias_rejected(self):
+        for key in ("aws.other", "aws.us_west_2", "aws.us_east_1_copy", "aws.US_EAST_1", "aws.us-east-1"):
+            def add(plan, key=key):
+                plan["configuration"]["provider_config"][key] = copy.deepcopy(PROVIDER_CONFIG["aws.us_east_1"])
+            self.rejected(add, "PG0 provider credential override")
+            self.rejected(lambda plan, add=add: (without_us_east_1(plan), add(plan)), "PG0 provider credential override")
+
+    def test_alias_metadata_mismatch_rejected(self):
+        for mutate in (self.alias({"alias": "us_west_2"}), self.alias({"alias": "US_EAST_1"}), self.alias({"name": "awscc"}),
+                       self.alias({"module_address": "module.edge"}), self.alias(drop=("alias",)), self.alias(drop=("name",)),
+                       self.alias({"version_constraint": "~> 6.0"}), self.alias(drop=("version_constraint",)), self.alias(drop=("expressions",))):
+            self.rejected(mutate, "PG0 us-east-1 provider config")
+        for value in ({}, "aws", None, ["us_east_1"]):
+            self.rejected(lambda plan, value=value: plan["configuration"]["provider_config"].update({"aws.us_east_1": value}), "PG0 us-east-1 provider config")
+
+    def test_other_provider_full_name_rejected(self):
+        for name in ("registry.terraform.io/hashicorp/awscc", "registry.example.com/hashicorp/aws", "hashicorp/aws"):
+            self.rejected(self.alias({"full_name": name}), "PG0 us-east-1 provider config")
+            self.rejected(self.default({"full_name": name}), "PG0 provider credential override")
+
+    def test_other_region_rejected(self):
+        for region in ("us-west-2", "ap-northeast-1", "US-EAST-1", "us-east-1 "):
+            self.rejected(self.alias(expressions={"region": {"constant_value": region}}), "PG0 us-east-1 provider config")
+        self.rejected(self.default(expressions={"region": {"constant_value": "us-east-1"}}), "PG0 provider credential override")
+
+    def test_region_expression_tampered_rejected(self):
+        for region in ({"references": ["local.aws_region"]}, {"references": ["var.region"]},
+                       {"constant_value": "us-east-1", "references": ["local.aws_region"]}, {"constant_value": ["us-east-1"]}):
+            self.rejected(self.alias(expressions={"region": region}), "PG0 us-east-1 provider config")
+        self.rejected(self.alias(drop_expressions=("region",)), "PG0 us-east-1 provider config")
+        self.rejected(self.default(expressions={"region": {"references": ["var.region"]}}), "PG0 provider credential override")
+        self.rejected(self.default(drop_expressions=("region",)), "PG0 provider credential override")
+
+    def test_default_tags_tampered_rejected(self):
+        for tags in ([{"tags": {"references": ["local.other_tags"]}}], [{"tags": {"constant_value": {}}}], [],
+                     [{"tags": {"references": ["local.common_tags"]}}, {"tags": {"references": ["local.common_tags"]}}]):
+            self.rejected(self.alias(expressions={"default_tags": tags}), "PG0 us-east-1 provider config")
+        self.rejected(self.alias(drop_expressions=("default_tags",)), "PG0 us-east-1 provider config")
+        self.rejected(self.default(drop_expressions=("default_tags",)), "PG0 provider credential override")
+
+    def test_credential_override_rejected(self):
+        for name in ("profile", "access_key", "secret_key", "token", "shared_credentials_files", "shared_config_files"):
+            self.rejected(self.alias(expressions={name: {"constant_value": "MOCK"}}), "PG0 us-east-1 provider config")
+            self.rejected(self.default(expressions={name: {"constant_value": "MOCK"}}), "PG0 provider credential override")
+
+    def test_assume_role_rejected(self):
+        for name in ("assume_role", "assume_role_with_web_identity"):
+            block = [{"role_arn": {"constant_value": "arn:aws:iam::000000000000:role/MOCK"}}]
+            self.rejected(self.alias(expressions={name: block}), "PG0 us-east-1 provider config")
+            self.rejected(self.default(expressions={name: block}), "PG0 provider credential override")
+
+    def test_endpoint_override_rejected(self):
+        for name, value in (("endpoints", [{"acm": {"constant_value": "https://acm.example.com"}}]), ("sts_region", {"constant_value": "us-west-2"}),
+                            ("use_fips_endpoint", {"constant_value": True}), ("http_proxy", {"constant_value": "http://proxy.example.com"})):
+            self.rejected(self.alias(expressions={name: value}), "PG0 us-east-1 provider config")
+            self.rejected(self.default(expressions={name: value}), "PG0 provider credential override")
+
+    def test_other_resource_on_the_alias_rejected(self):
+        self.rejected(self.bind("aws_sfn_state_machine.runtime", "aws.us_east_1"), "PG0 us-east-1 provider scope")
+        self.rejected(lambda plan: plan["configuration"]["root_module"]["resources"].append(
+            {"address": "aws_cloudfront_distribution.api", "mode": "managed", "provider_config_key": "aws.us_east_1"}), "PG0 us-east-1 provider scope")
+        self.rejected(lambda plan: plan["configuration"]["root_module"]["resources"].append(
+            {"address": "aws_route53_record.custom_domain_validation", "mode": "managed", "provider_config_key": "aws.us_east_1",
+             "for_each_expression": {"references": ["local.custom_domain_hostnames"]}}), "PG0 us-east-1 provider scope")
+        # Without the alias no resource may name it.
+        self.rejected(lambda plan: (without_us_east_1(plan), self.bind("aws_sfn_state_machine.runtime", "aws.us_east_1")(plan)), "PG0 us-east-1 provider scope")
+
+    def test_acm_provider_binding_changed_rejected(self):
+        for address in ACM_BLOCKS:
+            self.rejected(self.bind(address, "aws"), "PG0 us-east-1 provider scope")
+            self.rejected(self.bind(address, "aws.other_region"), "PG0 us-east-1 provider scope")
+            self.rejected(lambda plan, address=address: plan["configuration"]["root_module"]["resources"].remove(configuration(plan, address)), "PG0 us-east-1 provider scope")
+            # Without the alias an ACM block on the default provider would be in the Demo region.
+            self.rejected(lambda plan, address=address: (without_us_east_1(plan), plan["configuration"]["root_module"]["resources"].append(
+                {**ACM_CONFIGURATION[ACM_BLOCKS.index(address)], "provider_config_key": "aws"})), "PG0 us-east-1 provider scope")
+
+    def test_caller_identity_and_account_digest_still_bound(self):
+        self.rejected(self.bind("data.aws_caller_identity.current", "aws.us_east_1"), "PG0 caller provider binding")
+        self.rejected(lambda plan: None, "PG0 unapproved account", approved=hashlib.sha256(b"111111111111").hexdigest())
+        self.rejected(lambda plan: next(r for r in plan["prior_state"]["values"]["root_module"]["resources"]
+                                        if r["address"] == "data.aws_caller_identity.current")["values"].update(account_id="111111111111"), "PG0 refreshed caller account mismatch")
 
 
 class RevisionTests(unittest.TestCase):
@@ -2627,6 +2786,7 @@ class P3a7MirrorTests(unittest.TestCase):
 def suite():
     return unittest.TestSuite([unittest.defaultTestLoader.loadTestsFromTestCase(FixtureTests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(RevisionTests),
+                               unittest.defaultTestLoader.loadTestsFromTestCase(ProviderConfigTests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(P3a2Tests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(P3a2FirstRefreshTests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(P3a3Tests),
@@ -4144,6 +4304,15 @@ SCOPE_MUTATIONS = [
     ("mirror: any statement ids", '                  [statement.get("Sid") for statement in stored["Statement"]] == [*P3C0_POLICIES[policy_address], P3C0_NEW_SID[policy_address]] and\n', ''),
     ("mirror: any previous document", 'strict_json(old) == {**stored, "Statement": stored["Statement"][:-1]}, "PG4 mirror previous value"', 'True, "PG4 mirror previous value"'),
     ("mirror: a document with more keys", 'isinstance(stored, dict) and set(stored) == {"Version", "Statement"} and', 'isinstance(stored, dict) and'),
+    # PG0 provider configurations (#150): each condition the whole-guard mutants cannot tell apart.
+    ("provider: any AWS alias", 'not any(key.startswith("aws.") and key != US_EAST_1_PROVIDER_KEY for key in providers)', 'True'),
+    ("provider: the us-east-1 alias is required", 'check(not aliased or (isinstance(us_east_1, dict) and', 'check((isinstance(us_east_1, dict) and'),
+    ("provider: any us-east-1 alias settings", '{key: value for key, value in us_east_1.items() if key != "version_constraint"} == US_EAST_1_PROVIDER and', 'True and'),
+    ("provider: any us-east-1 version constraint", 'us_east_1.get("version_constraint") == aws.get("version_constraint")), "PG0 us-east-1 provider config"', 'True), "PG0 us-east-1 provider config"'),
+    ("provider: other resources on the alias", 'check(bound == US_EAST_1_RESOURCES, "PG0 us-east-1 provider scope")', 'check(bound <= US_EAST_1_RESOURCES, "PG0 us-east-1 provider scope")'),
+    ("provider: ACM blocks off the alias", 'check(bound == US_EAST_1_RESOURCES, "PG0 us-east-1 provider scope")', 'check(bound >= US_EAST_1_RESOURCES, "PG0 us-east-1 provider scope")'),
+    ("provider: without the alias, a resource names it", 'check(not bound and not US_EAST_1_RESOURCES & set(configuration)', 'check(not US_EAST_1_RESOURCES & set(configuration)'),
+    ("provider: without the alias, ACM on the default provider", 'check(not bound and not US_EAST_1_RESOURCES & set(configuration)', 'check(not bound'),
 ]
 
 
@@ -4250,6 +4419,7 @@ def mutation_runs(source):
     # not mutated when removing them merely causes an earlier Python shape
     # failure. No malformed mutant counts as killed.
     selected = {"PG0 refreshed caller account mismatch", "PG0 caller provider binding", "PG0 provider credential override",
+                "PG0 us-east-1 provider config", "PG0 us-east-1 provider scope",
                 "PG0 plan JSON is not a regular file", "PG0 saved plan is not a regular file", "PG0 terraform show of the saved plan failed",
                 "PG0 plan JSON is not the saved plan", "PG0 Git source state unreadable", "PG0 source commit", "PG0 uncommitted Demo source",
                 "PG0 source changed during the gate", "PG0 saved plan changed since review", "PG0 source commit changed since review",
