@@ -188,7 +188,7 @@ EventBridge Scheduler と EventBridge が 5 つの Step Functions workflow を�
 - **初めての本番 Spot 中断（2026-12-08）**: 10:01 の中断警告を受けて On-Demand host を起動し、10:05 に EIP を移して origin とし、11:30〜11:34 に新しい Spot へ戻しました。いずれも手動の操作はありません。EIP がどの host にも関連付いていない時間は、観測で 52 秒以上、推定で約 1.5 分です。利用者側への影響は計測していません。周辺の実行 5 件が `FAILED` で終了して通知し、その修正は同日 18:08 に AWS へ適用し、19:39 の convergence plan は `No changes` でした（[開発状況](#開発状況とロードマップ)）。
 - **2 回目の本番 Spot 中断（2026-12-08 18:08）**: #115 の適用（18:08:22〜18:08:30）の直後、18:08:31 に中断警告を受けました。On-Demand host を起動して 18:11 に EIP を移して origin とし、19:30 の tick から 19:31〜19:32 に新しい Spot へ戻しました。手動の操作はなく、18:00 から convergence plan までの実行はすべて `SUCCEEDED` で終了しました。適用と中断の時刻は重なっていますが、因果関係は確認していません。EIP が関連付いていない時間と利用者側への影響は計測していません。
 - **3 回目の本番 Spot 中断（2026-12-09）**: 09:19:12 の中断警告を受けて On-Demand host を起動し、09:21:50 に EIP を移して origin とし、10:30 の tick から 10:31:41 に新しい Spot へ戻しました（On-Demand host は 10:32:37 に停止）。手動の操作はなく、当日 12:01 までの `origin-guard` / `od-standby` の実行はすべて `SUCCEEDED` で終了しました。後継 Spot の起動は容量不足で 1 回失敗し、7 秒後の再試行で成功しました。EIP が関連付いていない時間は約 35 秒（実測）です。Spot host の draining で API の task が警告の直後に停止したため、API の不在は約 2 分 33 秒（推定）です。failback は EIP の再関連付けだけで切り替えました。外部からの HTTP probe はしておらず、利用者側の実際の停止時間は計測していません（[記録](docs/architecture/aws-demo.md#2026-12-09)）。
-- **4 回目の本番 Spot 中断（2026-12-09 13:21）**: failover の EIP 関連付けが、終了中の Spot host のネットワークインターフェースと重なって 1 回失敗し、再試行されないまま `origin-guard` と `od-standby` が `FAILED` で終了して通知しました。復旧は手動の操作なしで 13:33 に完了しましたが、`degraded` からの復旧経路が readiness 済みの On-Demand host をいったん停止して再起動したため遅れました。EIP が関連付いていない時間は約 9 分（実測）、API の不在は約 12 分（推定）です。修正（確認済みの形式のエラーに限った再試行と、準備済みの On-Demand host の再利用）は review 中で、AWS には未適用です（[#138](https://github.com/nagi4757/ec-portfolio/issues/138)、[記録](docs/architecture/aws-demo.md#2026-12-09)）。
+- **4 回目の本番 Spot 中断（2026-12-09 13:21）**: failover の EIP 関連付けが、終了中の Spot host のネットワークインターフェースと重なって 1 回失敗し、再試行されないまま `origin-guard` と `od-standby` が `FAILED` で終了して通知しました。復旧は手動の操作なしで 13:33 に完了しましたが、`degraded` からの復旧経路が readiness 済みの On-Demand host をいったん停止して再起動したため遅れました。EIP が関連付いていない時間は約 9 分（実測）、API の不在は約 12 分（推定）です。修正（確認済みの形式のエラーに限った再試行と、準備済みの On-Demand host の再利用）は 2026-12-10 に AWS へ適用しました（[#138](https://github.com/nagi4757/ec-portfolio/issues/138)、[記録](docs/architecture/aws-demo.md#2026-12-09)）。
 
 ## CI/CD とセキュリティ
 
@@ -299,6 +299,8 @@ docs              アーキテクチャ設計、ADR、構成図
 - runtime workflow の改善（2026-12-08 適用）: 障害ではないイベントによる `FAILED` と SNS 通知、failback 中の lease 競合、prepare 中の On-Demand host に対する早すぎる recovery を修正。ASL の replay テスト（442 件）と mutation test（1,018 mutant）で確認済みで、本番での効果は通常運用で確認します
 - failback で Spot の end-to-end 確認が失敗した場合の On-Demand host への復帰と、failback を開始した親 workflow が異常終了した場合の On-Demand host の停止（ASL の replay テストのみ）
 - 2026-12-08 の Spot 中断で見つかった不具合の修正（#115、2026-12-08 18:08 に AWS へ適用し、19:39 の convergence plan は `No changes`。18:08 の中断で、重複した prepare と prepare 中の recovery が本番で `SUCCEEDED` で終了したことを確認。そのほかの経路は本番では未確認）: EIP の holder を読む 5 箇所で、関連付いていない EIP を「holder なし」として読み直す。DynamoDB transaction の取り消し（`TransactionConflict`）を 2 回まで再試行する。重複した prepare、prepare 中の recovery、中断通知の直後の health 失敗を、書き込みなしの成功として終了する。ASL の replay テスト（488 件）と mutation test（1,059 mutant）で確認済みです。EIP が関連付いていない時間の短縮は含みません
+- 2026-12-09 13:21 の Spot 中断で見つかった不具合の修正（[#138](https://github.com/nagi4757/ec-portfolio/issues/138)、2026-12-10 10:45 に AWS へ適用し、11:40 の convergence plan は `No changes`）: 終了中の Spot host のネットワークインターフェースと重なった EIP の関連付けを、確認済みの形式のエラーに限って再試行する。`degraded` からの復旧で、準備済みの On-Demand host を停止せずに再利用する。再試行は 2026-12-10 12:05 の中断で本番で動作しました。再利用の経路は本番では未確認です
+- Spot 中断の failover の途中で、中断される Spot host の定期 refresh の失敗の記録が prepare による mode の変更（`failover-prep`）と重なった場合に、`od-standby` を `FAILED` ではなく `refresh-superseded` で終了する修正（[#152](https://github.com/nagi4757/ec-portfolio/issues/152)、2026-12-10 20:40 に AWS へ適用し、21:40 の convergence plan は `No changes`）。本番では未確認です
 
 ### 進行中
 
@@ -312,8 +314,7 @@ docs              アーキテクチャ設計、ADR、構成図
 
 ### 既知の課題
 
-- Spot 中断の failover で、EIP の関連付けが中断された Spot host のネットワークインターフェースの削除と重なると再試行されず、`degraded` からの復旧が準備済みの On-Demand host を停止・再起動します（2026-12-09 13:21 に発生）。修正は review 中で、AWS には未適用です（[#138](https://github.com/nagi4757/ec-portfolio/issues/138)）。
-- Spot 中断の failover の途中で、中断される Spot host の定期 refresh が失敗し、その失敗の記録が prepare による mode の変更（`failover-prep`）と重なると、`od-standby` が `FAILED` で終了して通知します。failover 自体は継続し、手動の操作は不要です（2026-12-10 12:05 に発生）。修正は review 中で、AWS には未適用です（[#152](https://github.com/nagi4757/ec-portfolio/issues/152)）。
+- Spot 中断後の On-Demand 運用中に、`od-standby` の Spot launch の loop breaker（`CoolSpot`）が、launch に成功した健全な Spot も終了し、Spot への復帰が遅れます。成功した launch も失敗と同じように数え、60 分の cooldown は実際には 90 分になります（2026-12-09 と 2026-12-10 に発生。サービスは On-Demand host で継続し、手動の操作は不要）。修正は review 中で、AWS には未適用です（[#154](https://github.com/nagi4757/ec-portfolio/issues/154)）。
 
 そのほかの未解決の課題は [GitHub Issues](https://github.com/nagi4757/ec-portfolio/issues) で管理しています。
 

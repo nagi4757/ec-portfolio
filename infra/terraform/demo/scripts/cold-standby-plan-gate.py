@@ -218,6 +218,48 @@ P3C2_ADDED = frozenset(P3C2_READS) | {P3C2_CLASSIFIER, P3C2_CHOICE, P3C2_RELEASE
 P3C2_CLASSIFIED = ("{% $refreshError = 'DynamoDb.TransactionCanceledException' and $contains($refreshCause, /^Transaction cancelled, please refer "
                    "cancellation reasons for specific reasons \\[None, ConditionalCheckFailed, None, None\\] \\(Service: DynamoDb, Status Code: 400, "
                    "Request ID: [A-Z0-9]{52}\\)( \\(SDK Attempt Count: [0-9]+\\))?$/) %}")
+# P3-c3 (#154) changes origin_guard and od_standby on the definitions P3-c2 left: the Spot launch loop breaker.
+# origin_guard tells real launch failures from successes (LaunchTally and the day update of RecordLaunchDay). od_standby
+# reads the record of the one healthy Spot (ReadCandidateRecord), keeps it during its readiness grace (CooldownPath),
+# resumes only while a failback is possible (ResumePath), ends the cooldown 60 minutes after the last real failure
+# (RecordCooldown) and clears the new counters on resume (ResetCooldown). A Spot no tick has observed yet is kept from
+# its LaunchTime. Under the lease the cooldown is decided again (R1/R2): the day, hold, mode, group, instances and the
+# candidate record are read again (ReadCooldownDay to ReadCooldownRecord), the same condition is evaluated on those reads
+# (CooldownRecheck), and the cooldown end uses that day; when the condition no longer holds the lease is released and
+# nothing is written (CooldownSuperseded). Every piece is written out here, before and after; nothing else may change.
+P3C3_GUARD, P3C3_STANDBY = P3C1_GUARD, P3C1_STANDBY
+P3C3_ADDED = {P3C3_GUARD: frozenset({"LaunchTally"}),
+              P3C3_STANDBY: frozenset({"ReadCandidateRecord", "ReadCooldownDay", "ReadCooldownHold", "ReadCooldownMode", "ReadCooldownRecord", "CooldownRecheck",
+                                       "ReleaseCooldownSuperseded", "CooldownSuperseded"})}
+P3C3_CHANGED = {P3C3_GUARD: frozenset({"ReadLaunchDay", "RecordLaunchDay"}), P3C3_STANDBY: frozenset({"ReadHold", "Supervision", "RecordCooldown", "ResetCooldown", "PathChoice", "ReadCooldownInstances"})}
+P3C3_DAY_KEY = {"pk": {"S": "{% $dayKey %}"}}
+P3C3_TALLY = "{% ($d:=$launchDay; $now:=$millis(); $n:=function($a){$exists($a.N) ? $number($a.N) : 0}; $t:=$min([$toMillis($request.scheduledTime), $now]); $current:=$exists($d.launchWindowStart.N) and $number($d.launchWindowStart.N)>$now-3600000; $failed:=$event.\"detail-type\"='EC2 Instance Launch Unsuccessful'; $abandon:=$failed and $contains($lowercase(($exists($event.detail.StatusMessage) ? $string($event.detail.StatusMessage) : '') & ' ' & ($exists($event.detail.Cause) ? $string($event.detail.Cause) : '')),'abandon'); $since:=$failed ? $n($d.launchFailuresSince) : $max([$n($d.launchFailuresSince), $t]); $kept:=$current ? $append([], $split($d.launchFailureTimes.S, ',')[$!=''].$number($)) : []; $times:=$sort($append([], $append($kept, $failed ? [$t] : [])[$>$since])); $newest:=$count($times)>10 ? $times[[$count($times)-10..$count($times)-1]] : $times; {'window':$current ? $number($d.launchWindowStart.N) : $now, 'count':($current ? $n($d.launchCount) : 0)+1, 'abandon':($current ? $n($d.abandonCount) : 0)+($abandon ? 1 : 0), 'failureTimes':$join($append([], $newest.$string($)), ','), 'failures':$count($newest), 'since':$since, 'successes':($current ? $n($d.launchSuccesses) : 0)+($failed ? 0 : 1), 'lastFailure':$failed ? $max([$n($d.lastLaunchFailureAt), $t]) : $n($d.lastLaunchFailureAt), 'lastEvent':$max([$n($d.lastLaunchEventAt), $t])}) %}"
+P3C3_LAUNCH_DAY = {"before": {"UpdateExpression": "SET launchWindowStart=:window, launchCount=:count, abandonCount=:abandon, #ttl=:ttl", "ExpressionAttributeValues": {":window": {"N": "{% $string($exists($launchDay.launchWindowStart.N) and $number($launchDay.launchWindowStart.N)>$millis()-3600000 ? $number($launchDay.launchWindowStart.N) : $millis()) %}"}, ":count": {"N": "{% $string(($exists($launchDay.launchWindowStart.N) and $number($launchDay.launchWindowStart.N)>$millis()-3600000 ? $number($launchDay.launchCount.N) : 0)+1) %}"}, ":abandon": {"N": "{% $string(($exists($launchDay.launchWindowStart.N) and $number($launchDay.launchWindowStart.N)>$millis()-3600000 and $exists($launchDay.abandonCount.N) ? $number($launchDay.abandonCount.N) : 0)+($event.\"detail-type\"='EC2 Instance Launch Unsuccessful' and $contains($lowercase(($exists($event.detail.StatusMessage) ? $string($event.detail.StatusMessage) : '') & ' ' & ($exists($event.detail.Cause) ? $string($event.detail.Cause) : '')),'abandon') ? 1 : 0)) %}"}, ":ttl": {"N": "{% $string($floor($millis()/1000)+172800) %}"}}},
+                   "after": {"UpdateExpression": "SET launchWindowStart=:window, launchCount=:count, abandonCount=:abandon, launchFailures=:failures, launchFailureTimes=:failureTimes, launchFailuresSince=:since, launchSuccesses=:successes, lastLaunchFailureAt=:lastFailure, lastLaunchEventAt=:lastEvent, #ttl=:ttl", "ExpressionAttributeValues": {":window": {"N": "{% $string($launchTally.window) %}"}, ":count": {"N": "{% $string($launchTally.count) %}"}, ":abandon": {"N": "{% $string($launchTally.abandon) %}"}, ":failures": {"N": "{% $string($launchTally.failures) %}"}, ":failureTimes": {"S": "{% $launchTally.failureTimes %}"}, ":since": {"N": "{% $string($launchTally.since) %}"}, ":successes": {"N": "{% $string($launchTally.successes) %}"}, ":lastFailure": {"N": "{% $string($launchTally.lastFailure) %}"}, ":lastEvent": {"N": "{% $string($launchTally.lastEvent) %}"}, ":ttl": {"N": "{% $string($floor($millis()/1000)+172800) %}"}}}}
+P3C3_CANDIDATE_KEY = "{% 'instance#' & ($count($group.Instances[LifecycleState='InService' and HealthStatus='Healthy'])=1 ? $group.Instances[LifecycleState='InService' and HealthStatus='Healthy'][0].InstanceId : 'none') %}"
+P3C3_CANDIDATE_ASSIGN = {"candidateRecord": "{% $exists($states.result.Item) ? $states.result.Item : {} %}"}
+P3C3_RESUME = {"before": "{% $mode.state.S='od-active' and $exists($day.cooldownUntil.N) and $number($day.cooldownUntil.N)>0 and $number($day.cooldownUntil.N)<=$millis() and $fromMillis($millis(),'[H01]:[m01]','+0900')<'21:00' %}",
+               "after": "{% $mode.state.S='od-active' and $exists($day.cooldownUntil.N) and $number($day.cooldownUntil.N)>0 and $number($day.cooldownUntil.N)<=$millis() and $fromMillis($millis(),'[H01]:[m01]','+0900')<'21:00' and ($not($exists($day.starts.N)) or $number($day.starts.N)<3) and ($not($exists($day.failbacks.N)) or $number($day.failbacks.N)<2) and ($not($exists($day.failbackBanUntil.N)) or $number($day.failbackBanUntil.N)<=$millis()) %}"}
+# The reviewed cooldown condition names the Spot instance profile as FailbackIdentity does (P3C3_PROFILE).
+P3C3_COOLDOWN = {"before": "{% $mode.state.S='od-active' and $number($day.launchWindowStart.N)>$millis()-3600000 and ($number($day.launchCount.N)>=3 or $number($day.abandonCount.N)>=2) %}",
+                 "after": "{% $mode.state.S='od-active' and $exists($day.launchWindowStart.N) and $number($day.launchWindowStart.N)>$millis()-3600000 and (($exists($day.launchFailures.N) and $number($day.launchFailures.N)>=3) or ($exists($day.abandonCount.N) and $number($day.abandonCount.N)>=2) or ($exists($day.launchSuccesses.N) and $number($day.launchSuccesses.N)>=3)) and $not(($c:=$group.Instances[LifecycleState='InService' and HealthStatus='Healthy']; $i:=$instances[InstanceId=$c[0].InstanceId][0]; $since:=$exists($candidateRecord.firstInServiceAt.N) ? $number($candidateRecord.firstInServiceAt.N) : $toMillis($i.LaunchTime); $count($c)=1 and $i.State.Name='running' and $i.InstanceLifecycle='spot' and $i.IamInstanceProfile.Arn='${spot_instance_profile_arn}' and ($candidateRecord.pk.S='instance#'&$c[0].InstanceId or $not($exists($candidateRecord.pk))) and $exists($since) and $millis()-$since<3000000 and $not($exists($candidateRecord.interruptionAt)) and $not($exists($candidateRecord.terminatingAt)) and ($not($exists($candidateRecord.rebalanceAt.N)) or $millis()-$number($candidateRecord.rebalanceAt.N)>1800000) and $hold=false and ($not($exists($day.starts.N)) or $number($day.starts.N)<3) and ($not($exists($day.failbacks.N)) or $number($day.failbacks.N)<2) and ($not($exists($day.failbackBanUntil.N)) or $number($day.failbackBanUntil.N)<=$millis()) and $fromMillis($millis(),'[H01]:[m01]','+0900')<'21:00' and $exists($day.odDeadline.N) and $number($day.odDeadline.N)>$millis())) %}"}
+P3C3_PROFILE = "${spot_instance_profile_arn}"
+# The reads taken under the lease, named as the reviewed conditions name the reads before it.
+P3C3_FRESH = {"mode": "coolMode", "day": "coolDay", "hold": "coolHold", "group": "coolGroup", "instances": "coolInstances", "candidateRecord": "coolRecord"}
+P3C3_ITEM = "{% $exists($states.result.Item) ? $states.result.Item : {} %}"
+# (state, key, variable, value, next): the control table reads under the lease. The group and instance reads between
+# ReadCooldownMode and ReadCooldownRecord are those P3-c2 left (ReadCooldownGroup, ReadCooldownInstances).
+P3C3_LEASE_READS = (("ReadCooldownDay", "{% $dayKey %}", "coolDay", P3C3_ITEM, "ReadCooldownHold"),
+                    ("ReadCooldownHold", "standby-hold", "coolHold", "{% $exists($states.result.Item.pk) %}", "ReadCooldownMode"),
+                    ("ReadCooldownMode", "mode", "coolMode", P3C3_ITEM, "ReadCooldownGroup"),
+                    ("ReadCooldownRecord", None, "coolRecord", P3C3_ITEM, "CooldownRecheck"))
+P3C3_COOLDOWN_BRANCH = "{% $path='cooldown' %}"
+P3C3_SUPERSEDED = {"Type": "Succeed", "Comment": "The cooldown condition no longer holds on the reads taken under the lease. Nothing written, lease released.",
+                   "Output": {"outcome": "cooldown-superseded"}}
+P3C3_UNTIL = {"before": {":until": {"N": "{% $string($millis()+3600000) %}"}},
+              "after": {":until": {"N": "{% $string(($at:=(($exists($coolDay.launchFailures.N) and $number($coolDay.launchFailures.N)>=3) or ($exists($coolDay.abandonCount.N) and $number($coolDay.abandonCount.N)>=2)) ? $coolDay.lastLaunchFailureAt.N : $coolDay.lastLaunchEventAt.N; ($exists($at) and $number($at)>0 ? $number($at) : $millis())+3600000)) %}"}}}
+P3C3_RESET = {"before": {"UpdateExpression": "SET cooldownUntil=:zero, launchCount=:zero, abandonCount=:zero, launchWindowStart=:now", "ExpressionAttributeValues": {":zero": {"N": "0"}, ":now": {"N": "{% $string($millis()) %}"}}},
+              "after": {"UpdateExpression": "SET cooldownUntil=:zero, launchCount=:zero, abandonCount=:zero, launchWindowStart=:now, launchFailures=:zero, launchFailureTimes=:none, launchFailuresSince=:now, launchSuccesses=:zero", "ExpressionAttributeValues": {":zero": {"N": "0"}, ":none": {"S": ""}, ":now": {"N": "{% $string($millis()) %}"}}}}
 # Cognito (Issue #120): the seven creates of the reviewed cognito.tf and its four outputs, on the converged runtime
 # state. The Apply role can create them only inside the reviewed create window of the Access root, so this mode is the
 # gate of that one saved plan. The contract below is every value the plan knows for each create, exactly, so a setting
@@ -279,6 +321,7 @@ USAGE = ("usage: cold-standby-plan-gate.sh p3a <saved.tfplan> <plan.json> <appro
          "       cold-standby-plan-gate.sh p3r <saved.tfplan> <plan.json> <approved-account-sha256>\n"
          "       cold-standby-plan-gate.sh p3c1 <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>\n"
          "       cold-standby-plan-gate.sh p3c2 <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>\n"
+         "       cold-standby-plan-gate.sh p3c3 <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>\n"
          "       cold-standby-plan-gate.sh cognito <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>\n"
          "       cold-standby-plan-gate.sh verify <saved.tfplan> <saved-plan-sha256> <source-commit>")
 
@@ -1550,6 +1593,132 @@ def validate_p3c2(plan, rendered, grants, read_back, ignores=None):
             "scope": "saved-plan gate only; apply still requires separate approval"}
 
 
+def p3c3_day_update(state):
+    """The one update of the day item in a fenced transaction of the launch loop breaker."""
+    updates = [item["Update"] for item in state["Arguments"]["TransactItems"] if "Update" in item and item["Update"].get("Key") == P3C3_DAY_KEY]
+    check(len(updates) == 1, "P3C3 day update")
+    return updates[0]
+
+
+def p3c3_branch(states, target):
+    """The one Supervision branch to `target`."""
+    branches = [choice for choice in states["Supervision"]["Choices"] if choice.get("Next") == target]
+    check(len(branches) == 1, "P3C3 supervision branch " + target)
+    return branches[0]
+
+
+def p3c3_profile(states):
+    """The Spot instance profile the definition already names in FailbackIdentity (unchanged since P3-c1)."""
+    profiles = set(re.findall(r"IamInstanceProfile\.Arn='([^']*)'", states["FailbackIdentity"]["Choices"][0]["Condition"]))
+    check(len(profiles) == 1, "P3C3 spot instance profile")
+    return profiles.pop()
+
+
+def p3c3_fresh(text):
+    """The reviewed text on the reads taken under the lease."""
+    return re.sub(r"\$(" + "|".join(P3C3_FRESH) + r")\b", lambda match: "$" + P3C3_FRESH[match.group(1)], text)
+
+
+def p3c3_cooldown_path(states):
+    """The one PathChoice branch of the cooldown."""
+    branches = [choice for choice in states["PathChoice"]["Choices"] if choice.get("Condition") == P3C3_COOLDOWN_BRANCH]
+    check(len(branches) == 1, "P3C3 cooldown path")
+    return branches[0]
+
+
+def p3c3_reviewed(address, states):
+    """What the gate reads in the new content itself. origin_guard: the tally is a Pass between the day read and the
+    fenced day update, which writes only the reviewed attributes. od_standby: the candidate read is a read only of the
+    control table with the usual bounded retry that fails closed, and the resume, cooldown, cooldown end and reset are
+    the reviewed ones. Under the lease the cooldown path reads the control table the same way, then evaluates the same
+    cooldown condition on those reads; otherwise it releases the lease as Release does and ends."""
+    if address == P3C3_GUARD:
+        check(states["LaunchTally"] == {"Type": "Pass", "Assign": {"launchTally": P3C3_TALLY}, "Next": "RecordLaunchDay"}, "P3C3 launch tally")
+        check(states["ReadLaunchDay"].get("Next") == "LaunchTally", "P3C3 launch day read")
+        update = p3c3_day_update(states["RecordLaunchDay"])
+        check({key: update.get(key) for key in ("UpdateExpression", "ExpressionAttributeValues")} == P3C3_LAUNCH_DAY["after"], "P3C3 launch day record")
+        return
+    hold = states["ReadHold"]
+    check(hold.get("Next") == "ReadCandidateRecord", "P3C3 hold read")
+    check(states["ReadCandidateRecord"] == {"Type": "Task", "Resource": "arn:aws:states:::dynamodb:getItem",
+                                            "Arguments": {"TableName": hold["Arguments"]["TableName"], "Key": {"pk": {"S": P3C3_CANDIDATE_KEY}}, "ConsistentRead": True},
+                                            "Next": "ActionChoice", "Retry": P3C2_READ_RETRY, "Assign": P3C3_CANDIDATE_ASSIGN, "TimeoutSeconds": 60,
+                                            "Catch": [{"ErrorEquals": ["States.ALL"], "Next": "Failure"}]}, "P3C3 candidate read")
+    check(p3c3_branch(states, "ResumePath")["Condition"] == P3C3_RESUME["after"], "P3C3 resume condition")
+    cooldown = P3C3_COOLDOWN["after"].replace(P3C3_PROFILE, p3c3_profile(states))
+    check(p3c3_branch(states, "CooldownPath")["Condition"] == cooldown, "P3C3 cooldown condition")
+    check(p3c3_cooldown_path(states)["Next"] == "ReadCooldownDay" and states["ReadCooldownInstances"].get("Next") == "ReadCooldownRecord", "P3C3 lease reads order")
+    for name, key, variable, value, following in P3C3_LEASE_READS:
+        check(states[name] == {"Type": "Task", "Resource": "arn:aws:states:::dynamodb:getItem",
+                               "Arguments": {"TableName": hold["Arguments"]["TableName"], "Key": {"pk": {"S": key or p3c3_fresh(P3C3_CANDIDATE_KEY)}}, "ConsistentRead": True},
+                               "Next": following, "Retry": P3C2_READ_RETRY, "Assign": {variable: value}, "TimeoutSeconds": 60,
+                               "Catch": [{"ErrorEquals": ["States.ALL"], "Next": "Failure"}]}, "P3C3 lease read " + name)
+    check(states["CooldownRecheck"] == {"Type": "Choice", "Choices": [{"Condition": p3c3_fresh(cooldown), "Next": "CooldownReIpGate"}], "Default": "ReleaseCooldownSuperseded"},
+          "P3C3 cooldown recheck")
+    check(states["ReleaseCooldownSuperseded"] == {**states["Release"], "Next": "CooldownSuperseded"} and states["CooldownSuperseded"] == P3C3_SUPERSEDED, "P3C3 cooldown superseded")
+    check(p3c3_day_update(states["RecordCooldown"]).get("ExpressionAttributeValues") == P3C3_UNTIL["after"], "P3C3 cooldown end")
+    reset = p3c3_day_update(states["ResetCooldown"])
+    check({key: reset.get(key) for key in ("UpdateExpression", "ExpressionAttributeValues")} == P3C3_RESET["after"], "P3C3 cooldown reset")
+
+
+def p3c3_previous(address, definition):
+    """The definition the reviewed one replaces: the new states removed and every reviewed piece back to its before."""
+    document = json.loads(json.dumps(definition))
+    states = document["States"]
+    if address == P3C3_GUARD:
+        del states["LaunchTally"]
+        states["ReadLaunchDay"]["Next"] = "RecordLaunchDay"
+        p3c3_day_update(states["RecordLaunchDay"]).update(P3C3_LAUNCH_DAY["before"])
+    else:
+        del states["ReadCandidateRecord"]
+        for name in ("ReadCooldownDay", "ReadCooldownHold", "ReadCooldownMode", "ReadCooldownRecord", "CooldownRecheck", "ReleaseCooldownSuperseded", "CooldownSuperseded"):
+            del states[name]
+        states["ReadHold"]["Next"] = "ActionChoice"
+        p3c3_cooldown_path(states)["Next"] = "ReadCooldownGroup"
+        states["ReadCooldownInstances"]["Next"] = "CooldownReIpGate"
+        p3c3_branch(states, "ResumePath")["Condition"] = P3C3_RESUME["before"]
+        p3c3_branch(states, "CooldownPath")["Condition"] = P3C3_COOLDOWN["before"]
+        p3c3_day_update(states["RecordCooldown"])["ExpressionAttributeValues"] = P3C3_UNTIL["before"]
+        p3c3_day_update(states["ResetCooldown"]).update(P3C3_RESET["before"])
+    return document
+
+
+def validate_p3c3(plan, rendered, grants, read_back, ignores=None):
+    """0 add / 2 change / 0 destroy on the state P3-c2 left: origin_guard and od_standby update in place, definition
+    only, from exactly the definitions P3-c2 left to the reviewed source. Every other resource and output no-op, and no
+    drift beyond the allow-list except the desired image parameter written again with the same SHA it was read back with."""
+    updating = {P3C3_GUARD, P3C3_STANDBY}
+    changes, managed, prior, prior_managed = cutover_common(plan, rendered, grants, "P3C3", updating=updating)
+    actions = {address: value.get("change", {}).get("actions") for address, value in managed.items()}
+    changed = {address for address, action in actions.items() if action != ["no-op"]}
+    check(changed == updating, "P3C3 exact updates")
+    check(set(managed) == set(prior_managed), "P3C3 all prior resources represented")
+    for address, resource in prior_managed.items():
+        if address in changed:
+            continue
+        change = managed[address]["change"]
+        check(change.get("before") == change.get("after") == resource.get("values"), "P3C3 existing changed " + address)
+        check(not change.get("after_unknown") and not managed[address].get("previous_address") and not change.get("importing"), "P3C3 existing unknown/moved")
+    p3c_state(prior_managed, rendered, ignores, "P3C3")
+    for address in sorted(updating):
+        before, after = p3a3_update(managed, prior, address, set())
+        check(p3a2_changed_keys(before, after) == {"definition"}, "P3C3 machine changed fields " + address)
+        old, new = strict_json(before["definition"]), strict_json(after["definition"])
+        check(new == strict_json(rendered["resources"][address]["definition"]), "P3C3 machine reviewed definition " + address)
+        old_states, new_states = p3c1_states(old, "before"), p3c1_states(new, "after")
+        check(set(new_states) - set(old_states) == P3C3_ADDED[address] and set(old_states) <= set(new_states), "P3C3 added states " + address)
+        check({name for name in old_states if old_states[name] != new_states[name]} == P3C3_CHANGED[address], "P3C3 changed states " + address)
+        p3c3_reviewed(address, new_states)
+        check(p3c3_previous(address, new) == old, "P3C3 definition changes beyond the reviewed states " + address)
+    cutover_tail(plan, managed, "P3C3")
+    refreshed = p3c1_desired(plan, prior_managed, read_back)
+    drift_check(refreshed)
+    desired = prior_managed[P3C1_DESIRED]["values"]
+    return {"result": "PASS", "mode": "p3c3", "creates": 0, "changes": len(changed), "destroys": 0,
+            "desired_image_sha": desired["value"], "desired_version": desired["version"],
+            "scope": "saved-plan gate only; apply still requires separate approval"}
+
+
 def cognito_planned(owner):
     """Every value the plan knows for each Cognito create; the unknown ones are COGNITO_COMPUTED and COGNITO_REFERENCES.
     The pool: Essentials tier, deletion protection, email as the sign-in name, self sign-up closed, MFA required with
@@ -1723,6 +1892,8 @@ def gate(saved_value, plan_value, approved_account_sha, mode="p3a", read_back=No
         result = validate_p3c1(plan, exporter.export(context), exporter.export_grants(context), read_back)
     elif mode == "p3c2":
         result = validate_p3c2(plan, exporter.export(context), exporter.export_grants(context), read_back)
+    elif mode == "p3c3":
+        result = validate_p3c3(plan, exporter.export(context), exporter.export_grants(context), read_back)
     elif mode == "cognito":
         result = validate_cognito(plan, exporter.export(context), exporter.export_grants(context), read_back, cognito_contract.real_inputs())
     else:
@@ -1745,9 +1916,9 @@ def verify(saved_value, saved_sha, commit):
 
 
 def main(argv):
-    # p3c1, p3c2 and cognito alone take a fifth argument: the desired image parameter read back right before the plan.
-    read_back_modes = ("p3c1", "p3c2", "cognito")
-    if len(argv) < 2 or argv[1] not in ("p3a", "p3a2", "p3a3", "p3a4", "p3a5", "p3a6", "p3c0", "p3a7", "p3a8", "p3c", "p3r", "p3c1", "p3c2", "cognito", "verify") \
+    # p3c1, p3c2, p3c3 and cognito alone take a fifth argument: the desired image parameter read back right before the plan.
+    read_back_modes = ("p3c1", "p3c2", "p3c3", "cognito")
+    if len(argv) < 2 or argv[1] not in ("p3a", "p3a2", "p3a3", "p3a4", "p3a5", "p3a6", "p3c0", "p3a7", "p3a8", "p3c", "p3r", "p3c1", "p3c2", "p3c3", "cognito", "verify") \
             or len(argv) != (6 if argv[1] in read_back_modes else 5):
         print(USAGE, file=sys.stderr)
         return 2

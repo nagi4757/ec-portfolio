@@ -188,7 +188,7 @@ EventBridge Scheduler와 EventBridge가 5개의 Step Functions workflow를 기�
 - **첫 운영 Spot 중단(2026-12-08)**: 10:01 중단 경고를 받아 On-Demand host를 기동하고, 10:05에 EIP를 옮겨 origin으로 삼았으며, 11:30~11:34에 새 Spot으로 되돌렸습니다. 모두 수동 조작은 없었습니다. EIP가 어떤 host에도 연결되지 않은 시간은 관측상 52초 이상, 추정 약 1.5분입니다. 사용자 측 영향은 측정하지 않았습니다. 주변 실행 5건이 `FAILED`로 끝나 알림을 보냈고, 그 수정은 같은 날 18:08에 AWS에 적용했고, 19:39의 convergence plan은 `No changes`였습니다([개발 현황](#개발-현황-및-로드맵)).
 - **두 번째 운영 Spot 중단(2026-12-08 18:08)**: #115 적용(18:08:22~18:08:30) 직후인 18:08:31에 중단 경고를 받았습니다. On-Demand host를 기동하고 18:11에 EIP를 옮겨 origin으로 삼았으며, 19:30 tick부터 19:31~19:32에 새 Spot으로 되돌렸습니다. 수동 조작은 없었고, 18:00부터 convergence plan까지의 실행은 모두 `SUCCEEDED`로 끝났습니다. 적용과 중단의 시각은 겹치지만 인과관계는 확인하지 않았습니다. EIP가 연결되지 않은 시간과 사용자 측 영향은 측정하지 않았습니다.
 - **세 번째 운영 Spot 중단(2026-12-09)**: 09:19:12 중단 경고를 받아 On-Demand host를 기동하고, 09:21:50에 EIP를 옮겨 origin으로 삼았으며, 10:30 tick부터 10:31:41에 새 Spot으로 되돌렸습니다(On-Demand host는 10:32:37에 정지). 수동 조작은 없었고, 당일 12:01까지의 `origin-guard` / `od-standby` 실행은 모두 `SUCCEEDED`로 끝났습니다. 후속 Spot 기동은 용량 부족으로 1회 실패했고, 7초 후 재시도에서 성공했습니다. EIP가 연결되지 않은 시간은 약 35초(실측)입니다. Spot host의 draining으로 API task가 경고 직후에 정지했기 때문에, API 부재는 약 2분 33초(추정)입니다. failback은 EIP 재연결만으로 전환했습니다. 외부 HTTP probe는 하지 않았으며, 사용자 측의 실제 중단 시간은 측정하지 않았습니다([기록](architecture/aws-demo.md#2026-12-09)).
-- **네 번째 운영 Spot 중단(2026-12-09 13:21)**: failover의 EIP 연결이 종료 중인 Spot host의 네트워크 인터페이스와 겹쳐 1회 실패했고, 재시도되지 않은 채 `origin-guard`와 `od-standby`가 `FAILED`로 끝나 알림을 보냈습니다. 복구는 수동 조작 없이 13:33에 완료되었지만, `degraded`에서의 복구 경로가 readiness를 마친 On-Demand host를 한 번 정지한 뒤 다시 기동했기 때문에 늦어졌습니다. EIP가 연결되지 않은 시간은 약 9분(실측), API 부재는 약 12분(추정)입니다. 수정(확인된 형식의 오류로 한정한 재시도와, 준비된 On-Demand host의 재사용)은 review 중이며 AWS에는 아직 적용하지 않았습니다([#138](https://github.com/nagi4757/ec-portfolio/issues/138), [기록](architecture/aws-demo.md#2026-12-09)).
+- **네 번째 운영 Spot 중단(2026-12-09 13:21)**: failover의 EIP 연결이 종료 중인 Spot host의 네트워크 인터페이스와 겹쳐 1회 실패했고, 재시도되지 않은 채 `origin-guard`와 `od-standby`가 `FAILED`로 끝나 알림을 보냈습니다. 복구는 수동 조작 없이 13:33에 완료되었지만, `degraded`에서의 복구 경로가 readiness를 마친 On-Demand host를 한 번 정지한 뒤 다시 기동했기 때문에 늦어졌습니다. EIP가 연결되지 않은 시간은 약 9분(실측), API 부재는 약 12분(추정)입니다. 수정(확인된 형식의 오류로 한정한 재시도와, 준비된 On-Demand host의 재사용)은 2026-12-10에 AWS에 적용했습니다([#138](https://github.com/nagi4757/ec-portfolio/issues/138), [기록](architecture/aws-demo.md#2026-12-09)).
 
 ## CI/CD 및 보안
 
@@ -299,6 +299,8 @@ docs              아키텍처 설계, ADR, 구성도
 - runtime workflow 개선(2026-12-08 적용): 장애가 아닌 이벤트로 인한 `FAILED`와 SNS 알림, failback 중 lease 경합, prepare 중인 On-Demand host에 대한 이른 recovery를 수정. ASL replay 테스트(442건)와 mutation test(1,018 mutant)로 확인했으며, 운영에서의 효과는 평상시 운영에서 확인합니다
 - failback에서 Spot end-to-end 확인이 실패했을 때 On-Demand host로 복귀하는 처리와, failback을 시작한 부모 workflow가 비정상 종료했을 때 On-Demand host를 정지하는 처리(ASL replay 테스트만)
 - 2026-12-08 Spot 중단에서 발견된 결함 수정(#115, 2026-12-08 18:08 AWS 적용, 19:39 convergence plan `No changes`. 18:08 중단에서 중복 prepare와 prepare 중 recovery가 운영 환경에서 `SUCCEEDED`로 끝난 것을 확인. 그 밖의 경로는 운영 미확인): EIP holder를 읽는 5곳에서 연결되지 않은 EIP를 "holder 없음"으로 다시 읽음. DynamoDB transaction 취소(`TransactionConflict`)를 2회까지 재시도. 중복 prepare, prepare 중 recovery, 중단 통지 직후의 health 실패를 쓰기 없는 성공으로 종료. ASL replay 테스트(488건)와 mutation test(1,059 mutant)로 확인했습니다. EIP가 연결되지 않은 시간의 단축은 포함하지 않습니다
+- 2026-12-09 13:21 Spot 중단에서 발견된 결함 수정([#138](https://github.com/nagi4757/ec-portfolio/issues/138), 2026-12-10 10:45 AWS 적용, 11:40 convergence plan `No changes`): 종료 중인 Spot host의 네트워크 인터페이스와 겹친 EIP 연결을 확인된 형식의 오류로 한정해 재시도. `degraded`에서의 복구에서 준비된 On-Demand host를 정지하지 않고 재사용. 재시도는 2026-12-10 12:05 중단에서 운영 환경에서 동작했습니다. 재사용 경로는 운영 미확인입니다
+- Spot 중단 failover 도중 중단되는 Spot host의 정기 refresh 실패 기록이 prepare에 의한 mode 변경(`failover-prep`)과 겹쳤을 때 `od-standby`를 `FAILED`가 아닌 `refresh-superseded`로 종료하는 수정([#152](https://github.com/nagi4757/ec-portfolio/issues/152), 2026-12-10 20:40 AWS 적용, 21:40 convergence plan `No changes`). 운영 미확인입니다
 
 ### 진행 중
 
@@ -312,8 +314,7 @@ docs              아키텍처 설계, ADR, 구성도
 
 ### 알려진 문제
 
-- Spot 중단 failover에서 EIP 연결이 중단된 Spot host의 네트워크 인터페이스 삭제와 겹치면 재시도되지 않고, `degraded`에서의 복구가 준비된 On-Demand host를 정지했다가 다시 기동합니다(2026-12-09 13:21 발생). 수정은 review 중이며 AWS에는 아직 적용하지 않았습니다([#138](https://github.com/nagi4757/ec-portfolio/issues/138)).
-- Spot 중단 failover 도중 중단되는 Spot host의 정기 refresh가 실패하고, 그 실패 기록이 prepare에 의한 mode 변경(`failover-prep`)과 겹치면 `od-standby`가 `FAILED`로 끝나 알림을 보냅니다. failover 자체는 계속되며 수동 조작은 필요 없습니다(2026-12-10 12:05 발생). 수정은 review 중이며 AWS에는 아직 적용하지 않았습니다([#152](https://github.com/nagi4757/ec-portfolio/issues/152)).
+- Spot 중단 후 On-Demand 운용 중에 `od-standby`의 Spot launch loop breaker(`CoolSpot`)가 launch에 성공한 정상 Spot까지 종료해 Spot으로의 복귀가 늦어집니다. 성공한 launch도 실패와 같이 세고, 60분 cooldown은 실제로는 90분이 됩니다(2026-12-09와 2026-12-10 발생. 서비스는 On-Demand host로 계속되며 수동 조작은 필요 없음). 수정은 review 중이며 AWS에는 아직 적용하지 않았습니다([#154](https://github.com/nagi4757/ec-portfolio/issues/154)).
 
 그 밖의 미해결 과제는 [GitHub Issues](https://github.com/nagi4757/ec-portfolio/issues)에서 관리합니다.
 

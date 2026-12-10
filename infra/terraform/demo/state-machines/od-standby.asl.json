@@ -775,7 +775,7 @@
         },
         "ConsistentRead": true
       },
-      "Next": "ActionChoice",
+      "Next": "ReadCandidateRecord",
       "Retry": [
         {
           "ErrorEquals": [
@@ -788,6 +788,42 @@
       ],
       "Assign": {
         "hold": "{% $exists($states.result.Item.pk) %}"
+      },
+      "TimeoutSeconds": 60,
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "Failure"
+        }
+      ]
+    },
+    "ReadCandidateRecord": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:getItem",
+      "Arguments": {
+        "TableName": "${table_name}",
+        "Key": {
+          "pk": {
+            "S": "{% 'instance#' & ($count($group.Instances[LifecycleState='InService' and HealthStatus='Healthy'])=1 ? $group.Instances[LifecycleState='InService' and HealthStatus='Healthy'][0].InstanceId : 'none') %}"
+          }
+        },
+        "ConsistentRead": true
+      },
+      "Next": "ActionChoice",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "States.TaskFailed"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 2,
+          "BackoffRate": 2
+        }
+      ],
+      "Assign": {
+        "candidateRecord": "{% $exists($states.result.Item) ? $states.result.Item : {} %}"
       },
       "TimeoutSeconds": 60,
       "Catch": [
@@ -844,7 +880,7 @@
           "Next": "BootstrapStop"
         },
         {
-          "Condition": "{% $mode.state.S='od-active' and $exists($day.cooldownUntil.N) and $number($day.cooldownUntil.N)>0 and $number($day.cooldownUntil.N)<=$millis() and $fromMillis($millis(),'[H01]:[m01]','+0900')<'21:00' %}",
+          "Condition": "{% $mode.state.S='od-active' and $exists($day.cooldownUntil.N) and $number($day.cooldownUntil.N)>0 and $number($day.cooldownUntil.N)<=$millis() and $fromMillis($millis(),'[H01]:[m01]','+0900')<'21:00' and ($not($exists($day.starts.N)) or $number($day.starts.N)<3) and ($not($exists($day.failbacks.N)) or $number($day.failbacks.N)<2) and ($not($exists($day.failbackBanUntil.N)) or $number($day.failbackBanUntil.N)<=$millis()) %}",
           "Next": "ResumePath"
         },
         {
@@ -852,7 +888,7 @@
           "Next": "Done"
         },
         {
-          "Condition": "{% $mode.state.S='od-active' and $number($day.launchWindowStart.N)>$millis()-3600000 and ($number($day.launchCount.N)>=3 or $number($day.abandonCount.N)>=2) %}",
+          "Condition": "{% $mode.state.S='od-active' and $exists($day.launchWindowStart.N) and $number($day.launchWindowStart.N)>$millis()-3600000 and (($exists($day.launchFailures.N) and $number($day.launchFailures.N)>=3) or ($exists($day.abandonCount.N) and $number($day.abandonCount.N)>=2) or ($exists($day.launchSuccesses.N) and $number($day.launchSuccesses.N)>=3)) and $not(($c:=$group.Instances[LifecycleState='InService' and HealthStatus='Healthy']; $i:=$instances[InstanceId=$c[0].InstanceId][0]; $since:=$exists($candidateRecord.firstInServiceAt.N) ? $number($candidateRecord.firstInServiceAt.N) : $toMillis($i.LaunchTime); $count($c)=1 and $i.State.Name='running' and $i.InstanceLifecycle='spot' and $i.IamInstanceProfile.Arn='${spot_instance_profile_arn}' and ($candidateRecord.pk.S='instance#'&$c[0].InstanceId or $not($exists($candidateRecord.pk))) and $exists($since) and $millis()-$since<3000000 and $not($exists($candidateRecord.interruptionAt)) and $not($exists($candidateRecord.terminatingAt)) and ($not($exists($candidateRecord.rebalanceAt.N)) or $millis()-$number($candidateRecord.rebalanceAt.N)>1800000) and $hold=false and ($not($exists($day.starts.N)) or $number($day.starts.N)<3) and ($not($exists($day.failbacks.N)) or $number($day.failbacks.N)<2) and ($not($exists($day.failbackBanUntil.N)) or $number($day.failbackBanUntil.N)<=$millis()) and $fromMillis($millis(),'[H01]:[m01]','+0900')<'21:00' and $exists($day.odDeadline.N) and $number($day.odDeadline.N)>$millis())) %}",
           "Next": "CooldownPath"
         },
         {
@@ -1156,7 +1192,7 @@
         },
         {
           "Condition": "{% $path='cooldown' %}",
-          "Next": "ReadCooldownGroup"
+          "Next": "ReadCooldownDay"
         },
         {
           "Condition": "{% $path='refresh' %}",
@@ -8811,7 +8847,7 @@
               "UpdateExpression": "SET cooldownUntil=:until",
               "ExpressionAttributeValues": {
                 ":until": {
-                  "N": "{% $string($millis()+3600000) %}"
+                  "N": "{% $string(($at:=(($exists($coolDay.launchFailures.N) and $number($coolDay.launchFailures.N)>=3) or ($exists($coolDay.abandonCount.N) and $number($coolDay.abandonCount.N)>=2)) ? $coolDay.lastLaunchFailureAt.N : $coolDay.lastLaunchEventAt.N; ($exists($at) and $number($at)>0 ? $number($at) : $millis())+3600000)) %}"
                 }
               }
             }
@@ -9267,10 +9303,13 @@
                   "S": "{% $dayKey %}"
                 }
               },
-              "UpdateExpression": "SET cooldownUntil=:zero, launchCount=:zero, abandonCount=:zero, launchWindowStart=:now",
+              "UpdateExpression": "SET cooldownUntil=:zero, launchCount=:zero, abandonCount=:zero, launchWindowStart=:now, launchFailures=:zero, launchFailureTimes=:none, launchFailuresSince=:now, launchSuccesses=:zero",
               "ExpressionAttributeValues": {
                 ":zero": {
                   "N": "0"
+                },
+                ":none": {
+                  "S": ""
                 },
                 ":now": {
                   "N": "{% $string($millis()) %}"
@@ -11113,6 +11152,114 @@
       ],
       "TimeoutSeconds": 60
     },
+    "ReadCooldownDay": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:getItem",
+      "Arguments": {
+        "TableName": "${table_name}",
+        "Key": {
+          "pk": {
+            "S": "{% $dayKey %}"
+          }
+        },
+        "ConsistentRead": true
+      },
+      "Next": "ReadCooldownHold",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "States.TaskFailed"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 2,
+          "BackoffRate": 2
+        }
+      ],
+      "Assign": {
+        "coolDay": "{% $exists($states.result.Item) ? $states.result.Item : {} %}"
+      },
+      "TimeoutSeconds": 60,
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "Failure"
+        }
+      ]
+    },
+    "ReadCooldownHold": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:getItem",
+      "Arguments": {
+        "TableName": "${table_name}",
+        "Key": {
+          "pk": {
+            "S": "standby-hold"
+          }
+        },
+        "ConsistentRead": true
+      },
+      "Next": "ReadCooldownMode",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "States.TaskFailed"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 2,
+          "BackoffRate": 2
+        }
+      ],
+      "Assign": {
+        "coolHold": "{% $exists($states.result.Item.pk) %}"
+      },
+      "TimeoutSeconds": 60,
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "Failure"
+        }
+      ]
+    },
+    "ReadCooldownMode": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:getItem",
+      "Arguments": {
+        "TableName": "${table_name}",
+        "Key": {
+          "pk": {
+            "S": "mode"
+          }
+        },
+        "ConsistentRead": true
+      },
+      "Next": "ReadCooldownGroup",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "States.TaskFailed"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 2,
+          "BackoffRate": 2
+        }
+      ],
+      "Assign": {
+        "coolMode": "{% $exists($states.result.Item) ? $states.result.Item : {} %}"
+      },
+      "TimeoutSeconds": 60,
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "Failure"
+        }
+      ]
+    },
     "ReadCooldownGroup": {
       "Type": "Task",
       "Resource": "arn:aws:states:::aws-sdk:autoscaling:describeAutoScalingGroups",
@@ -11158,7 +11305,7 @@
           }
         ]
       },
-      "Next": "CooldownReIpGate",
+      "Next": "ReadCooldownRecord",
       "Retry": [
         {
           "ErrorEquals": [
@@ -11181,6 +11328,208 @@
           "Next": "Failure"
         }
       ]
+    },
+    "ReadCooldownRecord": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:getItem",
+      "Arguments": {
+        "TableName": "${table_name}",
+        "Key": {
+          "pk": {
+            "S": "{% 'instance#' & ($count($coolGroup.Instances[LifecycleState='InService' and HealthStatus='Healthy'])=1 ? $coolGroup.Instances[LifecycleState='InService' and HealthStatus='Healthy'][0].InstanceId : 'none') %}"
+          }
+        },
+        "ConsistentRead": true
+      },
+      "Next": "CooldownRecheck",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "States.TaskFailed"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 2,
+          "BackoffRate": 2
+        }
+      ],
+      "Assign": {
+        "coolRecord": "{% $exists($states.result.Item) ? $states.result.Item : {} %}"
+      },
+      "TimeoutSeconds": 60,
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "Failure"
+        }
+      ]
+    },
+    "CooldownRecheck": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Condition": "{% $coolMode.state.S='od-active' and $exists($coolDay.launchWindowStart.N) and $number($coolDay.launchWindowStart.N)>$millis()-3600000 and (($exists($coolDay.launchFailures.N) and $number($coolDay.launchFailures.N)>=3) or ($exists($coolDay.abandonCount.N) and $number($coolDay.abandonCount.N)>=2) or ($exists($coolDay.launchSuccesses.N) and $number($coolDay.launchSuccesses.N)>=3)) and $not(($c:=$coolGroup.Instances[LifecycleState='InService' and HealthStatus='Healthy']; $i:=$coolInstances[InstanceId=$c[0].InstanceId][0]; $since:=$exists($coolRecord.firstInServiceAt.N) ? $number($coolRecord.firstInServiceAt.N) : $toMillis($i.LaunchTime); $count($c)=1 and $i.State.Name='running' and $i.InstanceLifecycle='spot' and $i.IamInstanceProfile.Arn='${spot_instance_profile_arn}' and ($coolRecord.pk.S='instance#'&$c[0].InstanceId or $not($exists($coolRecord.pk))) and $exists($since) and $millis()-$since<3000000 and $not($exists($coolRecord.interruptionAt)) and $not($exists($coolRecord.terminatingAt)) and ($not($exists($coolRecord.rebalanceAt.N)) or $millis()-$number($coolRecord.rebalanceAt.N)>1800000) and $coolHold=false and ($not($exists($coolDay.starts.N)) or $number($coolDay.starts.N)<3) and ($not($exists($coolDay.failbacks.N)) or $number($coolDay.failbacks.N)<2) and ($not($exists($coolDay.failbackBanUntil.N)) or $number($coolDay.failbackBanUntil.N)<=$millis()) and $fromMillis($millis(),'[H01]:[m01]','+0900')<'21:00' and $exists($coolDay.odDeadline.N) and $number($coolDay.odDeadline.N)>$millis())) %}",
+          "Next": "CooldownReIpGate"
+        }
+      ],
+      "Default": "ReleaseCooldownSuperseded"
+    },
+    "ReleaseCooldownSuperseded": {
+      "Type": "Task",
+      "Comment": "Atomic arming/mode/maintenance and lease fence; TTL is never authorization.",
+      "Resource": "arn:aws:states:::aws-sdk:dynamodb:transactWriteItems",
+      "Arguments": {
+        "TransactItems": [
+          {
+            "ConditionCheck": {
+              "TableName": "${table_name}",
+              "Key": {
+                "pk": {
+                  "S": "maintenance"
+                }
+              },
+              "ConditionExpression": "attribute_not_exists(pk)"
+            }
+          },
+          {
+            "ConditionCheck": {
+              "TableName": "${table_name}",
+              "Key": {
+                "pk": {
+                  "S": "mode"
+                }
+              },
+              "ConditionExpression": "attribute_exists(enabled) AND enabled = :yes AND #scope = :scope AND approvalRef = :approval AND (#scope = :production OR (#scope = :rehearsal AND armedUntil = :armedUntil AND armedUntil > :nowUtc)) AND #state IN (:s0, :s1, :s2, :s3, :s4, :s5, :s6) AND :currentRedrive = :zero AND :writeUntil > :nowMs",
+              "ExpressionAttributeNames": {
+                "#scope": "scope",
+                "#state": "state"
+              },
+              "ExpressionAttributeValues": {
+                ":yes": {
+                  "Bool": true
+                },
+                ":scope": {
+                  "S": "{% $mode.scope.S %}"
+                },
+                ":approval": {
+                  "S": "{% $mode.approvalRef.S %}"
+                },
+                ":production": {
+                  "S": "production"
+                },
+                ":rehearsal": {
+                  "S": "rehearsal"
+                },
+                ":armedUntil": {
+                  "S": "{% $exists($mode.armedUntil.S) ? $mode.armedUntil.S : '' %}"
+                },
+                ":nowUtc": {
+                  "S": "{% $fromMillis($millis()) %}"
+                },
+                ":currentRedrive": {
+                  "N": "{% $string($exists($states.context.Execution.RedriveCount) ? $states.context.Execution.RedriveCount : 0) %}"
+                },
+                ":zero": {
+                  "N": "0"
+                },
+                ":writeUntil": {
+                  "N": "{% $string($writeUntil) %}"
+                },
+                ":nowMs": {
+                  "N": "{% $string($millis()) %}"
+                },
+                ":s0": {
+                  "S": "off"
+                },
+                ":s1": {
+                  "S": "spot-active"
+                },
+                ":s2": {
+                  "S": "failover-prep"
+                },
+                ":s3": {
+                  "S": "od-active"
+                },
+                ":s4": {
+                  "S": "failback"
+                },
+                ":s5": {
+                  "S": "day-close"
+                },
+                ":s6": {
+                  "S": "degraded"
+                }
+              }
+            }
+          },
+          {
+            "Delete": {
+              "TableName": "${table_name}",
+              "Key": {
+                "pk": {
+                  "S": "lock#runtime"
+                }
+              },
+              "ConditionExpression": "#owner = :owner AND lockToken = :token AND expiresAt > :minExpiry AND writeUntil = :writeUntil AND writeUntil > :now AND redriveCount = :zero AND :currentRedrive = :zero",
+              "ExpressionAttributeNames": {
+                "#owner": "owner"
+              },
+              "ExpressionAttributeValues": {
+                ":owner": {
+                  "S": "{% $states.context.Execution.Id %}"
+                },
+                ":token": {
+                  "S": "{% $token %}"
+                },
+                ":minExpiry": {
+                  "N": "{% $string($millis() + ${write_margin_ms}) %}"
+                },
+                ":writeUntil": {
+                  "N": "{% $string($writeUntil) %}"
+                },
+                ":now": {
+                  "N": "{% $string($millis()) %}"
+                },
+                ":zero": {
+                  "N": "0"
+                },
+                ":currentRedrive": {
+                  "N": "{% $string($exists($states.context.Execution.RedriveCount) ? $states.context.Execution.RedriveCount : 0) %}"
+                }
+              }
+            }
+          }
+        ]
+      },
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "Failed"
+        }
+      ],
+      "Next": "CooldownSuperseded",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "DynamoDb.TransactionCanceledException"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 2,
+          "BackoffRate": 2,
+          "JitterStrategy": "FULL"
+        }
+      ],
+      "TimeoutSeconds": 60
+    },
+    "CooldownSuperseded": {
+      "Type": "Succeed",
+      "Comment": "The cooldown condition no longer holds on the reads taken under the lease. Nothing written, lease released.",
+      "Output": {
+        "outcome": "cooldown-superseded"
+      }
     },
     "CooldownReIpGate": {
       "Type": "Choice",

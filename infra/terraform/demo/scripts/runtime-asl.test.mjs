@@ -33,7 +33,7 @@ export function fixture(options={}){
  const o={now:fixed,mode:{pk:{S:'mode'},enabled:{BOOL:true},scope:{S:'rehearsal'},approvalRef:{S:'MOCK-offline'},armedUntil:{S:new Date(fixed+3600000).toISOString()},state:{S:'off'}},holder:OD,odState:'stopped',odPublic:false,dbStatus:'available',desired:0,spots:[],...options};
  const store=new Map([['mode',clone(o.mode)]]);if(o.maintenance)store.set('maintenance',{pk:{S:'maintenance'}});if(o.hold)store.set('standby-hold',{pk:{S:'standby-hold'}});if(o.day)store.set('day#2026-10-21',clone(o.day));if(o.ready)for(const[id,item]of Object.entries(o.ready))store.set('ready#'+id,clone(item));if(o.lock)store.set('lock#runtime',clone(o.lock));if(o.promotion)store.set('promotion',clone(o.promotion));if(o.instanceRecord)store.set('instance#'+SPOT,clone(o.instanceRecord));
  const m={o,store,writes:[],calls:[],trace:[],now:o.now,changed:false};
- const instance=(id)=>({InstanceId:id,NetworkInterfaces:[{NetworkInterfaceId:eniOf(id)}],State:{Name:id===OD?o.odState:(o.spotState??'running')},InstanceLifecycle:id===OD?undefined:'spot',IamInstanceProfile:{Arn:id===OD?vars.od_instance_profile_arn:(o.badSpotProfile?'arn:aws:iam::111111111111:instance-profile/foreign':vars.spot_instance_profile_arn)},LaunchTime:new Date(id===OD&&o.odLaunchAt?o.odLaunchAt:fixed-1800000).toISOString(),...(id===OD&&o.odPublic?{PublicIpAddress:'192.0.2.1'}:id===SPOT&&!o.spotNoPublic?{PublicIpAddress:'192.0.2.2'}:{})});
+ const instance=(id)=>({InstanceId:id,NetworkInterfaces:[{NetworkInterfaceId:eniOf(id)}],State:{Name:id===OD?o.odState:(o.spotState??'running')},InstanceLifecycle:id===OD?undefined:'spot',IamInstanceProfile:{Arn:id===OD?vars.od_instance_profile_arn:(o.badSpotProfile?'arn:aws:iam::111111111111:instance-profile/foreign':vars.spot_instance_profile_arn)},LaunchTime:new Date(id===OD&&o.odLaunchAt?o.odLaunchAt:id!==OD&&o.spotLaunchAt?o.spotLaunchAt:fixed-1800000).toISOString(),...(id===OD&&o.odPublic?{PublicIpAddress:'192.0.2.1'}:id===SPOT&&!o.spotNoPublic?{PublicIpAddress:o.spotPublicIp??'192.0.2.2'}:{})});
  function tx(items){
   const txKeys=items.map(x=>Object.values(x)[0].Key?.pk.S??Object.values(x)[0].Item?.pk.S);assert.equal(new Set(txKeys).size,txKeys.length);
   for(const item of items){const v=Object.values(item)[0],expr=(v.ConditionExpression??'')+' '+(v.UpdateExpression??'');for(const key of Object.keys(v.ExpressionAttributeValues??{}))assert.ok(new RegExp(key+'(?![A-Za-z0-9_])').test(expr),'Unused expression value '+key);for(const key of Object.keys(v.ExpressionAttributeNames??{}))assert.ok(new RegExp(key+'(?![A-Za-z0-9_])').test(expr),'Unused expression name '+key);const check=x=>{if(Array.isArray(x))x.forEach(check);else if(x&&typeof x==='object'){assert.ok(!('BOOL' in x),'SDK AttributeValue requires Bool');Object.values(x).forEach(check)}};check(item);}
@@ -199,6 +199,7 @@ export async function main(){
  await rdsStartTests(test);
  await interruptionTests(test);
  await eipRetryAdoptTests(test);
+ await launchCooldownTests(test);
  console.log('RESULT: ASL STATIC/FIXTURE/MOCK PASS tests='+tests+' parsedExpressions='+expressionCount+'; real AWS calls=0; child outcomes are fixture simulations, not AWS verification');
 }
 
@@ -252,7 +253,7 @@ async function extendedTests(test,armMode,attestation){
  await test('A1 exact stoppedOD can be parked only after lost-holder proof',async()=>{const m=fixture({mode:mode('failover-prep'),holder:''});const r=await replay(readDoc('origin-guard'),m,input({intent:'promote-od-early'}));assert.equal(r.status,'PASS',m.trace.join(','));assert.equal(m.o.odState,'stopped');assert.equal(m.o.holder,OD)});
  await test('A1 cannot steal from a serving Spot',async()=>{const m=fixture({mode:mode('failover-prep'),holder:SPOT,spots:[SPOT],desired:1});const r=await replay(readDoc('origin-guard'),m,input({intent:'promote-od-early'}));assert.equal(r.status,'FAIL');assert.ok(!m.writes.some(x=>x.operation==='associateAddress'))});
  await test('good Spot wins before OD: no EIP steal and independent OD stop request',async()=>{const m=fixture({mode:mode('failover-prep'),holder:SPOT,spots:[SPOT],desired:1,odState:'running',odPublic:true,ready:{[SPOT]:attestation(SPOT),[OD]:attestation(OD)},instanceRecord:{pk:{S:'instance#'+SPOT},firstInServiceAt:{N:String(fixed-60001)}}});const r=await replay(readDoc('origin-guard'),m,input({intent:'promote-od'}));assert.equal(r.status,'PASS',m.trace.join(','));assert.equal(m.o.holder,SPOT);assert.ok(!m.writes.some(x=>x.operation==='associateAddress'));assert.ok(m.writes.some(x=>x.operation==='startExecution'&&JSON.parse(x.args.Input).action==='stop'))});
- await test('cooldown persists60m then ends rather than waiting past45m execution timeout',async()=>{const m=fixture({mode:mode('od-active'),odState:'running',holder:OD,desired:1,spots:[SPOT],day:{pk:{S:'day#2026-10-21'},odDeadline:{N:String(fixed+7200000)},launchWindowStart:{N:String(fixed-1000)},launchCount:{N:'3'},abandonCount:{N:'0'}}});const r=await replay(readDoc('od-standby'),m,input({action:'supervise'}));assert.equal(r.status,'PASS',m.trace.join(','));assert.equal(m.o.desired,0);assert.equal(Number(m.store.get('day#2026-10-21').cooldownUntil.N),fixed+3600000);assert.ok(m.now-fixed<2700000)});
+ await test('cooldown persists60m then ends rather than waiting past45m execution timeout',async()=>{const m=fixture({mode:mode('od-active'),odState:'running',holder:OD,desired:1,spots:[SPOT],spotLaunchAt:fixed-3600000,day:{pk:{S:'day#2026-10-21'},odDeadline:{N:String(fixed+7200000)},launchWindowStart:{N:String(fixed-1000)},launchCount:{N:'3'},abandonCount:{N:'0'},launchFailures:{N:'3'},lastLaunchFailureAt:{N:String(fixed-500)}}});const r=await replay(readDoc('od-standby'),m,input({action:'supervise'}));assert.equal(r.status,'PASS',m.trace.join(','));assert.equal(m.o.desired,0);assert.equal(Number(m.store.get('day#2026-10-21').cooldownUntil.N),fixed-500+3600000,'D3: 60 minutes after the last real launch failure');assert.ok(m.now-fixed<2700000)});
  await test('elapsed cooldown resumes Spot before21:00 and resets counts',async()=>{const m=fixture({mode:mode('od-active'),odState:'running',holder:OD,day:{pk:{S:'day#2026-10-21'},odDeadline:{N:String(fixed+7200000)},cooldownUntil:{N:String(fixed-1)},launchWindowStart:{N:String(fixed-3600000)},launchCount:{N:'3'}}});const r=await replay(readDoc('od-standby'),m,input({action:'supervise'}));assert.equal(r.status,'PASS',m.trace.join(','));assert.equal(m.o.desired,1);assert.equal(m.store.get('day#2026-10-21').cooldownUntil.N,'0')});
  await test('successful failback refreshes OD rollback attestation and stops OD only after Spot e2e',async()=>{const m=fixture({mode:mode('od-active'),odState:'running',odPublic:true,holder:OD,spots:[SPOT],desired:1,day:{pk:{S:'day#2026-10-21'},odDeadline:{N:String(fixed+7200000)},odStartedAt:{N:String(fixed-3600001)},starts:{N:'1'},failbacks:{N:'0'}},instanceRecord:{pk:{S:'instance#'+SPOT},firstInServiceAt:{N:String(fixed-900001)}}});const r=await replay(readDoc('od-standby'),m,input({action:'supervise'}));assert.equal(r.status,'PASS',m.trace.join(','));assert.equal(m.o.holder,SPOT);assert.equal(m.o.odState,'stopped');const stop=m.calls.findIndex(x=>x.state==='StopOd'),smoke=m.calls.findIndex(x=>x.state==='FailbackE2e');assert.ok(stop>smoke)});
  await test('failed failback e2e restores OD once then still reportsFAIL',async()=>{const m=fixture({mode:mode('od-active'),odState:'running',odPublic:true,holder:OD,spots:[SPOT],desired:1,commandFailAt:['FailbackE2e'],day:{pk:{S:'day#2026-10-21'},odDeadline:{N:String(fixed+7200000)},odStartedAt:{N:String(fixed-3600001)},starts:{N:'1'},failbacks:{N:'0'}},instanceRecord:{pk:{S:'instance#'+SPOT},firstInServiceAt:{N:String(fixed-900001)}}});const r=await replay(readDoc('od-standby'),m,input({action:'supervise'}));assert.equal(r.status,'FAIL');assert.equal(m.o.holder,OD);assert.equal(m.o.odState,'running');assert.ok(!m.writes.some(x=>x.operation==='stopInstances'));assert.ok(Number(m.store.get('day#2026-10-21').failbackBanUntil.N)>fixed)});
@@ -265,7 +266,7 @@ async function extendedTests(test,armMode,attestation){
  await test('fresh07:55 OD proof makes08tick read-only',async()=>{const md=production();md.state.S='od-active';const m=fixture({mode:md,odState:'running',holder:OD,ready:{[OD]:attestation(OD)},day:{pk:{S:'day#2026-10-21'},odDeadline:{N:String(fixed+7200000)}}});const r=await replay(readDoc('origin-guard'),m,{trigger:'scheduler',scheduledTime:new Date(fixed).toISOString()});assert.equal(r.status,'PASS',m.trace.join(','));assert.equal(m.writes.length,0)});
  await test('morning interruption can refresh current OD at07:55 without claimingSpot',async()=>{const now=Date.parse('2026-10-21T22:15:00.000Z'),md=mode('off');md.scope.S='production';delete md.armedUntil;const m=fixture({now,mode:md,midHook:async(state,m)=>{if(state==='RefreshSnapshot'){m.o.holder=OD;m.o.odState='running';m.o.odPublic=true;m.store.get('mode').state.S='od-active';}}});const r=await replay(readDoc('day-open'),m,{trigger:'scheduler',scheduledTime:new Date(now).toISOString()});assert.equal(r.status,'PASS',m.trace.join(','));assert.equal(m.o.holder,OD);assert.ok(Number(m.store.get('ready#'+OD).validUntil.N)>Date.parse('2026-10-21T23:00:00.000Z'))});
  await test('open-missed stillFAIL but genuineOD55proof can support08ready',async()=>{const now=Date.parse('2026-10-21T22:15:00.000Z'),md=mode('off');md.scope.S='production';delete md.armedUntil;const m=fixture({now,mode:md,spotNeverReady:true,childPrepareOd:true});const r=await replay(readDoc('day-open'),m,{trigger:'scheduler',scheduledTime:new Date(now).toISOString()},1500);assert.equal(r.status,'FAIL',m.trace.join(','));assert.equal(m.o.holder,OD);assert.ok(Number(m.store.get('ready#'+OD).validUntil.N)>Date.parse('2026-10-21T23:00:00.000Z'))});
- await test('cooldown cannot scale-in Spot until re-IP is actually present',async()=>{const m=fixture({mode:mode('od-active'),odState:'running',holder:OD,desired:1,spots:[SPOT],spotNoPublic:true,day:{pk:{S:'day#2026-10-21'},odDeadline:{N:String(fixed+7200000)},launchWindowStart:{N:String(fixed-1000)},launchCount:{N:'3'},abandonCount:{N:'0'}}});const r=await replay(readDoc('od-standby'),m,input({action:'supervise'}));assert.equal(r.status,'FAIL');assert.ok(!m.writes.some(x=>x.operation==='setDesiredCapacity'))});
+ await test('cooldown cannot scale-in Spot until re-IP is actually present',async()=>{const m=fixture({mode:mode('od-active'),odState:'running',holder:OD,desired:1,spots:[SPOT],spotNoPublic:true,spotLaunchAt:fixed-3600000,day:{pk:{S:'day#2026-10-21'},odDeadline:{N:String(fixed+7200000)},launchWindowStart:{N:String(fixed-1000)},launchCount:{N:'3'},abandonCount:{N:'0'},launchFailures:{N:'3'}}});const r=await replay(readDoc('od-standby'),m,input({action:'supervise'}));assert.equal(r.status,'FAIL');assert.ok(!m.writes.some(x=>x.operation==='setDesiredCapacity'))});
  await test('unknown event source cannot request manual-child prepare',async()=>{const m=fixture({mode:production(),holder:'',spots:[SPOT],desired:1});const r=await replay(readDoc('origin-guard'),m,{trigger:'event',scheduledTime:new Date(fixed).toISOString(),event:{id:'MOCK-evil',source:'evil','detail-type':'garbage',detail:{}}});assert.equal(r.status,'PASS');assert.equal(m.writes.length,0)});
  await test('foreign ECS cluster event cannot request manual-child prepare',async()=>{const m=fixture({mode:production(),holder:'',spots:[SPOT],desired:1});const r=await replay(readDoc('origin-guard'),m,{trigger:'event',scheduledTime:new Date(fixed).toISOString(),event:{id:'MOCK-foreign',source:'aws.ecs','detail-type':'ECS Task State Change',detail:{clusterArn:'arn:aws:ecs:ap-northeast-1:111111111111:cluster/foreign',group:'service:ec-portfolio-demo-api',lastStatus:'STOPPED'}}});assert.equal(r.status,'PASS');assert.equal(m.writes.length,0)});
  await test('missing event id is rejected before any runtime write',async()=>{const m=fixture({mode:production(),holder:''});const r=await replay(readDoc('origin-guard'),m,{trigger:'event',scheduledTime:new Date(fixed).toISOString(),event:{source:'aws.ec2','detail-type':'EC2 Spot Instance Interruption Warning',detail:{'instance-id':SPOT}}});assert.equal(r.error,'BadInput');assert.equal(m.writes.length,0)});
@@ -1148,6 +1149,275 @@ async function eipRetryAdoptTests(test){
  // starts<3 keeps OD after the day's starts are spent: no failback without a way back (P1-c is out of scope).
  await test('failback at day.starts=3: never selected, the OD proof is refreshed instead and no failback is written',async()=>{const m=failbackReady(3);const r=await replay(standby,m,failbackParentInput(),2000);assert.equal(r.status,'PASS',m.trace.join(','));assert.ok(!m.trace.includes('SelectFailback'));assert.ok(m.trace.includes('FallbackOdRefresh'));assert.ok(!m.trace.includes('FailbackMode'));assert.equal(mode(m),'od-active');assert.equal(m.o.holder,od)});
  await test('failback at day.starts=2 (control): selected',async()=>{const m=failbackReady(2);await replay(standby,m,failbackParentInput(),2000);assert.ok(m.trace.includes('SelectFailback'))});
+}
+// #154: the Spot launch loop breaker. Replays use the real JST times of 2026-12-10 and 2026-12-09 on the fixture's day.
+export const jst=hms=>Date.parse('2026-10-21T'+hms+'+09:00');
+export const LAUNCH_DAY='day#2026-10-21',SPOT_B='i-00000000000000003';
+export const launchDocs=()=>({guard:readDoc('origin-guard'),standby:readDoc('od-standby')});
+// od-active on the On-Demand host (production arming). The day's OD deadline lies at 21:30.
+export const odActiveAt=(at,{odStartedAt=jst('12:05:42'),starts=1,failbacks=0,day={},spots=[],desired=1,spotLaunchAt,...extra}={})=>{const md=fixture().store.get('mode');md.state.S='od-active';md.scope.S='production';delete md.armedUntil;
+ return fixture({now:at,mode:md,odState:'running',odPublic:true,holder:OD,spots,desired,spotLaunchAt,day:{pk:{S:LAUNCH_DAY},odStartedAt:{N:String(odStartedAt)},odDeadline:{N:String(jst('21:30:00'))},starts:{N:String(starts)},failbacks:{N:String(failbacks)},...day},...extra})};
+// An Auto Scaling launch event as EventBridge delivers it (scheduledTime is the event's time).
+export const launchEvent=(at,ok,{id,abandon=false,instance=SPOT}={})=>({trigger:'event',scheduledTime:new Date(at).toISOString(),event:{id:id??'MOCK-launch-'+(ok?'ok-':'ng-')+at,source:'aws.autoscaling','detail-type':ok?'EC2 Instance Launch Successful':'EC2 Instance Launch Unsuccessful',time:new Date(at).toISOString(),
+ detail:{AutoScalingGroupName:vars.asg_name,...(ok?{EC2InstanceId:instance,StatusCode:'InProgress'}:{StatusCode:'Failed',StatusMessage:abandon?'Lifecycle action was abandoned by hook':'We currently do not have sufficient t3a.medium capacity in the Availability Zone you requested.'})}}});
+// The origin-guard run of one launch event, processed at processedAt (default 1.5 s after the event).
+export const launchRun=(m,at,ok,{processedAt,doc,...opts}={})=>{m.now=processedAt??at+1500;return replay(doc??readDoc('origin-guard'),m,launchEvent(at,ok,opts),1500,'launch-'+at+'-'+(opts.id??''))};
+// One tick: the origin-guard reconcile (its ObserveCandidate records firstInServiceAt) and the od-standby supervise it asks for.
+export const supervisedTick=async(m,at,d=launchDocs())=>{m.now=at;const g=await replay(d.guard,m,{trigger:'manual',scheduledTime:'manual-tick-'+at,intent:'reconcile'},1500,'tick-'+at);const from=m.trace.length,n=m.writes.length;
+ m.now=at+3800;const s=await replay(d.standby,m,{trigger:'manual',scheduledTime:'manual-supervise-'+at,action:'supervise'},3000,'supervise-'+at);return {g,s,trace:m.trace.slice(from),writes:m.writes.slice(n)}};
+export const launchDay=m=>m.store.get(LAUNCH_DAY)??{};
+export const scaledIn=x=>x.writes.some(w=>w.operation==='setDesiredCapacity'&&w.args.DesiredCapacity===0);
+export const resumedSpot=x=>x.writes.some(w=>w.operation==='setDesiredCapacity'&&w.args.DesiredCapacity===1);
+export const failedBack=x=>x.trace.includes('FailbackMode');
+// 2026-12-10 12:05 interruption: five launch failures (12:08:39-12:10:13, middle three spaced evenly) and a success at 12:11:10.
+export async function noon1210(d=launchDocs()){const m=odActiveAt(jst('12:08:00'),{spotLaunchAt:jst('12:09:40')});
+ for(const t of ['12:08:39','12:09:02','12:09:25','12:09:49','12:10:13'])assert.equal((await launchRun(m,jst(t),false,{doc:d.guard})).status,'PASS',m.trace.join(','));
+ m.o.spots=[SPOT];assert.equal((await launchRun(m,jst('12:11:10'),true,{doc:d.guard})).status,'PASS');const recorded=structuredClone(launchDay(m));
+ const ticks={};for(const t of ['12:30:05','13:00:05','13:30:05'])ticks[t]=await supervisedTick(m,jst(t),d);return {m,recorded,ticks}}
+// Real launch failures only (no success); the Auto Scaling group keeps trying.
+// stepMs: every AWS call takes that long, so a run records later than its Supervision reads (the real tick drift).
+export async function failuresOnly(d=launchDocs(),{times=['12:08:39','12:09:25','12:10:13'],ticks=['12:30:05','13:00:05','13:30:05'],abandon=false,stepMs=0,...opts}={}){const m=odActiveAt(jst('12:08:00'),opts);if(stepMs)withHook(m,async(s,x)=>{x.now+=stepMs});
+ for(const t of times)assert.equal((await launchRun(m,jst(t),false,{doc:d.guard,abandon})).status,'PASS',m.trace.join(','));
+ const out={};for(const t of ticks){out[t]=await supervisedTick(m,jst(t),d);if(resumedSpot(out[t]))m.o.spots=[]}return {m,ticks:out}}
+// Three successful launches in the window, each Spot interrupted before it is used; protect: the third is healthy at the tick.
+export async function churn(d=launchDocs(),{protect=false}={}){const m=odActiveAt(jst('12:08:00'),{odStartedAt:jst('11:00:00')});
+ for(const[t,id]of [['12:10:00',SPOT_B],['12:15:00','i-00000000000000004'],['12:20:00',SPOT]]){m.o.spots=[id];assert.equal((await launchRun(m,jst(t),true,{doc:d.guard,instance:id})).status,'PASS')}
+ m.o.spots=protect?[SPOT]:[];return {m,tick:await supervisedTick(m,jst('12:30:05'),d)}}
+// A healthy Spot InService since firstInServiceAt while the day's counters ask for a cooldown (real failures in the window).
+export const graceFixture=({inServiceFor,record={},day={},now=fixed,...extra})=>{return odActiveAt(now,{odStartedAt:now-1800000,spots:[SPOT],desired:1,spotLaunchAt:now-inServiceFor-60000,
+ day:{launchWindowStart:{N:String(now-600000)},launchCount:{N:'4'},abandonCount:{N:'0'},launchFailures:{N:'3'},lastLaunchFailureAt:{N:String(now-300000)},launchSuccesses:{N:'1'},...day},
+ instanceRecord:{pk:{S:'instance#'+SPOT},asg:{S:vars.asg_name},firstInServiceAt:{N:String(now-inServiceFor)},...record},...extra})};
+export const superviseNow=(m,doc=readDoc('od-standby'),label='grace')=>replay(doc,m,{trigger:'manual',scheduledTime:'manual-'+label+'-'+m.now,action:'supervise'},3000,label);
+// R1/R2 (#154): a launch that completes during a tick's cooldown decision. Three real failures since the last success
+// (12:08:39-12:10:13); the replacement launched at 12:27 is still Pending when the 12:30 tick's origin-guard reads the group.
+export async function racing(d=launchDocs(),opts={}){const m=odActiveAt(jst('12:08:00'),{spotLaunchAt:jst('12:27:00'),...opts});
+ for(const t of ['12:08:39','12:09:25','12:10:13'])assert.equal((await launchRun(m,jst(t),false,{doc:d.guard})).status,'PASS',m.trace.join(','));
+ m.o.spots=[SPOT];m.o.spotNeverReady=true;return m}
+// The 12:30 tick in its two halves: origin-guard reads the group (Pending: ObserveCandidate records nothing), `between` runs,
+// then the od-standby supervise reads it again and decides. `waiting` runs when that supervise reaches `at` (a Task). At its
+// first lease attempt a lease held 15 s longer then makes it wait (BootstrapBusy, WaitLease), as it waits behind a launch run.
+export async function racingTick(m,d=launchDocs(),{between,waiting,at='Bootstrap'}={}){m.now=jst('12:30:05');
+ const g=await replay(d.guard,m,{trigger:'manual',scheduledTime:'manual-tick-race',intent:'reconcile'},1500,'tick-race');assert.equal(g.status,'PASS',m.trace.join(','));
+ if(between)await between(m);let pending=!!waiting;
+ withHook(m,async(s,x)=>{if(s===at&&pending){pending=false;const keep=x.now;await waiting(x);x.now=Math.max(keep,x.now);if(at==='Bootstrap')foreignLease(x,15000)}});
+ const from=m.trace.length,n=m.writes.length;m.now=jst('12:30:08');
+ const s=await replay(d.standby,m,{trigger:'manual',scheduledTime:'manual-supervise-race',action:'supervise'},3000,'supervise-race');
+ return {s,m,trace:m.trace.slice(from),writes:m.writes.slice(n)}}
+const interruption=async(x,d)=>{x.now=jst('12:30:10');assert.equal((await replay(d.guard,x,guardSignal(x,'EC2 Spot Instance Interruption Warning',SPOT),1500,'notice')).status,'PASS',x.trace.slice(-5).join(','))};
+const succeeded=async(x,d)=>{x.o.spotNeverReady=false;assert.equal((await launchRun(x,jst('12:30:09'),true,{doc:d.guard})).status,'PASS',x.trace.slice(-5).join(','))};
+// What changes while the cooldown run waits for the lease.
+export const WAITING={
+ 'tallied':d=>x=>succeeded(x,d),
+ 'in-service':()=>async x=>{x.o.spotNeverReady=false},
+ 'tallied-interrupted':d=>async x=>{await succeeded(x,d);await interruption(x,d)},
+ 'interrupted':d=>async x=>{x.o.spotNeverReady=false;await interruption(x,d)},
+ 'hold':()=>async x=>{x.o.spotNeverReady=false;x.store.set('standby-hold',{pk:{S:'standby-hold'}})},
+ 'degraded':()=>async x=>{x.store.get('mode').state.S='degraded'},
+ 'failed-back':()=>async x=>{x.o.spotNeverReady=false;x.store.get('mode').state.S='spot-active';x.o.holder=SPOT;x.o.spotPublicIp='198.51.100.1'},
+ 'address-moved':()=>async x=>{x.o.holder=SPOT;x.o.spotPublicIp='198.51.100.1'},
+ 'fourth-failure':d=>async x=>{assert.equal((await launchRun(x,jst('12:30:09'),false,{doc:d.guard})).status,'PASS',x.trace.slice(-5).join(','))}};
+export async function raceWhile(kind,d=launchDocs(),opts={}){const m=await racing(d);return racingTick(m,d,{waiting:WAITING[kind](d),...opts})}
+// A healthy production Spot no tick has observed yet (no record, or `record` of signals only), launched `launchedFor` ms
+// ago, while three real failures in the window ask for a cooldown.
+export const unobserved=(launchedFor,{record,now=fixed,day={},...extra}={})=>{const m=odActiveAt(now,{odStartedAt:now-1800000,spots:[SPOT],desired:1,spotLaunchAt:now-launchedFor,
+ day:{launchWindowStart:{N:String(now-launchedFor)},launchCount:{N:'4'},abandonCount:{N:'0'},launchFailures:{N:'3'},lastLaunchFailureAt:{N:String(now-launchedFor-60000)},...day},...extra});
+ if(record)m.store.set('instance#'+SPOT,{pk:{S:'instance#'+SPOT},asg:{S:vars.asg_name},...record});return m};
+async function launchCooldownTests(test){
+ const day=launchDay,num=(m,k)=>launchDay(m)[k]?.N===undefined?undefined:Number(launchDay(m)[k].N);
+ const noCool=(x,label)=>{assert.equal(x.s.status,'PASS',label+': '+x.trace.join(','));assert.ok(!x.trace.includes('CooldownPath'),label);assert.ok(!scaledIn(x),label)};
+ // A. Replays of the production days.
+ await test('#154 12-10 12:30 replay: five launch failures then a success keep the Spot, the 13:30 tick fails back to it, nothing is scaled in',async()=>{const{m,recorded,ticks}=await noon1210();
+  assert.equal(recorded.launchCount.N,'6','launchCount keeps counting every launch, for observation');assert.equal(recorded.launchFailures.N,'0');assert.equal(recorded.launchFailureTimes.S,'');assert.equal(recorded.launchSuccesses.N,'1');
+  assert.equal(Number(recorded.lastLaunchFailureAt.N),jst('12:10:13'));assert.equal(Number(recorded.launchFailuresSince.N),jst('12:11:10'));assert.equal(Number(recorded.lastLaunchEventAt.N),jst('12:11:10'));
+  noCool(ticks['12:30:05'],'12:30');assert.equal(Number(m.store.get('instance#'+SPOT).firstInServiceAt.N),jst('12:30:05'));
+  noCool(ticks['13:00:05'],'13:00');assert.ok(!ticks['13:00:05'].trace.includes('SelectFailback'),'odStartedAt + 60 minutes is 13:05:42');
+  assert.ok(failedBack(ticks['13:30:05']),ticks['13:30:05'].trace.join(','));assert.equal(ticks['13:30:05'].s.status,'PASS');assert.equal(m.o.holder,SPOT);assert.equal(m.o.odState,'stopped');
+  assert.ok(!m.writes.some(x=>x.operation==='setDesiredCapacity'),'the Spot is never scaled in')});
+ await test('#154 12-10 15:00 replay: a failure, a success and a replacement after an interruption keep the Spot; the 15:30 tick fails back',async()=>{
+  const m=odActiveAt(jst('14:00:00'),{desired:0,spotLaunchAt:jst('14:28:51'),day:{cooldownUntil:{N:String(jst('13:30:09'))},launchWindowStart:{N:String(jst('12:08:40'))},launchCount:{N:'6'},abandonCount:{N:'0'}}});
+  const r0=await supervisedTick(m,jst('14:00:05'));assert.ok(resumedSpot(r0),'a cooldown written by the old code still resumes: '+r0.trace.join(','));assert.equal(day(m).launchFailures.N,'0');assert.ok(num(m,'launchFailuresSince')>=jst('14:00:08'));
+  m.o.spots=[];assert.equal((await launchRun(m,jst('14:00:21'),false)).status,'PASS');assert.equal(day(m).launchFailures.N,'1');
+  m.o.spots=[SPOT_B];await launchRun(m,jst('14:06:05'),true,{instance:SPOT_B});assert.equal(day(m).launchFailures.N,'0');
+  // 14:26:34 interruption warning of that Spot; the group replaces it (launch 14:28:51, InService 14:33:20).
+  m.o.spots=[SPOT];await launchRun(m,jst('14:33:20'),true);assert.equal(day(m).launchSuccesses.N,'2');assert.equal(day(m).launchCount.N,'3');
+  m.now=jst('14:54:57');assert.equal((await guardRun(m,guardSignal(m,'EC2 Instance Rebalance Recommendation',SPOT),'rebalance')).status,'PASS');assert.equal(Number(m.store.get('instance#'+SPOT).rebalanceAt.N),jst('14:54:57'));
+  const t1=await supervisedTick(m,jst('15:00:05'));noCool(t1,'15:00');assert.ok(!failedBack(t1),'the settle (15 minutes) and the rebalance (30 minutes) are not over');
+  const t2=await supervisedTick(m,jst('15:30:05'));assert.ok(failedBack(t2),t2.trace.join(','));assert.equal(m.o.holder,SPOT)});
+ await test('#154 12-10 17:00 replay: five failures between two successes keep the Spot; the 17:30 tick fails back',async()=>{
+  const m=odActiveAt(jst('16:30:00'),{desired:0,spotLaunchAt:jst('16:41:55'),day:{cooldownUntil:{N:String(jst('16:00:09'))},launchWindowStart:{N:String(jst('14:00:08'))},launchCount:{N:'3'},abandonCount:{N:'0'}}});
+  assert.ok(resumedSpot(await supervisedTick(m,jst('16:30:05'))));
+  m.o.spots=[SPOT_B];await launchRun(m,jst('16:35:15'),true,{instance:SPOT_B});
+  // 16:38:29 interruption warning of that Spot; five replacement launches fail (16:41:12-16:41:54).
+  m.o.spots=[];for(const t of ['16:41:12','16:41:22','16:41:33','16:41:43','16:41:54'])await launchRun(m,jst(t),false);assert.equal(day(m).launchFailures.N,'5');
+  m.o.spots=[SPOT];await launchRun(m,jst('16:46:57'),true);assert.equal(day(m).launchFailures.N,'0');assert.equal(day(m).launchSuccesses.N,'2');assert.equal(day(m).launchCount.N,'7');
+  const t1=await supervisedTick(m,jst('17:00:05'));noCool(t1,'17:00');const t2=await supervisedTick(m,jst('17:30:05'));assert.ok(failedBack(t2),t2.trace.join(','));assert.equal(m.o.holder,SPOT)});
+ await test('#154 12-09 replay: three failures then a success at starts=3 neither cool the Spot down nor resume it nor fail back (the Spot is left to day-close)',async()=>{
+  const m=odActiveAt(jst('13:23:00'),{odStartedAt:jst('13:21:50'),starts:3,spotLaunchAt:jst('13:24:25')});
+  for(const t of ['13:24:01','13:24:12','13:24:22'])await launchRun(m,jst(t),false);assert.equal(day(m).launchFailures.N,'3');
+  m.o.spots=[SPOT];await launchRun(m,jst('13:24:32'),true);assert.equal(day(m).launchFailures.N,'0');
+  for(const t of ['13:30:05','14:00:05','14:30:05','15:00:05','15:30:05']){const x=await supervisedTick(m,jst(t));noCool(x,t);assert.ok(!x.trace.includes('ResumePath')&&!x.trace.includes('SelectFailback'),t)}
+  assert.ok(!m.writes.some(x=>x.operation==='setDesiredCapacity'));assert.equal(m.o.holder,OD)});
+ // A. Counting.
+ await test('#154 real launch failures only: the first tick cools down; D3 resumes at the first tick 60 minutes after the last failure (13:30, not 14:00)',async()=>{const{m,ticks}=await failuresOnly();
+  assert.ok(scaledIn(ticks['12:30:05']),ticks['12:30:05'].trace.join(','));
+  assert.ok(!resumedSpot(ticks['13:00:05'])&&!scaledIn(ticks['13:00:05'])&&!ticks['13:00:05'].trace.includes('ResumePath'),'13:00 is inside 12:10:13 + 60 minutes');assert.ok(resumedSpot(ticks['13:30:05']),ticks['13:30:05'].trace.join(','));
+  assert.equal(day(m).cooldownUntil.N,'0');assert.equal(day(m).launchFailures.N,'0');assert.equal(day(m).launchFailureTimes.S,'')});
+ await test('#154 D3: cooldownUntil is the last real failure + 60 minutes, whatever the tick that records it',async()=>{const{m}=await failuresOnly(undefined,{ticks:['12:30:05']});assert.equal(num(m,'cooldownUntil'),jst('12:10:13')+3600000)});
+ await test('#154 D3: with 200 ms per AWS call (the drift that made 60 minutes 90), the cooldown still ends at the 13:30 tick',async()=>{const{ticks}=await failuresOnly(undefined,{ticks:['12:30:05','13:00:05','13:30:05'],stepMs:200});assert.ok(scaledIn(ticks['12:30:05']));assert.ok(!resumedSpot(ticks['13:00:05']));assert.ok(resumedSpot(ticks['13:30:05']),ticks['13:30:05'].trace.join(','))});
+ await test('#154 a success resets the failures: two, a success, two more is no cooldown; the third after the success is',async()=>{const m=odActiveAt(jst('12:08:00'));
+  for(const[t,ok]of [['12:08:39',false],['12:08:50',false],['12:09:10',true],['12:09:30',false],['12:09:40',false]]){m.o.spots=ok?[SPOT_B]:[];await launchRun(m,jst(t),ok,{instance:SPOT_B})}
+  assert.equal(day(m).launchFailures.N,'2');noCool(await supervisedTick(m,jst('12:30:05')),'two failures after the success');
+  await launchRun(m,jst('12:31:00'),false);assert.equal(day(m).launchFailures.N,'3');const x=await supervisedTick(m,jst('13:00:05'));assert.ok(scaledIn(x),x.trace.join(','))});
+ await test('#154 a redelivered launch event (same id) is refused by its run# item and counts nothing twice',async()=>{const m=odActiveAt(jst('12:08:00'));
+  await launchRun(m,jst('12:08:39'),false,{id:'MOCK-dup-fail'});const before=structuredClone(day(m)),n=m.writes.length;
+  const r=await launchRun(m,jst('12:08:39'),false,{id:'MOCK-dup-fail',processedAt:jst('12:08:45')});assert.equal(r.status,'FAIL');assert.deepEqual(day(m),before);assert.equal(m.writes.length,n);
+  m.o.spots=[SPOT];await launchRun(m,jst('12:09:00'),true,{id:'MOCK-dup-ok'});await launchRun(m,jst('12:09:00'),true,{id:'MOCK-dup-ok',processedAt:jst('12:09:09')});assert.equal(day(m).launchSuccesses.N,'1');assert.equal(day(m).launchCount.N,'2')});
+ await test('#154 out of order: a failure older than a recorded success is not counted; a success older than a recorded failure does not reset it',async()=>{
+  const a=odActiveAt(jst('12:08:00'));await launchRun(a,jst('12:09:00'),true,{processedAt:jst('12:09:05')});await launchRun(a,jst('12:08:55'),false,{processedAt:jst('12:09:10')});
+  assert.equal(day(a).launchFailures.N,'0');assert.equal(Number(day(a).lastLaunchFailureAt.N),jst('12:08:55'),'the failure is still the latest failure seen');
+  const b=odActiveAt(jst('12:08:00'));await launchRun(b,jst('12:09:00'),false,{processedAt:jst('12:09:05')});await launchRun(b,jst('12:08:55'),true,{processedAt:jst('12:09:10')});
+  assert.equal(day(b).launchFailures.N,'1');assert.equal(day(b).launchFailureTimes.S,String(jst('12:09:00')));assert.equal(Number(day(b).launchFailuresSince.N),jst('12:08:55'))});
+ await test('#154 out of order: F(1) F(4) S(3) F(2) processed in that order leaves exactly the one failure after the success',async()=>{const m=odActiveAt(jst('12:08:00')),at=s=>jst('12:10:0'+s);let p=jst('12:10:10');
+  for(const[s,ok]of [[1,false],[4,false],[3,true],[2,false]])await launchRun(m,at(s),ok,{processedAt:p+=1000});
+  assert.equal(day(m).launchFailures.N,'1');assert.equal(day(m).launchFailureTimes.S,String(at(4)));assert.equal(Number(day(m).launchFailuresSince.N),at(3));assert.equal(Number(day(m).lastLaunchFailureAt.N),at(4));assert.equal(Number(day(m).lastLaunchEventAt.N),at(4))});
+ await test('#154 an event time ahead of the run is capped at the run time',async()=>{const m=odActiveAt(jst('12:08:00'));await launchRun(m,jst('12:09:30'),false,{processedAt:jst('12:09:00')});
+  assert.equal(Number(day(m).lastLaunchEventAt.N),jst('12:09:00'));assert.equal(day(m).launchFailureTimes.S,String(jst('12:09:00')))});
+ await test('#154 failures of an expired window are dropped with the window; launchCount and abandonCount restart as before',async()=>{
+  const m=odActiveAt(jst('13:20:00'),{day:{launchWindowStart:{N:String(jst('12:08:40'))},launchCount:{N:'9'},abandonCount:{N:'1'},launchFailures:{N:'2'},launchFailureTimes:{S:jst('12:09:00')+','+jst('12:10:00')},launchSuccesses:{N:'2'}}});
+  await launchRun(m,jst('13:20:00'),false);assert.equal(day(m).launchFailures.N,'1');assert.equal(day(m).launchCount.N,'1');assert.equal(day(m).abandonCount.N,'0');assert.equal(day(m).launchSuccesses.N,'0');assert.equal(Number(day(m).launchWindowStart.N),jst('13:20:01.500'))});
+ await test('#154 the failure times keep the newest ten (launchFailures is exact up to ten)',async()=>{const m=odActiveAt(jst('12:08:00'));for(let i=0;i<12;i++)await launchRun(m,jst('12:09:00')+i*10000,false);
+  assert.equal(day(m).launchFailures.N,'10');assert.deepEqual(day(m).launchFailureTimes.S.split(',').map(Number),Array.from({length:10},(_,i)=>jst('12:09:00')+(i+2)*10000))});
+ // A. Churn and abandon.
+ await test('#154 churn: three successes in the window with no Spot to keep cool down; the cooldown ends 60 minutes after the last launch event',async()=>{const{m,tick}=await churn();assert.ok(scaledIn(tick),tick.trace.join(','));assert.equal(num(m,'cooldownUntil'),jst('12:20:00')+3600000)});
+ await test('#154 churn with the third Spot healthy in its grace: no cooldown, SelectFailback is still evaluated',async()=>{const{tick}=await churn(undefined,{protect:true});noCool(tick,'protected');assert.ok(tick.trace.includes('SelectFailback'),tick.trace.join(','))});
+ await test('#154 two abandoned launches cool down as before; the cooldown ends 60 minutes after the last of them',async()=>{const{m,ticks}=await failuresOnly(undefined,{times:['12:08:39','12:09:25'],ticks:['12:30:05'],abandon:true});
+  assert.equal(day(m).abandonCount.N,'2');assert.equal(day(m).launchFailures.N,'2');assert.ok(scaledIn(ticks['12:30:05']));assert.equal(num(m,'cooldownUntil'),jst('12:09:25')+3600000)});
+ // B. Readiness grace.
+ await test('#154 grace: a healthy Spot InService for 49:59 is kept and SelectFailback is evaluated; at 50:00 the cooldown takes it',async()=>{
+  const kept=graceFixture({inServiceFor:2999999}),r=await superviseNow(kept);assert.equal(r.status,'PASS',kept.trace.join(','));assert.ok(!kept.trace.includes('CooldownPath'));assert.ok(kept.trace.includes('FallbackOdRefresh'),'odStartedAt + 60 minutes is not over: no failback yet, no wait either');assert.ok(!kept.writes.some(x=>x.operation==='setDesiredCapacity'));
+  const gone=graceFixture({inServiceFor:3000000}),r2=await superviseNow(gone);assert.equal(r2.status,'PASS',gone.trace.join(','));assert.equal(gone.o.desired,0,'no endless grace')});
+ await test('#154 grace: inside it the normal failback path runs at once when its conditions hold',async()=>{const m=graceFixture({inServiceFor:960000,odStartedAt:fixed-3600001});const r=await superviseNow(m);assert.equal(r.status,'PASS',m.trace.join(','));assert.ok(m.trace.includes('FailbackMode'));assert.equal(m.o.holder,SPOT)});
+ for(const[label,over]of [
+  ['an interruption notice',{record:{interruptionAt:{N:String(fixed-60000)}}}],
+  ['a terminating notice',{record:{terminatingAt:{N:String(fixed-60000)}}}],
+  ['a rebalance under 30 minutes old',{record:{rebalanceAt:{N:String(fixed-1800000)}}}],
+  ['starts=3',{starts:3}],['failbacks=2',{failbacks:2}],['an active failbackBanUntil',{day:{failbackBanUntil:{N:String(fixed+1)}}}],['the standby hold',{hold:true}],
+  ['a foreign instance profile',{badSpotProfile:true}],['after 21:00',{now:jst('21:00:00')}]])
+  await test('#154 grace does not protect a Spot with '+label,async()=>{const m=graceFixture({inServiceFor:1200000,...over});if(over.record&&'firstInServiceAt' in over.record)delete m.store.get('instance#'+SPOT).firstInServiceAt;
+   const r=await superviseNow(m);assert.ok(m.trace.includes('CooldownPath'),m.trace.join(','));if(label==='a foreign instance profile')assert.equal(r.status,'FAIL','CooldownReIpGate still refuses a foreign host');else assert.equal(m.o.desired,0)});
+ await test('#154 grace with a rebalance just over 30 minutes old still protects',async()=>{const m=graceFixture({inServiceFor:1200000,record:{rebalanceAt:{N:String(fixed-1800001)}}});await superviseNow(m);assert.ok(!m.trace.includes('CooldownPath'),m.trace.join(','))});
+ await test('#154 readiness failure is not hidden: the failback fails, failbackBanUntil is set, and the Spot is no longer protected',async()=>{
+  const m=graceFixture({inServiceFor:960000,odStartedAt:fixed-3600001,commandFailAt:['FailbackE2e']});const r=await superviseNow(m);assert.equal(r.status,'FAIL');assert.equal(m.o.holder,OD);assert.ok(num(m,'failbackBanUntil')>fixed);
+  m.store.get('mode').state.S='od-active';m.now=fixed+1800000;m.o.commandFailAt=[];const from=m.trace.length;await superviseNow(m,undefined,'after-ban');const after=m.trace.slice(from);assert.ok(after.includes('CooldownPath'),after.join(','));assert.equal(m.o.desired,0,'the ban ends the protection: the cooldown applies')});
+ // C. No resume when a failback is impossible.
+ for(const[label,opts,resume]of [['starts=3',{starts:3},false],['failbacks=2',{failbacks:2},false],['failbacks=1 (control)',{failbacks:1},true],
+  ['an active failbackBanUntil',{day:{failbackBanUntil:{N:String(jst('15:00:00'))}}},false]])
+  await test('#154 no ResumeSpot when a failback is impossible: '+label,async()=>{const{m,ticks}=await failuresOnly(undefined,{ticks:['12:30:05','13:30:05','14:00:05','14:30:05'],...opts});
+   assert.ok(scaledIn(ticks['12:30:05']),ticks['12:30:05'].trace.join(','));const any=Object.values(ticks).some(resumedSpot);assert.equal(any,resume,label);if(!resume)assert.ok(num(m,'cooldownUntil')>0,'the cooldown stays until day-close')});
+ await test('#154 the ban passing lets the cooldown resume at a later tick',async()=>{const{ticks}=await failuresOnly(undefined,{ticks:['12:30:05','13:30:05','15:00:05'],day:{failbackBanUntil:{N:String(jst('14:00:00'))}}});
+  assert.ok(!resumedSpot(ticks['13:30:05']));assert.ok(resumedSpot(ticks['15:00:05']))});
+ // D3 boundary: the Supervision evaluates now >= cooldownUntil.
+ for(const[label,delta,resume]of [['equal',0,true],['1 ms short',1,false]])await test('#154 D3 boundary: cooldownUntil '+label,async()=>{const m=odActiveAt(fixed,{desired:0,day:{cooldownUntil:{N:String(fixed+delta)}}});const r=await superviseNow(m,undefined,'boundary');assert.equal(r.status,'PASS',m.trace.join(','));assert.equal(m.trace.includes('ResumePath'),resume);assert.equal(m.o.desired,resume?1:0)});
+ await test('#154 ResetCooldown clears the failures and successes and moves launchFailuresSince to the resume',async()=>{const m=odActiveAt(fixed,{desired:0,day:{cooldownUntil:{N:String(fixed-1)},launchWindowStart:{N:String(fixed-1000)},launchFailures:{N:'5'},launchFailureTimes:{S:'1,2,3,4,5'},launchSuccesses:{N:'3'},launchFailuresSince:{N:'7'}}});await superviseNow(m);
+  assert.equal(day(m).launchFailures.N,'0');assert.equal(day(m).launchSuccesses.N,'0');assert.equal(day(m).launchFailureTimes.S,'');assert.equal(num(m,'launchFailuresSince'),fixed);assert.equal(num(m,'launchWindowStart'),fixed);
+  const late=await launchRun(m,fixed-30000,false,{processedAt:fixed+10000});assert.equal(late.status,'PASS');assert.equal(day(m).launchFailures.N,'0','a failure from before the resume is not counted')});
+ // Compatibility with a day item written by the current code.
+ await test('#154 compatibility: an old day item with launchCount=6 alone does not cool down',async()=>{const m=odActiveAt(fixed,{spots:[SPOT],day:{launchWindowStart:{N:String(fixed-600000)},launchCount:{N:'6'},abandonCount:{N:'0'}}});const r=await superviseNow(m);assert.equal(r.status,'PASS');assert.ok(!m.trace.includes('CooldownPath'));assert.equal(m.o.desired,1)});
+ await test('#154 compatibility: an old day item with abandonCount=2 cools down as before (now + 60 minutes, no failure time recorded)',async()=>{const m=odActiveAt(fixed,{day:{launchWindowStart:{N:String(fixed-600000)},launchCount:{N:'2'},abandonCount:{N:'2'}}});await superviseNow(m);assert.equal(m.o.desired,0);assert.equal(num(m,'cooldownUntil'),fixed+3600000)});
+ await test('#154 compatibility: the first event on an old item counts from zero and keeps launchCount',async()=>{const m=odActiveAt(fixed-1000,{day:{launchWindowStart:{N:String(fixed-600000)},launchCount:{N:'6'},abandonCount:{N:'0'}}});await launchRun(m,fixed,false);
+  assert.equal(day(m).launchCount.N,'7');assert.equal(day(m).launchFailures.N,'1');assert.equal(day(m).launchSuccesses.N,'0');assert.equal(num(m,'lastLaunchFailureAt'),fixed)});
+ // Holder and lease.
+ await test('#154 the cooldown never runs outside od-active: a Spot serving the address is never scaled in',async()=>{const md=fixture().store.get('mode');md.state.S='spot-active';md.scope.S='production';delete md.armedUntil;const m=fixture({mode:md,holder:SPOT,spots:[SPOT],desired:1,day:{pk:{S:LAUNCH_DAY},launchWindowStart:{N:String(fixed-600000)},launchFailures:{N:'5'},launchSuccesses:{N:'4'},abandonCount:{N:'3'}}});
+  await superviseNow(m);assert.ok(!m.trace.includes('CooldownPath'));assert.ok(!m.writes.some(x=>x.operation==='setDesiredCapacity'))});
+ await test('#154 a live foreign lease: the cooldown writes nothing and the lease is kept',async()=>{const m=graceFixture({inServiceFor:3000000});foreignLease(m,3600000);const r=await superviseNow(m);assert.equal(r.status,'FAIL');assert.ok(!m.writes.some(x=>x.operation==='setDesiredCapacity'));assert.equal(m.store.get('lock#runtime').owner.S.split(':').pop(),'guard')});
+ await test('#154 the launch tally writes only the day item under the lease, and the new read is read only',async()=>{const g=readDoc('origin-guard').States,o=readDoc('od-standby').States;
+  assert.equal(g.LaunchTally.Type,'Pass');assert.equal(g.ReadLaunchDay.Next,'LaunchTally');assert.equal(g.LaunchTally.Next,'RecordLaunchDay');const up=g.RecordLaunchDay.Arguments.TransactItems.at(-1).Update;assert.equal(up.Key.pk.S,'{% $dayKey %}');assert.ok(g.RecordLaunchDay.Arguments.TransactItems.some(x=>x.Update?.Key.pk.S==='lock#runtime'));
+  assert.equal(o.ReadCandidateRecord.Resource,'arn:aws:states:::dynamodb:getItem');assert.equal(o.ReadHold.Next,'ReadCandidateRecord');assert.equal(o.ReadCandidateRecord.Next,'ActionChoice')});
+ // R1/R2: a launch completing during a tick's cooldown decision (pre-merge finding, 2026-12-10).
+ const superseded=(x,label)=>{assert.equal(x.s.status,'PASS',label+': '+x.trace.join(','));assert.equal(x.trace.at(-1),'CooldownSuperseded',label);assert.ok(x.trace.includes('CooldownPath')&&x.trace.includes('CooldownRecheck'),label);
+  assert.ok(!scaledIn(x),label);assert.equal(day(x.m).cooldownUntil,undefined,label);assert.ok(!x.m.store.has('lock#runtime'),'the lease is released: '+label)};
+ const refused=(x,label)=>{assert.equal(x.s.status,'FAIL',label+': '+x.trace.join(','));assert.ok(!scaledIn(x),label);assert.equal(day(x.m).cooldownUntil,undefined,label);assert.ok(!x.m.store.has('lock#runtime'),'the lease is released: '+label)};
+ await test('#154 R0: a Spot InService before the tick is observed by origin-guard and kept by its grace',async()=>{const m=await racing();m.o.spotNeverReady=false;const x=await racingTick(m);noCool(x,'R0');assert.equal(Number(m.store.get('instance#'+SPOT).firstInServiceAt.N),jst('12:30:05'))});
+ await test('#154 R1: InService between the guard read and the Supervision read, no record yet: kept from its LaunchTime; the next tick observes it and the 13:30 tick fails back',async()=>{
+  const m=await racing(),x=await racingTick(m,undefined,{between:x=>{x.o.spotNeverReady=false}});noCool(x,'R1');assert.equal(m.store.get('instance#'+SPOT),undefined,'not observed by this tick');
+  const t1=await supervisedTick(m,jst('13:00:05'));noCool(t1,'13:00');assert.equal(Number(m.store.get('instance#'+SPOT).firstInServiceAt.N),jst('13:00:05'));
+  const t2=await supervisedTick(m,jst('13:30:05'));assert.ok(failedBack(t2),t2.trace.join(','));assert.equal(m.o.holder,SPOT);assert.ok(!m.writes.some(w=>w.operation==='setDesiredCapacity'))});
+ await test('#154 R2: the success tallied while the cooldown waits for the lease: CooldownRecheck supersedes it, nothing is written, the lease is released',async()=>{
+  const x=await raceWhile('tallied');assert.ok(x.trace.includes('BootstrapBusy')&&x.trace.includes('WaitLease'),'it waited for the lease');superseded(x,'R2');assert.equal(day(x.m).launchFailures.N,'0');assert.equal(x.m.o.desired,1)});
+ await test('#154 R2: the Spot InService during the wait, its success not delivered yet: kept from its LaunchTime by the recheck',async()=>{const x=await raceWhile('in-service');superseded(x,'in service');assert.equal(day(x.m).launchFailures.N,'3')});
+ await test('#154 R2: the success tallied during the wait for a Spot interrupted since: superseded by the day read under the lease',async()=>{const x=await raceWhile('tallied-interrupted');assert.ok(x.m.store.get('instance#'+SPOT).interruptionAt);superseded(x,'tallied, interrupted')});
+ await test('#154 the mode moved during the wait (a failback took the address to the Spot): superseded, nothing written',async()=>{const x=await raceWhile('failed-back');superseded(x,'failed back');assert.equal(x.m.o.holder,SPOT)});
+ await test('#154 the mode left od-active during the wait, the Spot still Pending: superseded by the mode read under the lease',async()=>{const x=await raceWhile('degraded');superseded(x,'degraded')});
+ await test('#154 the address moved to the Spot during the wait, the mode unchanged: CooldownReIpGate still refuses; nothing written, the lease released',async()=>{const x=await raceWhile('address-moved');refused(x,'address moved');assert.ok(x.trace.includes('CooldownReIpGate'))});
+ await test('#154 the standby hold set during the wait: the Spot is not kept, the cooldown applies on the reads under the lease',async()=>{const x=await raceWhile('hold');assert.equal(x.s.status,'PASS',x.trace.join(','));assert.ok(scaledIn(x));assert.equal(num(x.m,'cooldownUntil'),jst('12:10:13')+3600000)});
+ await test('#154 an interruption notice recorded during the wait: the Spot is not kept, the cooldown applies',async()=>{const x=await raceWhile('interrupted');assert.ok(x.m.store.get('instance#'+SPOT).interruptionAt);assert.equal(x.s.status,'PASS',x.trace.join(','));assert.ok(scaledIn(x))});
+ await test('#154 a fourth failure tallied during the wait: the cooldown ends 60 minutes after it (the day read under the lease)',async()=>{const x=await raceWhile('fourth-failure');assert.ok(scaledIn(x),x.trace.join(','));assert.equal(day(x.m).launchFailures.N,'4');assert.equal(num(x.m,'cooldownUntil'),jst('12:30:09')+3600000)});
+ await test('#154 after the reads under the lease (residual): a Spot InService then is still scaled in, with the cooldown those reads justify; a launch tally cannot change the day under the lease',async()=>{
+  let tally;const m=await racing(),x=await racingTick(m,undefined,{at:'RecordCooldown',waiting:async x=>{x.o.spotNeverReady=false;const keep=x.now;tally=await launchRun(x,jst('12:30:09'),true);x.now=keep}});
+  // The mock does not interleave runs: the tally gives up at BootstrapBusy here, where it waits for the release in AWS.
+  assert.equal(tally.status,'FAIL');assert.ok(m.trace.includes('BootstrapBusy'));assert.equal(day(m).launchFailures.N,'3');assert.equal(x.s.status,'PASS',x.trace.join(','));assert.ok(scaledIn(x));assert.equal(num(m,'cooldownUntil'),jst('12:10:13')+3600000)});
+ await test('#154 a candidate read error before the lease fails the run: it is never read as a missing record, nothing is written',async()=>{
+  const m=unobserved(1200000);m.o.failAt='ReadCandidateRecord';const r=await superviseNow(m);assert.equal(r.status,'FAIL');assert.ok(!m.trace.includes('Bootstrap'));assert.ok(!m.writes.some(w=>w.operation==='setDesiredCapacity'||w.operation.startsWith('ddb:')));assert.ok(!m.store.has('lock#runtime'))});
+ await test('#154 a candidate read error under the lease fails the run: nothing is written and the lease is released',async()=>{const m=await racing();m.o.failAt='ReadCooldownRecord';const x=await racingTick(m);refused(x,'read error');assert.ok(x.trace.includes('ReadCooldownRecord'))});
+ await test('#154 a Spot no tick observes is kept from its LaunchTime, never longer: 49:59 kept, 50:00 cooled down',async()=>{
+  const kept=unobserved(2999999);await superviseNow(kept);assert.ok(!kept.trace.includes('CooldownPath'),kept.trace.join(','));assert.equal(kept.o.desired,1);
+  const gone=unobserved(3000000),r=await superviseNow(gone);assert.equal(r.status,'PASS',gone.trace.join(','));assert.equal(gone.o.desired,0,'no endless deferral')});
+ await test('#154 the record persistently missing: supervise runs that never see it observed keep the Spot only until LaunchTime + 50 minutes',async()=>{const at=fixed-3000000,m=unobserved(0,{now:at});
+  for(const[after,cool]of [[1200000,false],[2999999,false],[3000000,true]]){m.now=at+after;const from=m.trace.length;await superviseNow(m,undefined,'missing-'+after);assert.equal(m.trace.slice(from).includes('CooldownPath'),cool,String(after))}
+  assert.equal(m.store.get('instance#'+SPOT),undefined);assert.equal(m.o.desired,0)});
+ for(const[label,record,kept,launchedFor=1200000]of [['an interruption notice',{interruptionAt:{N:String(fixed-60000)}},false],['a terminating notice',{terminatingAt:{N:String(fixed-60000)}},false],
+  ['a rebalance under 30 minutes old',{rebalanceAt:{N:String(fixed-1800000)}},false],['a rebalance over 30 minutes old',{rebalanceAt:{N:String(fixed-1800001)}},true,2400000]])
+  await test('#154 a Spot with a record of signals only (no firstInServiceAt) and '+label+(kept?' is kept':' is not kept'),async()=>{const m=unobserved(launchedFor,{record});await superviseNow(m);assert.equal(m.trace.includes('CooldownPath'),!kept,m.trace.join(','))});
+ for(const[label,over]of [['two healthy Spots',{spots:[SPOT,SPOT_B]}],['a foreign instance profile',{badSpotProfile:true}],['starts=3',{starts:3}],['the standby hold',{hold:true}],['after 21:00',{now:jst('21:00:00')}]])
+  await test('#154 a missing record alone protects nothing: '+label,async()=>{const m=unobserved(1200000,over);await superviseNow(m);assert.ok(m.trace.includes('CooldownPath'),m.trace.join(','))});
+ await test('#154 recheck static: the same condition on reads under the lease only; a superseded run releases its own lease and writes nothing else',async()=>{const o=readDoc('od-standby').States;
+  const due=o.Supervision.Choices.find(c=>c.Next==='CooldownPath').Condition,again=o.CooldownRecheck.Choices[0].Condition,fresh={mode:'coolMode',day:'coolDay',hold:'coolHold',group:'coolGroup',instances:'coolInstances',candidateRecord:'coolRecord'};
+  assert.equal(again,due.replace(/\$(mode|day|hold|group|instances|candidateRecord)\b/g,(_,v)=>'$'+fresh[v]));assert.doesNotMatch(again,/\$(mode|day|hold|group|instances|candidateRecord)\b/);
+  assert.equal(o.CooldownRecheck.Choices.length,1);assert.equal(o.CooldownRecheck.Choices[0].Next,'CooldownReIpGate');assert.equal(o.CooldownRecheck.Default,'ReleaseCooldownSuperseded');
+  assert.deepEqual(o.ReleaseCooldownSuperseded,{...o.Release,Next:'CooldownSuperseded'});assert.deepEqual(o.CooldownSuperseded,{Type:'Succeed',Comment:o.CooldownSuperseded.Comment,Output:{outcome:'cooldown-superseded'}});
+  assert.equal(o.PathChoice.Choices.find(c=>c.Condition==="{% $path='cooldown' %}").Next,'ReadCooldownDay');
+  const reads=['ReadCooldownDay','ReadCooldownHold','ReadCooldownMode','ReadCooldownGroup','ReadCooldownInstances','ReadCooldownRecord'];
+  for(const[i,n]of reads.entries()){assert.match(o[n].Resource,/:(getItem|describeAutoScalingGroups|describeInstances)$/,n);assert.equal(o[n].Next,reads[i+1]??'CooldownRecheck',n);assert.deepEqual(o[n].Catch,[{ErrorEquals:['States.ALL'],Next:'Failure'}],n)}
+  assert.equal(o.ReadCooldownRecord.Arguments.Key.pk.S,o.ReadCandidateRecord.Arguments.Key.pk.S.replaceAll('$group','$coolGroup'));
+  const until=o.RecordCooldown.Arguments.TransactItems.at(-1).Update.ExpressionAttributeValues[':until'].N;assert.match(until,/\$coolDay\./);assert.doesNotMatch(until,/\$day\b/);
+  // DynamoDB is written only by transactions, and every one that writes the day item holds the lease: no other run changes
+  // the day while the lease is held. (CloseMode alone takes the mode without the lease; the fences then refuse.)
+  let dayWriters=0;for(const name of ['origin-guard','od-standby','day-open','day-close','ready-check'])for(const[n,st]of Object.entries(readDoc(name).States)){const r=st.Resource??'';if(!r.includes('dynamodb'))continue;
+   assert.match(r,/(dynamodb:getItem|dynamodb:transactWriteItems)$/,name+' '+n);if(!r.endsWith('transactWriteItems'))continue;
+   if(!st.Arguments.TransactItems.some(x=>{const v=x.Update??x.Put??x.Delete,k=(v?.Key??v?.Item)?.pk?.S??'';return k.includes('$dayKey')||k.startsWith('day#')}))continue;dayWriters++;
+   assert.ok(st.Arguments.TransactItems.some(x=>(x.Update??x.Delete)?.Key?.pk?.S==='lock#runtime'||x.Put?.Item?.pk?.S==='lock#runtime'),name+' '+n)}
+  assert.ok(dayWriters>=5,'the day writers are found: '+dayWriters)});
+ // A and B once more on the final build: event time and order, and the grace around the OD minimum run time.
+ const runAt=async(m,t,ok,{at,...o}={})=>{const r=await launchRun(m,jst(t),ok,{...o,processedAt:at?jst(at):undefined});assert.equal(r.status,'PASS',t+' '+m.trace.slice(-4).join(','));return r};
+ for(const order of [[false,true],[true,false]])await test('#154 A1 a failure and a success in the same second count as the success ('+order.map(x=>x?'success':'failure').join(' then ')+')',async()=>{
+  const m=odActiveAt(jst('12:08:00'));await runAt(m,'12:08:39',false);await runAt(m,'12:09:02',false);for(const[i,ok]of order.entries())await runAt(m,'12:10:13',ok,{id:'same-'+i,at:i?'12:10:15':'12:10:14'});
+  assert.equal(day(m).launchFailures.N,'0');assert.equal(day(m).launchSuccesses.N,'1');assert.equal(num(m,'launchFailuresSince'),jst('12:10:13'));noCool(await supervisedTick(m,jst('12:30:05')),'A1')});
+ await test('#154 A2 an old failure delivered after the success is not counted; three later failures cool down until 60 minutes after the last',async()=>{const m=odActiveAt(jst('12:08:00'));for(const t of ['12:08:39','12:09:02','12:09:25'])await runAt(m,t,false);
+  m.o.spots=[SPOT_B];await runAt(m,'12:11:10',true,{instance:SPOT_B});m.o.spots=[];await runAt(m,'12:10:50',false,{at:'12:11:30'});assert.equal(day(m).launchFailures.N,'0');
+  await runAt(m,'12:12:00',false);await runAt(m,'12:12:30',false);noCool(await supervisedTick(m,jst('12:30:05')),'two new failures');
+  await runAt(m,'12:31:00',false);const x=await supervisedTick(m,jst('13:00:05'));assert.ok(scaledIn(x),x.trace.join(','));assert.equal(num(m,'cooldownUntil'),jst('12:31:00')+3600000)});
+ await test('#154 A3 an old success delivered after newer failures counts only the failures after it',async()=>{const m=odActiveAt(jst('12:08:00'));for(const t of ['12:08:39','12:09:02','12:09:25'])await runAt(m,t,false);
+  await runAt(m,'12:08:50',true,{at:'12:09:40',instance:SPOT_B});assert.equal(day(m).launchFailures.N,'2');assert.equal(num(m,'launchFailuresSince'),jst('12:08:50'));noCool(await supervisedTick(m,jst('12:30:05')),'A3')});
+ await test('#154 A4 late events from an expired window count in the window they are processed in, as launchCount and abandonCount always did (failures, churn, abandon)',async()=>{
+  const m=odActiveAt(jst('10:59:00'),{odStartedAt:jst('10:55:00')});for(const t of ['11:00:00','11:00:30','11:01:00'])await runAt(m,t,false);
+  await runAt(m,'11:58:00',false,{at:'12:01:00'});assert.equal(num(m,'launchWindowStart'),jst('12:01:00'));assert.equal(day(m).launchCount.N,'1');assert.equal(day(m).launchFailures.N,'1');
+  await runAt(m,'12:00:30',true,{at:'12:02:00',instance:SPOT_B});await runAt(m,'12:01:30',false,{at:'12:02:30',abandon:true});
+  assert.equal(day(m).launchCount.N,'3');assert.equal(day(m).launchSuccesses.N,'1');assert.equal(day(m).abandonCount.N,'1');assert.equal(day(m).launchFailures.N,'1');noCool(await supervisedTick(m,jst('12:30:05')),'A4')});
+ await test('#154 A5 a cooldownUntil already past when it is written: the Spot is scaled in and the next tick resumes, over 60 minutes after the last failure',async()=>{
+  const m=odActiveAt(jst('13:00:00'),{odStartedAt:jst('11:00:00'),day:{launchWindowStart:{N:String(jst('12:05:00'))},launchCount:{N:'3'},abandonCount:{N:'0'},launchFailures:{N:'3'},launchFailureTimes:{S:[jst('11:46:00'),jst('11:47:00'),jst('11:48:00')].join(',')},launchFailuresSince:{N:'0'},launchSuccesses:{N:'0'},lastLaunchFailureAt:{N:String(jst('11:48:00'))},lastLaunchEventAt:{N:String(jst('11:48:00'))}}});
+  assert.ok(scaledIn(await supervisedTick(m,jst('13:00:05'))));assert.equal(num(m,'cooldownUntil'),jst('12:48:00'));const y=await supervisedTick(m,jst('13:30:05'));assert.ok(resumedSpot(y),y.trace.join(','));assert.equal(day(m).cooldownUntil.N,'0')});
+ await test('#154 A6 stale failures delivered after the resume are not counted',async()=>{const{m,ticks}=await failuresOnly(undefined,{ticks:['12:30:05','13:00:05','13:30:05']});assert.ok(resumedSpot(ticks['13:30:05']));const since=num(m,'launchFailuresSince');
+  for(const[t,at]of [['13:25:00','13:31:00'],['13:26:00','13:31:10'],['13:27:00','13:31:20']])await runAt(m,t,false,{at});assert.equal(day(m).launchFailures.N,'0');assert.equal(num(m,'launchFailuresSince'),since);noCool(await supervisedTick(m,jst('14:00:05')),'A6')});
+ await test('#154 A8 abandons are not cleared by a later success; two of them cool down until 60 minutes after the last',async()=>{const m=odActiveAt(jst('12:08:00'));await runAt(m,'12:08:39',false,{abandon:true});await runAt(m,'12:09:25',false,{abandon:true});
+  m.o.spots=[SPOT_B];await runAt(m,'12:10:00',true,{instance:SPOT_B});assert.equal(day(m).abandonCount.N,'2');assert.equal(day(m).launchFailures.N,'0');m.o.spots=[];
+  const x=await supervisedTick(m,jst('12:30:05'));assert.ok(scaledIn(x),x.trace.join(','));assert.equal(num(m,'cooldownUntil'),jst('12:09:25')+3600000)});
+ await test('#154 B1 a lost success: the grace keeps the Spot at 12:30 and 13:00 (OD minimum run time) and the 13:30 tick fails back',async()=>{const m=odActiveAt(jst('12:08:00'),{spotLaunchAt:jst('12:09:40')});for(const t of ['12:08:39','12:09:25','12:10:13'])await runAt(m,t,false);m.o.spots=[SPOT];
+  noCool(await supervisedTick(m,jst('12:30:05')),'12:30');const t2=await supervisedTick(m,jst('13:00:05'));noCool(t2,'13:00');assert.ok(!t2.trace.includes('SelectFailback'));const t3=await supervisedTick(m,jst('13:30:05'));assert.ok(failedBack(t3),t3.trace.join(','));assert.equal(m.o.holder,SPOT)});
+ await test('#154 B2 (documented limit): past the grace, a supervise inside a still current window cools the Spot down; the ticks alone fail back',async()=>{
+  const setup=async()=>{const m=odActiveAt(jst('12:24:00'),{odStartedAt:jst('12:20:00'),spotLaunchAt:jst('12:27:30')});for(const t of ['12:25:00','12:26:00','12:27:00'])await runAt(m,t,false);m.o.spots=[SPOT];
+   noCool(await supervisedTick(m,jst('12:30:05')),'12:30');noCool(await supervisedTick(m,jst('13:00:05')),'13:00');return m};
+  const m=await setup(),e=await supervisedTick(m,jst('13:21:00'));assert.ok(scaledIn(e),e.trace.join(','));assert.equal(num(m,'cooldownUntil'),jst('12:27:00')+3600000);
+  const t=await setup(),x=await supervisedTick(t,jst('13:30:05'));assert.ok(failedBack(x),x.trace.join(','));assert.ok(!scaledIn(x))});
 }
 // origin-guard on the notice inside another run: conflicts apply to this run only.
 const noticeRunAt=async(m,conflicts)=>{const saved=m.o.conflicts;m.o.conflicts={...conflicts};const r=await noticeRun(m);m.o.conflicts=saved;return r};

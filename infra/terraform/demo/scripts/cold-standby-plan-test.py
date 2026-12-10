@@ -1202,7 +1202,7 @@ class EntryTests(unittest.TestCase):
 
     def call(self, *argv, demo=None):
         """Every mode before the cutover is judged against the source it was planned from, where the new schedules
-        and rules are DISABLED; p3c, p3c1, p3c2 and cognito against today's. demo= runs the gate on another source tree instead."""
+        and rules are DISABLED; p3c, p3c1, p3c2, p3c3 and cognito against today's. demo= runs the gate on another source tree instead."""
         stdout, stderr = io.StringIO(), io.StringIO()
         live_export = G.exporter.export
         with contextlib.ExitStack() as stack:
@@ -1211,7 +1211,7 @@ class EntryTests(unittest.TestCase):
             stack.enter_context(mock.patch.object(sys, "stderr", stderr))
             if demo is not None:
                 stack.enter_context(mock.patch.object(G.exporter, "DEMO", demo))
-            elif argv[:1] not in (("p3c",), ("p3c1",), ("p3c2",), ("cognito",)):
+            elif argv[:1] not in (("p3c",), ("p3c1",), ("p3c2",), ("p3c3",), ("cognito",)):
                 stack.enter_context(mock.patch.object(G.exporter, "export", side_effect=lambda *a, **k: inert(live_export(*a, **k))))
             code = G.main(["cold-standby-plan-gate.py", *argv])
         return code, stdout.getvalue(), stderr.getvalue()
@@ -2801,6 +2801,7 @@ def suite():
                                unittest.defaultTestLoader.loadTestsFromTestCase(P3rTests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(P3c1Tests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(P3c2Tests),
+                               unittest.defaultTestLoader.loadTestsFromTestCase(P3c3Tests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(CutoverDriftTests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(CognitoTests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(EntryTests)])
@@ -3709,6 +3710,46 @@ def without_superseded(address, definition):
     return json.dumps(document)
 
 
+# The next change (#154): the Spot launch loop breaker on origin_guard and od_standby. The definitions P3-c2 left are the
+# reviewed source without it, undone here by its own edits (not read from the gate) and anchored to main's render:
+# P3C1_REVIEWED for origin_guard and SUPERSEDED_REVIEWED for od_standby. p3c3 is the mode of its own (P3c3Tests).
+LAUNCH_BREAKER_REVIEWED = {GUARD: "fa65e62e59bf2f8ab38e27d025c81a1d8129adf8e93c512d83f664143a6a5f03",
+                           STANDBY: "3f81c4e5e915cd8061f4bce75bd233df486aa293a379cd516d2b841dcee07296"}
+LAUNCH_BREAKER_BEFORE = {
+    "RecordLaunchDay": {"UpdateExpression": "SET launchWindowStart=:window, launchCount=:count, abandonCount=:abandon, #ttl=:ttl", "ExpressionAttributeValues": {":window": {"N": "{% $string($exists($launchDay.launchWindowStart.N) and $number($launchDay.launchWindowStart.N)>$millis()-3600000 ? $number($launchDay.launchWindowStart.N) : $millis()) %}"}, ":count": {"N": "{% $string(($exists($launchDay.launchWindowStart.N) and $number($launchDay.launchWindowStart.N)>$millis()-3600000 ? $number($launchDay.launchCount.N) : 0)+1) %}"}, ":abandon": {"N": "{% $string(($exists($launchDay.launchWindowStart.N) and $number($launchDay.launchWindowStart.N)>$millis()-3600000 and $exists($launchDay.abandonCount.N) ? $number($launchDay.abandonCount.N) : 0)+($event.\"detail-type\"='EC2 Instance Launch Unsuccessful' and $contains($lowercase(($exists($event.detail.StatusMessage) ? $string($event.detail.StatusMessage) : '') & ' ' & ($exists($event.detail.Cause) ? $string($event.detail.Cause) : '')),'abandon') ? 1 : 0)) %}"}, ":ttl": {"N": "{% $string($floor($millis()/1000)+172800) %}"}}},
+    "ResumePath": "{% $mode.state.S='od-active' and $exists($day.cooldownUntil.N) and $number($day.cooldownUntil.N)>0 and $number($day.cooldownUntil.N)<=$millis() and $fromMillis($millis(),'[H01]:[m01]','+0900')<'21:00' %}",
+    "CooldownPath": "{% $mode.state.S='od-active' and $number($day.launchWindowStart.N)>$millis()-3600000 and ($number($day.launchCount.N)>=3 or $number($day.abandonCount.N)>=2) %}",
+    "RecordCooldown": {":until": {"N": "{% $string($millis()+3600000) %}"}},
+    "ResetCooldown": {"UpdateExpression": "SET cooldownUntil=:zero, launchCount=:zero, abandonCount=:zero, launchWindowStart=:now", "ExpressionAttributeValues": {":zero": {"N": "0"}, ":now": {"N": "{% $string($millis()) %}"}}}}
+
+
+def without_launch_breaker(address, definition):
+    """The definition P3-c2 left: the reviewed source without the #154 state and edits."""
+    document = json.loads(definition)
+    states = document["States"]
+
+    def day(name):
+        updates = [item["Update"] for item in states[name]["Arguments"]["TransactItems"] if item.get("Update", {}).get("Key") == {"pk": {"S": "{% $dayKey %}"}}]
+        assert len(updates) == 1, name
+        return updates[0]
+    if address == GUARD:
+        del states["LaunchTally"]
+        states["ReadLaunchDay"]["Next"] = "RecordLaunchDay"
+        day("RecordLaunchDay").update(LAUNCH_BREAKER_BEFORE["RecordLaunchDay"])
+    elif address == STANDBY:
+        for name in ("ReadCandidateRecord", "ReadCooldownDay", "ReadCooldownHold", "ReadCooldownMode", "ReadCooldownRecord", "CooldownRecheck", "ReleaseCooldownSuperseded", "CooldownSuperseded"):
+            del states[name]
+        states["ReadHold"]["Next"] = "ActionChoice"
+        next(choice for choice in states["PathChoice"]["Choices"] if choice["Condition"] == "{% $path='cooldown' %}")["Next"] = "ReadCooldownGroup"
+        states["ReadCooldownInstances"]["Next"] = "CooldownReIpGate"
+        for choice in states["Supervision"]["Choices"]:
+            if choice["Next"] in ("ResumePath", "CooldownPath"):
+                choice["Condition"] = LAUNCH_BREAKER_BEFORE[choice["Next"]]
+        day("RecordCooldown")["ExpressionAttributeValues"] = LAUNCH_BREAKER_BEFORE["RecordCooldown"]
+        day("ResetCooldown").update(LAUNCH_BREAKER_BEFORE["ResetCooldown"])
+    return json.dumps(document)
+
+
 def p3c1_stored(address, edit=None, source=None):
     """What the P3-c state holds before P3-c1: the reviewed source (or `source`) without the adoption states and branches,
     without the Ec2.Ec2Exception catch, and with the orphan quiet time from the start alone; then any further edit."""
@@ -3830,18 +3871,22 @@ class P3c1Tests(CutoverCase):
 
     def test_the_transition_is_from_main_to_the_reviewed_source(self):
         for address in (GUARD, STANDBY):
-            applied = without_superseded(address, RENDERED_LIVE["resources"][address]["definition"])
+            applied = without_superseded(address, without_launch_breaker(address, RENDERED_LIVE["resources"][address]["definition"]))
             self.assertEqual(canonical_digest(p3c1_stored(address, source=applied)), P3C1_MAIN[address], address)
             self.assertEqual(canonical_digest(applied), P3C1_REVIEWED[address], address)
             # The gate undoes exactly this change.
             self.assertEqual(G.p3c1_previous(address, json.loads(applied)), json.loads(p3c1_stored(address, source=applied)))
 
     def test_the_next_change_moves_its_own_anchors(self):
-        """#152 changes od_standby alone, from the definition P3-c1 applied by exactly its states and catch."""
+        """#152 changes od_standby alone, from the definition P3-c1 applied by exactly its states and catch; #154 then
+        changes both, from the definitions P3-c2 left by exactly its states and edits."""
         live = RENDERED_LIVE["resources"]
-        self.assertEqual(canonical_digest(live[GUARD]["definition"]), P3C1_REVIEWED[GUARD])
-        self.assertEqual(canonical_digest(live[STANDBY]["definition"]), SUPERSEDED_REVIEWED[STANDBY])
-        self.assertEqual(canonical_digest(without_superseded(STANDBY, live[STANDBY]["definition"])), P3C1_REVIEWED[STANDBY])
+        self.assertEqual(canonical_digest(live[GUARD]["definition"]), LAUNCH_BREAKER_REVIEWED[GUARD])
+        self.assertEqual(canonical_digest(live[STANDBY]["definition"]), LAUNCH_BREAKER_REVIEWED[STANDBY])
+        p3c2_left = {address: without_launch_breaker(address, live[address]["definition"]) for address in (GUARD, STANDBY)}
+        self.assertEqual(canonical_digest(p3c2_left[GUARD]), P3C1_REVIEWED[GUARD])
+        self.assertEqual(canonical_digest(p3c2_left[STANDBY]), SUPERSEDED_REVIEWED[STANDBY])
+        self.assertEqual(canonical_digest(without_superseded(STANDBY, p3c2_left[STANDBY])), P3C1_REVIEWED[STANDBY])
 
     def test_p3c1_refuses_the_next_change(self):
         """The plan of #152 on the P3-c1 state: origin_guard no-op, od_standby from the definition P3-c1 applied to the
@@ -4210,8 +4255,9 @@ class P3c2Tests(CutoverCase):
     def test_the_transition_is_from_p3c1_to_the_reviewed_source(self):
         """Before: the definition P3-c1 applied. After: the reviewed one. The gate undoes exactly this change."""
         change = resource(p3c2_plan(), STANDBY)["change"]
-        self.assertEqual(canonical_digest(change["before"]["definition"]), P3C1_REVIEWED[STANDBY])
-        self.assertEqual(canonical_digest(change["after"]["definition"]), SUPERSEDED_REVIEWED[STANDBY])
+        # Judged on the source without #154, which leaves the #152 transition as it was.
+        self.assertEqual(canonical_digest(without_launch_breaker(STANDBY, change["before"]["definition"])), P3C1_REVIEWED[STANDBY])
+        self.assertEqual(canonical_digest(without_launch_breaker(STANDBY, change["after"]["definition"])), SUPERSEDED_REVIEWED[STANDBY])
         live = RENDERED_LIVE["resources"][STANDBY]["definition"]
         self.assertEqual(G.p3c2_previous(json.loads(live)), json.loads(without_superseded(STANDBY, live)))
         # Written out, not read from the gate.
@@ -4373,6 +4419,276 @@ class P3c2Tests(CutoverCase):
             self.assertEqual(code, 1)
             self.assertIn("REJECT P3C2 exact updates", err)
         self.assertIn("cold-standby-plan-gate.sh p3c2 <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>", G.USAGE)
+
+
+def p3c3_plan(rendered=None, stored=None):
+    """#154 on the state P3-c2 left: origin_guard and od_standby update, from the definitions P3-c2 left (or `stored`,
+    by address) to the reviewed source (or `rendered`), in place and definition only; everything else no-op. The image
+    parameters and the running task definition are those of p3c1_plan."""
+    plan = p3c1_plan()
+    for address in (GUARD, STANDBY):
+        live = RENDERED_LIVE["resources"][address]["definition"]
+        values = {**after(plan, address), "definition": (stored or {}).get(address, without_launch_breaker(address, live))}
+        bind_refreshed(plan, address, values)
+        resource(plan, address)["change"].update(actions=["update"], after={**values, "definition": (rendered or RENDERED_LIVE)["resources"][address]["definition"]}, after_unknown={})
+    p3a3_sync(plan)
+    return plan
+
+
+def p3c3_stored(address, edit):
+    """The definition P3-c2 left, then an edit of its states."""
+    document = json.loads(without_launch_breaker(address, RENDERED_LIVE["resources"][address]["definition"]))
+    edit(document["States"])
+    return {address: json.dumps(document)}
+
+
+def day_update(states, name):
+    return next(item["Update"] for item in states[name]["Arguments"]["TransactItems"] if item.get("Update", {}).get("Key") == {"pk": {"S": "{% $dayKey %}"}})
+
+
+def branch(states, target):
+    return next(choice for choice in states["Supervision"]["Choices"] if choice["Next"] == target)
+
+
+def cooldown_path(states):
+    return next(choice for choice in states["PathChoice"]["Choices"] if choice["Condition"] == "{% $path='cooldown' %}")
+
+
+class P3c3Tests(CutoverCase):
+    """validate_p3c3 on the exact 0 / 2 / 0 plan over the state P3-c2 left (#154)."""
+
+    def reject(self, mutate, prefix, rendered=None, stored=None, ignores=None, sync=True, read_back=P3C1_READ_BACK):
+        plan = p3c3_plan(rendered, stored)
+        mutate(plan)
+        if sync:
+            p3a3_sync(plan)
+        self.judge(lambda: G.validate_p3c3(plan, rendered or RENDERED_LIVE, GRANTS, read_back, ignores), prefix)
+
+    def passes(self, plan, read_back=P3C1_READ_BACK):
+        """A positive case: a refusal fails the test, so a mutant that refuses the exact plan is killed too."""
+        try:
+            return G.validate_p3c3(plan, RENDERED_LIVE, GRANTS, read_back)
+        except G.Rejected as error:
+            self.fail("the exact plan was refused: %s" % error)
+
+    def test_exact_plan_passes_with_and_without_allowed_drift(self):
+        plan = p3c3_plan()
+        result = self.passes(plan)
+        self.assertEqual({k: result[k] for k in ("result", "mode", "creates", "changes", "destroys", "desired_image_sha", "desired_version")},
+                         {"result": "PASS", "mode": "p3c3", "creates": 0, "changes": 2, "destroys": 0, "desired_image_sha": P3C1_SHA, "desired_version": 31})
+        actions = [r["change"]["actions"] for r in plan["resource_changes"]]
+        self.assertEqual((actions.count(["update"]), sum(a not in (["update"], ["no-op"]) for a in actions)), (2, 0))
+        plan["resource_drift"] = [backstop_drift(plan), desired_drift(plan)]
+        self.passes(plan)
+        # The origin moved by the runtime: only the allow-listed EIP fields.
+        plan = p3c3_plan()
+        refreshed = {**after(plan, "aws_eip.ec2_origin"), "instance": "i-0fedcba9876543210", "network_interface": "eni-0fedcba9876543210", "public_ipv4_pool": "amazon"}
+        bind_refreshed(plan, "aws_eip.ec2_origin", refreshed)
+        plan["resource_drift"] = [{"address": "aws_eip.ec2_origin", "mode": "managed", "type": "aws_eip", "change": {
+            "actions": ["update"], "before": {**refreshed, "instance": "i-0123456789abcdef0", "network_interface": "eni-0123456789abcdef0"}, "after": copy.deepcopy(refreshed), "after_unknown": {}}}]
+        self.passes(plan)
+
+    def test_the_transition_is_from_p3c2_to_the_reviewed_source(self):
+        """Before: the definitions P3-c2 left (main's render). After: the reviewed ones. The gate undoes exactly this change."""
+        plan = p3c3_plan()
+        for address, main in ((GUARD, P3C1_REVIEWED[GUARD]), (STANDBY, SUPERSEDED_REVIEWED[STANDBY])):
+            change = resource(plan, address)["change"]
+            self.assertEqual(canonical_digest(change["before"]["definition"]), main, address)
+            self.assertEqual(canonical_digest(change["after"]["definition"]), LAUNCH_BREAKER_REVIEWED[address], address)
+            live = RENDERED_LIVE["resources"][address]["definition"]
+            self.assertEqual(G.p3c3_previous(address, json.loads(live)), json.loads(without_launch_breaker(address, live)), address)
+        # Written out, not read from the gate.
+        self.assertEqual((G.P3C3_GUARD, G.P3C3_STANDBY), (GUARD, STANDBY))
+        self.assertEqual(G.P3C3_ADDED, {GUARD: frozenset({"LaunchTally"}), STANDBY: frozenset({"ReadCandidateRecord", "ReadCooldownDay", "ReadCooldownHold", "ReadCooldownMode",
+                                                                                           "ReadCooldownRecord", "CooldownRecheck", "ReleaseCooldownSuperseded", "CooldownSuperseded"})})
+        self.assertEqual(G.P3C3_CHANGED, {GUARD: frozenset({"ReadLaunchDay", "RecordLaunchDay"}),
+                                          STANDBY: frozenset({"ReadHold", "Supervision", "RecordCooldown", "ResetCooldown", "PathChoice", "ReadCooldownInstances"})})
+
+    def test_every_mode_stays_exact(self):
+        self.judge(lambda: G.validate_p3c3(p3c_converged(), RENDERED_LIVE, GRANTS, P3C1_READ_BACK), "P3C3 exact updates")
+        self.judge(lambda: G.validate_p3c3(p3c2_plan(), RENDERED_LIVE, GRANTS, P3C1_READ_BACK), "P3C3 exact updates")
+        self.judge(lambda: G.validate_p3c3(p3c1_plan(), RENDERED_LIVE, GRANTS, P3C1_READ_BACK), "P3C3 added states ")
+        self.judge(lambda: G.validate_p3c2(p3c3_plan(), RENDERED_LIVE, GRANTS, P3C1_READ_BACK), "P3C2 machine definition " + GUARD)
+        self.judge(lambda: G.validate_p3c1(p3c3_plan(), RENDERED_LIVE, GRANTS, P3C1_READ_BACK), "P3C1 added states ")
+        self.judge(lambda: G.validate_p3c(p3c3_plan(), RENDERED_LIVE, GRANTS, CUTOVER), "P3C machine definition ")
+
+    def test_anything_else_changing_rejects(self):
+        for other in (OPEN, CLOSE, 'aws_sfn_state_machine.runtime["ready_check"]', "aws_iam_role_policy.runtime_orchestrator", "aws_iam_role_policy.scheduler_runtime_control",
+                      BACKSTOP, GROUP, 'aws_scheduler_schedule.runtime["ec2_start"]', "aws_instance.demo", "aws_eip.ec2_origin", "aws_db_instance.demo",
+                      "aws_ecs_service.api", DESIRED, LAST_GOOD):
+            self.reject(lambda p, a=other: self.change(p, a).update(actions=["update"]), "P3C3 exact updates")
+        self.reject(lambda p: self.change(p, "aws_instance.demo").update(actions=["delete"], after=None), "P3C3 exact updates")
+        self.reject(lambda p: self.change(p, "aws_db_instance.demo").update(actions=["delete", "create"]), "P3C3 exact updates")
+        for address in (GUARD, STANDBY):
+            self.reject(lambda p, a=address: self.change(p, a).update(actions=["no-op"]), "P3C3 exact updates")
+            self.reject(lambda p, a=address: self.change(p, a).update(actions=["delete", "create"]), "P3A3 update action " + address)
+        self.reject(lambda p: p["resource_changes"].append({"address": "aws_x.new", "mode": "managed", "type": "aws_x", "change": {"actions": ["create"], "before": None, "after": {}, "after_unknown": {}}}),
+                    "P3C3 exact updates")
+        self.reject(lambda p: p["resource_changes"].remove(resource(p, "aws_instance.demo")), "P3C3 all prior resources represented")
+        self.reject(lambda p: p["resource_changes"].append({"address": "aws_x.unknown", "mode": "managed", "type": "aws_x", "change": {"actions": ["no-op"], "before": {}, "after": {}, "after_unknown": {}}}),
+                    "P3C3 all prior resources represented")
+        self.reject(lambda p: self.change(p, OPEN)["after"].update(definition="{}"), "P3C3 existing changed " + OPEN)
+        self.reject(lambda p: self.change(p, "aws_instance.demo").update(before={"MOCK": "other"}, after={"MOCK": "other"}), "P3C3 existing changed")
+        self.reject(lambda p: self.change(p, OPEN).update(after_unknown={"definition": True}), "P3C3 existing unknown/moved")
+        self.reject(lambda p: resource(p, "aws_instance.demo").update(previous_address="aws_instance.old"), "P3C3 existing unknown/moved")
+        self.reject(lambda p: self.change(p, "aws_instance.demo").update(importing={"id": "i-0123456789abcdef0"}), "P3C3 existing unknown/moved")
+
+    def test_the_state_p3c2_left_is_required(self):
+        for address, today in LEGACY_TODAY.items():
+            self.reject(lambda p, a=address, t=today: bind_refreshed(p, a, {**after(p, a), "state": t[0], "schedule_expression": t[1]}), "P3C3 legacy schedule " + address)
+        for address in G.P3C_NEW:
+            self.reject(lambda p, a=address: bind_refreshed(p, a, {**after(p, a), "state": "DISABLED"}), "P3C3 schedule/rule not ENABLED " + address)
+        def no_backstop(plan):
+            plan["resource_changes"].remove(resource(plan, BACKSTOP))
+            plan["prior_state"]["values"]["root_module"]["resources"].remove(prior_entry(plan, BACKSTOP))
+        self.reject(no_backstop, "P3C3 backstop missing")
+        self.reject(lambda p: None, "P3C3 group desired owner", ignores=["[desired_capacity]", "[min_size]"])
+        for address in (OPEN, CLOSE):
+            definition = json.loads(RENDERED_LIVE["resources"][address]["definition"])
+            definition["Comment"] = "another revision"
+            self.reject(lambda p, a=address, d=json.dumps(definition): bind_definition(p, a, d), "P3C3 machine definition " + address)
+
+    def test_machine_update_shape(self):
+        for address in (GUARD, STANDBY):
+            self.reject(lambda p, a=address: self.change(p, a)["after"].update(name="another"), "P3C3 machine changed fields " + address)
+            self.reject(lambda p, a=address: self.change(p, a).update(after_unknown={"definition": True}), "P3A3 update unknown " + address)
+            self.reject(lambda p, a=address: resource(p, a).update(previous_address='aws_sfn_state_machine.runtime["old"]'), "P3A3 update import/move " + address)
+            self.reject(lambda p, a=address: self.change(p, a).update(before={**self.change(p, a)["before"], "name": "stale"}), "P3A3 update not bound to refreshed state " + address)
+        for address, state in ((GUARD, "LaunchTally"), (STANDBY, "ReadCandidateRecord"), (STANDBY, "CooldownRecheck")):
+            unreviewed = json.loads(RENDERED_LIVE["resources"][address]["definition"])
+            unreviewed["States"][state]["Comment"] = "unreviewed"
+            self.reject(lambda p, a=address, d=json.dumps(unreviewed): self.change(p, a)["after"].update(definition=d), "P3C3 machine reviewed definition " + address)
+
+    def test_the_stored_definitions_are_the_ones_p3c2_left(self):
+        def tally_kept(states):
+            states["LaunchTally"] = {"Type": "Pass", "Next": "RecordLaunchDay"}
+        self.reject(lambda p: None, "P3C3 added states " + GUARD, stored=p3c3_stored(GUARD, tally_kept))
+        def extra(states):
+            states["Retired"] = {"Type": "Succeed"}
+        for address in (GUARD, STANDBY):
+            self.reject(lambda p: None, "P3C3 added states " + address, stored=p3c3_stored(address, extra))
+        def other_timeout(states):
+            states["Release"]["TimeoutSeconds"] = 99
+        for address in (GUARD, STANDBY):
+            self.reject(lambda p: None, "P3C3 changed states " + address, stored=p3c3_stored(address, other_timeout))
+        # A reviewed state that also differs elsewhere than its reviewed piece.
+        def launch_retry(states):
+            states["RecordLaunchDay"]["Retry"] = []
+        self.reject(lambda p: None, "P3C3 definition changes beyond the reviewed states " + GUARD, stored=p3c3_stored(GUARD, launch_retry))
+        def cooldown_retry(states):
+            states["RecordCooldown"]["Retry"] = []
+        self.reject(lambda p: None, "P3C3 definition changes beyond the reviewed states " + STANDBY, stored=p3c3_stored(STANDBY, cooldown_retry))
+        def other_branch(states):
+            branch(states, "SelectFailback")["Condition"] = "{% false %}"
+        self.reject(lambda p: None, "P3C3 definition changes beyond the reviewed states " + STANDBY, stored=p3c3_stored(STANDBY, other_branch))
+        # The od_standby P3-c1 applied (before #152) is not this transition's start.
+        before_p3c2 = without_superseded(STANDBY, without_launch_breaker(STANDBY, RENDERED_LIVE["resources"][STANDBY]["definition"]))
+        self.reject(lambda p: None, "P3C3 added states " + STANDBY, stored={STANDBY: before_p3c2})
+        # Already applied: nothing to change.
+        for address in (GUARD, STANDBY):
+            self.reject(lambda p, a=address: None, "P3C3 machine changed fields " + address, stored={address: RENDERED_LIVE["resources"][address]["definition"]})
+
+    def test_the_new_content_is_the_reviewed_one(self):
+        """A source that differs from the reviewed one in the reviewed states alone: the plan is made to match it, so only
+        the gate's reading of the new content can refuse."""
+        profile = "'" + vars_profile() + "'"
+        cases = {
+            "the tally assigning another value": (GUARD, lambda s: s["LaunchTally"]["Assign"].update(launchTally="{% {} %}"), "P3C3 launch tally"),
+            "the tally going elsewhere": (GUARD, lambda s: s["LaunchTally"].update(Next="Release"), "P3C3 launch tally"),
+            "the day read going elsewhere": (GUARD, lambda s: s["ReadLaunchDay"].update(Next="Release"), "P3C3 launch day read"),
+            "the day record writing more": (GUARD, lambda s: day_update(s, "RecordLaunchDay").update(UpdateExpression=day_update(s, "RecordLaunchDay")["UpdateExpression"] + ", cooldownUntil=:count"), "P3C3 launch day record"),
+            "the day record counting every launch as a failure": (GUARD, lambda s: day_update(s, "RecordLaunchDay")["ExpressionAttributeValues"].update({":failures": {"N": "{% $string($launchTally.count) %}"}}), "P3C3 launch day record"),
+            "two day updates": (GUARD, lambda s: s["RecordLaunchDay"]["Arguments"]["TransactItems"].append({"Update": copy.deepcopy(day_update(s, "RecordLaunchDay"))}), "P3C3 day update"),
+            "the hold read going elsewhere": (STANDBY, lambda s: s["ReadHold"].update(Next="Release"), "P3C3 hold read"),
+            "the candidate read failing open": (STANDBY, lambda s: s["ReadCandidateRecord"].update(Catch=[{"ErrorEquals": ["States.ALL"], "Next": "ActionChoice"}]), "P3C3 candidate read"),
+            "the candidate read retried more": (STANDBY, lambda s: s["ReadCandidateRecord"]["Retry"][0].update(MaxAttempts=5), "P3C3 candidate read"),
+            "a write as the candidate read": (STANDBY, lambda s: s["ReadCandidateRecord"].update(Resource="arn:aws:states:::dynamodb:updateItem"), "P3C3 candidate read"),
+            "the candidate read of another item": (STANDBY, lambda s: s["ReadCandidateRecord"]["Arguments"]["Key"]["pk"].update(S="{% 'instance#' & $holder %}"), "P3C3 candidate read"),
+            "a resume that ignores the daily caps": (STANDBY, lambda s: branch(s, "ResumePath").update(Condition=LAUNCH_BREAKER_BEFORE["ResumePath"]), "P3C3 resume condition"),
+            "a cooldown without the grace": (STANDBY, lambda s: branch(s, "CooldownPath").update(Condition=branch(s, "CooldownPath")["Condition"].replace("<3000000", "<0")), "P3C3 cooldown condition"),
+            "a cooldown naming another profile": (STANDBY, lambda s: branch(s, "CooldownPath").update(Condition=branch(s, "CooldownPath")["Condition"].replace(profile, "'arn:aws:iam::111111111111:instance-profile/foreign'")), "P3C3 cooldown condition"),
+            "two resume branches": (STANDBY, lambda s: s["Supervision"]["Choices"].insert(0, copy.deepcopy(branch(s, "ResumePath"))), "P3C3 supervision branch ResumePath"),
+            "the cooldown end corrected by a minute": (STANDBY, lambda s: day_update(s, "RecordCooldown").update(ExpressionAttributeValues={":until": {"N": "{% $string($millis()+3540000) %}"}}), "P3C3 cooldown end"),
+            "the cooldown end on the day read before the lease": (STANDBY, lambda s: day_update(s, "RecordCooldown")["ExpressionAttributeValues"][":until"].update(N=day_update(s, "RecordCooldown")["ExpressionAttributeValues"][":until"]["N"].replace("$coolDay.", "$day.")), "P3C3 cooldown end"),
+            "a grace for a Spot without a record that never ends": (STANDBY, lambda s: branch(s, "CooldownPath").update(Condition=branch(s, "CooldownPath")["Condition"].replace("$toMillis($i.LaunchTime)", "$millis()")), "P3C3 cooldown condition"),
+            "the cooldown path skipping the day read": (STANDBY, lambda s: cooldown_path(s).update(Next="ReadCooldownHold"), "P3C3 lease reads order"),
+            "the instance read skipping the candidate read": (STANDBY, lambda s: s["ReadCooldownInstances"].update(Next="CooldownRecheck"), "P3C3 lease reads order"),
+            "two cooldown paths": (STANDBY, lambda s: s["PathChoice"]["Choices"].insert(0, copy.deepcopy(cooldown_path(s))), "P3C3 cooldown path"),
+            "a lease read of another item": (STANDBY, lambda s: s["ReadCooldownDay"]["Arguments"]["Key"]["pk"].update(S="mode"), "P3C3 lease read ReadCooldownDay"),
+            "a lease read that is not consistent": (STANDBY, lambda s: s["ReadCooldownMode"]["Arguments"].update(ConsistentRead=False), "P3C3 lease read ReadCooldownMode"),
+            "the hold read under the lease assigning another value": (STANDBY, lambda s: s["ReadCooldownHold"]["Assign"].update(coolHold="{% false %}"), "P3C3 lease read ReadCooldownHold"),
+            "the candidate read under the lease failing open": (STANDBY, lambda s: s["ReadCooldownRecord"].update(Catch=[{"ErrorEquals": ["States.ALL"], "Next": "CooldownRecheck"}]), "P3C3 lease read ReadCooldownRecord"),
+            "the candidate read under the lease of the group read before it": (STANDBY, lambda s: s["ReadCooldownRecord"]["Arguments"]["Key"]["pk"].update(S=s["ReadCandidateRecord"]["Arguments"]["Key"]["pk"]["S"]), "P3C3 lease read ReadCooldownRecord"),
+            "a recheck on the reads before the lease": (STANDBY, lambda s: s["CooldownRecheck"]["Choices"][0].update(Condition=branch(s, "CooldownPath")["Condition"]), "P3C3 cooldown recheck"),
+            "a recheck that always goes on": (STANDBY, lambda s: s["CooldownRecheck"]["Choices"][0].update(Condition="{% true %}"), "P3C3 cooldown recheck"),
+            "a superseded cooldown that fails the run": (STANDBY, lambda s: s["CooldownRecheck"].update(Default="Failure"), "P3C3 cooldown recheck"),
+            "a superseded cooldown that keeps the lease": (STANDBY, lambda s: s.update(ReleaseCooldownSuperseded={"Type": "Pass", "Next": "CooldownSuperseded"}), "P3C3 cooldown superseded"),
+            "a superseded cooldown reporting another outcome": (STANDBY, lambda s: s["CooldownSuperseded"].update(Output={"outcome": "failed"}), "P3C3 cooldown superseded"),
+            "a reset that keeps the failures": (STANDBY, lambda s: day_update(s, "ResetCooldown").update(UpdateExpression=day_update(s, "ResetCooldown")["UpdateExpression"].replace("launchFailures=:zero, ", "")), "P3C3 cooldown reset"),
+        }
+        for label, (address, edit, prefix) in cases.items():
+            with self.subTest(label):
+                self.reject(lambda p: None, prefix, rendered=p3c1_source(address, edit))
+        # The profile the cooldown names is the one FailbackIdentity names, and only one.
+        def two_profiles(states):
+            identity = states["FailbackIdentity"]["Choices"][0]
+            identity["Condition"] = identity["Condition"].replace("$candidate.InstanceId=$target", "$candidate.InstanceId=$target and ($candidate.IamInstanceProfile.Arn='arn:aws:iam::111111111111:instance-profile/foreign' or true)")
+        source = p3c1_source(STANDBY, two_profiles)
+        self.reject(lambda p: None, "P3C3 spot instance profile", rendered=source, stored={STANDBY: without_launch_breaker(STANDBY, source["resources"][STANDBY]["definition"])})
+
+    def test_planned_values_outputs_and_drift(self):
+        def planned_missing(plan):
+            plan["planned_values"]["root_module"]["resources"] = [r for r in plan["planned_values"]["root_module"]["resources"] if r["address"] != "aws_instance.demo"]
+        self.reject(planned_missing, "P3C3 planned resource coverage", sync=False)
+        def planned_other(plan):
+            next(r for r in plan["planned_values"]["root_module"]["resources"] if r["address"] == GUARD)["values"] = {**after(plan, GUARD), "definition": "{}"}
+        self.reject(planned_other, "P3C3 planned value inconsistency", sync=False)
+        def output_changed(plan):
+            plan["output_changes"]["aws_region"] = {"actions": ["update"], "before": "ap-northeast-1", "after": "us-east-1", "after_unknown": False}
+        self.reject(output_changed, "P3C3 output changed")
+        def output_snapshot(plan):
+            plan["planned_values"].setdefault("outputs", {})["extra"] = {"sensitive": False, "value": "x"}
+        self.reject(output_snapshot, "P3C3 output snapshot changed", sync=False)
+        self.reject(lambda p: p["resource_drift"].append(other_drift(p, LAST_GOOD)), "PG4 unexpected drift")
+        self.reject(lambda p: p3a7_mirrors(p, (P3A7_ROLE,)), "PG4 unexpected drift")
+        self.reject(lambda p: p["resource_drift"].append(desired_drift(p, after={"value": "0" * 40})), "P3C1 desired drift")
+        self.reject(lambda p: p["resource_drift"].append(desired_drift(p)), "P3C1 desired read-back", read_back=P3C1_SHA + "@30")
+        self.reject(lambda p: bind_refreshed(p, LAST_GOOD, {**after(p, LAST_GOOD), "value": "0" * 40}), "P3C1 desired image")
+
+    def test_entry_point_and_mode_separation(self):
+        entry = EntryTests("test_p3a3_mode_runs_its_own_validation")
+        entry.setUp()
+        with tempfile.TemporaryDirectory() as temporary:
+            plan = p3c3_plan()
+            entry.show_plan = plan
+            saved, path = entry.files(temporary, plan)
+            code, out, err = entry.call("p3c3", str(saved), str(path), ACCOUNT_SHA, P3C1_READ_BACK)
+            self.assertEqual(code, 0, err)
+            self.assertEqual({k: json.loads(out)[k] for k in ("mode", "creates", "changes", "destroys", "desired_image_sha", "desired_version")},
+                             {"mode": "p3c3", "creates": 0, "changes": 2, "destroys": 0, "desired_image_sha": P3C1_SHA, "desired_version": 31})
+            code, out, err = entry.call("p3c3", str(saved), str(path), ACCOUNT_SHA, P3C1_SHA + "@30")
+            self.assertEqual(code, 1)
+            self.assertIn("REJECT P3C1 desired read-back", err)
+            self.assertEqual(entry.call("p3c3", str(saved), str(path), ACCOUNT_SHA)[0], 2)
+            for other, refusal in (("p3c2", "REJECT P3C2 machine definition " + GUARD), ("p3c1", "REJECT P3C1 added states "), ("cognito", "REJECT COGNITO machine definition ")):
+                code, out, err = entry.call(other, str(saved), str(path), ACCOUNT_SHA, P3C1_READ_BACK)
+                self.assertEqual(code, 1, other)
+                self.assertIn(refusal, err)
+        with tempfile.TemporaryDirectory() as temporary:
+            plan = p3c2_plan()
+            entry.show_plan = plan
+            saved, path = entry.files(temporary, plan)
+            code, out, err = entry.call("p3c3", str(saved), str(path), ACCOUNT_SHA, P3C1_READ_BACK)
+            self.assertEqual(code, 1)
+            self.assertIn("REJECT P3C3 exact updates", err)
+        self.assertIn("cold-standby-plan-gate.sh p3c3 <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>", G.USAGE)
+
+
+def vars_profile():
+    """The Spot instance profile ARN as fixture_context() renders it into the definitions."""
+    found = set(re.findall(r"IamInstanceProfile\.Arn='([^']*)'", json.loads(RENDERED_LIVE["resources"][STANDBY]["definition"])["States"]["FailbackIdentity"]["Choices"][0]["Condition"]))
+    assert len(found) == 1, found
+    return found.pop()
 
 
 class CutoverDriftTests(CutoverCase):
@@ -4851,6 +5167,35 @@ SCOPE_MUTATIONS = [
     ("p3c2: an existing resource imported", ' and not change.get("importing"), "P3C2 existing unknown/moved"', ', "P3C2 existing unknown/moved"'),
     ("p3c2: the previous keeps the new catch", '    states[P3C2_RECORD]["Catch"] = states[P3C2_RECORD]["Catch"][1:]\n', ''),
     ("p3c2: the release compared on its own", 'states[P3C2_RELEASE], states.get("Release")', 'states[P3C2_RELEASE], states[P3C2_RELEASE]'),
+    ("p3c3: the mode has no entry", 'elif mode == "p3c3":', 'elif mode == "never":'),
+    ("p3c3: the machines judged as unchanged ones", 'grants, "P3C3", updating=updating)', 'grants, "P3C3")'),
+    ("p3c3: the drift check skipped", '    drift_check(refreshed)\n', ''),
+    ("p3c3: the mode accepts the mirrors", 'drift_check(refreshed)', 'drift_check(refreshed, P3A7_DRIFT_RULES)'),
+    ("p3c3: the desired drift not taken out", 'refreshed = p3c1_desired(plan, prior_managed, read_back)', 'refreshed = plan'),
+    ("p3c3: the state P3-c left not read", '    p3c_state(prior_managed, rendered, ignores, "P3C3")\n', ''),
+    ("p3c3: the tail not checked", '    cutover_tail(plan, managed, "P3C3")\n', ''),
+    ("p3c3: the new content not read", '        p3c3_reviewed(address, new_states)\n', ''),
+    ("p3c3: the cooldown profile not bound", '.replace(P3C3_PROFILE, p3c3_profile(states))', ''),
+    ("p3c3: an existing value other than the state", 'check(change.get("before") == change.get("after") == resource.get("values"), "P3C3 existing changed "', 'check(change.get("before") == change.get("after"), "P3C3 existing changed "'),
+    ("p3c3: an existing resource turned unknown", 'check(not change.get("after_unknown") and not managed[address].get("previous_address") and not change.get("importing"), "P3C3 existing',
+     'check(not managed[address].get("previous_address") and not change.get("importing"), "P3C3 existing'),
+    ("p3c3: an existing resource moved", 'and not managed[address].get("previous_address") and not change.get("importing"), "P3C3 existing', 'and not change.get("importing"), "P3C3 existing'),
+    ("p3c3: an existing resource imported", ' and not change.get("importing"), "P3C3 existing unknown/moved"', ', "P3C3 existing unknown/moved"'),
+    ("p3c3: the previous keeps the tally", '        del states["LaunchTally"]\n', ''),
+    ("p3c3: the previous keeps the day read edge", '        states["ReadLaunchDay"]["Next"] = "RecordLaunchDay"\n', ''),
+    ("p3c3: the previous keeps the day record", '        p3c3_day_update(states["RecordLaunchDay"]).update(P3C3_LAUNCH_DAY["before"])\n', ''),
+    ("p3c3: the previous keeps the candidate read", '        del states["ReadCandidateRecord"]\n', ''),
+    ("p3c3: the previous keeps the hold read edge", '        states["ReadHold"]["Next"] = "ActionChoice"\n', ''),
+    ("p3c3: the previous keeps the resume", '        p3c3_branch(states, "ResumePath")["Condition"] = P3C3_RESUME["before"]\n', ''),
+    ("p3c3: the previous keeps the cooldown", '        p3c3_branch(states, "CooldownPath")["Condition"] = P3C3_COOLDOWN["before"]\n', ''),
+    ("p3c3: the previous keeps the cooldown end", '        p3c3_day_update(states["RecordCooldown"])["ExpressionAttributeValues"] = P3C3_UNTIL["before"]\n', ''),
+    ("p3c3: the previous keeps the reset", '        p3c3_day_update(states["ResetCooldown"]).update(P3C3_RESET["before"])\n', ''),
+    ("p3c3: the previous keeps the lease reads and the recheck", '        for name in ("ReadCooldownDay", "ReadCooldownHold", "ReadCooldownMode", "ReadCooldownRecord", "CooldownRecheck", "ReleaseCooldownSuperseded", "CooldownSuperseded"):\n            del states[name]\n', ''),
+    ("p3c3: the previous keeps the cooldown path edge", '        p3c3_cooldown_path(states)["Next"] = "ReadCooldownGroup"\n', ''),
+    ("p3c3: the previous keeps the instance read edge", '        states["ReadCooldownInstances"]["Next"] = "CooldownReIpGate"\n', ''),
+    ("p3c3: the recheck on the reads before the lease", '"Condition": p3c3_fresh(cooldown)', '"Condition": cooldown'),
+    ("p3c3: the candidate read under the lease keyed by the group read before it", 'key or p3c3_fresh(P3C3_CANDIDATE_KEY)', 'key or P3C3_CANDIDATE_KEY'),
+    ("p3c3: the superseded release unlike Release", '{**states["Release"], "Next": "CooldownSuperseded"}', '{**states["Release"], "Next": "CooldownSuperseded", "Retry": []}'),
     ("the p3a2 mode ignores the rules", 'drift_check(plan, P3A2_DRIFT_RULES)', 'drift_check(plan)'),
     ("the p3a mode uses the rules", '    drift_check(plan)\n', '    drift_check(plan, P3A2_DRIFT_RULES)\n'),
     ("every NEW resource may drift", 'check(address in first_refresh or (address in DRIFT and address not in NEW)', 'check(address in first_refresh or address in NEW or (address in DRIFT and address not in NEW)'),
@@ -5182,7 +5527,7 @@ def mutation_runs(source):
         if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name) or call.func.id != "check" or len(call.args) != 2:
             continue
         code = message_code(call.args[1])
-        if code in selected or code in prefixes or (code or "").startswith(("P3A2 ", "P3A3 ", "P3A6 ", "P3C0 ", "P3A7 ", "P3A8 ", "P3C ", "P3R ", "P3C1 ", "P3C2 ", "COGNITO ", "<label> ", "PG4 removed inline")):
+        if code in selected or code in prefixes or (code or "").startswith(("P3A2 ", "P3A3 ", "P3A6 ", "P3C0 ", "P3A7 ", "P3A8 ", "P3C ", "P3R ", "P3C1 ", "P3C2 ", "P3C3 ", "COGNITO ", "<label> ", "PG4 removed inline")):
             chosen.append((call, code))
     lines = source.splitlines(keepends=True)
     runs = []
