@@ -49,6 +49,15 @@ COMPUTED_UNKNOWN = ADDRESSES["PROVIDER_COMPUTED_UNKNOWN"]
 # rule that the reviewed source itself switched on still fails the gate.
 INERT_TYPES = ("aws_scheduler_schedule", "aws_cloudwatch_event_rule")
 DEMO_PATH = "infra/terraform/demo"
+# CloudFront takes a viewer certificate only from ACM in us-east-1 (#107), so the
+# Demo root has one more AWS provider configuration. PG0 accepts it only exactly
+# as Terraform writes it into the plan, and only for the two ACM resource blocks
+# of domain.tf; any other alias, setting or binding still fails.
+AWS_PROVIDER = "registry.terraform.io/hashicorp/aws"
+US_EAST_1_PROVIDER_KEY = "aws.us_east_1"
+US_EAST_1_PROVIDER = {"name": "aws", "full_name": AWS_PROVIDER, "alias": "us_east_1", "expressions": {
+    "region": {"constant_value": "us-east-1"}, "default_tags": [{"tags": {"references": ["local.common_tags"]}}]}}
+US_EAST_1_RESOURCES = frozenset({"aws_acm_certificate.custom_domain", "aws_acm_certificate_validation.custom_domain"})
 # P3-a2: the one change between P3-a and the rehearsals. A host stops moving the
 # origin Elastic IP to itself and the group stops replacing on a rebalance
 # recommendation; every other resource and output stays as it is.
@@ -264,7 +273,7 @@ def context_from_plan(plan, approved_account_sha):
     configuration = indexed(plan.get("configuration", {}).get("root_module", {}).get("resources", []), "PG0 identity configuration")
     check(configuration.get("data.aws_caller_identity.current", {}).get("provider_config_key") == "aws",
           "PG0 caller provider binding")
-    provider_identity_config(plan)
+    provider_identity_config(plan, configuration)
     context = {"data": {"aws_partition": {"current": {"partition": "aws"}}, "aws_caller_identity": {"current": {"account_id": account}}}}
     needed = exporter.fixture_context(account)
     for resource_type, names in needed.items():
@@ -296,13 +305,28 @@ def context_from_plan(plan, approved_account_sha):
     return context
 
 
-def provider_identity_config(plan):
+def provider_identity_config(plan, configuration):
     providers = plan.get("configuration", {}).get("provider_config", {})
     aws = providers.get("aws", {})
-    check(aws.get("full_name") == "registry.terraform.io/hashicorp/aws" and
+    check(aws.get("full_name") == AWS_PROVIDER and
           set(aws.get("expressions", {})) == {"region", "default_tags"} and
           aws["expressions"]["region"] == {"references": ["local.aws_region"]} and
-          not any(key.startswith("aws.") for key in providers), "PG0 provider credential override")
+          not any(key.startswith("aws.") and key != US_EAST_1_PROVIDER_KEY for key in providers), "PG0 provider credential override")
+    aliased = US_EAST_1_PROVIDER_KEY in providers
+    us_east_1 = providers.get(US_EAST_1_PROVIDER_KEY)
+    # Every setting is compared, so a credential, role, endpoint or region
+    # setting fails here. The version constraint is the root's one
+    # required_providers entry, which both configurations share.
+    check(not aliased or (isinstance(us_east_1, dict) and
+                          {key: value for key, value in us_east_1.items() if key != "version_constraint"} == US_EAST_1_PROVIDER and
+                          us_east_1.get("version_constraint") == aws.get("version_constraint")), "PG0 us-east-1 provider config")
+    # Bound per resource block: every instance of a for_each block uses the
+    # block's provider, and resource_changes do not name the alias at all.
+    bound = {address for address, resource in configuration.items() if resource.get("provider_config_key") == US_EAST_1_PROVIDER_KEY}
+    if aliased:
+        check(bound == US_EAST_1_RESOURCES, "PG0 us-east-1 provider scope")
+    else:
+        check(not bound and not US_EAST_1_RESOURCES & set(configuration), "PG0 us-east-1 provider scope")
 
 
 def stamp(text):
