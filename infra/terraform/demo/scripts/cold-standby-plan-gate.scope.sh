@@ -90,6 +90,14 @@ classify() {
                 printf 'gate'
                 return 0
                 ;;
+            # The Cognito source contract the gate's cognito mode imports. It
+            # reads cognito.tf, wherever it names it, and every .tf file of the
+            # root; those reads decide only whether the real source passes,
+            # which the suite checks on every run, never what a mutant does.
+            scripts/cognito.test.py)
+                printf 'gate'
+                return 0
+                ;;
         esac
         if [[ "$demo_path" != */* ]] && gate_terraform_file "$demo_path"; then
             printf 'gate'

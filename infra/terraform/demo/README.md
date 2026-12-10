@@ -1881,10 +1881,11 @@ restores them before the steps under Apply.
   with the password and TOTP. The API is to reject those tokens by `scope` and
   `client_id` (ADR-002).
 - MFA is required for every user while the first checks run (TOTP only; SMS and
-  email MFA need SNS or SES, which are not granted). `CreateUserPool`,
-  `UpdateUserPool` and `SetUserPoolMfaConfig` are all in the existing grants, so
-  no grant changes. Administrator rights are enabled only after TOTP and a
-  second sign-in with it are confirmed (ADR-002).
+  email MFA need SNS or SES, which are not granted). `CreateUserPool` (in the
+  create document, so only during the create window), `UpdateUserPool` and
+  `SetUserPoolMfaConfig` are all in the reviewed grants, so no grant changes.
+  Administrator rights are enabled only after TOTP and a second sign-in with it
+  are confirmed (ADR-002).
 
 - Grants: only what `ECPortfolioTerraformApplyCognito` and the Plan read allow
   ([Cognito user pool permissions](../access/README.md#cognito-user-pool-permissions)).
@@ -1933,6 +1934,73 @@ the pool exists.
   (Cognito's documentation says it may issue tokens before MFA is set up).
 - That the prefix `ec-portfolio-demo` is free (checked right before the window).
 - Everything the Access root lists as not verified for the grants themselves.
+
+### Plan gate (`cognito`)
+
+```bash
+scripts/cold-standby-plan-gate.sh cognito "$PRIVATE_DIR/cognito.tfplan" "$PRIVATE_DIR/cognito.plan.json" <sha256 of the 12-digit account id> <desired image SHA>@<its version>
+scripts/cold-standby-plan-gate.sh verify "$PRIVATE_DIR/cognito.tfplan" <saved_plan_sha256> <source_commit>
+```
+
+The saved plan of step 4 of the Access root's order goes through this mode
+before its review. The mode accepts only the following plan, and the other
+modes are unchanged:
+
+- the checks every mode makes: PG0 (the saved plan and its JSON, the source
+  commit, the account, the provider configuration with the us-east-1 alias
+  only on the ACM blocks), the runtime definitions, documents and grants
+  against the reviewed source, the fencing, the EIP writer and the arming;
+- the state P3-c1 left, read as `p3c1` reads it: the legacy schedules at the
+  production values, the new schedules and rules on, the backstop,
+  `desired_capacity` owned by the runtime;
+- exactly the seven creates above, each new: not in the state, not imported
+  or moved, from the `aws` provider, with `for_each` only on the clients
+  (`local.cognito_app_clients`) and the brandings (the clients). No Cognito
+  resource or data source is in the state before;
+- the known values of each create equal the reviewed ones as a whole: the
+  Essentials tier, deletion protection `ACTIVE`, email as the sign-in name,
+  MFA `ON` with TOTP only, no self sign-up, the password policy, the clients'
+  code grant, scopes, `ALLOW_USER_AUTH` alone, refresh token rotation, token
+  lifetimes and URLs, the domain prefix and managed login version, the
+  `admin` group, and the `Project` / `Environment` / `Owner` tags (the owner
+  from its variable);
+- the unknown values of each create are exactly the reviewed set: what only
+  AWS assigns (IDs, ARNs, the endpoint, dates, the domain's CloudFront
+  values, the settings the client defaults) and the pool and client IDs the
+  other creates take, whose references the configuration must name. Any
+  other unknown value is refused; no resource is allowed unknown as a whole;
+- every existing resource no-op with the values in the state, every existing
+  output unchanged, and exactly the four outputs above added:
+  `cognito_managed_login_url` known, `cognito_issuer`,
+  `cognito_user_pool_id` and `cognito_app_client_ids` from the pool and the
+  clients;
+- no drift beyond the allow-list, but the `version` of the desired image
+  parameter, with the rule and the read-back argument of `p3c1`.
+
+**The source.** `prevent_destroy` and the precondition are not in the plan
+JSON. The mode runs the checks of `scripts/cognito.test.py` on the source of
+the plan's commit and refuses if any fails. That script also names where
+`cognito.tf` is (in `deferred/` until it returns to the root), so the mode
+does not change when the file moves.
+
+**Where the unknown set comes from.** Not from a real plan.
+`scripts/fixtures/provider662-cognito-create.json` is the Cognito part of an
+offline plan of `cognito.tf` and `outputs.tf` with provider 6.62.0 and
+Terraform 1.16.0: fake credentials, no backend, no state, no network. The
+credentialed plan of step 4 is the first real one. If its unknown set or
+planned values differ, the gate refuses it; that is a STOP, and the set is
+widened only in a reviewed change, never to let a plan through. The values
+AWS assigns are known only after the apply, from the read-back.
+
+`scripts/cold-standby-plan-test.py` (`CognitoTests`) checks the mode on that
+fixture: the exact plan passes, also with the allowed drifts; each of these
+is refused: a create added or missing, an existing resource changed,
+replaced or destroyed, an existing output changed, a change to the security
+settings, the URLs or the token lifetimes, an unexpected unknown value, a
+provider alias outside the ACM blocks, a source that breaks
+`scripts/cognito.test.py`, a drift outside the allow-list, and a P3-c1 plan.
+Each check of the mode and 23 scope mutants are killed (502 mutants, 461
+before).
 
 ### Tests
 
