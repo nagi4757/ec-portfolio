@@ -1814,7 +1814,7 @@ The definition calls no new API (`dynamodb:getItem`, `ec2:DescribeAddresses` and
 
 - `scripts/runtime-asl.test.mjs`: 580 tests (555 before). The mock's cancelled transaction now names one reason per item in the observed cause format. The new tests are the 12-10 replay, the same race with the promotion done (`od-active`, the address on the On-Demand host), with a terminate hook and with a notice just under 10 minutes old, 20 refusals and a static test. The refusals cover the lease refused, alone or with the mode, maintenance with the mode, a conflict, another reason list, another error, a disarm, another approval, `degraded`, `failback`, no notice, a stale or future notice, another group, a third or no address holder, maintenance or another lease after the refusal, past `writeUntil` and a redrive. In each the run fails, nothing is recorded, no prepare is asked, and the fresh reads are reached only on the mode-alone refusal.
 - `scripts/runtime-asl.mutation.mjs`: 1124/1124 killed (1104 before). 12 were written for this change: any cancellation or any reasons classified, `degraded` accepted, the notice, its age or its time unchecked, another group or any address holder accepted (an unassociated one included), the release skipped, the failure recorded, the retry removed. The other 8 are the generic transaction mutants of the new release. The arming, approval, maintenance, lease, `writeUntil` and redrive checks of `SupersededChoice` are repeated by the fenced release, so removing one alone still ends `Failed`; the replay tests above cover them.
-- `scripts/cold-standby-plan-test.py`: 200 tests (198 before). The P3-c1 transition is judged on the source without this change, this change's anchors are pinned, and `p3c1` refuses its plan.
+- `scripts/cold-standby-plan-test.py`: 226 tests (214 on main). The P3-c1 transition is judged on the source without this change, this change's anchors are pinned, `p3c1` refuses its plan, and the `p3c2` mode below is checked on synthetic plans and on mutants of each of its checks (531 mutants, 502 on main).
 
 ### Plan delta
 
@@ -1826,9 +1826,30 @@ Plan: 0 to add, 1 to change, 0 to destroy.
 
 `aws_sfn_state_machine.runtime["od_standby"]`, in place, in `definition` only.
 
+### Plan gate (`p3c2`)
+
+```bash
+scripts/cold-standby-plan-gate.sh p3c2 "$PRIVATE_DIR/p3c2.tfplan" "$PRIVATE_DIR/p3c2.plan.json" <sha256 of the 12-digit account id> <desired image SHA>@<its version>
+scripts/cold-standby-plan-gate.sh verify "$PRIVATE_DIR/p3c2.tfplan" <saved_plan_sha256> <source_commit>
+```
+
+The mode accepts only the following plan, and the other modes are unchanged:
+
+- exactly one in-place update, `aws_sfn_state_machine.runtime["od_standby"]`, in `definition` only;
+- the new definition is the reviewed source;
+- the stored definition is the one P3-c1 applied: the reviewed source without the nine new states and without the new catch of `RecordHealthFailure`. Nothing else may differ;
+- the new content, as the gate itself reads it: the five reads call only `dynamodb:getItem` and `ec2:DescribeAddresses`, with the usual bounded retry, and fail closed; the classifier takes only the reviewed cancellation, and `SupersededChoice` fails anything it does not match; the release is the existing fenced release (`Release`: the same arguments, retry, catch and timeout) followed by `RefreshSuperseded`; `RecordHealthFailure` keeps its catch-all after the new catch;
+- the state P3-c1 left: the other four definitions, the documents and the P3-c0 grants match the reviewed source, with one EIP writer; the legacy schedules at the production values, the new schedules and rules on, the backstop, and `desired_capacity` owned by the runtime;
+- every other resource and output no-op, IAM, Scheduler, the group, ECS, the address and RDS included;
+- no drift beyond the existing allow-list, except the `version` of the desired image parameter, with the rule and the read-back argument of `p3c1`.
+
+The gate compares the definitions with the source rendered at run time, not with fixed digests, because the account and the ARNs differ from the fixture. The tests pin the digests of the fixture rendering instead: the stored definition is P3-c1's (`af475188…`), the new one this change's (`f62eac3d…`).
+
+After the apply, the state holds this definition, and `cognito` and the later modes take it as the reviewed source. No mode pins the previous definition, so none of them needs a change.
+
 ### Apply
 
-No gate mode accepts this plan yet: `p3c1` refuses it (a test holds this). A mode of its own, for `od_standby` alone with the rule of `p3c1` for the desired image parameter, is a separate reviewed change, and then a saved plan and an apply each need their own approval.
+A credentialed saved plan with the Plan role, `p3c2` above, `verify` right before the apply, then the apply and a convergence plan (`No changes`). Each step needs its own approval. The other modes refuse this plan: `p3c1` (exact updates) and `cognito` (the stored `od_standby` is not the source).
 
 ### Not verified
 
