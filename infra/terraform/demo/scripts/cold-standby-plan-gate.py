@@ -40,6 +40,10 @@ HERE = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location("p3a_export", HERE / "cold-standby-plan-export.py")
 exporter = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(exporter)
+# The Cognito source contract (Issue #120). It is also what decides where the reviewed cognito.tf is.
+cognito_spec = importlib.util.spec_from_file_location("cognito_contract", HERE / "cognito.test.py")
+cognito_contract = importlib.util.module_from_spec(cognito_spec)
+cognito_spec.loader.exec_module(cognito_contract)
 ADDRESSES = json.loads((HERE / "cold-standby-plan-addresses.json").read_text())
 NEW = set(ADDRESSES["P3A_ADDRESSES"])
 EXISTING = set(ADDRESSES["EXISTING_ADDRESSES"])
@@ -196,6 +200,54 @@ P3C1_LAST_GOOD = "aws_ssm_parameter.deploy_last_known_good_image_sha"
 P3C1_TASK = "aws_ecs_task_definition.api"
 # The desired parameter as read back from AWS right before the plan: <40-hex SHA>@<version>.
 P3C1_READ_BACK = re.compile(r"([0-9a-f]{40})@([1-9][0-9]{0,9})")
+# Cognito (Issue #120): the seven creates of the reviewed cognito.tf and its four outputs, on the converged runtime
+# state. The Apply role can create them only inside the reviewed create window of the Access root, so this mode is the
+# gate of that one saved plan. The contract below is every value the plan knows for each create, exactly, so a setting
+# added, changed or left out fails. It is what AWS provider 6.62.0 plans for the reviewed source
+# (fixtures/provider662-cognito-create.json, an offline scratch plan of it).
+COGNITO_POOL = "aws_cognito_user_pool.demo"
+COGNITO_DOMAIN = "aws_cognito_user_pool_domain.demo"
+COGNITO_CLIENT = "aws_cognito_user_pool_client.app"
+COGNITO_BRANDING = "aws_cognito_managed_login_branding.app"
+COGNITO_GROUP = "aws_cognito_user_group.admin"
+# Per client: the frontend's custom domain and the token lifetimes in minutes (access, ID, refresh).
+COGNITO_CLIENTS = {"store": ("demo.yoonec.dev", 60, 60, 480), "admin": ("admin.yoonec.dev", 30, 30, 60)}
+COGNITO_CREATES = (COGNITO_POOL, COGNITO_DOMAIN, COGNITO_GROUP) + tuple(
+    base + '["' + key + '"]' for base in (COGNITO_CLIENT, COGNITO_BRANDING) for key in COGNITO_CLIENTS)
+COGNITO_NAME = "ec-portfolio-demo"
+COGNITO_REGION = "ap-northeast-1"
+# Unknown in the plan, whole attributes only. First what AWS assigns, or the source leaves to the provider (computed,
+# not configured); the apply's read-back shows their values.
+COGNITO_COMPUTED = {
+    COGNITO_POOL: ("arn", "creation_date", "custom_domain", "domain", "email_verification_message", "email_verification_subject", "endpoint",
+                   "estimated_number_of_users", "id", "last_modified_date", "sms_configuration", "sms_verification_message", "verification_message_template"),
+    COGNITO_DOMAIN: ("aws_account_id", "cloudfront_distribution", "cloudfront_distribution_arn", "cloudfront_distribution_zone_id", "id", "s3_bucket", "version"),
+    COGNITO_CLIENT: ("auth_session_validity", "client_secret", "default_redirect_uri", "enable_propagate_additional_user_context_data", "id"),
+    COGNITO_BRANDING: ("managed_login_branding_id", "settings_all"),
+    COGNITO_GROUP: ("id",),
+}
+# Then the references to the new pool and client, unknown until they exist: exactly these references in the configuration.
+COGNITO_POOL_ID = {"user_pool_id": ["aws_cognito_user_pool.demo.id"]}
+COGNITO_REFERENCES = {COGNITO_POOL: {}, COGNITO_DOMAIN: COGNITO_POOL_ID, COGNITO_CLIENT: COGNITO_POOL_ID,
+                      COGNITO_BRANDING: {**COGNITO_POOL_ID, "client_id": ["each.value.id"]}, COGNITO_GROUP: COGNITO_POOL_ID}
+COGNITO_FOR_EACH = {COGNITO_CLIENT: ["local.cognito_app_clients"], COGNITO_BRANDING: ["aws_cognito_user_pool_client.app"]}
+COGNITO_LOGIN_URL = "https://" + COGNITO_NAME + ".auth." + COGNITO_REGION + ".amazoncognito.com"
+# The four new outputs as the plan shows them, none sensitive: the pool ID, issuer and client IDs are unknown until the
+# pool and the clients exist, and each comes from exactly these references.
+COGNITO_OUTPUTS = {
+    "cognito_app_client_ids": {"actions": ["create"], "before": None, "after": {}, "after_unknown": {"admin": True, "store": True},
+                               "before_sensitive": False, "after_sensitive": False},
+    "cognito_issuer": {"actions": ["create"], "before": None, "after_unknown": True, "before_sensitive": False, "after_sensitive": False},
+    "cognito_managed_login_url": {"actions": ["create"], "before": None, "after": COGNITO_LOGIN_URL, "after_unknown": False,
+                                  "before_sensitive": False, "after_sensitive": False},
+    "cognito_user_pool_id": {"actions": ["create"], "before": None, "after_unknown": True, "before_sensitive": False, "after_sensitive": False},
+}
+COGNITO_PLANNED_OUTPUTS = {"cognito_app_client_ids": {"sensitive": False}, "cognito_issuer": {"sensitive": False},
+                           "cognito_managed_login_url": {"sensitive": False, "type": "string", "value": COGNITO_LOGIN_URL},
+                           "cognito_user_pool_id": {"sensitive": False}}
+COGNITO_OUTPUT_REFERENCES = {"cognito_app_client_ids": ["aws_cognito_user_pool_client.app"], "cognito_issuer": ["aws_cognito_user_pool.demo.endpoint"],
+                             "cognito_managed_login_url": ["aws_cognito_user_pool_domain.demo.domain", "local.aws_region"],
+                             "cognito_user_pool_id": ["aws_cognito_user_pool.demo.id"]}
 USAGE = ("usage: cold-standby-plan-gate.sh p3a <saved.tfplan> <plan.json> <approved-account-sha256>\n"
          "       cold-standby-plan-gate.sh p3a2 <saved.tfplan> <plan.json> <approved-account-sha256>\n"
          "       cold-standby-plan-gate.sh p3a3 <saved.tfplan> <plan.json> <approved-account-sha256>\n"
@@ -208,6 +260,7 @@ USAGE = ("usage: cold-standby-plan-gate.sh p3a <saved.tfplan> <plan.json> <appro
          "       cold-standby-plan-gate.sh p3c <saved.tfplan> <plan.json> <approved-account-sha256>\n"
          "       cold-standby-plan-gate.sh p3r <saved.tfplan> <plan.json> <approved-account-sha256>\n"
          "       cold-standby-plan-gate.sh p3c1 <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>\n"
+         "       cold-standby-plan-gate.sh cognito <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>\n"
          "       cold-standby-plan-gate.sh verify <saved.tfplan> <saved-plan-sha256> <source-commit>")
 
 
@@ -1152,7 +1205,7 @@ def cutover_common(plan, rendered, grants, label, updating=frozenset()):
     return changes, managed, prior, prior_managed
 
 
-def cutover_tail(plan, managed, label):
+def planned_check(plan, managed, label):
     planned = indexed(resources(plan.get("planned_values", {}).get("root_module", {})), label + " planned")
     present = {a for a, r in managed.items() if r["change"].get("actions") != ["delete"]}
     check({a for a, r in planned.items() if r.get("mode") == "managed"} == present, label + " planned resource coverage")
@@ -1160,6 +1213,10 @@ def cutover_tail(plan, managed, label):
         if resource.get("mode") == "managed":
             unknown = managed[address]["change"].get("after_unknown", {})
             check(normalize_unknown(resource.get("values"), unknown) == normalize_unknown(managed[address]["change"].get("after"), unknown), label + " planned value inconsistency")
+
+
+def cutover_tail(plan, managed, label):
+    planned_check(plan, managed, label)
     outputs = plan.get("output_changes")
     check(isinstance(outputs, dict) and all(value.get("actions") == ["no-op"] and value.get("before") == value.get("after") and not value.get("after_unknown") for value in outputs.values()), label + " output changed")
     check(plan.get("planned_values", {}).get("outputs", {}) == plan.get("prior_state", {}).get("values", {}).get("outputs", {}), label + " output snapshot changed")
@@ -1355,6 +1412,19 @@ def p3c1_desired(plan, prior_managed, read_back):
     return {**plan, "resource_drift": [drift for drift in plan.get("resource_drift", []) if not (isinstance(drift, dict) and drift.get("address") == P3C1_DESIRED)]}
 
 
+def p3c_state(prior_managed, rendered, ignores, label):
+    """The state P3-c left: the legacy four at the production interlock values, the new schedules and rules on, the
+    night backstop, and the group's desired_capacity owned by the runtime."""
+    accepted = legacy_interlock(rendered["resources"]['aws_sfn_state_machine.runtime["day_open"]']["definition"])
+    for address in P3C_LEGACY:
+        values = prior_managed[address].get("values", {})
+        check((values.get("state"), values.get("schedule_expression")) == accepted["production"][address], label + " legacy schedule " + address)
+    for address in P3C_NEW:
+        check(prior_managed[address].get("values", {}).get("state") == "ENABLED", label + " schedule/rule not ENABLED " + address)
+    check(P3C_BACKSTOP in prior_managed, label + " backstop missing")
+    check((group_ignores() if ignores is None else ignores) == ["[desired_capacity]"], label + " group desired owner")
+
+
 def validate_p3c1(plan, rendered, grants, read_back, ignores=None):
     """0 add / 2 change / 0 destroy on the P3-c state: origin_guard and od_standby update in place, definition only,
     from exactly the definitions they replace to the reviewed source. Every other resource no-op, and no drift beyond
@@ -1370,16 +1440,7 @@ def validate_p3c1(plan, rendered, grants, read_back, ignores=None):
         change = managed[address]["change"]
         check(change.get("before") == change.get("after") == resource.get("values"), "P3C1 existing changed " + address)
         check(not change.get("after_unknown") and not managed[address].get("previous_address") and not change.get("importing"), "P3C1 existing unknown/moved")
-    # The state P3-c left: the legacy four at the production interlock values, the new schedules and rules on, the
-    # night backstop, and the group's desired_capacity owned by the runtime.
-    accepted = legacy_interlock(rendered["resources"]['aws_sfn_state_machine.runtime["day_open"]']["definition"])
-    for address in P3C_LEGACY:
-        values = prior_managed[address].get("values", {})
-        check((values.get("state"), values.get("schedule_expression")) == accepted["production"][address], "P3C1 legacy schedule " + address)
-    for address in P3C_NEW:
-        check(prior_managed[address].get("values", {}).get("state") == "ENABLED", "P3C1 schedule/rule not ENABLED " + address)
-    check(P3C_BACKSTOP in prior_managed, "P3C1 backstop missing")
-    check((group_ignores() if ignores is None else ignores) == ["[desired_capacity]"], "P3C1 group desired owner")
+    p3c_state(prior_managed, rendered, ignores, "P3C1")
     for address in sorted(P3C1_ADDED):
         before, after = p3a3_update(managed, prior, address, set())
         check(p3a2_changed_keys(before, after) == {"definition"}, "P3C1 machine changed fields " + address)
@@ -1394,6 +1455,115 @@ def validate_p3c1(plan, rendered, grants, read_back, ignores=None):
     drift_check(p3c1_desired(plan, prior_managed, read_back), {})
     desired = prior_managed[P3C1_DESIRED]["values"]
     return {"result": "PASS", "mode": "p3c1", "creates": 0, "changes": len(changed), "destroys": 0,
+            "desired_image_sha": desired["value"], "desired_version": desired["version"],
+            "scope": "saved-plan gate only; apply still requires separate approval"}
+
+
+def cognito_planned(owner):
+    """Every value the plan knows for each Cognito create; the unknown ones are COGNITO_COMPUTED and COGNITO_REFERENCES.
+    The pool: Essentials tier, deletion protection, email as the sign-in name, self sign-up closed, MFA required with
+    TOTP only, the password as the only first factor, Cognito's own email sender, no Lambda trigger, add-on or custom
+    attribute, and the four tag keys of the Apply role's conditions (Owner from the root's owner variable)."""
+    name = COGNITO_NAME + "-users"
+    planned = {
+        COGNITO_POOL: {
+            "account_recovery_setting": [{"recovery_mechanism": [{"name": "verified_email", "priority": 1}]}],
+            "admin_create_user_config": [{"allow_admin_create_user_only": True, "invite_message_template": []}],
+            "alias_attributes": None, "auto_verified_attributes": ["email"], "deletion_protection": "ACTIVE", "device_configuration": [],
+            "email_configuration": [{"configuration_set": None, "email_sending_account": "COGNITO_DEFAULT", "from_email_address": None,
+                                     "reply_to_email_address": None, "source_arn": None}],
+            "email_mfa_configuration": [], "lambda_config": [], "mfa_configuration": "ON", "name": name,
+            "password_policy": [{"minimum_length": 12, "password_history_size": None, "require_lowercase": True, "require_numbers": True,
+                                 "require_symbols": True, "require_uppercase": True, "temporary_password_validity_days": 3}],
+            "region": COGNITO_REGION, "schema": [], "sign_in_policy": [{"allowed_first_auth_factors": ["PASSWORD"]}],
+            "sms_authentication_message": None, "software_token_mfa_configuration": [{"enabled": True}],
+            "tags": {"Name": name}, "tags_all": {"Environment": "demo", "Name": name, "Owner": owner, "Project": "ec-portfolio"},
+            "user_attribute_update_settings": [{"attributes_require_verification_before_update": ["email"]}],
+            "user_pool_add_ons": [], "user_pool_tier": "ESSENTIALS", "username_attributes": ["email"],
+            "username_configuration": [{"case_sensitive": False}], "web_authn_configuration": []},
+        # The prefix domain with managed login version 2, no custom domain certificate.
+        COGNITO_DOMAIN: {"certificate_arn": None, "domain": COGNITO_NAME, "managed_login_version": 2, "region": COGNITO_REGION},
+        # The admin group, with no IAM role.
+        COGNITO_GROUP: {"description": "Demo administrators. Membership alone grants nothing; the API also requires the Admin client and the ADMIN role in the database.",
+                        "name": "admin", "precedence": 0, "region": COGNITO_REGION, "role_arn": None},
+    }
+    for key, (host, access, identity, refresh) in COGNITO_CLIENTS.items():
+        # A public client (no secret): the authorization code grant only, the openid and email scopes, Cognito users only,
+        # the SDK flow ALLOW_USER_AUTH only, token revocation, rotation with no grace period, and exact HTTPS URLs on the
+        # frontend's own domain.
+        planned[COGNITO_CLIENT + '["' + key + '"]'] = {
+            "access_token_validity": access, "allowed_oauth_flows": ["code"], "allowed_oauth_flows_user_pool_client": True,
+            "allowed_oauth_scopes": ["email", "openid"], "analytics_configuration": [], "callback_urls": ["https://" + host + "/auth/callback"],
+            "enable_token_revocation": True, "explicit_auth_flows": ["ALLOW_USER_AUTH"], "generate_secret": False, "id_token_validity": identity,
+            "logout_urls": ["https://" + host + "/"], "name": COGNITO_NAME + "-" + key, "prevent_user_existence_errors": "ENABLED",
+            "read_attributes": ["email", "email_verified"], "refresh_token_rotation": [{"feature": "ENABLED", "retry_grace_period_seconds": 0}],
+            "refresh_token_validity": refresh, "region": COGNITO_REGION, "supported_identity_providers": ["COGNITO"],
+            "token_validity_units": [{"access_token": "minutes", "id_token": "minutes", "refresh_token": "minutes"}], "write_attributes": ["email"]}
+        # Cognito's default managed login style, no asset.
+        planned[COGNITO_BRANDING + '["' + key + '"]'] = {"asset": [], "region": COGNITO_REGION, "settings": None, "use_cognito_provided_values": True}
+    return planned
+
+
+def validate_cognito(plan, rendered, grants, read_back, source, ignores=None):
+    """7 add / 0 change / 0 destroy on the converged runtime state: the seven Cognito creates with exactly the planned
+    values of the contract, unknown only where AWS assigns the value, the source leaves it to the provider, or it refers
+    to the new pool or client, and the four new outputs. Every other resource and output no-op, the state P3-c left with
+    the reviewed definitions, documents and grants, and no drift beyond the allow-list but the desired image parameter
+    written again with the same SHA (as p3c1). The plan JSON carries no lifecycle, so the source must also keep its
+    contract (cognito.test.py), prevent_destroy on every Cognito resource included."""
+    check(cognito_contract.check(*source) == [], "COGNITO source contract")
+    changes, managed, prior, prior_managed = cutover_common(plan, rendered, grants, "COGNITO")
+    actions = {address: value.get("change", {}).get("actions") for address, value in managed.items()}
+    changed = {address for address, action in actions.items() if action != ["no-op"]}
+    check(changed == set(COGNITO_CREATES), "COGNITO exact creates")
+    check(not any(address.startswith(("aws_cognito_", "data.aws_cognito_")) for address in prior), "COGNITO resource already in the state")
+    check(set(managed) == set(prior_managed) | set(COGNITO_CREATES), "COGNITO all prior resources represented")
+    for address, resource in prior_managed.items():
+        change = managed[address]["change"]
+        check(change.get("before") == change.get("after") == resource.get("values"), "COGNITO existing changed " + address)
+        check(not change.get("after_unknown") and not managed[address].get("previous_address") and not change.get("importing"), "COGNITO existing unknown/moved")
+    p3c_state(prior_managed, rendered, ignores, "COGNITO")
+    owner = plan.get("variables", {}).get("owner", {}).get("value")
+    check(isinstance(owner, str) and owner.strip() != "", "COGNITO owner variable")
+    planned = cognito_planned(owner)
+    configuration = indexed(plan.get("configuration", {}).get("root_module", {}).get("resources", []), "COGNITO configuration")
+    for address in COGNITO_CREATES:
+        base = address.split("[")[0]
+        change = managed[address]["change"]
+        check(change.get("actions") == ["create"] and change.get("before") is None and not change.get("importing")
+              and not managed[address].get("previous_address"), "COGNITO create " + address)
+        block = configuration.get(base, {})
+        check(block.get("mode") == "managed" and block.get("provider_config_key") == "aws" and "count_expression" not in block
+              and (base in COGNITO_FOR_EACH) == ("for_each_expression" in block)
+              and exporter.canonical_refs((block.get("for_each_expression") or {}).get("references", [])) == COGNITO_FOR_EACH.get(base, []),
+              "COGNITO configuration " + base)
+        expressions = block.get("expressions") or {}
+        for key, references in COGNITO_REFERENCES[base].items():
+            expression = expressions.get(key)
+            check(isinstance(expression, dict) and set(expression) == {"references"} and exporter.canonical_refs(expression["references"]) == references,
+                  "COGNITO reference " + address + "/" + key)
+        check(not set(COGNITO_COMPUTED[base]) & set(expressions), "COGNITO computed setting configured " + address)
+        unknown = set(COGNITO_COMPUTED[base]) | set(COGNITO_REFERENCES[base])
+        check(unknown_leaves(change.get("after_unknown")) == {"/" + key for key in unknown}, "COGNITO unknown " + address)
+        check(normalize_unknown(change.get("after"), change.get("after_unknown")) == {**planned[address], **dict.fromkeys(unknown, "P3A_UNKNOWN_LEAF")},
+              "COGNITO planned values " + address)
+    planned_check(plan, managed, "COGNITO")
+    outputs, prior_outputs = plan.get("output_changes"), plan.get("prior_state", {}).get("values", {}).get("outputs", {})
+    check(isinstance(outputs, dict) and isinstance(prior_outputs, dict) and set(outputs) - set(prior_outputs) == set(COGNITO_OUTPUTS), "COGNITO output set")
+    for name, value in outputs.items():
+        if name in COGNITO_OUTPUTS:
+            check(value == COGNITO_OUTPUTS[name], "COGNITO output " + name)
+        else:
+            check(value.get("actions") == ["no-op"] and value.get("before") == value.get("after") and not value.get("after_unknown"), "COGNITO existing output changed " + name)
+    check(plan.get("planned_values", {}).get("outputs", {}) == {**prior_outputs, **COGNITO_PLANNED_OUTPUTS}, "COGNITO output snapshot")
+    configured_outputs = plan.get("configuration", {}).get("root_module", {}).get("outputs", {})
+    for name, references in COGNITO_OUTPUT_REFERENCES.items():
+        expression = (configured_outputs.get(name) or {}).get("expression")
+        check(isinstance(expression, dict) and set(expression) == {"references"} and exporter.canonical_refs(expression["references"]) == references,
+              "COGNITO output reference " + name)
+    drift_check(p3c1_desired(plan, prior_managed, read_back))
+    desired = prior_managed[P3C1_DESIRED]["values"]
+    return {"result": "PASS", "mode": "cognito", "creates": len(COGNITO_CREATES), "changes": 0, "destroys": 0, "output_creates": len(COGNITO_OUTPUTS),
             "desired_image_sha": desired["value"], "desired_version": desired["version"],
             "scope": "saved-plan gate only; apply still requires separate approval"}
 
@@ -1460,6 +1630,8 @@ def gate(saved_value, plan_value, approved_account_sha, mode="p3a", read_back=No
         result = validate_p3r(plan, exporter.export(context), exporter.export_grants(context), exporter.export_cutover(context, backstop=False))
     elif mode == "p3c1":
         result = validate_p3c1(plan, exporter.export(context), exporter.export_grants(context), read_back)
+    elif mode == "cognito":
+        result = validate_cognito(plan, exporter.export(context), exporter.export_grants(context), read_back, cognito_contract.real_inputs())
     else:
         result = validate(plan, exporter.export(context))
     check(sha(saved) == saved_sha and sha(path) == plan_sha, "PG0 plan changed during the gate")
@@ -1480,15 +1652,17 @@ def verify(saved_value, saved_sha, commit):
 
 
 def main(argv):
-    # p3c1 alone takes a fifth argument: the desired image parameter read back right before the plan.
-    if len(argv) < 2 or argv[1] not in ("p3a", "p3a2", "p3a3", "p3a4", "p3a5", "p3a6", "p3c0", "p3a7", "p3a8", "p3c", "p3r", "p3c1", "verify") or len(argv) != (6 if argv[1] == "p3c1" else 5):
+    # p3c1 and cognito alone take a fifth argument: the desired image parameter read back right before the plan.
+    read_back_modes = ("p3c1", "cognito")
+    if len(argv) < 2 or argv[1] not in ("p3a", "p3a2", "p3a3", "p3a4", "p3a5", "p3a6", "p3c0", "p3a7", "p3a8", "p3c", "p3r", "p3c1", "cognito", "verify") \
+            or len(argv) != (6 if argv[1] in read_back_modes else 5):
         print(USAGE, file=sys.stderr)
         return 2
     try:
         if argv[1] == "verify":
             result = verify(*argv[2:])
-        elif argv[1] == "p3c1":
-            result = gate(*argv[2:5], mode="p3c1", read_back=argv[5])
+        elif argv[1] in read_back_modes:
+            result = gate(*argv[2:5], mode=argv[1], read_back=argv[5])
         else:
             result = gate(*argv[2:], mode=argv[1])
         print(json.dumps(result, sort_keys=True))

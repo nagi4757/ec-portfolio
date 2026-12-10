@@ -3456,8 +3456,9 @@ print the recorded digest.
 4. The Demo root: the Cognito resources, in their own change. A credentialed
    saved plan with the Plan role, reviewed before anything below: it creates
    the Cognito resources only, with no change, replacement or destroy of
-   anything else. The window opens only after this review, so the review time
-   is not part of it.
+   anything else, and passes `scripts/cold-standby-plan-gate.sh cognito`
+   (see the Demo README). The window opens only after this review, so the
+   review time is not part of it.
 5. Pre-checks, by the administrator, right before the window opens:
    - Every user pool of the account in `ap-northeast-1`, all pages of
      `aws cognito-idp list-user-pools`: none is expected. Any pool, with or

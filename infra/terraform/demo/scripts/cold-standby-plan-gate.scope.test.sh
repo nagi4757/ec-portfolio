@@ -108,7 +108,7 @@ for gate_path in runtime_orchestration.tf runtime_iam.tf runtime_documents.tf sc
     compute_spot.tf locals.tf ecs_application.tf state-machines/day-open.asl.json \
     ssm-documents/spot-smoke.yaml scripts/cold-standby-plan-gate.py scripts/cold-standby-plan-addresses.json \
     scripts/cold-standby-plan-gate.shards.py scripts/fixtures/terraform116-measurement-drift.json \
-    state-machines/notes.md; do
+    scripts/cognito.test.py state-machines/notes.md; do
     pull_request run "a gate path: $gate_path" write "infra/terraform/demo/$gate_path"
 done
 pull_request run "an API and a gate change" write apps/api/Api.java infra/terraform/demo/scheduler.tf

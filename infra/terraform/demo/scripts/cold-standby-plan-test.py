@@ -1202,7 +1202,7 @@ class EntryTests(unittest.TestCase):
 
     def call(self, *argv, demo=None):
         """Every mode before the cutover is judged against the source it was planned from, where the new schedules
-        and rules are DISABLED; p3c and p3c1 against today's. demo= runs the gate on another source tree instead."""
+        and rules are DISABLED; p3c, p3c1 and cognito against today's. demo= runs the gate on another source tree instead."""
         stdout, stderr = io.StringIO(), io.StringIO()
         live_export = G.exporter.export
         with contextlib.ExitStack() as stack:
@@ -1211,7 +1211,7 @@ class EntryTests(unittest.TestCase):
             stack.enter_context(mock.patch.object(sys, "stderr", stderr))
             if demo is not None:
                 stack.enter_context(mock.patch.object(G.exporter, "DEMO", demo))
-            elif argv[:1] not in (("p3c",), ("p3c1",)):
+            elif argv[:1] not in (("p3c",), ("p3c1",), ("cognito",)):
                 stack.enter_context(mock.patch.object(G.exporter, "export", side_effect=lambda *a, **k: inert(live_export(*a, **k))))
             code = G.main(["cold-standby-plan-gate.py", *argv])
         return code, stdout.getvalue(), stderr.getvalue()
@@ -2801,6 +2801,7 @@ def suite():
                                unittest.defaultTestLoader.loadTestsFromTestCase(P3rTests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(P3c1Tests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(CutoverDriftTests),
+                               unittest.defaultTestLoader.loadTestsFromTestCase(CognitoTests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(EntryTests)])
 
 
@@ -4144,6 +4145,428 @@ class CutoverDriftTests(CutoverCase):
         self.judge(lambda: G.drift_check(self.plan(configured), {}), "PG4 backstop unconfigured time")
 
 
+# The seven Cognito creates and four outputs as AWS provider 6.62.0 plans them for the reviewed cognito.tf: an offline
+# scratch plan of that file and its outputs (fake keys, no backend or state, the network blocked). Written out here,
+# not taken from the gate, so the gate's contract is compared with what the provider plans.
+COGNITO_SHAPE = json.loads((HERE / "fixtures/provider662-cognito-create.json").read_text())
+COGNITO_OWNER = "OFFLINE-OWNER"
+POOL, DOMAIN, ADMIN_GROUP = "aws_cognito_user_pool.demo", "aws_cognito_user_pool_domain.demo", "aws_cognito_user_group.admin"
+STORE_CLIENT, ADMIN_CLIENT = 'aws_cognito_user_pool_client.app["store"]', 'aws_cognito_user_pool_client.app["admin"]'
+STORE_BRANDING, ADMIN_BRANDING = 'aws_cognito_managed_login_branding.app["store"]', 'aws_cognito_managed_login_branding.app["admin"]'
+COGNITO_ADDRESSES = (POOL, DOMAIN, STORE_CLIENT, ADMIN_CLIENT, STORE_BRANDING, ADMIN_BRANDING, ADMIN_GROUP)
+
+
+def cognito_sync(plan):
+    p3a3_sync(plan)
+    plan["planned_values"]["outputs"].update(copy.deepcopy(COGNITO_SHAPE["planned_outputs"]))
+
+
+def cognito_plan():
+    """The Cognito saved plan on the converged runtime state: the seven creates and four outputs of the fixture, every
+    other resource no-op, and the desired and last-known-good image parameters and the running task on one SHA."""
+    plan = p3c_converged()
+    bind_refreshed(plan, DESIRED, ssm_values("/ec-portfolio/demo/deploy/desired-image-sha", P3C1_SHA, 31))
+    bind_refreshed(plan, LAST_GOOD, ssm_values("/ec-portfolio/demo/deploy/last-known-good-image-sha", P3C1_SHA, 12))
+    bind_refreshed(plan, "aws_ssm_parameter.deploy_pending_migration_image_sha", ssm_values("/ec-portfolio/demo/deploy/pending-migration-image-sha", "none", 3))
+    running(plan, [{"name": "api", "image": "000000000000.dkr.ecr.ap-northeast-1.amazonaws.com/ec-portfolio-demo-api:" + P3C1_SHA}, {"name": "valkey", "image": "valkey/valkey:8"}])
+    plan["resource_changes"] += copy.deepcopy(COGNITO_SHAPE["resource_changes"])
+    plan["configuration"]["root_module"]["resources"] += copy.deepcopy(COGNITO_SHAPE["configuration"]["resources"])
+    plan["configuration"]["root_module"]["outputs"] = {**plan["configuration"]["root_module"].get("outputs", {}), **copy.deepcopy(COGNITO_SHAPE["configuration"]["outputs"])}
+    plan["output_changes"] = {**plan.get("output_changes", {}), **copy.deepcopy(COGNITO_SHAPE["output_changes"])}
+    plan["variables"] = {"owner": {"value": COGNITO_OWNER}}
+    cognito_sync(plan)
+    return plan
+
+
+def with_existing_output(plan):
+    """An output that exists already, unchanged by the plan."""
+    value = {"sensitive": False, "type": "string", "value": "https://demo.yoonec.dev"}
+    plan["prior_state"]["values"]["outputs"]["store_url"] = copy.deepcopy(value)
+    plan["output_changes"]["store_url"] = {"actions": ["no-op"], "before": value["value"], "after": value["value"], "after_unknown": False,
+                                           "before_sensitive": False, "after_sensitive": False}
+
+
+class CognitoTests(CutoverCase):
+    """validate_cognito on the exact 7 / 0 / 0 plan over the converged runtime state, and on one violation at a time."""
+
+    def reject(self, mutate, prefix, source=None, ignores=None, sync=True, read_back=P3C1_READ_BACK, base=None):
+        plan = base() if base else cognito_plan()
+        mutate(plan)
+        if sync:
+            cognito_sync(plan)
+        self.judge(lambda: G.validate_cognito(plan, RENDERED_LIVE, GRANTS, read_back, source or COGNITO_INPUTS, ignores), prefix)
+
+    def passes(self, plan):
+        """A valid plan refused is an assertion failure here, so a mutant that refuses too much is killed too."""
+        try:
+            return G.validate_cognito(plan, RENDERED_LIVE, GRANTS, P3C1_READ_BACK, COGNITO_INPUTS)
+        except G.Rejected as error:
+            self.fail("valid plan rejected: %s" % error)
+
+    def edit(self, address, **values):
+        """The plan with these planned values of one create, everything else as the provider plans it."""
+        return lambda plan: self.change(plan, address)["after"].update(copy.deepcopy(values))
+
+    def test_exact_plan_passes(self):
+        plan = cognito_plan()
+        result = self.passes(plan)
+        self.assertEqual({key: result[key] for key in ("result", "mode", "creates", "changes", "destroys", "output_creates", "desired_image_sha", "desired_version")},
+                         {"result": "PASS", "mode": "cognito", "creates": 7, "changes": 0, "destroys": 0, "output_creates": 4,
+                          "desired_image_sha": P3C1_SHA, "desired_version": 31})
+        actions = [r["change"]["actions"] for r in plan["resource_changes"]]
+        self.assertEqual((actions.count(["create"]), sum(a not in (["create"], ["no-op"]) for a in actions)), (7, 0))
+        # The drift the runtime leaves: the night backstop, the desired image written again, the origin moved.
+        plan["resource_drift"] = [backstop_drift(plan)]
+        self.assertEqual(self.passes(plan)["result"], "PASS")
+        plan = cognito_plan()
+        plan["resource_drift"] = [desired_drift(plan)]
+        self.assertEqual(self.passes(plan)["result"], "PASS")
+        plan = cognito_plan()
+        refreshed = {**after(plan, "aws_eip.ec2_origin"), "instance": "i-0fedcba9876543210", "network_interface": "eni-0fedcba9876543210", "public_ipv4_pool": "amazon"}
+        bind_refreshed(plan, "aws_eip.ec2_origin", refreshed)
+        plan["resource_drift"] = [{"address": "aws_eip.ec2_origin", "mode": "managed", "type": "aws_eip", "change": {
+            "actions": ["update"], "before": {**refreshed, "instance": "i-0123456789abcdef0", "network_interface": "eni-0123456789abcdef0"},
+            "after": copy.deepcopy(refreshed), "after_unknown": {}}}]
+        cognito_sync(plan)
+        self.assertEqual(self.passes(plan)["result"], "PASS")
+        # An output that exists already and stays as it is.
+        plan = cognito_plan()
+        with_existing_output(plan)
+        cognito_sync(plan)
+        self.assertEqual(self.passes(plan)["result"], "PASS")
+
+    def test_the_contract_is_what_the_provider_plans_for_the_source(self):
+        source, _, _ = COGNITO_INPUTS
+        self.assertEqual({kind + "." + name for kind, name in ORIGINAL.cognito_contract.resources(source)},
+                         {"aws_cognito_user_pool.demo", "aws_cognito_user_pool_domain.demo", "aws_cognito_user_pool_client.app",
+                          "aws_cognito_managed_login_branding.app", "aws_cognito_user_group.admin"})
+        self.assertEqual(source.count("prevent_destroy = true"), 5)
+        self.assertEqual(sorted(r["address"] for r in COGNITO_SHAPE["resource_changes"]), sorted(COGNITO_ADDRESSES))
+        self.assertEqual(sorted(G.COGNITO_CREATES), sorted(COGNITO_ADDRESSES))
+        self.assertEqual(set(G.COGNITO_CLIENTS), ORIGINAL.cognito_contract.CLIENTS)
+        # Written out, not read from the gate: what the reviews of #120 named.
+        pool = after(cognito_plan(), POOL)
+        self.assertEqual((pool["user_pool_tier"], pool["deletion_protection"], pool["mfa_configuration"], pool["software_token_mfa_configuration"],
+                          pool["admin_create_user_config"][0]["allow_admin_create_user_only"], pool["username_attributes"], pool["lambda_config"],
+                          pool["sign_in_policy"], pool["email_configuration"][0]["email_sending_account"]),
+                         ("ESSENTIALS", "ACTIVE", "ON", [{"enabled": True}], True, ["email"], [], [{"allowed_first_auth_factors": ["PASSWORD"]}], "COGNITO_DEFAULT"))
+        self.assertEqual(pool["tags_all"], {"Project": "ec-portfolio", "Environment": "demo", "Owner": COGNITO_OWNER, "Name": "ec-portfolio-demo-users"})
+        for address, host, tokens in ((STORE_CLIENT, "demo.yoonec.dev", (60, 60, 480)), (ADMIN_CLIENT, "admin.yoonec.dev", (30, 30, 60))):
+            client = after(cognito_plan(), address)
+            self.assertEqual((client["callback_urls"], client["logout_urls"], client["explicit_auth_flows"], client["allowed_oauth_flows"], client["generate_secret"],
+                              (client["access_token_validity"], client["id_token_validity"], client["refresh_token_validity"]), client["refresh_token_rotation"]),
+                             (["https://" + host + "/auth/callback"], ["https://" + host + "/"], ["ALLOW_USER_AUTH"], ["code"], False, tokens,
+                              [{"feature": "ENABLED", "retry_grace_period_seconds": 0}]))
+        # Every unknown is a whole attribute.
+        for entry in COGNITO_SHAPE["resource_changes"]:
+            self.assertTrue(all(leaf.count("/") == 1 for leaf in G.unknown_leaves(entry["change"]["after_unknown"])), entry["address"])
+
+    def test_every_mode_stays_exact(self):
+        def no_creates(plan):
+            plan["resource_changes"] = [r for r in plan["resource_changes"] if r["address"] not in COGNITO_ADDRESSES]
+        self.reject(no_creates, "COGNITO exact creates")
+        self.judge(lambda: G.validate_cognito(p3c1_plan(), RENDERED_LIVE, GRANTS, P3C1_READ_BACK, COGNITO_INPUTS), "COGNITO machine definition " + GUARD)
+        self.judge(lambda: G.validate_p3c1(cognito_plan(), RENDERED_LIVE, GRANTS, P3C1_READ_BACK), "P3C1 exact updates")
+        self.judge(lambda: G.validate_p3c(cognito_plan(), RENDERED_LIVE, GRANTS, CUTOVER), "P3C ")
+        self.judge(lambda: G.validate_p3a8(cognito_plan(), RENDERED, GRANTS), "P3A8 ")
+        self.judge(lambda: G.validate(cognito_plan(), RENDERED), "PG1 exact 25 creates")
+
+    def test_a_create_added_or_missing_rejects(self):
+        for address in COGNITO_ADDRESSES:
+            self.reject(lambda p, a=address: p["resource_changes"].remove(resource(p, a)), "COGNITO exact creates")
+        def third_client(plan):
+            extra = copy.deepcopy(resource(plan, STORE_CLIENT))
+            extra.update(address='aws_cognito_user_pool_client.app["mobile"]', index="mobile")
+            plan["resource_changes"].append(extra)
+        self.reject(third_client, "COGNITO exact creates")
+        def resource_server(plan):
+            plan["resource_changes"].append({"address": "aws_cognito_resource_server.api", "mode": "managed", "type": "aws_cognito_resource_server",
+                                             "change": {"actions": ["create"], "before": None, "after": {}, "after_unknown": {}}})
+        self.reject(resource_server, "COGNITO exact creates")
+        self.reject(lambda p: self.change(p, POOL).update(actions=["no-op"]), "COGNITO exact creates")
+
+    def test_existing_resources_stay_as_they_are(self):
+        for other in (OPEN, GUARD, "aws_iam_role_policy.runtime_orchestrator", "aws_iam_role_policy.scheduler_runtime_control", BACKSTOP, GROUP,
+                      'aws_scheduler_schedule.runtime["ec2_start"]', "aws_instance.demo", "aws_eip.ec2_origin", "aws_db_instance.demo",
+                      "aws_ecs_service.api", DESIRED, LAST_GOOD):
+            self.reject(lambda p, a=other: self.change(p, a).update(actions=["update"]), "COGNITO exact creates")
+        self.reject(lambda p: self.change(p, "aws_instance.demo").update(actions=["delete"], after=None), "COGNITO exact creates")
+        self.reject(lambda p: self.change(p, "aws_db_instance.demo").update(actions=["delete", "create"]), "COGNITO exact creates")
+        self.reject(lambda p: self.change(p, "aws_db_instance.demo").update(actions=["create", "delete"]), "COGNITO exact creates")
+        self.reject(lambda p: self.change(p, OPEN)["after"].update(definition="{}"), "COGNITO existing changed")
+        self.reject(lambda p: self.change(p, "aws_instance.demo").update(before={"MOCK": "other"}, after={"MOCK": "other"}), "COGNITO existing changed")
+        self.reject(lambda p: self.change(p, OPEN).update(after_unknown={"definition": True}), "COGNITO existing unknown/moved")
+        self.reject(lambda p: resource(p, "aws_instance.demo").update(previous_address="aws_instance.old"), "COGNITO existing unknown/moved")
+        self.reject(lambda p: self.change(p, "aws_instance.demo").update(importing={"id": "i-0123456789abcdef0"}), "COGNITO existing unknown/moved")
+        self.reject(lambda p: p["resource_changes"].remove(resource(p, "aws_instance.demo")), "COGNITO all prior resources represented")
+        self.reject(lambda p: p["resource_changes"].append({"address": "aws_x.unknown", "mode": "managed", "type": "aws_x", "change": {"actions": ["no-op"], "before": {}, "after": {}, "after_unknown": {}}}),
+                    "COGNITO all prior resources represented")
+        def pool_in_the_state(plan):
+            values = {"name": "ec-portfolio-demo-old"}
+            plan["prior_state"]["values"]["root_module"]["resources"].append({"address": "aws_cognito_user_pool.old", "mode": "managed", "type": "aws_cognito_user_pool", "values": values})
+            plan["resource_changes"].append({"address": "aws_cognito_user_pool.old", "mode": "managed", "type": "aws_cognito_user_pool",
+                                             "change": {"actions": ["no-op"], "before": values, "after": values, "after_unknown": {}}})
+        self.reject(pool_in_the_state, "COGNITO resource already in the state")
+        def data_source(plan):
+            plan["prior_state"]["values"]["root_module"]["resources"].append({"address": "data.aws_cognito_user_pools.demo", "mode": "data", "type": "aws_cognito_user_pools", "values": {}})
+        self.reject(data_source, "COGNITO resource already in the state")
+        self.reject(lambda p: arming_item(p), "COGNITO arming item in Terraform")
+
+    def test_the_converged_runtime_state_is_required(self):
+        for address, today in LEGACY_TODAY.items():
+            self.reject(lambda p, a=address, t=today: bind_refreshed(p, a, {**after(p, a), "state": t[0], "schedule_expression": t[1]}), "COGNITO legacy schedule " + address)
+        for address in G.P3C_NEW:
+            self.reject(lambda p, a=address: bind_refreshed(p, a, {**after(p, a), "state": "DISABLED"}), "COGNITO schedule/rule not ENABLED " + address)
+        def no_backstop(plan):
+            plan["resource_changes"].remove(resource(plan, BACKSTOP))
+            plan["prior_state"]["values"]["root_module"]["resources"].remove(prior_entry(plan, BACKSTOP))
+        self.reject(no_backstop, "COGNITO backstop missing")
+        self.reject(lambda p: None, "COGNITO group desired owner", ignores=["[desired_capacity]", "[min_size]"])
+        for address in (OPEN, GUARD, STANDBY):
+            definition = json.loads(RENDERED_LIVE["resources"][address]["definition"])
+            definition["Comment"] = "another revision"
+            self.reject(lambda p, a=address, d=json.dumps(definition): bind_definition(p, a, d), "COGNITO machine definition " + address)
+        for address in G.P3C0_POLICIES:
+            def narrower(plan, a=address):
+                document = json.loads(after(plan, a)["policy"])
+                document["Statement"] = document["Statement"][:-1]
+                bind_refreshed(plan, a, {**after(plan, a), "policy": json.dumps(document)})
+            self.reject(narrower, "COGNITO P3-c0 grant not applied " + address)
+
+    def test_a_create_must_be_new(self):
+        for actions in (["delete", "create"], ["create", "delete"], ["update"]):
+            self.reject(lambda p, a=actions: self.change(p, POOL).update(actions=a), "COGNITO create " + POOL)
+        self.reject(lambda p: self.change(p, STORE_CLIENT).update(before={}), "COGNITO create " + STORE_CLIENT)
+        self.reject(lambda p: self.change(p, DOMAIN).update(importing={"id": "ec-portfolio-demo"}), "COGNITO create " + DOMAIN)
+        self.reject(lambda p: resource(p, ADMIN_GROUP).update(previous_address="aws_cognito_user_group.old"), "COGNITO create " + ADMIN_GROUP)
+
+    def test_the_security_contract_is_exact(self):
+        edits = {
+            POOL: [("mfa_configuration", "OPTIONAL"), ("mfa_configuration", "OFF"), ("deletion_protection", "INACTIVE"), ("user_pool_tier", "PLUS"),
+                   ("admin_create_user_config", [{"allow_admin_create_user_only": False, "invite_message_template": []}]),
+                   ("lambda_config", [{"pre_sign_up": "arn:aws:lambda:ap-northeast-1:000000000000:function:x"}]), ("username_attributes", ["phone_number"]),
+                   ("alias_attributes", ["email"]), ("auto_verified_attributes", []), ("software_token_mfa_configuration", [{"enabled": False}]),
+                   ("sign_in_policy", [{"allowed_first_auth_factors": ["EMAIL_OTP", "PASSWORD"]}]), ("user_pool_add_ons", [{"advanced_security_mode": "AUDIT"}]),
+                   ("email_configuration", [{"configuration_set": None, "email_sending_account": "DEVELOPER", "from_email_address": None, "reply_to_email_address": None, "source_arn": "arn:x"}]),
+                   ("password_policy", [{**after(cognito_plan(), POOL)["password_policy"][0], "minimum_length": 8}]),
+                   ("schema", [{"name": "role", "attribute_data_type": "String"}]), ("username_configuration", [{"case_sensitive": True}]),
+                   ("tags", {"Name": "ec-portfolio-demo-users", "Extra": "x"}), ("tags_all", {"Environment": "demo", "Name": "ec-portfolio-demo-users", "Owner": COGNITO_OWNER, "Project": "other"}),
+                   ("name", "ec-portfolio-prod-users"), ("region", "us-east-1")],
+            STORE_CLIENT: [("explicit_auth_flows", ["ALLOW_REFRESH_TOKEN_AUTH", "ALLOW_USER_AUTH"]), ("explicit_auth_flows", ["ALLOW_USER_SRP_AUTH"]), ("generate_secret", True),
+                           ("allowed_oauth_flows", ["code", "implicit"]), ("allowed_oauth_scopes", ["aws.cognito.signin.user.admin", "email", "openid"]),
+                           ("allowed_oauth_flows_user_pool_client", False), ("supported_identity_providers", ["COGNITO", "Google"]), ("enable_token_revocation", False),
+                           ("refresh_token_rotation", [{"feature": "ENABLED", "retry_grace_period_seconds": 60}]), ("refresh_token_rotation", [{"feature": "DISABLED", "retry_grace_period_seconds": 0}]),
+                           ("prevent_user_existence_errors", "LEGACY"), ("read_attributes", ["email", "email_verified", "phone_number"]), ("write_attributes", ["email", "name"]),
+                           ("analytics_configuration", [{"application_id": "x"}])],
+            ADMIN_CLIENT: [("generate_secret", True), ("explicit_auth_flows", ["ALLOW_ADMIN_USER_PASSWORD_AUTH"])],
+            DOMAIN: [("domain", "ec-portfolio-demo-2"), ("managed_login_version", 1), ("certificate_arn", "arn:aws:acm:us-east-1:000000000000:certificate/x")],
+            ADMIN_GROUP: [("name", "admins"), ("role_arn", "arn:aws:iam::000000000000:role/x"), ("precedence", 1)],
+            STORE_BRANDING: [("use_cognito_provided_values", False), ("settings", "{}"), ("asset", [{"category": "PAGE_BACKGROUND"}])],
+        }
+        for address, changes in edits.items():
+            for key, value in changes:
+                with self.subTest(address=address, key=key, value=value):
+                    self.reject(self.edit(address, **{key: value}), "COGNITO planned values " + address)
+        for address, key in ((POOL, "mfa_configuration"), (POOL, "deletion_protection"), (STORE_CLIENT, "callback_urls"), (ADMIN_CLIENT, "explicit_auth_flows"), (DOMAIN, "domain")):
+            with self.subTest(missing=key):
+                self.reject(lambda p, a=address, k=key: self.change(p, a)["after"].pop(k), "COGNITO planned values " + address)
+        self.reject(lambda p: self.change(p, POOL)["after"].update(extra_setting=True), "COGNITO planned values " + POOL)
+
+    def test_urls_and_token_lifetimes_are_exact(self):
+        cases = [(STORE_CLIENT, "callback_urls", ["http://localhost:5173/auth/callback"]), (STORE_CLIENT, "callback_urls", ["https://*.yoonec.dev/auth/callback"]),
+                 (STORE_CLIENT, "callback_urls", ["https://demo.yoonec.dev/auth/callback", "https://evil.example/"]), (STORE_CLIENT, "logout_urls", ["https://admin.yoonec.dev/"]),
+                 (ADMIN_CLIENT, "callback_urls", ["https://demo.yoonec.dev/auth/callback"]), (ADMIN_CLIENT, "logout_urls", ["http://admin.yoonec.dev/"]),
+                 (STORE_CLIENT, "access_token_validity", 1440), (STORE_CLIENT, "refresh_token_validity", 1440), (ADMIN_CLIENT, "id_token_validity", 60),
+                 (ADMIN_CLIENT, "refresh_token_validity", 480), (ADMIN_CLIENT, "access_token_validity", 60),
+                 (STORE_CLIENT, "token_validity_units", [{"access_token": "hours", "id_token": "minutes", "refresh_token": "minutes"}]),
+                 (ADMIN_CLIENT, "name", "ec-portfolio-demo-store")]
+        for address, key, value in cases:
+            with self.subTest(address=address, key=key, value=value):
+                self.reject(self.edit(address, **{key: value}), "COGNITO planned values " + address)
+        self.reject(lambda p: p["variables"]["owner"].update(value="someone-else"), "COGNITO planned values " + POOL)
+        for variables in ({}, {"owner": {}}, {"owner": {"value": ""}}, {"owner": {"value": "  "}}, {"owner": {"value": 1}}):
+            self.reject(lambda p, v=variables: p.update(variables=copy.deepcopy(v)), "COGNITO owner variable")
+
+    def test_the_unknown_values_are_exactly_the_reviewed_ones(self):
+        def unknown(address, key):
+            def mutate(plan):
+                change = self.change(plan, address)
+                change["after"].pop(key, None)
+                change["after_unknown"][key] = True
+            return mutate
+        for address, key in ((POOL, "mfa_configuration"), (POOL, "deletion_protection"), (POOL, "lambda_config"), (POOL, "tags_all"), (STORE_CLIENT, "explicit_auth_flows"),
+                             (STORE_CLIENT, "callback_urls"), (ADMIN_CLIENT, "generate_secret"), (DOMAIN, "managed_login_version"), (ADMIN_GROUP, "role_arn"),
+                             (STORE_BRANDING, "use_cognito_provided_values")):
+            with self.subTest(unknown=key):
+                self.reject(unknown(address, key), "COGNITO unknown " + address)
+        def partial(plan):
+            change = self.change(plan, POOL)
+            change["after"]["password_policy"][0].pop("minimum_length")
+            change["after_unknown"]["password_policy"] = [{"minimum_length": True}]
+        self.reject(partial, "COGNITO unknown " + POOL)
+        def known(address, key, value):
+            def mutate(plan):
+                change = self.change(plan, address)
+                change["after_unknown"].pop(key)
+                change["after"][key] = value
+            return mutate
+        for address, key, value in ((POOL, "arn", "arn:aws:cognito-idp:ap-northeast-1:000000000000:userpool/x"), (POOL, "sms_configuration", []),
+                                    (STORE_CLIENT, "client_secret", "MOCK"), (STORE_CLIENT, "user_pool_id", "ap-northeast-1_MOCK"), (ADMIN_BRANDING, "client_id", "MOCK")):
+            with self.subTest(known=key):
+                self.reject(known(address, key, value), "COGNITO unknown " + address)
+        self.reject(lambda p: self.change(p, POOL)["after"].update(id="ap-northeast-1_MOCK"), "PG2 unknown leaf has concrete value")
+        # An unknown comes from the reviewed reference, and a computed setting is not configured.
+        def expression(base, key, value):
+            return lambda plan: configuration(plan, base)["expressions"].update({key: value})
+        for base, address, key, value in (("aws_cognito_user_pool_domain.demo", DOMAIN, "user_pool_id", {"constant_value": "ap-northeast-1_MOCK"}),
+                                          ("aws_cognito_user_pool_client.app", STORE_CLIENT, "user_pool_id", {"references": ["aws_cognito_user_pool.other.id", "aws_cognito_user_pool.other"]}),
+                                          ("aws_cognito_managed_login_branding.app", STORE_BRANDING, "client_id", {"references": ['aws_cognito_user_pool_client.app["store"].id']}),
+                                          ("aws_cognito_user_group.admin", ADMIN_GROUP, "user_pool_id", {"references": ["aws_cognito_user_pool.demo.id"], "constant_value": "x"})):
+            with self.subTest(reference=base):
+                self.reject(expression(base, key, value), "COGNITO reference " + address + "/" + key)
+        self.reject(lambda p: configuration(p, "aws_cognito_user_group.admin")["expressions"].pop("user_pool_id"), "COGNITO reference " + ADMIN_GROUP + "/user_pool_id")
+        for base, address, key in (("aws_cognito_user_pool_client.app", STORE_CLIENT, "auth_session_validity"), ("aws_cognito_user_pool.demo", POOL, "sms_configuration"),
+                                   ("aws_cognito_user_pool_domain.demo", DOMAIN, "version")):
+            with self.subTest(configured=key):
+                self.reject(expression(base, key, {"constant_value": 3}), "COGNITO computed setting configured " + address)
+
+    def test_the_configuration_is_the_reviewed_one(self):
+        def block(base, **values):
+            return lambda plan: configuration(plan, base).update(copy.deepcopy(values))
+        cases = [("aws_cognito_user_pool.demo", block("aws_cognito_user_pool.demo", provider_config_key="aws.us_east_1")),
+                 ("aws_cognito_user_pool.demo", block("aws_cognito_user_pool.demo", mode="data")),
+                 ("aws_cognito_user_pool.demo", block("aws_cognito_user_pool.demo", count_expression={"constant_value": 1})),
+                 ("aws_cognito_user_group.admin", block("aws_cognito_user_group.admin", for_each_expression={"references": ["local.cognito_app_clients"]})),
+                 ("aws_cognito_user_group.admin", block("aws_cognito_user_group.admin", for_each_expression={"constant_value": {"admin": "admin"}})),
+                 ("aws_cognito_user_pool_client.app", block("aws_cognito_user_pool_client.app", for_each_expression={"references": ["local.custom_domain_hostnames"]})),
+                 ("aws_cognito_managed_login_branding.app", lambda p: configuration(p, "aws_cognito_managed_login_branding.app").pop("for_each_expression")),
+                 ("aws_cognito_user_pool_domain.demo", lambda p: p["configuration"]["root_module"]["resources"].remove(configuration(p, "aws_cognito_user_pool_domain.demo")))]
+        for base, mutate in cases:
+            with self.subTest(base=base):
+                self.reject(mutate, "COGNITO configuration " + base)
+
+    def test_outputs(self):
+        for name, key, value in (("cognito_managed_login_url", "after", "https://evil.auth.ap-northeast-1.amazoncognito.com"), ("cognito_issuer", "after_sensitive", True),
+                                 ("cognito_app_client_ids", "after_unknown", True), ("cognito_user_pool_id", "actions", ["update"]), ("cognito_user_pool_id", "before", "x")):
+            with self.subTest(output=name, key=key):
+                self.reject(lambda p, n=name, k=key, v=value: p["output_changes"][n].update({k: v}), "COGNITO output " + name)
+        def fifth(plan):
+            plan["output_changes"]["cognito_client_secret"] = copy.deepcopy(plan["output_changes"]["cognito_user_pool_id"])
+        self.reject(fifth, "COGNITO output set")
+        self.reject(lambda p: p["output_changes"].pop("cognito_issuer"), "COGNITO output set")
+        def already(plan):
+            plan["prior_state"]["values"]["outputs"]["cognito_issuer"] = {"sensitive": False, "type": "string", "value": "https://old"}
+        self.reject(already, "COGNITO output set")
+        def existing(mutate):
+            def edit(plan):
+                with_existing_output(plan)
+                mutate(plan)
+            return edit
+        self.reject(existing(lambda p: p["output_changes"]["store_url"].update(actions=["update"], after="https://other")), "COGNITO existing output changed store_url")
+        self.reject(existing(lambda p: p["output_changes"]["store_url"].update(after="https://other")), "COGNITO existing output changed store_url")
+        self.reject(existing(lambda p: p["output_changes"]["store_url"].update(after_unknown=True)), "COGNITO existing output changed store_url")
+        def snapshot(mutate):
+            def edit(plan):
+                with_existing_output(plan)
+                cognito_sync(plan)
+                mutate(plan)
+            return edit
+        self.reject(snapshot(lambda p: p["planned_values"]["outputs"]["store_url"].update(value="https://other")), "COGNITO output snapshot", sync=False)
+        self.reject(snapshot(lambda p: p["planned_values"]["outputs"]["cognito_managed_login_url"].pop("type")), "COGNITO output snapshot", sync=False)
+        self.reject(snapshot(lambda p: p["planned_values"]["outputs"].pop("cognito_user_pool_id")), "COGNITO output snapshot", sync=False)
+        for name, expression in (("cognito_issuer", {"references": ["aws_cognito_user_pool.demo.id", "aws_cognito_user_pool.demo"]}),
+                                 ("cognito_user_pool_id", {"constant_value": "ap-northeast-1_MOCK"}),
+                                 ("cognito_app_client_ids", {"references": ["aws_cognito_user_pool_client.app"], "constant_value": {}}),
+                                 ("cognito_managed_login_url", {"references": ["aws_cognito_user_pool_domain.demo.domain", "aws_cognito_user_pool_domain.demo"]})):
+            with self.subTest(reference=name):
+                self.reject(lambda p, n=name, e=expression: p["configuration"]["root_module"]["outputs"][n].update(expression=e), "COGNITO output reference " + name)
+        self.reject(lambda p: p["configuration"]["root_module"]["outputs"].pop("cognito_issuer"), "COGNITO output reference cognito_issuer")
+
+    def test_planned_values_follow_the_creates(self):
+        def planned(mutate):
+            def edit(plan):
+                cognito_sync(plan)
+                mutate(next(r for r in plan["planned_values"]["root_module"]["resources"] if r["address"] == POOL))
+            return edit
+        self.reject(planned(lambda r: r.update(values={**r["values"], "mfa_configuration": "OFF"})), "COGNITO planned value inconsistency", sync=False)
+        self.reject(lambda p: (cognito_sync(p), p["planned_values"]["root_module"]["resources"].remove(
+            next(r for r in p["planned_values"]["root_module"]["resources"] if r["address"] == ADMIN_GROUP))), "COGNITO planned resource coverage", sync=False)
+
+    def test_no_drift_beyond_the_allow_list(self):
+        def drift(address):
+            def mutate(plan):
+                plan["resource_drift"] = [{"address": address, "mode": "managed", "type": address.split(".")[0], "change": {
+                    "actions": ["update"], "before": {"name": "x"}, "after": {"name": "y"}, "after_unknown": {}}}]
+            return mutate
+        self.reject(drift(POOL), "PG4 unexpected drift")
+        self.reject(lambda p: p3a7_mirrors(p, (P3A7_ROLE,)), "PG4 unexpected drift")
+        self.reject(lambda p: p.update(resource_drift=[other_drift(p, LAST_GOOD)]), "PG4 unexpected drift")
+        self.reject(lambda p: p.update(resource_drift=[desired_drift(p, before={"value": "f" * 40})]), "P3C1 desired drift")
+        self.reject(lambda p: None, "P3C1 desired read-back", read_back=P3C1_SHA + "@30")
+        self.reject(lambda p: None, "P3C1 desired read-back format", read_back=P3C1_SHA)
+
+    def test_the_source_keeps_its_contract(self):
+        source, others, tags = COGNITO_INPUTS
+        broken = {
+            "the pool without prevent_destroy": source.replace("prevent_destroy = true", "prevent_destroy = false", 1),
+            "no client precondition": re.sub(r"(?s)\n    precondition \{.*?\n    \}\n", "\n", source, count=1),
+        }
+        for label, text in broken.items():
+            with self.subTest(label):
+                self.assertNotEqual(text, source)
+                self.reject(lambda p: None, "COGNITO source contract", source=(text, others, tags))
+        self.reject(lambda p: None, "COGNITO source contract", source=(source, {**others, "extra.tf": 'resource "aws_cognito_resource_server" "api" {\n}\n'}, tags))
+
+    def test_entry_point_and_mode_separation(self):
+        entry = EntryTests("test_p3a3_mode_runs_its_own_validation")
+        entry.setUp()
+        with tempfile.TemporaryDirectory() as temporary:
+            plan = cognito_plan()
+            entry.show_plan = plan
+            saved, path = entry.files(temporary, plan)
+            code, out, err = entry.call("cognito", str(saved), str(path), ACCOUNT_SHA, P3C1_READ_BACK)
+            self.assertEqual(code, 0, err)
+            self.assertEqual({k: json.loads(out)[k] for k in ("mode", "creates", "changes", "destroys", "output_creates", "desired_image_sha", "desired_version")},
+                             {"mode": "cognito", "creates": 7, "changes": 0, "destroys": 0, "output_creates": 4, "desired_image_sha": P3C1_SHA, "desired_version": 31})
+            code, out, err = entry.call("cognito", str(saved), str(path), ACCOUNT_SHA, P3C1_SHA + "@30")
+            self.assertEqual(code, 1)
+            self.assertIn("REJECT P3C1 desired read-back", err)
+            # The gate reads the source the contract names, not a copy of it.
+            source, others, tags = COGNITO_INPUTS
+            with mock.patch.object(G.cognito_contract, "real_inputs", return_value=(source.replace("prevent_destroy = true", "prevent_destroy = false", 1), others, tags)):
+                code, out, err = entry.call("cognito", str(saved), str(path), ACCOUNT_SHA, P3C1_READ_BACK)
+            self.assertEqual(code, 1)
+            self.assertIn("REJECT COGNITO source contract", err)
+            self.assertEqual(entry.call("cognito", str(saved), str(path), ACCOUNT_SHA)[0], 2)
+            # PG0 holds the mode to the committed source it reviews.
+            entry.status = "?? infra/terraform/demo/cognito.tf\n"
+            self.assertIn("REJECT PG0 uncommitted Demo source", entry.call("cognito", str(saved), str(path), ACCOUNT_SHA, P3C1_READ_BACK)[2])
+            entry.status, entry.commits = "", [entry.COMMIT, "b" * 40]
+            self.assertIn("REJECT PG0 source changed during the gate", entry.call("cognito", str(saved), str(path), ACCOUNT_SHA, P3C1_READ_BACK)[2])
+            entry.commits = [entry.COMMIT]
+            for other, refusal in (("p3c1", "REJECT P3C1 exact updates"), ("p3c", "REJECT P3C "), ("p3a", "REJECT PG1 exact 25 creates")):
+                code, out, err = entry.call(other, *((str(saved), str(path), ACCOUNT_SHA) + ((P3C1_READ_BACK,) if other == "p3c1" else ())))
+                self.assertEqual(code, 1, other)
+                self.assertIn(refusal, err)
+        with tempfile.TemporaryDirectory() as temporary:
+            # A Cognito resource block on the us-east-1 alias fails PG0 before the mode.
+            plan = cognito_plan()
+            configuration(plan, "aws_cognito_user_pool.demo")["provider_config_key"] = "aws.us_east_1"
+            entry.show_plan = plan
+            saved, path = entry.files(temporary, plan)
+            code, out, err = entry.call("cognito", str(saved), str(path), ACCOUNT_SHA, P3C1_READ_BACK)
+            self.assertEqual(code, 1)
+            self.assertIn("REJECT PG0 us-east-1 provider scope", err)
+        with tempfile.TemporaryDirectory() as temporary:
+            plan = p3c1_plan()
+            entry.show_plan = plan
+            saved, path = entry.files(temporary, plan)
+            code, out, err = entry.call("cognito", str(saved), str(path), ACCOUNT_SHA, P3C1_READ_BACK)
+            self.assertEqual(code, 1)
+            self.assertIn("REJECT COGNITO machine definition", err)
+        self.assertIn("cold-standby-plan-gate.sh cognito <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>", G.USAGE)
+
+
 SCOPE_MUTATIONS = [
     ("the p3a2 mode ignores the rules", 'drift_check(plan, P3A2_DRIFT_RULES)', 'drift_check(plan)'),
     ("the p3a mode uses the rules", '    drift_check(plan)\n', '    drift_check(plan, P3A2_DRIFT_RULES)\n'),
@@ -4313,6 +4736,33 @@ SCOPE_MUTATIONS = [
     ("provider: ACM blocks off the alias", 'check(bound == US_EAST_1_RESOURCES, "PG0 us-east-1 provider scope")', 'check(bound >= US_EAST_1_RESOURCES, "PG0 us-east-1 provider scope")'),
     ("provider: without the alias, a resource names it", 'check(not bound and not US_EAST_1_RESOURCES & set(configuration)', 'check(not US_EAST_1_RESOURCES & set(configuration)'),
     ("provider: without the alias, ACM on the default provider", 'check(not bound and not US_EAST_1_RESOURCES & set(configuration)', 'check(not bound'),
+    ("cognito: the mode has no entry", 'elif mode == "cognito":', 'elif mode == "never":'),
+    ("cognito: the drift check skipped", '    drift_check(p3c1_desired(plan, prior_managed, read_back))\n', '    p3c1_desired(plan, prior_managed, read_back)\n'),
+    ("cognito: the mode accepts the mirrors", 'drift_check(p3c1_desired(plan, prior_managed, read_back))', 'drift_check(p3c1_desired(plan, prior_managed, read_back), P3A7_DRIFT_RULES)'),
+    ("cognito: the desired drift not taken out", 'drift_check(p3c1_desired(plan, prior_managed, read_back))', 'drift_check(plan)'),
+    ("cognito: the state P3-c left not read", '    p3c_state(prior_managed, rendered, ignores, "COGNITO")\n', ''),
+    ("cognito: the planned values not compared", '    planned_check(plan, managed, "COGNITO")\n', ''),
+    ("cognito: a Cognito data source in the state", 'address.startswith(("aws_cognito_", "data.aws_cognito_"))', 'address.startswith("aws_cognito_")'),
+    ("cognito: an existing value other than the state", 'check(change.get("before") == change.get("after") == resource.get("values"), "COGNITO existing changed "', 'check(change.get("before") == change.get("after"), "COGNITO existing changed "'),
+    ("cognito: an existing resource turned unknown", 'check(not change.get("after_unknown") and not managed[address].get("previous_address") and not change.get("importing"), "COGNITO existing',
+     'check(not managed[address].get("previous_address") and not change.get("importing"), "COGNITO existing'),
+    ("cognito: an existing resource moved", 'and not managed[address].get("previous_address") and not change.get("importing"), "COGNITO existing', 'and not change.get("importing"), "COGNITO existing'),
+    ("cognito: an existing resource imported", ' and not change.get("importing"), "COGNITO existing unknown/moved"', ', "COGNITO existing unknown/moved"'),
+    ("cognito: a create from the state", 'check(change.get("actions") == ["create"] and change.get("before") is None and not change.get("importing")', 'check(change.get("actions") == ["create"] and not change.get("importing")'),
+    ("cognito: a create imported", 'and change.get("before") is None and not change.get("importing")\n              and not managed', 'and change.get("before") is None\n              and not managed'),
+    ("cognito: a create moved", '\n              and not managed[address].get("previous_address"), "COGNITO create "', ', "COGNITO create "'),
+    ("cognito: any configuration mode", 'check(block.get("mode") == "managed" and block.get("provider_config_key")', 'check(block.get("provider_config_key")'),
+    ("cognito: any provider", 'block.get("provider_config_key") == "aws" and "count_expression"', '"count_expression"'),
+    ("cognito: a count", ' and "count_expression" not in block\n', '\n'),
+    ("cognito: for_each on a single resource", '\n              and (base in COGNITO_FOR_EACH) == ("for_each_expression" in block)', ''),
+    ("cognito: any for_each", '\n              and exporter.canonical_refs((block.get("for_each_expression") or {}).get("references", [])) == COGNITO_FOR_EACH.get(base, [])', ''),
+    ("cognito: a reference with a constant", 'set(expression) == {"references"} and exporter.canonical_refs(expression["references"]) == references,\n                  "COGNITO reference "',
+     'exporter.canonical_refs(expression.get("references", [])) == references,\n                  "COGNITO reference "'),
+    ("cognito: an output reference with a constant", 'set(expression) == {"references"} and exporter.canonical_refs(expression["references"]) == references,\n              "COGNITO output reference "',
+     'exporter.canonical_refs(expression.get("references", [])) == references,\n              "COGNITO output reference "'),
+    ("cognito: an existing output may change its value", 'check(value.get("actions") == ["no-op"] and value.get("before") == value.get("after") and not value.get("after_unknown"), "COGNITO existing',
+     'check(value.get("actions") == ["no-op"] and not value.get("after_unknown"), "COGNITO existing'),
+    ("cognito: an existing output may turn unknown", ' and not value.get("after_unknown"), "COGNITO existing output changed "', ', "COGNITO existing output changed "'),
 ]
 
 
@@ -4449,7 +4899,7 @@ def mutation_runs(source):
         if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name) or call.func.id != "check" or len(call.args) != 2:
             continue
         code = message_code(call.args[1])
-        if code in selected or code in prefixes or (code or "").startswith(("P3A2 ", "P3A3 ", "P3A6 ", "P3C0 ", "P3A7 ", "P3A8 ", "P3C ", "P3R ", "P3C1 ", "<label> ", "PG4 removed inline")):
+        if code in selected or code in prefixes or (code or "").startswith(("P3A2 ", "P3A3 ", "P3A6 ", "P3C0 ", "P3A7 ", "P3A8 ", "P3C ", "P3R ", "P3C1 ", "COGNITO ", "<label> ", "PG4 removed inline")):
             chosen.append((call, code))
     lines = source.splitlines(keepends=True)
     runs = []
@@ -4538,6 +4988,7 @@ if __name__ == "__main__":
     RENDERED = inert(RENDERED_LIVE)
     GRANTS = ORIGINAL.exporter.export_grants(ORIGINAL.exporter.fixture_context())
     CUTOVER = ORIGINAL.exporter.export_cutover(ORIGINAL.exporter.fixture_context())
+    COGNITO_INPUTS = ORIGINAL.cognito_contract.real_inputs()
     ROLLBACK = rollback_source(CUTOVER)
     PLAN = json.loads(json.dumps(make_plan(RENDERED)))
     REVISION_NEGATIVES = 0
