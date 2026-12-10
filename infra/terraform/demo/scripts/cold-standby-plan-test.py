@@ -3714,7 +3714,7 @@ def without_superseded(address, definition):
 # reviewed source without it, undone here by its own edits (not read from the gate) and anchored to main's render:
 # P3C1_REVIEWED for origin_guard and SUPERSEDED_REVIEWED for od_standby. p3c3 is the mode of its own (P3c3Tests).
 LAUNCH_BREAKER_REVIEWED = {GUARD: "fa65e62e59bf2f8ab38e27d025c81a1d8129adf8e93c512d83f664143a6a5f03",
-                           STANDBY: "c3eed81161c464a1b577026bd10e956861f8ba1678814b8702961c1fee9adbc1"}
+                           STANDBY: "3f81c4e5e915cd8061f4bce75bd233df486aa293a379cd516d2b841dcee07296"}
 LAUNCH_BREAKER_BEFORE = {
     "RecordLaunchDay": {"UpdateExpression": "SET launchWindowStart=:window, launchCount=:count, abandonCount=:abandon, #ttl=:ttl", "ExpressionAttributeValues": {":window": {"N": "{% $string($exists($launchDay.launchWindowStart.N) and $number($launchDay.launchWindowStart.N)>$millis()-3600000 ? $number($launchDay.launchWindowStart.N) : $millis()) %}"}, ":count": {"N": "{% $string(($exists($launchDay.launchWindowStart.N) and $number($launchDay.launchWindowStart.N)>$millis()-3600000 ? $number($launchDay.launchCount.N) : 0)+1) %}"}, ":abandon": {"N": "{% $string(($exists($launchDay.launchWindowStart.N) and $number($launchDay.launchWindowStart.N)>$millis()-3600000 and $exists($launchDay.abandonCount.N) ? $number($launchDay.abandonCount.N) : 0)+($event.\"detail-type\"='EC2 Instance Launch Unsuccessful' and $contains($lowercase(($exists($event.detail.StatusMessage) ? $string($event.detail.StatusMessage) : '') & ' ' & ($exists($event.detail.Cause) ? $string($event.detail.Cause) : '')),'abandon') ? 1 : 0)) %}"}, ":ttl": {"N": "{% $string($floor($millis()/1000)+172800) %}"}}},
     "ResumePath": "{% $mode.state.S='od-active' and $exists($day.cooldownUntil.N) and $number($day.cooldownUntil.N)>0 and $number($day.cooldownUntil.N)<=$millis() and $fromMillis($millis(),'[H01]:[m01]','+0900')<'21:00' %}",
@@ -3737,8 +3737,11 @@ def without_launch_breaker(address, definition):
         states["ReadLaunchDay"]["Next"] = "RecordLaunchDay"
         day("RecordLaunchDay").update(LAUNCH_BREAKER_BEFORE["RecordLaunchDay"])
     elif address == STANDBY:
-        del states["ReadCandidateRecord"]
+        for name in ("ReadCandidateRecord", "ReadCooldownDay", "ReadCooldownHold", "ReadCooldownMode", "ReadCooldownRecord", "CooldownRecheck", "ReleaseCooldownSuperseded", "CooldownSuperseded"):
+            del states[name]
         states["ReadHold"]["Next"] = "ActionChoice"
+        next(choice for choice in states["PathChoice"]["Choices"] if choice["Condition"] == "{% $path='cooldown' %}")["Next"] = "ReadCooldownGroup"
+        states["ReadCooldownInstances"]["Next"] = "CooldownReIpGate"
         for choice in states["Supervision"]["Choices"]:
             if choice["Next"] in ("ResumePath", "CooldownPath"):
                 choice["Condition"] = LAUNCH_BREAKER_BEFORE[choice["Next"]]
@@ -4447,6 +4450,10 @@ def branch(states, target):
     return next(choice for choice in states["Supervision"]["Choices"] if choice["Next"] == target)
 
 
+def cooldown_path(states):
+    return next(choice for choice in states["PathChoice"]["Choices"] if choice["Condition"] == "{% $path='cooldown' %}")
+
+
 class P3c3Tests(CutoverCase):
     """validate_p3c3 on the exact 0 / 2 / 0 plan over the state P3-c2 left (#154)."""
 
@@ -4492,8 +4499,10 @@ class P3c3Tests(CutoverCase):
             self.assertEqual(G.p3c3_previous(address, json.loads(live)), json.loads(without_launch_breaker(address, live)), address)
         # Written out, not read from the gate.
         self.assertEqual((G.P3C3_GUARD, G.P3C3_STANDBY), (GUARD, STANDBY))
-        self.assertEqual(G.P3C3_ADDED, {GUARD: frozenset({"LaunchTally"}), STANDBY: frozenset({"ReadCandidateRecord"})})
-        self.assertEqual(G.P3C3_CHANGED, {GUARD: frozenset({"ReadLaunchDay", "RecordLaunchDay"}), STANDBY: frozenset({"ReadHold", "Supervision", "RecordCooldown", "ResetCooldown"})})
+        self.assertEqual(G.P3C3_ADDED, {GUARD: frozenset({"LaunchTally"}), STANDBY: frozenset({"ReadCandidateRecord", "ReadCooldownDay", "ReadCooldownHold", "ReadCooldownMode",
+                                                                                           "ReadCooldownRecord", "CooldownRecheck", "ReleaseCooldownSuperseded", "CooldownSuperseded"})})
+        self.assertEqual(G.P3C3_CHANGED, {GUARD: frozenset({"ReadLaunchDay", "RecordLaunchDay"}),
+                                          STANDBY: frozenset({"ReadHold", "Supervision", "RecordCooldown", "ResetCooldown", "PathChoice", "ReadCooldownInstances"})})
 
     def test_every_mode_stays_exact(self):
         self.judge(lambda: G.validate_p3c3(p3c_converged(), RENDERED_LIVE, GRANTS, P3C1_READ_BACK), "P3C3 exact updates")
@@ -4545,7 +4554,7 @@ class P3c3Tests(CutoverCase):
             self.reject(lambda p, a=address: self.change(p, a).update(after_unknown={"definition": True}), "P3A3 update unknown " + address)
             self.reject(lambda p, a=address: resource(p, a).update(previous_address='aws_sfn_state_machine.runtime["old"]'), "P3A3 update import/move " + address)
             self.reject(lambda p, a=address: self.change(p, a).update(before={**self.change(p, a)["before"], "name": "stale"}), "P3A3 update not bound to refreshed state " + address)
-        for address, state in ((GUARD, "LaunchTally"), (STANDBY, "ReadCandidateRecord")):
+        for address, state in ((GUARD, "LaunchTally"), (STANDBY, "ReadCandidateRecord"), (STANDBY, "CooldownRecheck")):
             unreviewed = json.loads(RENDERED_LIVE["resources"][address]["definition"])
             unreviewed["States"][state]["Comment"] = "unreviewed"
             self.reject(lambda p, a=address, d=json.dumps(unreviewed): self.change(p, a)["after"].update(definition=d), "P3C3 machine reviewed definition " + address)
@@ -4600,6 +4609,21 @@ class P3c3Tests(CutoverCase):
             "a cooldown naming another profile": (STANDBY, lambda s: branch(s, "CooldownPath").update(Condition=branch(s, "CooldownPath")["Condition"].replace(profile, "'arn:aws:iam::111111111111:instance-profile/foreign'")), "P3C3 cooldown condition"),
             "two resume branches": (STANDBY, lambda s: s["Supervision"]["Choices"].insert(0, copy.deepcopy(branch(s, "ResumePath"))), "P3C3 supervision branch ResumePath"),
             "the cooldown end corrected by a minute": (STANDBY, lambda s: day_update(s, "RecordCooldown").update(ExpressionAttributeValues={":until": {"N": "{% $string($millis()+3540000) %}"}}), "P3C3 cooldown end"),
+            "the cooldown end on the day read before the lease": (STANDBY, lambda s: day_update(s, "RecordCooldown")["ExpressionAttributeValues"][":until"].update(N=day_update(s, "RecordCooldown")["ExpressionAttributeValues"][":until"]["N"].replace("$coolDay.", "$day.")), "P3C3 cooldown end"),
+            "a grace for a Spot without a record that never ends": (STANDBY, lambda s: branch(s, "CooldownPath").update(Condition=branch(s, "CooldownPath")["Condition"].replace("$toMillis($i.LaunchTime)", "$millis()")), "P3C3 cooldown condition"),
+            "the cooldown path skipping the day read": (STANDBY, lambda s: cooldown_path(s).update(Next="ReadCooldownHold"), "P3C3 lease reads order"),
+            "the instance read skipping the candidate read": (STANDBY, lambda s: s["ReadCooldownInstances"].update(Next="CooldownRecheck"), "P3C3 lease reads order"),
+            "two cooldown paths": (STANDBY, lambda s: s["PathChoice"]["Choices"].insert(0, copy.deepcopy(cooldown_path(s))), "P3C3 cooldown path"),
+            "a lease read of another item": (STANDBY, lambda s: s["ReadCooldownDay"]["Arguments"]["Key"]["pk"].update(S="mode"), "P3C3 lease read ReadCooldownDay"),
+            "a lease read that is not consistent": (STANDBY, lambda s: s["ReadCooldownMode"]["Arguments"].update(ConsistentRead=False), "P3C3 lease read ReadCooldownMode"),
+            "the hold read under the lease assigning another value": (STANDBY, lambda s: s["ReadCooldownHold"]["Assign"].update(coolHold="{% false %}"), "P3C3 lease read ReadCooldownHold"),
+            "the candidate read under the lease failing open": (STANDBY, lambda s: s["ReadCooldownRecord"].update(Catch=[{"ErrorEquals": ["States.ALL"], "Next": "CooldownRecheck"}]), "P3C3 lease read ReadCooldownRecord"),
+            "the candidate read under the lease of the group read before it": (STANDBY, lambda s: s["ReadCooldownRecord"]["Arguments"]["Key"]["pk"].update(S=s["ReadCandidateRecord"]["Arguments"]["Key"]["pk"]["S"]), "P3C3 lease read ReadCooldownRecord"),
+            "a recheck on the reads before the lease": (STANDBY, lambda s: s["CooldownRecheck"]["Choices"][0].update(Condition=branch(s, "CooldownPath")["Condition"]), "P3C3 cooldown recheck"),
+            "a recheck that always goes on": (STANDBY, lambda s: s["CooldownRecheck"]["Choices"][0].update(Condition="{% true %}"), "P3C3 cooldown recheck"),
+            "a superseded cooldown that fails the run": (STANDBY, lambda s: s["CooldownRecheck"].update(Default="Failure"), "P3C3 cooldown recheck"),
+            "a superseded cooldown that keeps the lease": (STANDBY, lambda s: s.update(ReleaseCooldownSuperseded={"Type": "Pass", "Next": "CooldownSuperseded"}), "P3C3 cooldown superseded"),
+            "a superseded cooldown reporting another outcome": (STANDBY, lambda s: s["CooldownSuperseded"].update(Output={"outcome": "failed"}), "P3C3 cooldown superseded"),
             "a reset that keeps the failures": (STANDBY, lambda s: day_update(s, "ResetCooldown").update(UpdateExpression=day_update(s, "ResetCooldown")["UpdateExpression"].replace("launchFailures=:zero, ", "")), "P3C3 cooldown reset"),
         }
         for label, (address, edit, prefix) in cases.items():
@@ -5166,6 +5190,12 @@ SCOPE_MUTATIONS = [
     ("p3c3: the previous keeps the cooldown", '        p3c3_branch(states, "CooldownPath")["Condition"] = P3C3_COOLDOWN["before"]\n', ''),
     ("p3c3: the previous keeps the cooldown end", '        p3c3_day_update(states["RecordCooldown"])["ExpressionAttributeValues"] = P3C3_UNTIL["before"]\n', ''),
     ("p3c3: the previous keeps the reset", '        p3c3_day_update(states["ResetCooldown"]).update(P3C3_RESET["before"])\n', ''),
+    ("p3c3: the previous keeps the lease reads and the recheck", '        for name in ("ReadCooldownDay", "ReadCooldownHold", "ReadCooldownMode", "ReadCooldownRecord", "CooldownRecheck", "ReleaseCooldownSuperseded", "CooldownSuperseded"):\n            del states[name]\n', ''),
+    ("p3c3: the previous keeps the cooldown path edge", '        p3c3_cooldown_path(states)["Next"] = "ReadCooldownGroup"\n', ''),
+    ("p3c3: the previous keeps the instance read edge", '        states["ReadCooldownInstances"]["Next"] = "CooldownReIpGate"\n', ''),
+    ("p3c3: the recheck on the reads before the lease", '"Condition": p3c3_fresh(cooldown)', '"Condition": cooldown'),
+    ("p3c3: the candidate read under the lease keyed by the group read before it", 'key or p3c3_fresh(P3C3_CANDIDATE_KEY)', 'key or P3C3_CANDIDATE_KEY'),
+    ("p3c3: the superseded release unlike Release", '{**states["Release"], "Next": "CooldownSuperseded"}', '{**states["Release"], "Next": "CooldownSuperseded", "Retry": []}'),
     ("the p3a2 mode ignores the rules", 'drift_check(plan, P3A2_DRIFT_RULES)', 'drift_check(plan)'),
     ("the p3a mode uses the rules", '    drift_check(plan)\n', '    drift_check(plan, P3A2_DRIFT_RULES)\n'),
     ("every NEW resource may drift", 'check(address in first_refresh or (address in DRIFT and address not in NEW)', 'check(address in first_refresh or address in NEW or (address in DRIFT and address not in NEW)'),

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Offline mutations execute real generated JSONata and the strict fixture's atomic DynamoDB condition interpreter.
 import assert from 'node:assert/strict';
-import {launchDocs,noon1210,failuresOnly,churn,graceFixture,superviseNow,launchRun,odActiveAt,jst,LAUNCH_DAY,scaledIn,resumedSpot} from './runtime-asl.test.mjs';
+import {launchDocs,noon1210,failuresOnly,churn,graceFixture,superviseNow,launchRun,odActiveAt,jst,LAUNCH_DAY,scaledIn,resumedSpot,racing,racingTick,raceWhile,unobserved} from './runtime-asl.test.mjs';
 import {bootingOd,odRunningEvent,proofRequested,failbackChild,failbackInput,odStopRequested,failbackParent,failbackParentInput,readDoc,fixture,transform,evaluate,contract,vars,replay,caughtResponseLossFixture,notReady,readyResult,hostFailure,prepareFixture,prepareInput,sent,afterFirstRead,raceSpot,raceFixture,guardSignal,guardPromote,foreignLease,QUIESCE,orphanFixture,reconcile,awsWrites,crossedClose,failingRun,racingPrepares,closeFixture,closeInput,runClose,closing,lostResponse,handoff,odHeldClose,closeHandoff,handoffDecisions,LEASE_HANDOFF,RDS_START_PENDING,rdsStart,rdsPolls,recoveredPromotion,spotRecovered,readers,readerRun,guardNotice,preparesSent,peerFixture,guardPrepare,lateDuplicate,preparing,withHook,interruptedSpot,odStateEvent,guardHealth,failingRefresh,promoteOdChild,promoteOdInput,staleEniError,accessDeniedError,ec2Cause,SPOT_ENI,unheldOd,unheldOdAt,adoptRun,adoptRequested,failbackReady,supersededRefresh,cancelCause} from './runtime-asl.test.mjs';
 const fixed=Date.parse('2026-10-21T09:00:00.000Z'),SPOT='i-00000000000000002';
 const owner='arn:aws:states:ap-northeast-1:111111111111:execution:MOCK:test',token='MOCK-token',until=fixed+8880000;
@@ -65,7 +65,7 @@ async function behavioral(label,name,factory,input,edit,safety){
 }
 await behavioral('close-duplicate','day-close',()=>{const m=fixture({mode:md('off')});m.store.set('run#day-close#manual-behavior',{pk:{S:'run#day-close#manual-behavior'}});return m},req({rdsStop:'self',parkEip:'od'}),doc=>{const tx=doc.States.CloseMode.Arguments.TransactItems;tx.splice(tx.findIndex(x=>x.ConditionCheck?.Key.pk.S.includes('run#day-close')),1)},async(r,m,mut)=>{assert.equal(m.store.get('mode').state.S,mut?'degraded':'off');assert.equal(m.writes.length>0,mut)});
 await behavioral('failure-hotloop','od-standby',()=>fixture({mode:md(),holder:'',failAt:'SetDesiredSha',midHook:async(st,m)=>{if(st==='MarkDegraded')m.store.get('mode').enabled.BOOL=false}}),req({action:'prepare'}),doc=>{doc.States.MarkDegraded.Catch[0].Next='Failure'},async(r,m,mut)=>assert.equal(r.status,mut?'LIMIT':'FAIL'));
-await behavioral('cooldown-reip','od-standby',()=>fixture({mode:md('od-active'),odState:'running',holder:vars.od_instance_id,desired:1,spots:[SPOT],spotNoPublic:true,day:{pk:{S:'day#2026-10-21'},odDeadline:{N:String(fixed+7200000)},launchWindowStart:{N:String(fixed-1000)},launchCount:{N:'3'},abandonCount:{N:'0'},launchFailures:{N:'3'}}}),req({action:'supervise'}),doc=>{doc.States.CooldownReIpGate.Choices[0].Condition='{% true %}'},async(r,m,mut)=>assert.equal(m.writes.some(x=>x.operation==='setDesiredCapacity'),mut));
+await behavioral('cooldown-reip','od-standby',()=>fixture({mode:md('od-active'),odState:'running',holder:vars.od_instance_id,desired:1,spots:[SPOT],spotNoPublic:true,spotLaunchAt:fixed-3600000,day:{pk:{S:'day#2026-10-21'},odDeadline:{N:String(fixed+7200000)},launchWindowStart:{N:String(fixed-1000)},launchCount:{N:'3'},abandonCount:{N:'0'},launchFailures:{N:'3'}}}),req({action:'supervise'}),doc=>{doc.States.CooldownReIpGate.Choices[0].Condition='{% true %}'},async(r,m,mut)=>assert.equal(m.writes.some(x=>x.operation==='setDesiredCapacity'),mut));
 await behavioral('ready-ttl','ready-check',()=>{const stamp=ready(SPOT);stamp.validUntil.N=String(fixed-1);return fixture({mode:md(),spots:[SPOT],desired:1,holder:SPOT,ready:{[SPOT]:stamp}})},req(),doc=>{const st=doc.States.ReadyChoice.Choices[0];st.Condition=st.Condition.replace('$number($ready.validUntil.N)>$millis()','true')},async(r,m,mut)=>assert.equal(r.status,mut?'PASS':'FAIL'));
 await behavioral('holder-event-only','od-standby',()=>{const m=md();m.scope.S='production';delete m.armedUntil;return fixture({mode:m,desired:1,spots:[SPOT],holder:SPOT})},{trigger:'event',scheduledTime:new Date(fixed).toISOString(),event:{id:'MOCK-event-0001',source:'aws.ec2','detail-type':'EC2 Spot Instance Interruption Warning',detail:{'instance-id':'i-99999999999999999'}}},doc=>{doc.States.PrepareGate.Choices[0].Condition='{% true %}'},async(r,m,mut)=>assert.equal(m.writes.some(x=>x.operation==='startInstances'),mut));
 await behavioral('first-inservice-settle','od-standby',()=>fixture({mode:md('od-active'),odState:'running',odPublic:true,holder:vars.od_instance_id,spots:[SPOT],desired:1,day:{pk:{S:'day#2026-10-21'},odDeadline:{N:String(fixed+7200000)},odStartedAt:{N:String(fixed-3600001)},starts:{N:'1'},failbacks:{N:'0'}},instanceRecord:{pk:{S:'instance#'+SPOT},firstInServiceAt:{N:String(fixed-1000)}}}),req({action:'supervise'}),doc=>{const st=doc.States.FailbackIdentity.Choices[0];st.Condition=st.Condition.replace('$millis()-$number($failbackRecord.firstInServiceAt.N)>=900000','true')},async(r,m,mut)=>assert.equal(m.writes.some(x=>x.operation==='startExecution'&&JSON.parse(x.args.Input).intent==='failback'),mut));
@@ -495,7 +495,7 @@ await behavioral('approval-reset-no-write','origin-guard',()=>fixture({mode:md()
  await lm('cooldown-on-abandon',d=>failuresOnly(d,{times:['12:08:39','12:09:25'],ticks:['12:30:05'],abandon:true}),when('CooldownPath','($exists($day.abandonCount.N) and $number($day.abandonCount.N)>=2)','false'),r=>!scaledIn(r.ticks['12:30:05']));
  await lm('cooldown-on-churn',d=>churn(d),when('CooldownPath','($exists($day.launchSuccesses.N) and $number($day.launchSuccesses.N)>=3)','false'),r=>!scaledIn(r.tick));
  // B: the readiness grace. Its odDeadline clause is not mutated: BootstrapStop is evaluated first and stops OD at the deadline.
- await lm('grace',grace({inServiceFor:2999999}),when('CooldownPath','$millis()-$number($candidateRecord.firstInServiceAt.N)<3000000','false'),m=>!kept(m));
+ await lm('grace',grace({inServiceFor:2999999}),when('CooldownPath','$millis()-$since<3000000','false'),m=>!kept(m));
  await lm('grace-length',grace({inServiceFor:3000000}),when('CooldownPath','<3000000','<6000000'),m=>kept(m));
  await lm('grace-candidate-read',grace({inServiceFor:2999999}),d=>{const k=d.standby.States.ReadCandidateRecord.Arguments.Key.pk;k.S="{% 'instance#none' %}"},m=>!kept(m));
  for(const[label,over,part]of [
@@ -518,5 +518,27 @@ await behavioral('approval-reset-no-write','origin-guard',()=>fixture({mode:md()
  await lm('reset-failures',resume(),resetWithout('launchFailures=:zero, '),m=>m.o.desired===0);
  await lm('reset-successes',resume({day:{launchFailures:{N:'0'}}}),resetWithout(', launchSuccesses=:zero'),m=>m.o.desired===0);
  await lm('reset-since',resume({late:true}),resetWithout('launchFailuresSince=:now, '),m=>day(m).launchFailures.N!=='0');
+ // R1/R2: the grace of a Spot no tick has observed yet, and the same condition again on reads under the lease.
+ const since='$exists($candidateRecord.firstInServiceAt.N) ? $number($candidateRecord.firstInServiceAt.N) : $toMillis($i.LaunchTime)';
+ const unseen=launchedFor=>async d=>{const m=unobserved(launchedFor);await superviseNow(m,d.standby);return m};
+ const recheck=(part,to)=>d=>{const c=d.standby.States.CooldownRecheck.Choices[0];c.Condition=cut(c.Condition,part,to)};
+ const cooled=m=>m.trace.includes('CooldownPath');
+ await lm('unobserved-grace',unseen(1200000),when('CooldownPath',since,'$number($candidateRecord.firstInServiceAt.N)'),cooled);
+ await lm('unobserved-no-record',unseen(1200000),when('CooldownPath',' or $not($exists($candidateRecord.pk))',''),cooled);
+ await lm('unobserved-bound',unseen(3000000),when('CooldownPath','$toMillis($i.LaunchTime)','$millis()'),m=>!cooled(m));
+ await lm('observed-first',grace({inServiceFor:2999999}),when('CooldownPath',since,'$toMillis($i.LaunchTime)'),m=>!kept(m));
+ await lm('r1',async d=>{const m=await racing(d);return racingTick(m,d,{between:x=>{x.o.spotNeverReady=false}})},when('CooldownPath',since,'$number($candidateRecord.firstInServiceAt.N)'),x=>x.trace.includes('CooldownPath'));
+ await lm('recheck',d=>raceWhile('tallied',d),d=>{d.standby.States.CooldownRecheck.Choices[0].Condition='{% true %}'},scaledIn);
+ await lm('recheck-day',d=>raceWhile('tallied-interrupted',d),recheck('$coolDay','$day'),scaledIn);
+ await lm('recheck-group',d=>raceWhile('in-service',d),d=>{recheck('$coolGroup','$group')(d);recheck('$coolInstances','$instances')(d)},scaledIn);
+ await lm('recheck-record',d=>raceWhile('interrupted',d),recheck('$coolRecord','$candidateRecord'),x=>!scaledIn(x));
+ await lm('recheck-record-key',d=>raceWhile('interrupted',d),d=>{d.standby.States.ReadCooldownRecord.Arguments.Key.pk.S="{% 'instance#none' %}"},x=>!scaledIn(x));
+ await lm('recheck-hold',d=>raceWhile('hold',d),recheck('$coolHold','$hold'),x=>!scaledIn(x));
+ await lm('recheck-mode',d=>raceWhile('degraded',d),recheck('$coolMode','$mode'),x=>x.s.status!=='PASS');
+ await lm('cooldown-end-lease-day',d=>raceWhile('fourth-failure',d),d=>{const u=dayUpdate(d,'RecordCooldown').ExpressionAttributeValues[':until'];u.N=cut(u.N,'$coolDay','$day')},x=>num(x.m,'cooldownUntil')!==jst('12:30:09')+3600000);
+ await lm('superseded-releases',d=>raceWhile('tallied',d),d=>{d.standby.States.ReleaseCooldownSuperseded={Type:'Pass',Next:'CooldownSuperseded'}},x=>x.m.store.has('lock#runtime'));
+ await lm('superseded-succeeds',d=>raceWhile('tallied',d),d=>{d.standby.States.CooldownRecheck.Default='Failure'},x=>x.s.status!=='PASS');
+ await lm('candidate-read-fails-closed',async d=>{const m=unobserved(1200000);m.o.failAt='ReadCandidateRecord';return superviseNow(m,d.standby)},d=>{d.standby.States.ReadCandidateRecord.Catch[0].Next='ActionChoice'},r=>r.status==='PASS');
+ await lm('cooldown-read-fails-closed',async d=>{const m=await racing(d);m.o.failAt='ReadCooldownRecord';return racingTick(m,d)},d=>{d.standby.States.ReadCooldownRecord.Catch[0].Next='ReleaseCooldownSuperseded'},x=>x.s.status==='PASS');
 }
 console.log('RESULT: ASL MUTATION PASS '+killed+'/'+killed+' killed; unmutated controls='+controls+'; '+JSON.stringify(byType)+'; real AWS calls=0');

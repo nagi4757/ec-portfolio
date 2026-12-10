@@ -222,11 +222,16 @@ P3C2_CLASSIFIED = ("{% $refreshError = 'DynamoDb.TransactionCanceledException' a
 # origin_guard tells real launch failures from successes (LaunchTally and the day update of RecordLaunchDay). od_standby
 # reads the record of the one healthy Spot (ReadCandidateRecord), keeps it during its readiness grace (CooldownPath),
 # resumes only while a failback is possible (ResumePath), ends the cooldown 60 minutes after the last real failure
-# (RecordCooldown) and clears the new counters on resume (ResetCooldown). Every piece is written out here, before and
-# after; nothing else may change.
+# (RecordCooldown) and clears the new counters on resume (ResetCooldown). A Spot no tick has observed yet is kept from
+# its LaunchTime. Under the lease the cooldown is decided again (R1/R2): the day, hold, mode, group, instances and the
+# candidate record are read again (ReadCooldownDay to ReadCooldownRecord), the same condition is evaluated on those reads
+# (CooldownRecheck), and the cooldown end uses that day; when the condition no longer holds the lease is released and
+# nothing is written (CooldownSuperseded). Every piece is written out here, before and after; nothing else may change.
 P3C3_GUARD, P3C3_STANDBY = P3C1_GUARD, P3C1_STANDBY
-P3C3_ADDED = {P3C3_GUARD: frozenset({"LaunchTally"}), P3C3_STANDBY: frozenset({"ReadCandidateRecord"})}
-P3C3_CHANGED = {P3C3_GUARD: frozenset({"ReadLaunchDay", "RecordLaunchDay"}), P3C3_STANDBY: frozenset({"ReadHold", "Supervision", "RecordCooldown", "ResetCooldown"})}
+P3C3_ADDED = {P3C3_GUARD: frozenset({"LaunchTally"}),
+              P3C3_STANDBY: frozenset({"ReadCandidateRecord", "ReadCooldownDay", "ReadCooldownHold", "ReadCooldownMode", "ReadCooldownRecord", "CooldownRecheck",
+                                       "ReleaseCooldownSuperseded", "CooldownSuperseded"})}
+P3C3_CHANGED = {P3C3_GUARD: frozenset({"ReadLaunchDay", "RecordLaunchDay"}), P3C3_STANDBY: frozenset({"ReadHold", "Supervision", "RecordCooldown", "ResetCooldown", "PathChoice", "ReadCooldownInstances"})}
 P3C3_DAY_KEY = {"pk": {"S": "{% $dayKey %}"}}
 P3C3_TALLY = "{% ($d:=$launchDay; $now:=$millis(); $n:=function($a){$exists($a.N) ? $number($a.N) : 0}; $t:=$min([$toMillis($request.scheduledTime), $now]); $current:=$exists($d.launchWindowStart.N) and $number($d.launchWindowStart.N)>$now-3600000; $failed:=$event.\"detail-type\"='EC2 Instance Launch Unsuccessful'; $abandon:=$failed and $contains($lowercase(($exists($event.detail.StatusMessage) ? $string($event.detail.StatusMessage) : '') & ' ' & ($exists($event.detail.Cause) ? $string($event.detail.Cause) : '')),'abandon'); $since:=$failed ? $n($d.launchFailuresSince) : $max([$n($d.launchFailuresSince), $t]); $kept:=$current ? $append([], $split($d.launchFailureTimes.S, ',')[$!=''].$number($)) : []; $times:=$sort($append([], $append($kept, $failed ? [$t] : [])[$>$since])); $newest:=$count($times)>10 ? $times[[$count($times)-10..$count($times)-1]] : $times; {'window':$current ? $number($d.launchWindowStart.N) : $now, 'count':($current ? $n($d.launchCount) : 0)+1, 'abandon':($current ? $n($d.abandonCount) : 0)+($abandon ? 1 : 0), 'failureTimes':$join($append([], $newest.$string($)), ','), 'failures':$count($newest), 'since':$since, 'successes':($current ? $n($d.launchSuccesses) : 0)+($failed ? 0 : 1), 'lastFailure':$failed ? $max([$n($d.lastLaunchFailureAt), $t]) : $n($d.lastLaunchFailureAt), 'lastEvent':$max([$n($d.lastLaunchEventAt), $t])}) %}"
 P3C3_LAUNCH_DAY = {"before": {"UpdateExpression": "SET launchWindowStart=:window, launchCount=:count, abandonCount=:abandon, #ttl=:ttl", "ExpressionAttributeValues": {":window": {"N": "{% $string($exists($launchDay.launchWindowStart.N) and $number($launchDay.launchWindowStart.N)>$millis()-3600000 ? $number($launchDay.launchWindowStart.N) : $millis()) %}"}, ":count": {"N": "{% $string(($exists($launchDay.launchWindowStart.N) and $number($launchDay.launchWindowStart.N)>$millis()-3600000 ? $number($launchDay.launchCount.N) : 0)+1) %}"}, ":abandon": {"N": "{% $string(($exists($launchDay.launchWindowStart.N) and $number($launchDay.launchWindowStart.N)>$millis()-3600000 and $exists($launchDay.abandonCount.N) ? $number($launchDay.abandonCount.N) : 0)+($event.\"detail-type\"='EC2 Instance Launch Unsuccessful' and $contains($lowercase(($exists($event.detail.StatusMessage) ? $string($event.detail.StatusMessage) : '') & ' ' & ($exists($event.detail.Cause) ? $string($event.detail.Cause) : '')),'abandon') ? 1 : 0)) %}"}, ":ttl": {"N": "{% $string($floor($millis()/1000)+172800) %}"}}},
@@ -237,10 +242,22 @@ P3C3_RESUME = {"before": "{% $mode.state.S='od-active' and $exists($day.cooldown
                "after": "{% $mode.state.S='od-active' and $exists($day.cooldownUntil.N) and $number($day.cooldownUntil.N)>0 and $number($day.cooldownUntil.N)<=$millis() and $fromMillis($millis(),'[H01]:[m01]','+0900')<'21:00' and ($not($exists($day.starts.N)) or $number($day.starts.N)<3) and ($not($exists($day.failbacks.N)) or $number($day.failbacks.N)<2) and ($not($exists($day.failbackBanUntil.N)) or $number($day.failbackBanUntil.N)<=$millis()) %}"}
 # The reviewed cooldown condition names the Spot instance profile as FailbackIdentity does (P3C3_PROFILE).
 P3C3_COOLDOWN = {"before": "{% $mode.state.S='od-active' and $number($day.launchWindowStart.N)>$millis()-3600000 and ($number($day.launchCount.N)>=3 or $number($day.abandonCount.N)>=2) %}",
-                 "after": "{% $mode.state.S='od-active' and $exists($day.launchWindowStart.N) and $number($day.launchWindowStart.N)>$millis()-3600000 and (($exists($day.launchFailures.N) and $number($day.launchFailures.N)>=3) or ($exists($day.abandonCount.N) and $number($day.abandonCount.N)>=2) or ($exists($day.launchSuccesses.N) and $number($day.launchSuccesses.N)>=3)) and $not(($c:=$group.Instances[LifecycleState='InService' and HealthStatus='Healthy']; $i:=$instances[InstanceId=$c[0].InstanceId][0]; $count($c)=1 and $i.State.Name='running' and $i.InstanceLifecycle='spot' and $i.IamInstanceProfile.Arn='${spot_instance_profile_arn}' and $candidateRecord.pk.S='instance#'&$c[0].InstanceId and $exists($candidateRecord.firstInServiceAt.N) and $millis()-$number($candidateRecord.firstInServiceAt.N)<3000000 and $not($exists($candidateRecord.interruptionAt)) and $not($exists($candidateRecord.terminatingAt)) and ($not($exists($candidateRecord.rebalanceAt.N)) or $millis()-$number($candidateRecord.rebalanceAt.N)>1800000) and $hold=false and ($not($exists($day.starts.N)) or $number($day.starts.N)<3) and ($not($exists($day.failbacks.N)) or $number($day.failbacks.N)<2) and ($not($exists($day.failbackBanUntil.N)) or $number($day.failbackBanUntil.N)<=$millis()) and $fromMillis($millis(),'[H01]:[m01]','+0900')<'21:00' and $exists($day.odDeadline.N) and $number($day.odDeadline.N)>$millis())) %}"}
+                 "after": "{% $mode.state.S='od-active' and $exists($day.launchWindowStart.N) and $number($day.launchWindowStart.N)>$millis()-3600000 and (($exists($day.launchFailures.N) and $number($day.launchFailures.N)>=3) or ($exists($day.abandonCount.N) and $number($day.abandonCount.N)>=2) or ($exists($day.launchSuccesses.N) and $number($day.launchSuccesses.N)>=3)) and $not(($c:=$group.Instances[LifecycleState='InService' and HealthStatus='Healthy']; $i:=$instances[InstanceId=$c[0].InstanceId][0]; $since:=$exists($candidateRecord.firstInServiceAt.N) ? $number($candidateRecord.firstInServiceAt.N) : $toMillis($i.LaunchTime); $count($c)=1 and $i.State.Name='running' and $i.InstanceLifecycle='spot' and $i.IamInstanceProfile.Arn='${spot_instance_profile_arn}' and ($candidateRecord.pk.S='instance#'&$c[0].InstanceId or $not($exists($candidateRecord.pk))) and $exists($since) and $millis()-$since<3000000 and $not($exists($candidateRecord.interruptionAt)) and $not($exists($candidateRecord.terminatingAt)) and ($not($exists($candidateRecord.rebalanceAt.N)) or $millis()-$number($candidateRecord.rebalanceAt.N)>1800000) and $hold=false and ($not($exists($day.starts.N)) or $number($day.starts.N)<3) and ($not($exists($day.failbacks.N)) or $number($day.failbacks.N)<2) and ($not($exists($day.failbackBanUntil.N)) or $number($day.failbackBanUntil.N)<=$millis()) and $fromMillis($millis(),'[H01]:[m01]','+0900')<'21:00' and $exists($day.odDeadline.N) and $number($day.odDeadline.N)>$millis())) %}"}
 P3C3_PROFILE = "${spot_instance_profile_arn}"
+# The reads taken under the lease, named as the reviewed conditions name the reads before it.
+P3C3_FRESH = {"mode": "coolMode", "day": "coolDay", "hold": "coolHold", "group": "coolGroup", "instances": "coolInstances", "candidateRecord": "coolRecord"}
+P3C3_ITEM = "{% $exists($states.result.Item) ? $states.result.Item : {} %}"
+# (state, key, variable, value, next): the control table reads under the lease. The group and instance reads between
+# ReadCooldownMode and ReadCooldownRecord are those P3-c2 left (ReadCooldownGroup, ReadCooldownInstances).
+P3C3_LEASE_READS = (("ReadCooldownDay", "{% $dayKey %}", "coolDay", P3C3_ITEM, "ReadCooldownHold"),
+                    ("ReadCooldownHold", "standby-hold", "coolHold", "{% $exists($states.result.Item.pk) %}", "ReadCooldownMode"),
+                    ("ReadCooldownMode", "mode", "coolMode", P3C3_ITEM, "ReadCooldownGroup"),
+                    ("ReadCooldownRecord", None, "coolRecord", P3C3_ITEM, "CooldownRecheck"))
+P3C3_COOLDOWN_BRANCH = "{% $path='cooldown' %}"
+P3C3_SUPERSEDED = {"Type": "Succeed", "Comment": "The cooldown condition no longer holds on the reads taken under the lease. Nothing written, lease released.",
+                   "Output": {"outcome": "cooldown-superseded"}}
 P3C3_UNTIL = {"before": {":until": {"N": "{% $string($millis()+3600000) %}"}},
-              "after": {":until": {"N": "{% $string(($at:=(($exists($day.launchFailures.N) and $number($day.launchFailures.N)>=3) or ($exists($day.abandonCount.N) and $number($day.abandonCount.N)>=2)) ? $day.lastLaunchFailureAt.N : $day.lastLaunchEventAt.N; ($exists($at) and $number($at)>0 ? $number($at) : $millis())+3600000)) %}"}}}
+              "after": {":until": {"N": "{% $string(($at:=(($exists($coolDay.launchFailures.N) and $number($coolDay.launchFailures.N)>=3) or ($exists($coolDay.abandonCount.N) and $number($coolDay.abandonCount.N)>=2)) ? $coolDay.lastLaunchFailureAt.N : $coolDay.lastLaunchEventAt.N; ($exists($at) and $number($at)>0 ? $number($at) : $millis())+3600000)) %}"}}}
 P3C3_RESET = {"before": {"UpdateExpression": "SET cooldownUntil=:zero, launchCount=:zero, abandonCount=:zero, launchWindowStart=:now", "ExpressionAttributeValues": {":zero": {"N": "0"}, ":now": {"N": "{% $string($millis()) %}"}}},
               "after": {"UpdateExpression": "SET cooldownUntil=:zero, launchCount=:zero, abandonCount=:zero, launchWindowStart=:now, launchFailures=:zero, launchFailureTimes=:none, launchFailuresSince=:now, launchSuccesses=:zero", "ExpressionAttributeValues": {":zero": {"N": "0"}, ":none": {"S": ""}, ":now": {"N": "{% $string($millis()) %}"}}}}
 # Cognito (Issue #120): the seven creates of the reviewed cognito.tf and its four outputs, on the converged runtime
@@ -1597,11 +1614,24 @@ def p3c3_profile(states):
     return profiles.pop()
 
 
+def p3c3_fresh(text):
+    """The reviewed text on the reads taken under the lease."""
+    return re.sub(r"\$(" + "|".join(P3C3_FRESH) + r")\b", lambda match: "$" + P3C3_FRESH[match.group(1)], text)
+
+
+def p3c3_cooldown_path(states):
+    """The one PathChoice branch of the cooldown."""
+    branches = [choice for choice in states["PathChoice"]["Choices"] if choice.get("Condition") == P3C3_COOLDOWN_BRANCH]
+    check(len(branches) == 1, "P3C3 cooldown path")
+    return branches[0]
+
+
 def p3c3_reviewed(address, states):
     """What the gate reads in the new content itself. origin_guard: the tally is a Pass between the day read and the
     fenced day update, which writes only the reviewed attributes. od_standby: the candidate read is a read only of the
     control table with the usual bounded retry that fails closed, and the resume, cooldown, cooldown end and reset are
-    the reviewed ones."""
+    the reviewed ones. Under the lease the cooldown path reads the control table the same way, then evaluates the same
+    cooldown condition on those reads; otherwise it releases the lease as Release does and ends."""
     if address == P3C3_GUARD:
         check(states["LaunchTally"] == {"Type": "Pass", "Assign": {"launchTally": P3C3_TALLY}, "Next": "RecordLaunchDay"}, "P3C3 launch tally")
         check(states["ReadLaunchDay"].get("Next") == "LaunchTally", "P3C3 launch day read")
@@ -1615,14 +1645,24 @@ def p3c3_reviewed(address, states):
                                             "Next": "ActionChoice", "Retry": P3C2_READ_RETRY, "Assign": P3C3_CANDIDATE_ASSIGN, "TimeoutSeconds": 60,
                                             "Catch": [{"ErrorEquals": ["States.ALL"], "Next": "Failure"}]}, "P3C3 candidate read")
     check(p3c3_branch(states, "ResumePath")["Condition"] == P3C3_RESUME["after"], "P3C3 resume condition")
-    check(p3c3_branch(states, "CooldownPath")["Condition"] == P3C3_COOLDOWN["after"].replace(P3C3_PROFILE, p3c3_profile(states)), "P3C3 cooldown condition")
+    cooldown = P3C3_COOLDOWN["after"].replace(P3C3_PROFILE, p3c3_profile(states))
+    check(p3c3_branch(states, "CooldownPath")["Condition"] == cooldown, "P3C3 cooldown condition")
+    check(p3c3_cooldown_path(states)["Next"] == "ReadCooldownDay" and states["ReadCooldownInstances"].get("Next") == "ReadCooldownRecord", "P3C3 lease reads order")
+    for name, key, variable, value, following in P3C3_LEASE_READS:
+        check(states[name] == {"Type": "Task", "Resource": "arn:aws:states:::dynamodb:getItem",
+                               "Arguments": {"TableName": hold["Arguments"]["TableName"], "Key": {"pk": {"S": key or p3c3_fresh(P3C3_CANDIDATE_KEY)}}, "ConsistentRead": True},
+                               "Next": following, "Retry": P3C2_READ_RETRY, "Assign": {variable: value}, "TimeoutSeconds": 60,
+                               "Catch": [{"ErrorEquals": ["States.ALL"], "Next": "Failure"}]}, "P3C3 lease read " + name)
+    check(states["CooldownRecheck"] == {"Type": "Choice", "Choices": [{"Condition": p3c3_fresh(cooldown), "Next": "CooldownReIpGate"}], "Default": "ReleaseCooldownSuperseded"},
+          "P3C3 cooldown recheck")
+    check(states["ReleaseCooldownSuperseded"] == {**states["Release"], "Next": "CooldownSuperseded"} and states["CooldownSuperseded"] == P3C3_SUPERSEDED, "P3C3 cooldown superseded")
     check(p3c3_day_update(states["RecordCooldown"]).get("ExpressionAttributeValues") == P3C3_UNTIL["after"], "P3C3 cooldown end")
     reset = p3c3_day_update(states["ResetCooldown"])
     check({key: reset.get(key) for key in ("UpdateExpression", "ExpressionAttributeValues")} == P3C3_RESET["after"], "P3C3 cooldown reset")
 
 
 def p3c3_previous(address, definition):
-    """The definition the reviewed one replaces: the new state removed and every reviewed piece back to its before."""
+    """The definition the reviewed one replaces: the new states removed and every reviewed piece back to its before."""
     document = json.loads(json.dumps(definition))
     states = document["States"]
     if address == P3C3_GUARD:
@@ -1631,7 +1671,11 @@ def p3c3_previous(address, definition):
         p3c3_day_update(states["RecordLaunchDay"]).update(P3C3_LAUNCH_DAY["before"])
     else:
         del states["ReadCandidateRecord"]
+        for name in ("ReadCooldownDay", "ReadCooldownHold", "ReadCooldownMode", "ReadCooldownRecord", "CooldownRecheck", "ReleaseCooldownSuperseded", "CooldownSuperseded"):
+            del states[name]
         states["ReadHold"]["Next"] = "ActionChoice"
+        p3c3_cooldown_path(states)["Next"] = "ReadCooldownGroup"
+        states["ReadCooldownInstances"]["Next"] = "CooldownReIpGate"
         p3c3_branch(states, "ResumePath")["Condition"] = P3C3_RESUME["before"]
         p3c3_branch(states, "CooldownPath")["Condition"] = P3C3_COOLDOWN["before"]
         p3c3_day_update(states["RecordCooldown"])["ExpressionAttributeValues"] = P3C3_UNTIL["before"]

@@ -4,6 +4,7 @@ No AWS SDK, credentials, subprocess or network. JSONata uses the official evalua
 """
 import copy
 import json
+import re
 from pathlib import Path
 D = Path(__file__).resolve().parent.parent / 'state-machines'
 E = lambda x: '{% ' + x + ' %}'
@@ -138,17 +139,28 @@ LAUNCH_TALLY=("($d:=$launchDay; $now:=$millis(); $n:=function($a){$exists($a.N) 
 FAILBACK_OPEN=("($not($exists($day.starts.N)) or $number($day.starts.N)<3) and ($not($exists($day.failbacks.N)) or $number($day.failbacks.N)<2)"
  " and ($not($exists($day.failbackBanUntil.N)) or $number($day.failbackBanUntil.N)<=$millis())")
 # A healthy production Spot inside its 50-minute readiness grace while a failback to it is still possible. The grace is
-# not a delay: SelectFailback is evaluated as before, and the 15-minute settle of FailbackIdentity is unchanged.
+# not a delay: SelectFailback is evaluated as before, and the 15-minute settle of FailbackIdentity is unchanged. It runs
+# from firstInServiceAt. A Spot no tick has observed yet (no record, or a record of signals only) is held from its
+# LaunchTime, which is never later: the grace is not extended, and it ends even if no tick ever observes the Spot.
 SPOT_GRACE_MS=3000000
 SPOT_PROTECTED=("($c:=$group.Instances[LifecycleState='InService' and HealthStatus='Healthy']; $i:=$instances[InstanceId=$c[0].InstanceId][0];"
+ " $since:=$exists($candidateRecord.firstInServiceAt.N) ? $number($candidateRecord.firstInServiceAt.N) : $toMillis($i.LaunchTime);"
  " $count($c)=1 and $i.State.Name='running' and $i.InstanceLifecycle='spot' and $i.IamInstanceProfile.Arn='${spot_instance_profile_arn}'"
- " and $candidateRecord.pk.S='instance#'&$c[0].InstanceId and $exists($candidateRecord.firstInServiceAt.N)"
- f" and $millis()-$number($candidateRecord.firstInServiceAt.N)<{SPOT_GRACE_MS}"
+ " and ($candidateRecord.pk.S='instance#'&$c[0].InstanceId or $not($exists($candidateRecord.pk)))"
+ f" and $exists($since) and $millis()-$since<{SPOT_GRACE_MS}"
  " and $not($exists($candidateRecord.interruptionAt)) and $not($exists($candidateRecord.terminatingAt))"
  " and ($not($exists($candidateRecord.rebalanceAt.N)) or $millis()-$number($candidateRecord.rebalanceAt.N)>1800000)"
  " and $hold=false and "+FAILBACK_OPEN+" and $fromMillis($millis(),'[H01]:[m01]','+0900')<'21:00'"
  " and $exists($day.odDeadline.N) and $number($day.odDeadline.N)>$millis())")
 LAUNCH_FAILED=("($exists($day.launchFailures.N) and $number($day.launchFailures.N)>=3) or ($exists($day.abandonCount.N) and $number($day.abandonCount.N)>=2)")
+# A + B: the od-standby cooldown condition (Supervision, and CooldownRecheck again under the lease).
+COOLDOWN_DUE=("$mode.state.S='od-active' and $exists($day.launchWindowStart.N) and $number($day.launchWindowStart.N)>$millis()-3600000 and ("+LAUNCH_FAILED+""
+ " or ($exists($day.launchSuccesses.N) and $number($day.launchSuccesses.N)>=3)) and $not("+SPOT_PROTECTED+")")
+# The record of the one healthy Spot, if any.
+CANDIDATE_KEY="'instance#' & ($count($group.Instances[LifecycleState='InService' and HealthStatus='Healthy'])=1 ? $group.Instances[LifecycleState='InService' and HealthStatus='Healthy'][0].InstanceId : 'none')"
+# The same condition on the reads CooldownRecheck takes under the lease.
+COOL_READS={'mode':'coolMode','day':'coolDay','hold':'coolHold','group':'coolGroup','instances':'coolInstances','candidateRecord':'coolRecord'}
+cool=lambda x:re.sub(r'\$('+'|'.join(COOL_READS)+r')\b',lambda v:'$'+COOL_READS[v[1]],x)
 # D3: the cooldown ends 60 minutes after the last real launch failure (the last launch event for churn); the tick after it resumes.
 COOLDOWN_UNTIL=("($at:=("+LAUNCH_FAILED+") ? $day.lastLaunchFailureAt.N : $day.lastLaunchEventAt.N;"
  " ($exists($at) and $number($at)>0 ? $number($at) : $millis())+3600000)")
@@ -448,11 +460,11 @@ def harden(b):
    {'Condition':E("$mode.state.S='od-active' and $exists($day.cooldownUntil.N) and $number($day.cooldownUntil.N)>0 and $number($day.cooldownUntil.N)<=$millis() and $fromMillis($millis(),'[H01]:[m01]','+0900')<'21:00' and "+FAILBACK_OPEN),'Next':'ResumePath'},
    {'Condition':E("$mode.state.S='od-active' and $exists($day.cooldownUntil.N) and $number($day.cooldownUntil.N)>0"),'Next':'Done'},
    # A + B: real launch failures, abandons or churn in the window, and no Spot inside its readiness grace.
-   {'Condition':E("$mode.state.S='od-active' and $exists($day.launchWindowStart.N) and $number($day.launchWindowStart.N)>$millis()-3600000 and ("+LAUNCH_FAILED+" or ($exists($day.launchSuccesses.N) and $number($day.launchSuccesses.N)>=3)) and $not("+SPOT_PROTECTED+")"),'Next':'CooldownPath'}]
+   {'Condition':E(COOLDOWN_DUE),'Next':'CooldownPath'}]
   for n,p in [('ResumePath','resume'),('CooldownPath','cooldown')]:b.add(n,{'Type':'Pass','Assign':{'path':p},'Next':'BootstrapGate'})
   s['PathChoice']['Choices'].insert(0,{'Condition':E("$path='cooldown'"),'Next':'RecordCooldown'})
   s['PathChoice']['Choices'].insert(0,{'Condition':E("$path='resume'"),'Next':'ResumeSpot'})
-  b.control('RecordCooldown',{'Update':{'TableName':TABLE,'Key':{'pk':S(E('$dayKey'))},'UpdateExpression':'SET cooldownUntil=:until','ExpressionAttributeValues':{':until':N(COOLDOWN_UNTIL)}}},'CoolSpot',['od-active'])
+  b.control('RecordCooldown',{'Update':{'TableName':TABLE,'Key':{'pk':S(E('$dayKey'))},'UpdateExpression':'SET cooldownUntil=:until','ExpressionAttributeValues':{':until':N(cool(COOLDOWN_UNTIL))}}},'CoolSpot',['od-active'])
   b.write('CoolSpot','autoscaling','setDesiredCapacity',{'AutoScalingGroupName':'${asg_name}','DesiredCapacity':0,'HonorCooldown':False},'Release',['od-active'])
   b.write('ResumeSpot','autoscaling','setDesiredCapacity',{'AutoScalingGroupName':'${asg_name}','DesiredCapacity':1,'HonorCooldown':False},'ResetCooldown',['od-active'])
   b.control('ResetCooldown',{'Update':{'TableName':TABLE,'Key':{'pk':S(E('$dayKey'))},'UpdateExpression':'SET cooldownUntil=:zero, launchCount=:zero, abandonCount=:zero, launchWindowStart=:now, launchFailures=:zero, launchFailureTimes=:none, launchFailuresSince=:now, launchSuccesses=:zero','ExpressionAttributeValues':{':zero':{'N':'0'},':none':S(''),':now':N('$millis()')}}},'Release',['od-active'])
@@ -523,9 +535,22 @@ def harden(b):
   b.attest('SuperviseOdAttestation','Release')
   # Do not scale in an EIP-losing Spot before its replacement public IPv4 is present.
   for c in s['PathChoice']['Choices']:
-   if c['Next']=='RecordCooldown':c['Next']='ReadCooldownGroup'
+   if c['Next']=='RecordCooldown':c['Next']='ReadCooldownDay'
+  # R1/R2 (#154): Supervision decided on reads taken before the lease (BootstrapBusy waits up to 120 s), and a launch can
+  # complete in between. Every writer of the day, mode, hold and instance records holds the lease, so CooldownRecheck
+  # evaluates the same condition again on reads taken under it, and the cooldown end uses them too. When it no longer
+  # holds, nothing is written and the lease is released. A read error fails closed as before; it is never read as a
+  # missing record. The group can still change after these reads (Auto Scaling has no conditional desired capacity), so
+  # it is read last; CooldownReIpGate checks these instances against the address, whose public IP is fixed.
+  b.read('ReadCooldownDay','dynamodb','getItem',{'TableName':TABLE,'Key':{'pk':S(E('$dayKey'))},'ConsistentRead':True},'ReadCooldownHold',{'coolDay':E('$exists($states.result.Item) ? $states.result.Item : {}')})
+  b.read('ReadCooldownHold','dynamodb','getItem',{'TableName':TABLE,'Key':{'pk':S('standby-hold')},'ConsistentRead':True},'ReadCooldownMode',{'coolHold':E('$exists($states.result.Item.pk)')})
+  b.read('ReadCooldownMode','dynamodb','getItem',{'TableName':TABLE,'Key':{'pk':S('mode')},'ConsistentRead':True},'ReadCooldownGroup',{'coolMode':E('$exists($states.result.Item) ? $states.result.Item : {}')})
   b.read('ReadCooldownGroup','autoscaling','describeAutoScalingGroups',{'AutoScalingGroupNames':['${asg_name}']},'ReadCooldownInstances',{'coolGroup':E('$states.result.AutoScalingGroups[0]')})
-  b.read('ReadCooldownInstances','ec2','describeInstances',{'Filters':[{'Name':'tag:aws:autoscaling:groupName','Values':['${asg_name}']}]},'CooldownReIpGate',{'coolInstances':E('$append([], $states.result.Reservations.Instances)')})
+  b.read('ReadCooldownInstances','ec2','describeInstances',{'Filters':[{'Name':'tag:aws:autoscaling:groupName','Values':['${asg_name}']}]},'ReadCooldownRecord',{'coolInstances':E('$append([], $states.result.Reservations.Instances)')})
+  b.read('ReadCooldownRecord','dynamodb','getItem',{'TableName':TABLE,'Key':{'pk':S(E(cool(CANDIDATE_KEY)))},'ConsistentRead':True},'CooldownRecheck',{'coolRecord':E('$exists($states.result.Item) ? $states.result.Item : {}')})
+  b.choice('CooldownRecheck',[(cool(COOLDOWN_DUE),'CooldownReIpGate')],'ReleaseCooldownSuperseded')
+  b.release('ReleaseCooldownSuperseded','CooldownSuperseded')
+  b.add('CooldownSuperseded',{'Type':'Succeed','Comment':'The cooldown condition no longer holds on the reads taken under the lease. Nothing written, lease released.','Output':{'outcome':'cooldown-superseded'}})
   b.choice('CooldownReIpGate',[("$coolGroup.AutoScalingGroupName='${asg_name}' and $count($coolGroup.Instances)<=2 and $count($coolGroup.Instances)=$count($coolInstances[InstanceId in $coolGroup.Instances.InstanceId and State.Name='running' and InstanceLifecycle='spot' and IamInstanceProfile.Arn='${spot_instance_profile_arn}' and $exists(PublicIpAddress) and PublicIpAddress!=$addresses[0].PublicIp])",'RecordCooldown')],'Failure')
 
  if b.name=='origin-guard':
@@ -922,7 +947,7 @@ def od_standby():
  b.read('ReadDay','dynamodb','getItem',{'TableName':TABLE,'Key':{'pk':S(E('$dayKey'))},'ConsistentRead':True},'ReadHold',{'day':E('$exists($states.result.Item) ? $states.result.Item : {}')})
  b.read('ReadHold','dynamodb','getItem',{'TableName':TABLE,'Key':{'pk':S('standby-hold')},'ConsistentRead':True},'ReadCandidateRecord',{'hold':E('$exists($states.result.Item.pk)')})
  # The record of the one healthy Spot, if any, for its readiness grace (#154).
- b.read('ReadCandidateRecord','dynamodb','getItem',{'TableName':TABLE,'Key':{'pk':S(E("'instance#' & ($count($group.Instances[LifecycleState='InService' and HealthStatus='Healthy'])=1 ? $group.Instances[LifecycleState='InService' and HealthStatus='Healthy'][0].InstanceId : 'none')"))},'ConsistentRead':True},'ActionChoice',{'candidateRecord':E('$exists($states.result.Item) ? $states.result.Item : {}')})
+ b.read('ReadCandidateRecord','dynamodb','getItem',{'TableName':TABLE,'Key':{'pk':S(E(CANDIDATE_KEY))},'ConsistentRead':True},'ActionChoice',{'candidateRecord':E('$exists($states.result.Item) ? $states.result.Item : {}')})
  b.choice('ActionChoice',[("$request.action='stop'",'BootstrapStop'),("$request.action='supervise'",'Supervision'),("$not($exists($request.action)) or $request.action='prepare'",'PrepareGate')],'Failed')
  b.add('BootstrapStop',{'Type':'Pass','Assign':{'path':'stop'},'Next':'BootstrapGate'})
  b.choice('Supervision',[("$instances[InstanceId='${od_instance_id}'][0].State.Name='running' and ($not($mode.state.S in ['failover-prep','od-active','failback']) or $not($exists($day.odDeadline.N)) or $number($day.odDeadline.N)<=$millis())",'BootstrapStop'),("$mode.state.S='od-active' and $holder='${od_instance_id}' and $exists($day.odStartedAt.N) and $millis()-$number($day.odStartedAt.N)>=3600000 and ($not($exists($day.failbacks.N)) or $number($day.failbacks.N)<2) and $fromMillis($millis(),'[H01]:[m01]','+0900')<'21:00' and $count($group.Instances[LifecycleState='InService' and HealthStatus='Healthy'])=1 and $hold=false",'SelectFailback')],'Done')
