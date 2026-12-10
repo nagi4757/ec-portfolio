@@ -302,7 +302,7 @@ Deployment and operations: [infra/runtime/demo/README.md](../infra/runtime/demo/
 
 ### In progress
 
-- Amazon Cognito authentication: the authentication design moved from Auth0 to Amazon Cognito and work has started. The IAM permissions Terraform needs to create and read a Cognito user pool and the Terraform definition of the Demo Cognito resources (the user pool, the Store and Admin app clients and the rest) are merged to main; neither is applied to AWS and no user pool exists yet. The Demo Cognito definition is moved out of the Demo root for now (`infra/terraform/demo/deferred/`), so that the fix for the Spot interruption recovery defect (#138) can be applied first. The design is in [ADR-002](adr/ADR-002-cognito-authentication.md). The API currently uses its own JWT
+- Amazon Cognito authentication: the authentication design moved from Auth0 to Amazon Cognito and work has started. The IAM permissions Terraform needs to create and read a Cognito user pool were applied to AWS on 2026-12-10: the customer managed policy `ECPortfolioTerraformApplyCognito` was created and attached to Apply, and the Plan read statements were added. The Access root convergence plan reports `No changes`. These permissions do not allow `CreateUserPool`; the user pool is created only inside a create window that a reviewed procedure opens for a short time. The Terraform definition of the Demo Cognito resources (the user pool, the Store and Admin app clients and the rest) is in the Demo root but not applied to AWS, and no user pool exists yet. The design is in [ADR-002](adr/ADR-002-cognito-authentication.md). The API currently uses its own JWT
 
 ### Planned
 

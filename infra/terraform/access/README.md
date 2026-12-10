@@ -3170,6 +3170,16 @@ plan; remove them from the Demo root first if they were applied.
 
 ## Cognito user pool permissions
 
+Applied: steps 1 to 3 of the order below on 2026-12-10. The administrator
+replaced the `ECPortfolioAccessAdmin` inline policy and created and attached
+`ECPortfolioTerraformApplyCognito` with the base document as its only version.
+This root then applied `0 added, 1 changed, 0 destroyed` (only
+`aws_ssoadmin_permission_set_inline_policy.plan`), and the convergence plan
+reports `No changes`. The read-back matched: Apply carries 19 and Plan 7
+customer managed policy references, and no policy of
+`ECPortfolioTerraformApply` allows `CreateUserPool`. Steps 4 onwards are not
+done: no user pool exists and the create window has not been opened.
+
 The Demo root is going to create one Amazon Cognito user pool for customer and
 administrator sign-in. It will hold the pool itself (Essentials tier), a prefix
 domain with managed login and its branding, the Store and Admin public app
