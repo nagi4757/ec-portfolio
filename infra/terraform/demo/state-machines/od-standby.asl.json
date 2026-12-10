@@ -7898,6 +7898,16 @@
       "Catch": [
         {
           "ErrorEquals": [
+            "DynamoDb.TransactionCanceledException"
+          ],
+          "Assign": {
+            "refreshError": "{% $type($states.errorOutput.Error)='string' ? $states.errorOutput.Error : '' %}",
+            "refreshCause": "{% $type($states.errorOutput.Cause)='string' ? $states.errorOutput.Cause : '' %}"
+          },
+          "Next": "ClassifyRefreshConflict"
+        },
+        {
+          "ErrorEquals": [
             "States.ALL"
           ],
           "Next": "Failure"
@@ -8121,6 +8131,359 @@
       "Comment": "The Spot holder failed its refresh after its interruption notice; the holder-loss prepare replaces it. Failure recorded, lease released.",
       "Output": {
         "outcome": "holder-leaving"
+      }
+    },
+    "ClassifyRefreshConflict": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Condition": "{% $refreshError = 'DynamoDb.TransactionCanceledException' and $contains($refreshCause, /^Transaction cancelled, please refer cancellation reasons for specific reasons \\[None, ConditionalCheckFailed, None, None\\] \\(Service: DynamoDb, Status Code: 400, Request ID: [A-Z0-9]{52}\\)( \\(SDK Attempt Count: [0-9]+\\))?$/) %}",
+          "Next": "ReadSupersedeMode"
+        }
+      ],
+      "Default": "Failure"
+    },
+    "ReadSupersedeMode": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:getItem",
+      "Arguments": {
+        "TableName": "${table_name}",
+        "Key": {
+          "pk": {
+            "S": "mode"
+          }
+        },
+        "ConsistentRead": true
+      },
+      "Next": "ReadSupersedeMaintenance",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "States.TaskFailed"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 2,
+          "BackoffRate": 2
+        }
+      ],
+      "Assign": {
+        "supersedeMode": "{% $exists($states.result.Item) ? $states.result.Item : {} %}"
+      },
+      "TimeoutSeconds": 60,
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "Failure"
+        }
+      ]
+    },
+    "ReadSupersedeMaintenance": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:getItem",
+      "Arguments": {
+        "TableName": "${table_name}",
+        "Key": {
+          "pk": {
+            "S": "maintenance"
+          }
+        },
+        "ConsistentRead": true
+      },
+      "Next": "ReadSupersedeRecord",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "States.TaskFailed"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 2,
+          "BackoffRate": 2
+        }
+      ],
+      "Assign": {
+        "supersedeMaintenance": "{% $exists($states.result.Item.pk.S) %}"
+      },
+      "TimeoutSeconds": 60,
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "Failure"
+        }
+      ]
+    },
+    "ReadSupersedeRecord": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:getItem",
+      "Arguments": {
+        "TableName": "${table_name}",
+        "Key": {
+          "pk": {
+            "S": "{% 'instance#' & $target %}"
+          }
+        },
+        "ConsistentRead": true
+      },
+      "Next": "ReadSupersedeAddress",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "States.TaskFailed"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 2,
+          "BackoffRate": 2
+        }
+      ],
+      "Assign": {
+        "supersedeRecord": "{% $exists($states.result.Item) ? $states.result.Item : {} %}"
+      },
+      "TimeoutSeconds": 60,
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "Failure"
+        }
+      ]
+    },
+    "ReadSupersedeAddress": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:ec2:describeAddresses",
+      "Arguments": {
+        "AllocationIds": [
+          "${eip_allocation_id}"
+        ]
+      },
+      "Next": "ReadSupersedeLease",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "States.TaskFailed"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 2,
+          "BackoffRate": 2
+        }
+      ],
+      "Assign": {
+        "supersedeAddresses": "{% $states.result.Addresses %}",
+        "supersedeHolder": "{% $exists($states.result.Addresses[0].InstanceId) ? $states.result.Addresses[0].InstanceId : '' %}"
+      },
+      "TimeoutSeconds": 60,
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "Failure"
+        }
+      ]
+    },
+    "ReadSupersedeLease": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:getItem",
+      "Arguments": {
+        "TableName": "${table_name}",
+        "Key": {
+          "pk": {
+            "S": "lock#runtime"
+          }
+        },
+        "ConsistentRead": true
+      },
+      "Next": "SupersededChoice",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "States.TaskFailed"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 2,
+          "BackoffRate": 2
+        }
+      ],
+      "Assign": {
+        "supersedeLease": "{% $exists($states.result.Item) ? $states.result.Item : {} %}"
+      },
+      "TimeoutSeconds": 60,
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "Failure"
+        }
+      ]
+    },
+    "SupersededChoice": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Condition": "{% ($supersedeMode.enabled.BOOL=true and $supersedeMode.scope.S=$mode.scope.S and $supersedeMode.approvalRef.S=$mode.approvalRef.S and ($mode.scope.S='production' or ($supersedeMode.armedUntil.S=$mode.armedUntil.S and $toMillis($supersedeMode.armedUntil.S)>$millis()))) and ($supersedeMode.state.S in ['failover-prep','od-active']) and ($supersedeMaintenance=false) and ($supersedeRecord.pk.S='instance#'&$target and $supersedeRecord.asg.S='${asg_name}' and (($exists($supersedeRecord.interruptionAt.N) and $number($supersedeRecord.interruptionAt.N)<=$millis() and $millis()-$number($supersedeRecord.interruptionAt.N)<600000) or ($exists($supersedeRecord.terminatingAt.N) and $number($supersedeRecord.terminatingAt.N)<=$millis() and $millis()-$number($supersedeRecord.terminatingAt.N)<600000))) and ($count($supersedeAddresses)=1 and $supersedeAddresses[0].AllocationId='${eip_allocation_id}' and $supersedeHolder in [$target,'${od_instance_id}']) and (($exists($states.context.Execution.RedriveCount) ? $states.context.Execution.RedriveCount : 0)=0 and $redrive=0 and $millis()<$writeUntil) and ($supersedeLease.owner.S=$states.context.Execution.Id and $supersedeLease.lockToken.S=$token and $number($supersedeLease.expiresAt.N)>$millis()+${write_margin_ms} and $number($supersedeLease.writeUntil.N)=$writeUntil and $number($supersedeLease.redriveCount.N)=0) %}",
+          "Next": "ReleaseRefreshSuperseded"
+        }
+      ],
+      "Default": "Failure"
+    },
+    "ReleaseRefreshSuperseded": {
+      "Type": "Task",
+      "Comment": "Atomic arming/mode/maintenance and lease fence; TTL is never authorization.",
+      "Resource": "arn:aws:states:::aws-sdk:dynamodb:transactWriteItems",
+      "Arguments": {
+        "TransactItems": [
+          {
+            "ConditionCheck": {
+              "TableName": "${table_name}",
+              "Key": {
+                "pk": {
+                  "S": "maintenance"
+                }
+              },
+              "ConditionExpression": "attribute_not_exists(pk)"
+            }
+          },
+          {
+            "ConditionCheck": {
+              "TableName": "${table_name}",
+              "Key": {
+                "pk": {
+                  "S": "mode"
+                }
+              },
+              "ConditionExpression": "attribute_exists(enabled) AND enabled = :yes AND #scope = :scope AND approvalRef = :approval AND (#scope = :production OR (#scope = :rehearsal AND armedUntil = :armedUntil AND armedUntil > :nowUtc)) AND #state IN (:s0, :s1, :s2, :s3, :s4, :s5, :s6) AND :currentRedrive = :zero AND :writeUntil > :nowMs",
+              "ExpressionAttributeNames": {
+                "#scope": "scope",
+                "#state": "state"
+              },
+              "ExpressionAttributeValues": {
+                ":yes": {
+                  "Bool": true
+                },
+                ":scope": {
+                  "S": "{% $mode.scope.S %}"
+                },
+                ":approval": {
+                  "S": "{% $mode.approvalRef.S %}"
+                },
+                ":production": {
+                  "S": "production"
+                },
+                ":rehearsal": {
+                  "S": "rehearsal"
+                },
+                ":armedUntil": {
+                  "S": "{% $exists($mode.armedUntil.S) ? $mode.armedUntil.S : '' %}"
+                },
+                ":nowUtc": {
+                  "S": "{% $fromMillis($millis()) %}"
+                },
+                ":currentRedrive": {
+                  "N": "{% $string($exists($states.context.Execution.RedriveCount) ? $states.context.Execution.RedriveCount : 0) %}"
+                },
+                ":zero": {
+                  "N": "0"
+                },
+                ":writeUntil": {
+                  "N": "{% $string($writeUntil) %}"
+                },
+                ":nowMs": {
+                  "N": "{% $string($millis()) %}"
+                },
+                ":s0": {
+                  "S": "off"
+                },
+                ":s1": {
+                  "S": "spot-active"
+                },
+                ":s2": {
+                  "S": "failover-prep"
+                },
+                ":s3": {
+                  "S": "od-active"
+                },
+                ":s4": {
+                  "S": "failback"
+                },
+                ":s5": {
+                  "S": "day-close"
+                },
+                ":s6": {
+                  "S": "degraded"
+                }
+              }
+            }
+          },
+          {
+            "Delete": {
+              "TableName": "${table_name}",
+              "Key": {
+                "pk": {
+                  "S": "lock#runtime"
+                }
+              },
+              "ConditionExpression": "#owner = :owner AND lockToken = :token AND expiresAt > :minExpiry AND writeUntil = :writeUntil AND writeUntil > :now AND redriveCount = :zero AND :currentRedrive = :zero",
+              "ExpressionAttributeNames": {
+                "#owner": "owner"
+              },
+              "ExpressionAttributeValues": {
+                ":owner": {
+                  "S": "{% $states.context.Execution.Id %}"
+                },
+                ":token": {
+                  "S": "{% $token %}"
+                },
+                ":minExpiry": {
+                  "N": "{% $string($millis() + ${write_margin_ms}) %}"
+                },
+                ":writeUntil": {
+                  "N": "{% $string($writeUntil) %}"
+                },
+                ":now": {
+                  "N": "{% $string($millis()) %}"
+                },
+                ":zero": {
+                  "N": "0"
+                },
+                ":currentRedrive": {
+                  "N": "{% $string($exists($states.context.Execution.RedriveCount) ? $states.context.Execution.RedriveCount : 0) %}"
+                }
+              }
+            }
+          }
+        ]
+      },
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "Failed"
+        }
+      ],
+      "Next": "RefreshSuperseded",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "DynamoDb.TransactionCanceledException"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 2,
+          "BackoffRate": 2,
+          "JitterStrategy": "FULL"
+        }
+      ],
+      "TimeoutSeconds": 60
+    },
+    "RefreshSuperseded": {
+      "Type": "Succeed",
+      "Comment": "The Spot holder failed its refresh after its interruption notice or terminate hook, and the holder-loss failover had already moved the mode. Failure not recorded, lease released.",
+      "Output": {
+        "outcome": "refresh-superseded"
       }
     },
     "FenceRequestHealthFailover": {

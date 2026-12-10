@@ -313,6 +313,7 @@ Deployment and operations: [infra/runtime/demo/README.md](../infra/runtime/demo/
 ### Known issues
 
 - In a Spot interruption failover, an Elastic IP association that overlaps with the removal of the interrupted Spot host's network interface is not retried, and the recovery from `degraded` stops and restarts the ready On-Demand host (seen on 2026-12-09 at 13:21). The fix is in review and not applied to AWS ([#138](https://github.com/nagi4757/ec-portfolio/issues/138)).
+- During a Spot interruption failover, when the periodic refresh of the leaving Spot host fails and recording that failure overlaps with the prepare moving the mode to `failover-prep`, `od-standby` ends `FAILED` and alerts. The failover itself continues with no manual step (seen on 2026-12-10 at 12:05). The fix is in review and not applied to AWS ([#152](https://github.com/nagi4757/ec-portfolio/issues/152)).
 
 Other open work is tracked in [GitHub Issues](https://github.com/nagi4757/ec-portfolio/issues).
 

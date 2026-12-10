@@ -313,6 +313,7 @@ docs              아키텍처 설계, ADR, 구성도
 ### 알려진 문제
 
 - Spot 중단 failover에서 EIP 연결이 중단된 Spot host의 네트워크 인터페이스 삭제와 겹치면 재시도되지 않고, `degraded`에서의 복구가 준비된 On-Demand host를 정지했다가 다시 기동합니다(2026-12-09 13:21 발생). 수정은 review 중이며 AWS에는 아직 적용하지 않았습니다([#138](https://github.com/nagi4757/ec-portfolio/issues/138)).
+- Spot 중단 failover 도중 중단되는 Spot host의 정기 refresh가 실패하고, 그 실패 기록이 prepare에 의한 mode 변경(`failover-prep`)과 겹치면 `od-standby`가 `FAILED`로 끝나 알림을 보냅니다. failover 자체는 계속되며 수동 조작은 필요 없습니다(2026-12-10 12:05 발생). 수정은 review 중이며 AWS에는 아직 적용하지 않았습니다([#152](https://github.com/nagi4757/ec-portfolio/issues/152)).
 
 그 밖의 미해결 과제는 [GitHub Issues](https://github.com/nagi4757/ec-portfolio/issues)에서 관리합니다.
 

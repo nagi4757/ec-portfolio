@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Offline mutations execute real generated JSONata and the strict fixture's atomic DynamoDB condition interpreter.
 import assert from 'node:assert/strict';
-import {bootingOd,odRunningEvent,proofRequested,failbackChild,failbackInput,odStopRequested,failbackParent,failbackParentInput,readDoc,fixture,transform,evaluate,contract,vars,replay,caughtResponseLossFixture,notReady,readyResult,hostFailure,prepareFixture,prepareInput,sent,afterFirstRead,raceSpot,raceFixture,guardSignal,guardPromote,foreignLease,QUIESCE,orphanFixture,reconcile,awsWrites,crossedClose,failingRun,racingPrepares,closeFixture,closeInput,runClose,closing,lostResponse,handoff,odHeldClose,closeHandoff,handoffDecisions,LEASE_HANDOFF,RDS_START_PENDING,rdsStart,rdsPolls,recoveredPromotion,spotRecovered,readers,readerRun,guardNotice,preparesSent,peerFixture,guardPrepare,lateDuplicate,preparing,withHook,interruptedSpot,odStateEvent,guardHealth,failingRefresh,promoteOdChild,promoteOdInput,staleEniError,accessDeniedError,ec2Cause,SPOT_ENI,unheldOd,unheldOdAt,adoptRun,adoptRequested,failbackReady} from './runtime-asl.test.mjs';
+import {bootingOd,odRunningEvent,proofRequested,failbackChild,failbackInput,odStopRequested,failbackParent,failbackParentInput,readDoc,fixture,transform,evaluate,contract,vars,replay,caughtResponseLossFixture,notReady,readyResult,hostFailure,prepareFixture,prepareInput,sent,afterFirstRead,raceSpot,raceFixture,guardSignal,guardPromote,foreignLease,QUIESCE,orphanFixture,reconcile,awsWrites,crossedClose,failingRun,racingPrepares,closeFixture,closeInput,runClose,closing,lostResponse,handoff,odHeldClose,closeHandoff,handoffDecisions,LEASE_HANDOFF,RDS_START_PENDING,rdsStart,rdsPolls,recoveredPromotion,spotRecovered,readers,readerRun,guardNotice,preparesSent,peerFixture,guardPrepare,lateDuplicate,preparing,withHook,interruptedSpot,odStateEvent,guardHealth,failingRefresh,promoteOdChild,promoteOdInput,staleEniError,accessDeniedError,ec2Cause,SPOT_ENI,unheldOd,unheldOdAt,adoptRun,adoptRequested,failbackReady,supersededRefresh,cancelCause} from './runtime-asl.test.mjs';
 const fixed=Date.parse('2026-10-21T09:00:00.000Z'),SPOT='i-00000000000000002';
 const owner='arn:aws:states:ap-northeast-1:111111111111:execution:MOCK:test',token='MOCK-token',until=fixed+8880000;
 const names=['day-open','ready-check','day-close','origin-guard','od-standby'];
@@ -438,5 +438,32 @@ await behavioral('approval-reset-no-write','origin-guard',()=>fixture({mode:md()
   ({guard})=>{for(const[st,d]of[[guard.States.Reconcile.Choices[0],'$tickDay'],[guard.States.OrphanRecheck.Choices[0],'$orphanDay']])swap(st,`$max([$number(${d}.odStartedAt.N), $exists(${d}.adoptedAt.N) ? $number(${d}.adoptedAt.N) : 0])`,`$number(${d}.odStartedAt.N)`)});
  // starts<3: no failback once the day's starts are spent.
  await p0p1('failback-after-starts-spent',async({standby})=>{const m=failbackReady(3);await replay(standby,m,failbackParentInput(),2000);return m.trace.includes('SelectFailback')},({standby})=>swap(standby.States.Supervision.Choices.find(c=>c.Next==='SelectFailback'),' and ($not($exists($day.starts.N)) or $number($day.starts.N)<3)',''));
+}
+// 2026-12-10 (#152, the refresh-superseded tests in runtime-asl.test.mjs). Each guard of the path that only the path has,
+// removed or widened alone, must let a refresh that has to fail end refresh-superseded; the unmutated control keeps it failed.
+// The arming, approval, maintenance, lease, writeUntil and redrive checks of SupersededChoice are repeated by the fenced
+// release, which refuses them on its own, so removing one of them alone still ends Failed and is not a mutant here.
+{
+ const od=vars.od_instance_id;
+ const pb=async(label,make,edit,broken)=>{const run=async doc=>{const m=make();const r=await replay(doc,m,guardHealth(),1500);return {r,m}};
+  assert.equal(broken(await run(readDoc('od-standby'))),false,label+': the control keeps the property');controls++;
+  const doc=readDoc('od-standby');edit(doc.States);assert.equal(broken(await run(doc)),true,label+': the mutant breaks it');killed++;byType['superseded-'+label]=1};
+ const ends=({r,m})=>r.status==='PASS'&&m.trace.at(-1)==='RefreshSuperseded';
+ const swap=(st,from,to)=>{const c=st.Choices[0];assert.ok(c.Condition.includes(from),'mutant text present: '+from);c.Condition=c.Condition.split(from).join(to)};
+ const scripted=reasons=>()=>{const m=supersededRefresh();m.o.failures={RecordHealthFailure:[0,1,2].map(()=>({error:'DynamoDb.TransactionCanceledException',cause:cancelCause(reasons)}))};return m};
+ const sig=f=>`($exists($supersedeRecord.${f}.N) and $number($supersedeRecord.${f}.N)<=$millis() and $millis()-$number($supersedeRecord.${f}.N)<600000)`;
+ const moved=(state,holder)=>()=>supersededRefresh(undefined,x=>{x.store.get('mode').state.S='failover-prep';x.store.set('day#2026-10-21',{pk:{S:'day#2026-10-21'},odStartedAt:{N:String(x.now)},odDeadline:{N:String(x.now+7200000)},starts:{N:'1'}});if(state)x.store.get('mode').state.S=state;if(holder!==undefined)x.o.holder=holder});
+ await pb('classify-any-cancellation',scripted(['None','TransactionConflict','None','None']),s=>{s.ClassifyRefreshConflict.Choices[0].Condition='{% true %}'},ends);
+ await pb('classify-any-reasons',scripted(['ConditionalCheckFailed','ConditionalCheckFailed','None','None']),s=>swap(s.ClassifyRefreshConflict,'\\[None, ConditionalCheckFailed, None, None\\]','\\[[A-Za-z, ]+\\]'),ends);
+ await pb('mode-degraded',moved('degraded'),s=>swap(s.SupersededChoice,"$supersedeMode.state.S in ['failover-prep','od-active']","$supersedeMode.state.S in ['failover-prep','od-active','degraded']"),ends);
+ await pb('no-notice',()=>{const m=supersededRefresh(null);m.store.get('instance#'+raceSpot).asg={S:vars.asg_name};return m},s=>swap(s.SupersededChoice,`(${sig('interruptionAt')} or ${sig('terminatingAt')})`,'true'),ends);
+ await pb('notice-stale',()=>supersededRefresh({at:Date.parse('2026-10-21T09:00:00.000Z')-600000}),s=>swap(s.SupersededChoice,'$millis()-$number($supersedeRecord.interruptionAt.N)<600000','true'),ends);
+ await pb('notice-future',()=>supersededRefresh({at:Date.parse('2026-10-21T09:00:00.000Z')+60000}),s=>swap(s.SupersededChoice,'$number($supersedeRecord.interruptionAt.N)<=$millis()','true'),ends);
+ await pb('record-any-group',()=>{const m=supersededRefresh();m.store.get('instance#'+raceSpot).asg.S='ec-portfolio-demo-other';return m},s=>swap(s.SupersededChoice,"$supersedeRecord.asg.S='"+vars.asg_name+"' and ",''),ends);
+ await pb('holder-any',moved(undefined,'i-0000000000000000f'),s=>swap(s.SupersededChoice,"$supersedeHolder in [$target,'"+od+"']",'true'),ends);
+ await pb('holder-unassociated',moved(undefined,''),s=>swap(s.SupersededChoice,"$supersedeHolder in [$target,'"+od+"']","$supersedeHolder in [$target,'"+od+"','']"),ends);
+ await pb('skips-release',()=>supersededRefresh(),s=>{s.SupersededChoice.Choices[0].Next='RefreshSuperseded'},({m})=>m.store.has('lock#runtime'));
+ await pb('records-the-failure',()=>supersededRefresh(),s=>{s.SupersededChoice.Choices[0].Next='RecordHealthFailure';s.RecordHealthFailure.Arguments.TransactItems[1]=s.ReleaseRefreshSuperseded.Arguments.TransactItems[1]},({m})=>m.store.get('instance#'+raceSpot).healthFailures.N!=='0');
+ await pb('no-retry',()=>supersededRefresh(),s=>{delete s.RecordHealthFailure.Retry},({m})=>m.calls.filter(x=>x.state==='RecordHealthFailure').length!==3);
 }
 console.log('RESULT: ASL MUTATION PASS '+killed+'/'+killed+' killed; unmutated controls='+controls+'; '+JSON.stringify(byType)+'; real AWS calls=0');
