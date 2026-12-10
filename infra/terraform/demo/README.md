@@ -1775,7 +1775,7 @@ A revert and an apply of the two definitions. The adoption's `adoptedAt` and `ad
 
 ## Phase 6C-5c: a holder refresh refused after the holder-loss prepare moved the mode (#152)
 
-On 2026-12-10 at 12:05, the fifth Spot interruption in production, the failover itself ran without a manual step: the P0 retry of P3-c1 associated the address with the On-Demand host. One `od-standby` run, a refresh of the leaving Spot holder, ended `FAILED` and alerted ([#152](https://github.com/nagi4757/ec-portfolio/issues/152)). This change ends that run `SUCCEEDED` when it can prove the race, and keeps every other case on its path to `Failed`. Code only: no gate mode applies it yet (see Apply).
+On 2026-12-10 at 12:05, the fifth Spot interruption in production, the failover itself ran without a manual step: the P0 retry of P3-c1 associated the address with the On-Demand host. One `od-standby` run, a refresh of the leaving Spot holder, ended `FAILED` and alerted ([#152](https://github.com/nagi4757/ec-portfolio/issues/152)). This change ends that run `SUCCEEDED` when it can prove the race, and keeps every other case on its path to `Failed`. Applied on 2026-12-10 (P3-c2, see Apply).
 
 ### What was observed
 
@@ -1851,6 +1851,8 @@ After the apply, the state holds this definition, and `cognito` and the later mo
 
 A credentialed saved plan with the Plan role, `p3c2` above, `verify` right before the apply, then the apply and a convergence plan (`No changes`). Each step needs its own approval. The other modes refuse this plan: `p3c1` (exact updates) and `cognito` (the stored `od_standby` is not the source).
 
+Applied on 2026-12-10: the saved plan from main `bd338ff` passed `p3c2`, the apply at 20:40 JST updated `od_standby` only (0 / 1 / 0), and the convergence plan at 21:40 JST was `No changes`. The state compare after the apply also saw the computed `revision_id` change with the definition, equal to the live `revisionId`; later compares allow exactly that on the updated machines. The new path has not run in production yet ([#152](https://github.com/nagi4757/ec-portfolio/issues/152) stays open).
+
 ### Not verified
 
 - In production. It needs another interruption whose holder refresh races the prepare; no interruption is forced.
@@ -1861,6 +1863,87 @@ A credentialed saved plan with the Plan role, `p3c2` above, `verify` right befor
 ### Rollback
 
 A revert and an apply of `od_standby`. No new item or attribute is written.
+
+## Phase 6C-5c P3-c3: the Spot launch loop breaker (#154)
+
+The loop breaker of `od-standby` (`CooldownPath` → `RecordCooldown` → `CoolSpot`) scaled in Spot hosts that had launched and passed their checks, three times on 2026-12-10 and once on 2026-12-09, and resumed later than intended ([#154](https://github.com/nagi4757/ec-portfolio/issues/154)). The service stayed on the On-Demand host each time, with no manual step; the cost was a longer On-Demand day, more Spot launches and a later failback. This change, to `origin-guard` and `od-standby`, keeps the loop breaker for real launch failures and stops it from removing a healthy Spot. Code only: P3-c3 below applies it, with its own approvals.
+
+### What was observed
+
+From the group's activity, the executions' histories and the day item (times JST):
+
+| Day | Observed |
+| --- | --- |
+| 12-09 | 3 launch failures (capacity), a success at 13:24:32; `CoolSpot` at 14:00:13; `ResumeSpot` at 15:30:20, 90 minutes later. The day was at `starts=3`, so no failback could follow, and the resumed Spot ran unused until day-close (22:00) |
+| 12-10 12:30 | 5 failures, then a success at 12:11:10; `launchCount=6` counted all six. `CoolSpot` at 12:30:17. The 13:30 tick evaluated `Supervision` 0.5 s before `cooldownUntil` (13:30:09), so `ResumeSpot` waited for 14:00 |
+| 12-10 15:00 | after the resume, a failure, an InService Spot interrupted at 14:28, and its replacement (`launchCount=3`). `CoolSpot` at 15:00:14 took the replacement, which had no interruption notice; the window would have expired 128 ms later. Resumed at 16:30 |
+| 12-10 17:00 | after the resume, an interruption at 16:38 and 5 failures before the replacement; `CoolSpot` took the replacement again |
+
+Four causes: `launchCount` counted successful launches as failures; `CooldownPath` ran before `SelectFailback` and scaled in a healthy Spot; `cooldownUntil` was written a few seconds after the tick read it, so 60 minutes always became 90; and `ResumePath` ignored the daily caps.
+
+### The change
+
+- **A. Real failures only.** `origin-guard` keeps `launchWindowStart`, `launchCount` and `abandonCount` as before and adds, through a new `LaunchTally` Pass state before the same fenced `RecordLaunchDay`: `launchFailureTimes` (the failures after the latest success, the newest ten), `launchFailures` (their count), `launchFailuresSince` (the latest success or resume), `launchSuccesses` in the window, and `lastLaunchFailureAt` / `lastLaunchEventAt`. Event times are the validated `scheduledTime` (the event's own time), capped at the run's time. A success resets the failures; a failure older than a recorded success is not counted, and a success older than a recorded failure does not reset it, so late events change nothing. A redelivered event is refused by its `run#` item, as before.
+- **The cooldown condition.** `launchFailures>=3`, `abandonCount>=2` (unchanged), or churn: `launchSuccesses>=3` in the window. `launchCount` alone no longer triggers it.
+- **B. A 50-minute readiness grace.** `od-standby` reads the instance record of the one InService and Healthy instance (`ReadCandidateRecord`, read only). The cooldown does not take that instance while all of these hold: it is the only one, `running`, a Spot of the Spot instance profile; its `firstInServiceAt` is under 50 minutes old; no interruption notice or terminate hook, no rebalance in the last 30 minutes; no standby hold; a failback is still possible (`starts<3`, `failbacks<2`, the failback ban passed, before 21:00, `odDeadline` ahead). The grace is not a delay: `SelectFailback` and its 15-minute settle are evaluated as before, so the failback runs at the first tick that allows it. After 50 minutes, or once a failed failback sets `failbackBanUntil`, the cooldown takes the Spot as before, so a Spot that never becomes ready does not wait forever.
+- **C. No resume without a failback.** `ResumePath` also requires the daily caps and the failback ban to allow a failback. Otherwise the cooldown stays and day-close ends the day.
+- **D3. The cooldown ends 60 minutes after the last real failure** (`lastLaunchFailureAt`; the last launch event for churn), not 60 minutes after it is written; the first tick after that resumes. No fixed correction is subtracted. `ResetCooldown` also clears the failures and successes and moves `launchFailuresSince` to the resume.
+
+Kept as they were: the lease and every fence, maintenance, `writeUntil`, the redrive limit, `CooldownReIpGate` and the real EIP holder (the cooldown runs only in `od-active`), the daily caps, `odDeadline`, `failbackBanUntil`, the P0/P1 handling of P3-c1 and the refresh-superseded path of P3-c2.
+
+**State compatibility.** The new attributes are on the existing day item. A missing one reads as 0: an old item with `launchCount=6` alone does not cool down, an old `abandonCount=2` still does, and the first event on an old item counts from zero. No item is migrated.
+
+The definitions call no new API (`dynamodb:getItem` and `dynamodb:TransactWriteItems` are already used). `scripts/runtime-iam.test.py` passes with no IAM change.
+
+### Tests
+
+- `scripts/runtime-asl.test.mjs`: 625 tests (580 before). The replays of 12-10 12:30, 15:00 and 17:00 keep the Spot and fail back at the 13:30, 15:30 and 17:30 ticks; the 12-09 replay neither cools down nor resumes nor fails back. Also: real failures only (the cooldown, then the resume at 13:30, where the previous definitions resume at 14:00 with the observed drift), a success resetting the failures, a redelivered event, out-of-order events, the window expiry, the newest ten, churn with and without a Spot in its grace, abandons, the grace edges (49:59 / 50:00) and every grace condition unmet, a failed readiness (the ban ends the protection), no resume at `starts=3`, `failbacks=2` or during a ban, the D3 boundary, the reset, old day items, `od-active` only, a foreign lease, and the writes and reads of the new states.
+- `scripts/runtime-asl.mutation.mjs`: 1153/1153 killed (1124 before). 29 were written for this change: each tally rule, each cooldown trigger, the grace, its length, its record read and each of its conditions, the resume caps, D3, and each reset attribute. The `odDeadline` condition of the grace is not mutated alone: `BootstrapStop` is evaluated first and stops the On-Demand host once it has passed.
+- `scripts/cold-standby-plan-test.py`: 236 tests (226 on main). The P3-c1 and P3-c2 transitions are judged on the source without this change, this change's anchors are pinned, and the `p3c3` mode below is checked on synthetic plans and on mutants of each of its checks (574 mutants, 531 on main).
+
+### Plan delta
+
+Expected, not from a real plan:
+
+```
+Plan: 0 to add, 2 to change, 0 to destroy.
+```
+
+`aws_sfn_state_machine.runtime["origin_guard"]` and `["od_standby"]`, in place, in `definition` only.
+
+### Plan gate (`p3c3`)
+
+```bash
+scripts/cold-standby-plan-gate.sh p3c3 "$PRIVATE_DIR/p3c3.tfplan" "$PRIVATE_DIR/p3c3.plan.json" <sha256 of the 12-digit account id> <desired image SHA>@<its version>
+scripts/cold-standby-plan-gate.sh verify "$PRIVATE_DIR/p3c3.tfplan" <saved_plan_sha256> <source_commit>
+```
+
+The mode accepts only the following plan, and the other modes are unchanged:
+
+- exactly two in-place updates, `aws_sfn_state_machine.runtime["origin_guard"]` and `["od_standby"]`, each in `definition` only;
+- each new definition is the reviewed source;
+- each stored definition is the one P3-c2 left: the reviewed source without `LaunchTally` and `ReadCandidateRecord`, with the previous `ReadLaunchDay` and `ReadHold` edges, day update of `RecordLaunchDay`, `ResumePath` and `CooldownPath` conditions, `cooldownUntil` and `ResetCooldown`. Each before and after is written out in the gate; nothing else may differ;
+- the new content, as the gate itself reads it: `LaunchTally` is a Pass that only assigns the tally; `ReadCandidateRecord` is a consistent `dynamodb:getItem` of the control table with the usual bounded retry, and fails closed; the day updates and the conditions are the reviewed ones, and the cooldown names the Spot instance profile that `FailbackIdentity` names;
+- the state P3-c2 left: the other three definitions, the documents and the P3-c0 grants match the reviewed source, with one EIP writer; the legacy schedules at the production values, the new schedules and rules on, the backstop, and `desired_capacity` owned by the runtime;
+- every other resource and output no-op, IAM, Scheduler, the group, ECS, the address and RDS included;
+- no drift beyond the existing allow-list, except the `version` of the desired image parameter, with the rule and the read-back argument of `p3c1`.
+
+The tests pin the digests of the fixture rendering: the stored definitions are those of main (`37f5defe…` and `f62eac3d…`), the new ones this change's (`fa65e62e…` and `c3eed811…`). The other modes refuse this plan: `p3c2` and `cognito` (a stored definition is not the source) and `p3c1` (the added states).
+
+### Apply
+
+A credentialed saved plan with the Plan role, `p3c3` above, `verify` right before the apply, then the apply and a convergence plan (`No changes`). Each step needs its own approval. After the merge, every other mode that requires the stored definitions to be the source, `cognito` included, refuses a plan from main until P3-c3 is applied. After the apply, the state compare allows a new `revision_id` on the two machines only, equal to the live `revisionId`.
+
+### Not verified
+
+- In production. It needs Spot launch failures or churn during an On-Demand day; none is forced.
+- The grace relies on `firstInServiceAt`, which the next supervise records (`ObserveCandidate`), up to one tick after InService. A Spot that turns InService between that observation and the `od-standby` snapshot has no record yet and is not protected at that tick.
+- The window of `launchCount`, `abandonCount` and `launchSuccesses` is still a fixed 60 minutes from its start.
+- The tally is evaluated with the vendored JSONata in the tests, not with the Step Functions engine; `launchFailureTimes` is written as an empty string after a reset or a success.
+
+### Rollback
+
+A revert and an apply of the two definitions. The previous definitions do not read the new attributes; an item they leave behind is ignored.
 
 ## Cognito user pool (code only)
 

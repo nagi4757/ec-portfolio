@@ -775,7 +775,7 @@
         },
         "ConsistentRead": true
       },
-      "Next": "ActionChoice",
+      "Next": "ReadCandidateRecord",
       "Retry": [
         {
           "ErrorEquals": [
@@ -788,6 +788,42 @@
       ],
       "Assign": {
         "hold": "{% $exists($states.result.Item.pk) %}"
+      },
+      "TimeoutSeconds": 60,
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "Failure"
+        }
+      ]
+    },
+    "ReadCandidateRecord": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:getItem",
+      "Arguments": {
+        "TableName": "${table_name}",
+        "Key": {
+          "pk": {
+            "S": "{% 'instance#' & ($count($group.Instances[LifecycleState='InService' and HealthStatus='Healthy'])=1 ? $group.Instances[LifecycleState='InService' and HealthStatus='Healthy'][0].InstanceId : 'none') %}"
+          }
+        },
+        "ConsistentRead": true
+      },
+      "Next": "ActionChoice",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "States.TaskFailed"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 2,
+          "BackoffRate": 2
+        }
+      ],
+      "Assign": {
+        "candidateRecord": "{% $exists($states.result.Item) ? $states.result.Item : {} %}"
       },
       "TimeoutSeconds": 60,
       "Catch": [
@@ -844,7 +880,7 @@
           "Next": "BootstrapStop"
         },
         {
-          "Condition": "{% $mode.state.S='od-active' and $exists($day.cooldownUntil.N) and $number($day.cooldownUntil.N)>0 and $number($day.cooldownUntil.N)<=$millis() and $fromMillis($millis(),'[H01]:[m01]','+0900')<'21:00' %}",
+          "Condition": "{% $mode.state.S='od-active' and $exists($day.cooldownUntil.N) and $number($day.cooldownUntil.N)>0 and $number($day.cooldownUntil.N)<=$millis() and $fromMillis($millis(),'[H01]:[m01]','+0900')<'21:00' and ($not($exists($day.starts.N)) or $number($day.starts.N)<3) and ($not($exists($day.failbacks.N)) or $number($day.failbacks.N)<2) and ($not($exists($day.failbackBanUntil.N)) or $number($day.failbackBanUntil.N)<=$millis()) %}",
           "Next": "ResumePath"
         },
         {
@@ -852,7 +888,7 @@
           "Next": "Done"
         },
         {
-          "Condition": "{% $mode.state.S='od-active' and $number($day.launchWindowStart.N)>$millis()-3600000 and ($number($day.launchCount.N)>=3 or $number($day.abandonCount.N)>=2) %}",
+          "Condition": "{% $mode.state.S='od-active' and $exists($day.launchWindowStart.N) and $number($day.launchWindowStart.N)>$millis()-3600000 and (($exists($day.launchFailures.N) and $number($day.launchFailures.N)>=3) or ($exists($day.abandonCount.N) and $number($day.abandonCount.N)>=2) or ($exists($day.launchSuccesses.N) and $number($day.launchSuccesses.N)>=3)) and $not(($c:=$group.Instances[LifecycleState='InService' and HealthStatus='Healthy']; $i:=$instances[InstanceId=$c[0].InstanceId][0]; $count($c)=1 and $i.State.Name='running' and $i.InstanceLifecycle='spot' and $i.IamInstanceProfile.Arn='${spot_instance_profile_arn}' and $candidateRecord.pk.S='instance#'&$c[0].InstanceId and $exists($candidateRecord.firstInServiceAt.N) and $millis()-$number($candidateRecord.firstInServiceAt.N)<3000000 and $not($exists($candidateRecord.interruptionAt)) and $not($exists($candidateRecord.terminatingAt)) and ($not($exists($candidateRecord.rebalanceAt.N)) or $millis()-$number($candidateRecord.rebalanceAt.N)>1800000) and $hold=false and ($not($exists($day.starts.N)) or $number($day.starts.N)<3) and ($not($exists($day.failbacks.N)) or $number($day.failbacks.N)<2) and ($not($exists($day.failbackBanUntil.N)) or $number($day.failbackBanUntil.N)<=$millis()) and $fromMillis($millis(),'[H01]:[m01]','+0900')<'21:00' and $exists($day.odDeadline.N) and $number($day.odDeadline.N)>$millis())) %}",
           "Next": "CooldownPath"
         },
         {
@@ -8811,7 +8847,7 @@
               "UpdateExpression": "SET cooldownUntil=:until",
               "ExpressionAttributeValues": {
                 ":until": {
-                  "N": "{% $string($millis()+3600000) %}"
+                  "N": "{% $string(($at:=(($exists($day.launchFailures.N) and $number($day.launchFailures.N)>=3) or ($exists($day.abandonCount.N) and $number($day.abandonCount.N)>=2)) ? $day.lastLaunchFailureAt.N : $day.lastLaunchEventAt.N; ($exists($at) and $number($at)>0 ? $number($at) : $millis())+3600000)) %}"
                 }
               }
             }
@@ -9267,10 +9303,13 @@
                   "S": "{% $dayKey %}"
                 }
               },
-              "UpdateExpression": "SET cooldownUntil=:zero, launchCount=:zero, abandonCount=:zero, launchWindowStart=:now",
+              "UpdateExpression": "SET cooldownUntil=:zero, launchCount=:zero, abandonCount=:zero, launchWindowStart=:now, launchFailures=:zero, launchFailureTimes=:none, launchFailuresSince=:now, launchSuccesses=:zero",
               "ExpressionAttributeValues": {
                 ":zero": {
                   "N": "0"
+                },
+                ":none": {
+                  "S": ""
                 },
                 ":now": {
                   "N": "{% $string($millis()) %}"
