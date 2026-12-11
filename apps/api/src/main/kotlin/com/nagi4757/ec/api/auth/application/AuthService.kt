@@ -7,9 +7,11 @@ import com.nagi4757.ec.api.auth.domain.model.User
 import com.nagi4757.ec.api.auth.domain.model.UserRole
 import com.nagi4757.ec.api.auth.domain.repository.UserRepository
 import com.nagi4757.ec.api.common.security.JwtTokenProvider
+import com.nagi4757.ec.api.common.security.LegacyAdminAccess
 import com.nagi4757.ec.api.common.error.EmailAlreadyExistsException
 import com.nagi4757.ec.api.common.error.InvalidCredentialsException
 import com.nagi4757.ec.api.common.error.UserCreationFailedException
+import org.slf4j.LoggerFactory
 import org.springframework.security.crypto.password.PasswordEncoder
 import org.springframework.stereotype.Service
 import org.springframework.transaction.annotation.Transactional
@@ -18,8 +20,11 @@ import org.springframework.transaction.annotation.Transactional
 class AuthService(
     private val userRepository: UserRepository,
     private val passwordEncoder: PasswordEncoder,
-    private val jwtTokenProvider: JwtTokenProvider
+    private val jwtTokenProvider: JwtTokenProvider,
+    private val legacyAdminAccess: LegacyAdminAccess
 ) {
+    private val log = LoggerFactory.getLogger(javaClass)
+
     @Transactional
     fun signUp(cmd: SignUpCommand): AuthResult {
         val exists = userRepository.findByEmail(cmd.email)
@@ -52,8 +57,17 @@ class AuthService(
     fun login(cmd: LoginCommand): AuthResult {
         val user = userRepository.findByEmail(cmd.email)
             ?: throw InvalidCredentialsException()
+        // A Cognito-only member has no password here: refused like a wrong one.
+        val passwordHash = user.passwordHash
+            ?: throw InvalidCredentialsException()
 
-        if (!passwordEncoder.matches(cmd.password, user.passwordHash)) {
+        if (!passwordEncoder.matches(cmd.password, passwordHash)) {
+            throw InvalidCredentialsException()
+        }
+        // An administrator signs in through Cognito once legacy ADMIN is off. Refused
+        // after the password check, with the same answer as a wrong password.
+        if (!legacyAdminAccess.allows(user.role.name)) {
+            log.warn("Legacy sign-in refused: legacy ADMIN is disabled (userId={})", user.id)
             throw InvalidCredentialsException()
         }
 
