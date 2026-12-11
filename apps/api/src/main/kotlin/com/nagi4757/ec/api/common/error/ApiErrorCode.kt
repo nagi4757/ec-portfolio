@@ -57,7 +57,15 @@ enum class ApiErrorCode(
         "Idempotency key was reused with a different request"
     ),
     EMAIL_ALREADY_EXISTS(HttpStatus.CONFLICT, "Email already exists"),
+    SIGN_UP_CLOSED(HttpStatus.FORBIDDEN, "Sign-up through this endpoint is closed"),
     INVALID_CREDENTIALS(HttpStatus.UNAUTHORIZED, "Invalid credentials"),
+    IDENTITY_NOT_LINKED(
+        HttpStatus.UNAUTHORIZED,
+        "The signed-in identity is not linked to a user"
+    ),
+    IDENTITY_ALREADY_LINKED(HttpStatus.CONFLICT, "The identity or the user is already linked"),
+    EMAIL_NOT_VERIFIED(HttpStatus.FORBIDDEN, "The email address is not verified"),
+    IDENTITY_PROVIDER_UNAVAILABLE(HttpStatus.SERVICE_UNAVAILABLE, "The identity provider is unavailable"),
     USER_CREATION_FAILED(HttpStatus.INTERNAL_SERVER_ERROR, "User creation failed"),
     RESOURCE_NOT_FOUND(HttpStatus.NOT_FOUND, "Resource was not found"),
     CONFLICT(HttpStatus.CONFLICT, "Request conflicts with the current resource state"),
