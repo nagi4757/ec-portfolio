@@ -73,6 +73,36 @@ class AuthMeSecurityContractTest(
     }
 
     @Test
+    fun `a legacy USER token of a user promoted after sign-in still reports USER, as the request is authorized`() {
+        `when`(authService.getById(USER_ID)).thenReturn(
+            User(id = USER_ID, email = USER_EMAIL, passwordHash = "test-only-password-hash", name = "Test", role = UserRole.ADMIN)
+        )
+        val token = jwtTokenProvider.createAccessToken(USER_ID, USER_EMAIL, UserRole.USER.name)
+
+        mockMvc.get(CANONICAL_PATH) {
+            header("Authorization", bearerToken(token))
+        }.andExpect {
+            status { isOk() }
+            jsonPath("$.role") { value("USER") }
+        }
+    }
+
+    @Test
+    fun `a legacy ADMIN token of a user demoted after sign-in reports USER, the stored role`() {
+        `when`(authService.getById(ADMIN_ID)).thenReturn(
+            User(id = ADMIN_ID, email = ADMIN_EMAIL, passwordHash = "test-only-password-hash", name = "Test", role = UserRole.USER)
+        )
+        val token = jwtTokenProvider.createAccessToken(ADMIN_ID, ADMIN_EMAIL, UserRole.ADMIN.name)
+
+        mockMvc.get(CANONICAL_PATH) {
+            header("Authorization", bearerToken(token))
+        }.andExpect {
+            status { isOk() }
+            jsonPath("$.role") { value("USER") }
+        }
+    }
+
+    @Test
     fun `valid JWT with a missing database user returns not found`() {
         val token = jwtTokenProvider.createAccessToken(
             userId = MISSING_USER_ID,

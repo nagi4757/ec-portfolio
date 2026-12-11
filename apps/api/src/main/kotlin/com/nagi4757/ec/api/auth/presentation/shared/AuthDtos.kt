@@ -25,7 +25,12 @@ data class AuthUserResponse(
     val id: Long,
     val email: String,
     val name: String,
-    @field:Schema(implementation = UserRole::class)
+    @field:Schema(
+        implementation = UserRole::class,
+        description = "The role the request may act with: the stored role, lowered to what the sign-in grants " +
+            "(with Cognito, ADMIN only for the Admin app client and the admin group). For display only: " +
+            "the API checks the role on every request."
+    )
     val role: String
 )
 
@@ -35,7 +40,7 @@ data class AuthResponse(
     val user: AuthUserResponse
 )
 
-fun User.toAuthUserResponse() = AuthUserResponse(
+fun User.toAuthUserResponse(role: UserRole = this.role) = AuthUserResponse(
     id = requireNotNull(id),
     email = email,
     name = name,

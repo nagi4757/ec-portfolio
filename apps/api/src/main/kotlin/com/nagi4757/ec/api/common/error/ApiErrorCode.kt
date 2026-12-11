@@ -58,6 +58,11 @@ enum class ApiErrorCode(
     ),
     EMAIL_ALREADY_EXISTS(HttpStatus.CONFLICT, "Email already exists"),
     INVALID_CREDENTIALS(HttpStatus.UNAUTHORIZED, "Invalid credentials"),
+    IDENTITY_NOT_LINKED(
+        HttpStatus.UNAUTHORIZED,
+        "The signed-in identity is not linked to a user"
+    ),
+    IDENTITY_ALREADY_LINKED(HttpStatus.CONFLICT, "The identity or the user is already linked"),
     USER_CREATION_FAILED(HttpStatus.INTERNAL_SERVER_ERROR, "User creation failed"),
     RESOURCE_NOT_FOUND(HttpStatus.NOT_FOUND, "Resource was not found"),
     CONFLICT(HttpStatus.CONFLICT, "Request conflicts with the current resource state"),

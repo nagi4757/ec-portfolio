@@ -304,7 +304,7 @@ docs              アーキテクチャ設計、ADR、構成図
 
 ### 進行中
 
-- Amazon Cognito による認証: 認証設計の方針を Auth0 から Amazon Cognito に変更し、着手しています。Terraform が Cognito user pool を作成・参照するための IAM 権限の設計と、Demo の Cognito リソース（user pool、Store / Admin の App Client など）の Terraform 定義を main に Merge しました（どちらも AWS には未適用で、user pool は未作成）。Demo の Cognito リソースの定義は、Spot 中断時の復旧不具合の修正（#138）を先に適用するため、一時的に Demo root から外しています（`infra/terraform/demo/deferred/`）。設計は [ADR-002](docs/adr/ADR-002-cognito-authentication.md) にまとめています。現在の認証は自前の JWT です
+- Amazon Cognito による認証: 認証設計の方針を Auth0 から Amazon Cognito に変更し、着手しています。Terraform が Cognito user pool を作成・参照するための IAM 権限の設計と、Demo の Cognito リソース（user pool、Store / Admin の App Client など）の Terraform 定義を main に Merge しました（どちらも AWS には未適用で、user pool は未作成）。Demo の Cognito リソースの定義は、Spot 中断時の復旧不具合の修正（#138）を先に適用するため、一時的に Demo root から外しています（`infra/terraform/demo/deferred/`）。設計は [ADR-002](docs/adr/ADR-002-cognito-authentication.md) にまとめています。API 側の Cognito access token の検証と ID の対応表（`user_identities`）は feature flag（既定 off）の後ろに実装済みで、Demo では無効です（会員登録・メール認証・アカウント復旧の画面は後続）。現在の認証は自前の JWT です
 
 ### 計画
 
@@ -323,7 +323,7 @@ docs              アーキテクチャ設計、ADR、構成図
 - [Demo AWS Architecture](docs/architecture/aws-demo.md) — Demo 環境の現在の構成、運用自動化の詳細、運用記録、コスト（英語）
 - [Production AWS Architecture](docs/architecture/aws-production.md) — 本番を想定した目標構成。未構築（英語）
 - [ADR-001](docs/adr/ADR-001-cost-optimized-demo-aws.md) — 当初の単一 EC2 構成で ALB / ECS / NAT Gateway を採用しなかった判断（ECS は後に EC2 Spot 上で採用。英語）
-- [ADR-002](docs/adr/ADR-002-cognito-authentication.md) — Amazon Cognito による認証への移行の設計（内部 ID の維持、管理者権限の 3 条件、トークンの検証と保管、移行とロールバック。英語）
+- [ADR-002](docs/adr/ADR-002-cognito-authentication.md) — Amazon Cognito による認証への移行の設計（内部 ID の維持、管理者権限の 3 条件、トークンの検証と保管、会員登録とアカウント復旧、移行とロールバック。英語）
 - [Phase 5F-3c boot smoke](docs/phase5f3c-boot-smoke.md) — 起動時の自動収束を実環境で確認した記録（英語）
 - [Access Terraform](infra/terraform/access/README.md) — Terraform の Plan / Apply 権限と guardrail
 - [Runtime deployment](infra/runtime/demo/README.md) / [Terraform](infra/terraform/demo/README.md) — 運用手順とインフラ構成
