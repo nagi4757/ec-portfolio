@@ -304,7 +304,7 @@ docs              アーキテクチャ設計、ADR、構成図
 
 ### 進行中
 
-- Amazon Cognito による認証: 認証設計の方針を Auth0 から Amazon Cognito に変更し、着手しています。Terraform が Cognito user pool を作成・参照するための IAM 権限の設計と、Demo の Cognito リソース（user pool、Store / Admin の App Client など）の Terraform 定義を main に Merge しました（どちらも AWS には未適用で、user pool は未作成）。Demo の Cognito リソースの定義は、Spot 中断時の復旧不具合の修正（#138）を先に適用するため、一時的に Demo root から外しています（`infra/terraform/demo/deferred/`）。設計は [ADR-002](docs/adr/ADR-002-cognito-authentication.md) にまとめています。現在の認証は自前の JWT です
+- Amazon Cognito による認証: 認証設計の方針を Auth0 から Amazon Cognito に変更し、着手しています。Terraform が Cognito user pool を作成・参照するための IAM 権限は、2026-12-10 に AWS へ適用しました（Apply 用の customer managed policy `ECPortfolioTerraformApplyCognito` の作成と attach、Plan の読み取り権限の追加。Access root の convergence plan は `No changes`）。この権限は `CreateUserPool` を許可しません。user pool は、レビュー済みの手順で一時的に開く create window の中でだけ作成します。Demo の Cognito リソース（user pool、Store / Admin の App Client など）の Terraform 定義は Demo root にありますが、AWS には未適用で、user pool は未作成です。設計は [ADR-002](docs/adr/ADR-002-cognito-authentication.md) にまとめています。現在の認証は自前の JWT です
 
 ### 計画
 

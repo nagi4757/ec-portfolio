@@ -1760,7 +1760,7 @@ Expected, not from a real plan:
 Plan: 0 to add, 2 to change, 0 to destroy.
 ```
 
-`aws_sfn_state_machine.runtime["origin_guard"]` and `["od_standby"]`, in place, in `definition` only. The Cognito files are out of the root since #139 (`deferred/`), so the plan creates no user pool. Any other change, a replacement or a destroy stops the apply.
+`aws_sfn_state_machine.runtime["origin_guard"]` and `["od_standby"]`, in place, in `definition` only. When this change was applied, the Cognito files were out of the root (#139, `deferred/`), so the plan created no user pool. Any other change, a replacement or a destroy stops the apply.
 
 ### Not verified
 
@@ -1953,18 +1953,11 @@ A revert and an apply of the two definitions. The previous definitions do not re
 
 ## Cognito user pool (code only)
 
-`deferred/cognito.tf` defines the Amazon Cognito user pool that Store and Admin sign-in
+`cognito.tf` defines the Amazon Cognito user pool that Store and Admin sign-in
 will use ([ADR-002](../../../docs/adr/ADR-002-cognito-authentication.md)).
 **Nothing is created in AWS yet**, and no application reads it: the API and the
 frontends keep the current JWT sign-in until later changes, each with its own
 approval.
-
-**Deferred.** `cognito.tf` and its four outputs are kept in
-[`deferred/`](deferred/README.md), outside the root, until the runtime fix of
-#138 is applied. Every plan of the root from main would otherwise create the
-pool, which is on hold, and `-target` is not used. The files are unchanged and
-the addresses below stay the same; reverting the commit that moved them
-restores them before the steps under Apply.
 
 | Address | What it is |
 |---|---|
@@ -2021,7 +2014,15 @@ restores them before the steps under Apply.
 
 Only through the reviewed create window of the Access root
 ([Order after merge](../access/README.md#order-after-merge-8), steps 4 to 10),
-after its steps 1 to 3. Expected, not from a real plan:
+after its steps 1 to 3. Steps 1 to 3 were applied on 2026-12-10, and the Access
+root convergence plan reports `No changes`.
+
+With `cognito.tf` in the root, every plan of the root from main shows these
+creates until the window applies them. No other Demo change is applied in the
+meantime: its plan would carry the creates, the Apply role cannot create the
+pool outside the window, and `-target` is not used.
+
+Expected, not from a real plan:
 
 ```
 Plan: 7 to add, 0 to change, 0 to destroy.
@@ -2115,15 +2116,13 @@ before).
 ### Tests
 
 `scripts/cognito.test.py` (CI: "Test the Cognito user pool configuration")
-reads `deferred/cognito.tf` and checks the resource types, `prevent_destroy`, the pool
+reads `cognito.tf` and checks the resource types, `prevent_destroy`, the pool
 and client settings, the SDK flows against rotation, the tag keys, the URLs and
 the token lifetimes against the grants and ADR-002. Each of its broken variants
 of the real source must fail with the problem it was written for, among them
 the flow list of the first version of this change (`ALLOW_REFRESH_TOKEN_AUTH`
-with rotation on) and a client that leaves the list out. While the files are
-deferred it also requires that no `.tf` file of the root declares or refers to
-a Cognito resource. `terraform fmt` and an offline `terraform validate` with
-provider 6.62.0 pass.
+with rotation on) and a client that leaves the list out. `terraform fmt` and an
+offline `terraform validate` with provider 6.62.0 pass.
 
 ### Rollback
 
