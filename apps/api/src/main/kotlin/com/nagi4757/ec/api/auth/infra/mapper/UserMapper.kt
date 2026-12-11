@@ -3,7 +3,9 @@ package com.nagi4757.ec.api.auth.infra.mapper
 import org.apache.ibatis.annotations.Insert
 import org.apache.ibatis.annotations.Mapper
 import org.apache.ibatis.annotations.Options
+import org.apache.ibatis.annotations.Param
 import org.apache.ibatis.annotations.Select
+import org.apache.ibatis.annotations.Update
 import java.util.Date
 
 @Mapper
@@ -48,11 +50,20 @@ interface UserMapper {
     @Insert(
         """
         INSERT INTO users (email, password_hash, name, role, created_at)
-        VALUES (#{email}, #{passwordHash}, #{name}, #{role}, #{createdAt})
+        VALUES (#{email}, #{passwordHash,jdbcType=VARCHAR}, #{name}, #{role}, #{createdAt})
         """
     )
     @Options(useGeneratedKeys = true, keyProperty = "id")
     fun insert(record: UserRecord): Int
+
+    @Update(
+        """
+        UPDATE users
+        SET email = #{email}
+        WHERE id = #{id}
+        """
+    )
+    fun updateEmail(@Param("id") id: Long, @Param("email") email: String): Int
 }
 
 data class UserRecord(
