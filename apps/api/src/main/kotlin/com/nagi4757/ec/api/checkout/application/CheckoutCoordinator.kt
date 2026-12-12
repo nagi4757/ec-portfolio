@@ -10,6 +10,7 @@ import com.nagi4757.ec.api.payment.domain.model.PaymentAttempt
 import com.nagi4757.ec.api.payment.domain.model.PaymentProvider
 import com.nagi4757.ec.api.payment.domain.repository.PaymentAttemptRepository
 import org.slf4j.LoggerFactory
+import org.springframework.beans.factory.ObjectProvider
 import org.springframework.dao.DuplicateKeyException
 import org.springframework.stereotype.Service
 
@@ -54,11 +55,17 @@ class CheckoutCoordinator(
     private val paymentResultService: PaymentResultService,
     private val settlement: CheckoutSettlement,
     private val paymentAttemptRepository: PaymentAttemptRepository,
-    private val paymentGateway: PaymentGateway
+    /**
+     * Bound only with `app.payment.provider=mock`. With PAY.JP the customer pays in
+     * the browser and the controller never calls this class.
+     */
+    private val paymentGateways: ObjectProvider<PaymentGateway>
 ) {
     private val log = LoggerFactory.getLogger(javaClass)
 
     fun checkout(command: CheckoutCommand): CheckoutResult {
+        // Checked before T1, so no stock is ever reserved for a charge nobody can make.
+        checkNotNull(paymentGateways.ifAvailable) { "The gateway checkout needs app.payment.provider=mock" }
         val existing = paymentAttemptRepository.findByIdempotencyKey(command.idempotencyKey)
         if (existing != null) {
             return resume(command, existing)
@@ -128,7 +135,7 @@ class CheckoutCoordinator(
         amountJpy: Long,
         order: Order
     ): CheckoutResult {
-        val chargeResult = paymentGateway.charge(
+        val chargeResult = paymentGateways.getObject().charge(
             ChargePaymentRequest(
                 amountJpy = amountJpy,
                 paymentMethodId = command.paymentMethodId,

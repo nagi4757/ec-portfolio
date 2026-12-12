@@ -27,9 +27,9 @@ import org.springframework.web.server.ResponseStatusException
  * The second step of a browser-paid checkout (ADR-004). Present only with
  * `app.payment.provider=payjp`.
  *
- * Both calls decide from the server's own lookup of the flow stored on the order's
- * attempt; nothing the browser reports about the payment is used. Neither returns a
- * client secret.
+ * Every call decides from the server's own lookup of the flow stored on the order's
+ * attempt; nothing the browser reports about the payment is used. Only `resume`
+ * returns a client secret, to the order's owner, as the checkout call does.
  */
 @RestController
 @RequestMapping("/api/user/checkout/{orderId}")
@@ -50,6 +50,17 @@ class PaymentFlowCheckoutController(
     fun paymentStatus(@PathVariable orderId: Long): ResponseEntity<CheckoutResponse> =
         paymentFlowCheckout.refresh(currentUserId(), orderId).toResponseEntity(PaymentFlowCall.STATUS)
 
+    @PostMapping("/resume")
+    @Operation(
+        summary = "Hand the open payment of a reserved order out again",
+        description = "For a page that lost the client secret: a reload, or the return from 3-D Secure. " +
+            "200 AWAITING_PAYMENT with the payment (client secret, Cache-Control: no-store; never store or " +
+            "log it), 200 PAID, 202 while the outcome is unknown, 402 when the payment was cancelled."
+    )
+    @ApiErrorCodes(ApiErrorCode.PAYMENT_FAILED)
+    fun resume(@PathVariable orderId: Long): ResponseEntity<CheckoutResponse> =
+        paymentFlowCheckout.resume(currentUserId(), orderId).toResponseEntity(PaymentFlowCall.RESUME)
+
     @PostMapping("/cancel")
     @Operation(
         summary = "Abandon the payment of a reserved order",
@@ -67,10 +78,10 @@ class PaymentFlowCheckoutController(
 }
 
 /** Which call a payment-flow result answers; the HTTP mapping differs slightly. */
-internal enum class PaymentFlowCall { START, STATUS, CANCEL }
+internal enum class PaymentFlowCall { START, RESUME, STATUS, CANCEL }
 
 /**
- * One mapping for the three calls. Every response is `no-store`: one of them carries
+ * One mapping for every call. Every response is `no-store`: two of them carry
  * a client secret, and the others describe a payment in progress.
  */
 internal fun PaymentFlowCheckout.toResponseEntity(call: PaymentFlowCall): ResponseEntity<CheckoutResponse> {
@@ -80,9 +91,9 @@ internal fun PaymentFlowCheckout.toResponseEntity(call: PaymentFlowCall): Respon
             val payment = clientSecret?.let {
                 CheckoutPaymentResponse(provider = PAYJP, paymentFlowId = paymentFlowId, clientSecret = it.value)
             }
-            if (call == PaymentFlowCall.START && payment == null) {
-                // Start must hand out a payable flow; without its secret there is
-                // nothing for the browser to do yet.
+            if ((call == PaymentFlowCall.START || call == PaymentFlowCall.RESUME) && payment == null) {
+                // Start and resume must hand out a payable flow; without its secret
+                // there is nothing for the browser to do yet.
                 ResponseEntity.accepted().cacheControl(noStore)
                     .body(CheckoutResponse(CheckoutOutcome.PENDING_CONFIRMATION.name, order.toResponse()))
             } else {

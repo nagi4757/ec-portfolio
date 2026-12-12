@@ -1,6 +1,8 @@
 package com.nagi4757.ec.api.payment.infra
 
+import com.nagi4757.ec.api.payment.application.PaymentFlowProvider
 import com.nagi4757.ec.api.payment.application.PaymentGateway
+import com.nagi4757.ec.api.payment.infra.payjp.PayjpConfig
 import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.Test
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty
@@ -39,11 +41,52 @@ class PaymentGatewayConfigTest {
 
     @Test
     fun `fails to start when the provider is set to something unknown`() {
-        runner.withPropertyValues("app.payment.provider=payjp").run { context ->
+        runner.withPropertyValues("app.payment.provider=stripe").run { context ->
             assertThat(context).hasFailed()
             assertThat(context.startupFailure).rootCause()
                 .hasMessageContaining("No PaymentGateway is configured")
         }
+    }
+
+    @Test
+    fun `with payjp the PAY_JP client is required instead, and no gateway is bound`() {
+        runner.withPropertyValues("app.payment.provider=payjp").run { context ->
+            assertThat(context).hasFailed()
+            assertThat(context.startupFailure).rootCause()
+                .hasMessageContaining("no PAY.JP payment flow provider is configured")
+        }
+
+        runner.withUserConfiguration(PayjpConfig::class.java)
+            .withInitializer { it.environment.setActiveProfiles("local") }
+            .withPropertyValues(
+                "app.payment.provider=payjp",
+                "app.payment.payjp.local-test-enabled=true",
+                "app.payment.payjp.secret-key=" + "sk_" + "test_gatewaytestdummy",
+                "app.payment.payjp.public-key=" + "pk_" + "test_gatewaytestdummy"
+            )
+            .run { context ->
+                assertThat(context).hasNotFailed()
+                assertThat(context).doesNotHaveBean(PaymentGateway::class.java)
+                assertThat(context).hasSingleBean(PaymentFlowProvider::class.java)
+                assertThat(context).hasSingleBean(PaymentGatewayPresenceCheck::class.java)
+            }
+    }
+
+    @Test
+    fun `with payjp, the demo profile does not start`() {
+        runner.withUserConfiguration(PayjpConfig::class.java)
+            .withInitializer { it.environment.setActiveProfiles("demo") }
+            .withPropertyValues(
+                "app.payment.provider=payjp",
+                "app.payment.payjp.local-test-enabled=true",
+                "app.payment.payjp.secret-key=" + "sk_" + "test_gatewaytestdummy",
+                "app.payment.payjp.public-key=" + "pk_" + "test_gatewaytestdummy"
+            )
+            .run { context ->
+                assertThat(context).hasFailed()
+                assertThat(generateSequence(context.startupFailure) { it.cause }.joinToString { it.message.orEmpty() })
+                    .contains("not enabled for the demo or prod profile")
+            }
     }
 
     @Test

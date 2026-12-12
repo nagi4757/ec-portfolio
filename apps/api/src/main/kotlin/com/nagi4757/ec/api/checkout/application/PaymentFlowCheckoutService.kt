@@ -33,6 +33,8 @@ import java.util.UUID
  *   start   -> T1 reserve, then one flow per attempt: the create key is recorded
  *              before the request, the flow id is stored under a fence, and the
  *              client secret is returned only after that commit
+ *   resume  -> start for the order's owner without the request: a page that lost
+ *              the client secret (reload, return from 3-D Secure) gets it again
  *   refresh -> the server looks the flow up and settles it (T2 / T3 / T4)
  *   cancel  -> the flow is cancelled at the provider and decided by a lookup
  *
@@ -75,6 +77,23 @@ class PaymentFlowCheckoutService(
             // pay a second time for the same order.
             throw PaymentIdempotencyConflictException()
         }
+        return continueAttempt(order, attempt)
+    }
+
+    /**
+     * Hands the order's open flow out again, for a page that lost its client secret:
+     * a reload, or the return from 3-D Secure, after which the customer may pay the
+     * same flow with another card. The order's owner is the authority, as for
+     * [start]; nothing new is bought, so neither the checkout key nor the request body
+     * is needed. It continues as a repeated [start] does: through the hand-out fence
+     * for a stored flow, and through the send claim for one not created yet.
+     */
+    fun resume(userId: Long, orderId: Long): PaymentFlowCheckout {
+        val (order, attempt) = owned(userId, orderId)
+        return continueAttempt(order, attempt)
+    }
+
+    private fun continueAttempt(order: Order, attempt: PaymentAttempt): PaymentFlowCheckout {
         if (attempt.status.isTerminal()) {
             return PaymentFlowCheckout.Settled(settlement.finalizeAndReport(order, attempt.status))
         }

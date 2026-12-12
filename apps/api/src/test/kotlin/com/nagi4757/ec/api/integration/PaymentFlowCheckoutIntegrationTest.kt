@@ -13,6 +13,9 @@ import com.nagi4757.ec.api.checkout.application.PaymentFlowCheckoutService
 import com.nagi4757.ec.api.checkout.application.PaymentResultService
 import com.nagi4757.ec.api.common.error.PaymentIdempotencyConflictException
 import com.nagi4757.ec.api.common.error.ResourceNotFoundException
+import com.nagi4757.ec.api.payment.application.PaymentGateway
+import com.nagi4757.ec.api.payment.infra.MockPaymentGateway
+import org.springframework.beans.factory.support.DefaultListableBeanFactory
 import com.nagi4757.ec.api.order.domain.model.ShippingAddress
 import com.nagi4757.ec.api.order.domain.repository.OrderRepository
 import com.nagi4757.ec.api.payment.application.PaymentFlowCancelResult
@@ -20,9 +23,7 @@ import com.nagi4757.ec.api.payment.application.PaymentFlowCreateResult
 import com.nagi4757.ec.api.payment.application.PaymentFlowPageResult
 import com.nagi4757.ec.api.payment.application.PaymentFlowProvider
 import com.nagi4757.ec.api.payment.application.PaymentFlowStatus
-import com.nagi4757.ec.api.payment.application.PaymentGateway
 import com.nagi4757.ec.api.payment.domain.repository.PaymentAttemptRepository
-import com.nagi4757.ec.api.payment.infra.MockPaymentGateway
 import com.nagi4757.ec.api.payment.infra.payjp.PayjpPaymentFlowProvider
 import com.nagi4757.ec.api.product.domain.model.Product
 import com.nagi4757.ec.api.product.domain.repository.ProductRepository
@@ -563,7 +564,18 @@ class PaymentFlowCheckoutIntegrationTest @Autowired constructor(
         val orderId = requireNotNull(started.order.id)
 
         // As if the provider were switched back to the mock while this flow is open.
-        assertThrows<PaymentIdempotencyConflictException> { gatewayCheckout.checkout(command) }
+        val mockGateway = DefaultListableBeanFactory()
+            .apply { registerSingleton("mockGateway", MockPaymentGateway()) }
+            .getBeanProvider(PaymentGateway::class.java)
+        val switchedBack = CheckoutCoordinator(reservationService, paymentResultService, settlement, paymentAttemptRepository, mockGateway)
+        assertThrows<PaymentIdempotencyConflictException> { switchedBack.checkout(command) }
+        // With PAY.JP configured there is no gateway, and the gateway checkout stops
+        // before T1, so it reserves nothing.
+        val (otherUser, otherProduct) = customerWithCart(stock = 5, quantity = 1)
+        assertThrows<IllegalStateException> { gatewayCheckout.checkout(command(otherUser)) }
+        assertThat(stockOf(otherProduct)).isEqualTo(5)
+        cleanup(otherUser, otherProduct)
+
         assertThat(attemptRow(orderId)["status"]).isEqualTo("PENDING")
         assertThat(attemptRow(orderId)["external_payment_id"]).isEqualTo(started.paymentFlowId)
         assertThat(stockOf(productId)).isEqualTo(4)
@@ -712,6 +724,60 @@ class PaymentFlowCheckoutIntegrationTest @Autowired constructor(
     }
 
     @Test
+    fun `resume hands the same flow out again, for its owner only, and pays it again after a decline`() {
+        val (userId, productId) = customerWithCart(stock = 5, quantity = 1)
+        val started = checkout.start(command(userId)) as PaymentFlowCheckout.AwaitingPayment
+        val orderId = requireNotNull(started.order.id)
+
+        // A reload: the page has only the order id.
+        val resumed = checkout.resume(userId, orderId) as PaymentFlowCheckout.AwaitingPayment
+        assertThat(resumed.paymentFlowId).isEqualTo(started.paymentFlowId)
+        assertThat(resumed.clientSecret?.value).isEqualTo(provider.secretOf(started.paymentFlowId))
+        assertThrows<ResourceNotFoundException> { checkout.resume(newUser(), orderId) }
+
+        // 3-D Secure failed; the flow takes another card.
+        provider.setStatus(started.paymentFlowId, PaymentFlowStatus.REQUIRES_PAYMENT_METHOD)
+        val again = checkout.resume(userId, orderId) as PaymentFlowCheckout.AwaitingPayment
+        assertThat(again.paymentFlowId).isEqualTo(started.paymentFlowId)
+        assertThat(again.clientSecret).isNotNull()
+        assertThat(stockOf(productId)).isEqualTo(4)
+
+        provider.setStatus(started.paymentFlowId, PaymentFlowStatus.SUCCEEDED, amountReceived = 1_000)
+        assertThat((checkout.resume(userId, orderId) as PaymentFlowCheckout.Settled).result.outcome)
+            .isEqualTo(CheckoutOutcome.PAID)
+        assertThat(provider.creates).hasSize(1)
+
+        cleanup(userId, productId)
+    }
+
+    @Test
+    fun `resume sends a create only when the send state allows it`() {
+        val (userId, productId) = customerWithCart(stock = 5, quantity = 1)
+        val command = command(userId)
+        provider.nextCreateAnswers += PaymentFlowCreateResult.Unknown(sameKeyResendable = true)
+        checkout.start(command)
+        val orderId = orderIdOf(command.idempotencyKey)
+
+        // Resendable: the same key again, and the flow is handed out.
+        val resumed = checkout.resume(userId, orderId) as PaymentFlowCheckout.AwaitingPayment
+        assertThat(provider.creates.map { it.idempotencyKey }.distinct()).hasSize(1)
+        assertThat(resumed.clientSecret).isNotNull()
+
+        // Blocked: nothing is sent.
+        val (otherUser, otherProduct) = customerWithCart(stock = 5, quantity = 1)
+        val other = command(otherUser)
+        provider.nextCreateAnswers += PaymentFlowCreateResult.Unknown(sameKeyResendable = false)
+        checkout.start(other)
+        val sent = provider.creates.size
+        assertThat(checkout.resume(otherUser, orderIdOf(other.idempotencyKey)))
+            .isInstanceOf(PaymentFlowCheckout.Pending::class.java)
+        assertThat(provider.creates).hasSize(sent)
+
+        cleanup(userId, productId)
+        cleanup(otherUser, otherProduct)
+    }
+
+    @Test
     fun `another customer's order is not found`() {
         val (userId, productId) = customerWithCart(stock = 5, quantity = 1)
         val started = checkout.start(command(userId)) as PaymentFlowCheckout.AwaitingPayment
@@ -780,7 +846,6 @@ class PaymentFlowCheckoutIntegrationTest @Autowired constructor(
                             Supplier { ScriptedPaymentFlowProvider() },
                             BeanDefinitionCustomizer { it.isPrimary = true }
                         )
-                        registerBean("refundGateway", PaymentGateway::class.java, Supplier<PaymentGateway> { MockPaymentGateway() })
                     }
                 }
             )
@@ -868,13 +933,10 @@ class PaymentFlowCheckoutIntegrationTest @Autowired constructor(
 
     @TestConfiguration
     class Providers {
+        // No PaymentGateway: with PAY.JP none is bound, as on a developer machine.
         @Bean
         @Primary
         fun scriptedPaymentFlowProvider() = ScriptedPaymentFlowProvider()
-
-        /** Refunds are the next step; the existing refund path keeps its mock here. */
-        @Bean
-        fun refundGateway(): PaymentGateway = MockPaymentGateway()
     }
 
     companion object {
