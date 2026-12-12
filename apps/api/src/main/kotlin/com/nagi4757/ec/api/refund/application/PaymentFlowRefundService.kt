@@ -123,7 +123,7 @@ class PaymentFlowRefundService(
                 )
                 record(attemptId, RefundPaymentStatus.REFUND_UNKNOWN, null)
             }
-            is ProviderRefundCreateResult.Rejected -> rejected(current, charge, flowId, result.code, original)
+            is ProviderRefundCreateResult.Rejected -> rejected(current, charge, flowId, result, original)
         }
     }
 
@@ -138,17 +138,22 @@ class PaymentFlowRefundService(
      *   would only be replayed, so nothing is sent again.
      * - A refusal of a re-send says nothing about the original request, whose answer
      *   was lost: PAY.JP may refuse a request before it reaches the key (401, 403),
-     *   or replay a refusal it stored for it. The original stays unknown and may
-     *   still be sent with the same key while it is kept.
+     *   or replay a refusal it stored for it. The original stays unknown.
+     *   - After a refusal of the credentials, every send is refused alike until they
+     *     change, so nothing is sent for this attempt again. Lookups still run and
+     *     recover the original if it was made; otherwise an operator resolves it.
+     *   - After any other refusal, the original may still be sent with the same key
+     *     while it is kept.
      */
     private fun rejected(
         attempt: RefundAttempt,
         charge: PaymentAttempt,
         flowId: String,
-        code: String?,
+        refusal: ProviderRefundCreateResult.Rejected,
         original: Boolean
     ): RefundAttempt {
         val attemptId = requireNotNull(attempt.id)
+        val code = refusal.code
         if (code in FLOW_ALREADY_REFUNDED) {
             refundAttemptRepository.blockProviderRequest(attemptId)
             val found = findOnFlow(attempt, flowId)
@@ -161,8 +166,18 @@ class PaymentFlowRefundService(
             return record(attemptId, RefundPaymentStatus.REFUND_UNKNOWN, null)
         }
         if (!original) {
-            refundAttemptRepository.markProviderRequestResendable(attemptId)
-            log.warn("Re-sent refund request for attempt {} was refused ({}); the original stays unknown", attemptId, code)
+            if (refusal.credentialsRefused) {
+                refundAttemptRepository.blockProviderRequest(attemptId)
+                log.error(
+                    "Re-sent refund request for attempt {} was refused for the credentials ({}); " +
+                        "the original stays unknown and is not sent again",
+                    attemptId,
+                    code
+                )
+            } else {
+                refundAttemptRepository.markProviderRequestResendable(attemptId)
+                log.warn("Re-sent refund request for attempt {} was refused ({}); the original stays unknown", attemptId, code)
+            }
             return record(attemptId, RefundPaymentStatus.REFUND_UNKNOWN, null)
         }
         refundAttemptRepository.blockProviderRequest(attemptId)
