@@ -306,6 +306,8 @@ docs              アーキテクチャ設計、ADR、構成図
 
 - Amazon Cognito による認証: 認証設計の方針を Auth0 から Amazon Cognito に変更し、着手しています。Terraform が Cognito user pool を作成・参照するための IAM 権限の設計と、Demo の Cognito リソース（user pool、Store / Admin の App Client など）の Terraform 定義を main に Merge しました（どちらも AWS には未適用で、user pool は未作成）。Demo の Cognito リソースの定義は、Spot 中断時の復旧不具合の修正（#138）を先に適用するため、一時的に Demo root から外しています（`infra/terraform/demo/deferred/`）。設計は [ADR-002](docs/adr/ADR-002-cognito-authentication.md) にまとめています。現在の認証は自前の JWT です
 
+- Spot の調達の多様化（[#155](https://github.com/nagi4757/ec-portfolio/issues/155) Stage 1）: Spot の Auto Scaling group を、同じ subnet（ap-northeast-1a）のまま `t3a.medium` と `t3.medium` の MixedInstancesPolicy（`price-capacity-optimized`、On-Demand 0%）にし、capacity 不足による後継 Spot の launch 失敗を減らします。On-Demand の cold standby は変えません。Terraform の変更と plan gate（`spot-mixed`）を用意しました。AWS には未適用です
+
 ### 計画
 
 - 実決済 provider adapter の導入。現在は mock gateway であり、同一 idempotency key の replay 保証または provider の status lookup のいずれかを導入前に確認する必要があります
