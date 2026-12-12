@@ -325,6 +325,7 @@ Other open work is tracked in [GitHub Issues](https://github.com/nagi4757/ec-por
 - [ADR-001](adr/ADR-001-cost-optimized-demo-aws.md) — why the original single-EC2 demo had no ALB, ECS or NAT Gateway (ECS was later adopted on EC2 Spot)
 - [ADR-002](adr/ADR-002-cognito-authentication.md) — the move to Amazon Cognito sign-in: the internal ID kept, three conditions for administrator access, token validation and storage, transition and rollback
 - [Phase 5F-3c boot smoke](phase5f3c-boot-smoke.md) — the record of the boot-time convergence verified on the real host
+- [Cognito rollout](cognito-rollout.md) — the merge order and checks for the Cognito Draft PRs, the settings delivery, and the Demo E2E steps after the User Pool is created (a plan, not carried out)
 - [Access Terraform](../infra/terraform/access/README.md) — Terraform Plan / Apply permissions and guardrails
 - [Runtime deployment](../infra/runtime/demo/README.md) / [Terraform](../infra/terraform/demo/README.md) — operations procedures and infrastructure
 - [Diagram generator](diagrams/build_diagrams.py) — the README's SVG diagrams ([icon source](diagrams/icons/SOURCE.md))

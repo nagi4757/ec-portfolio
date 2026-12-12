@@ -325,6 +325,7 @@ docs              アーキテクチャ設計、ADR、構成図
 - [ADR-001](docs/adr/ADR-001-cost-optimized-demo-aws.md) — 当初の単一 EC2 構成で ALB / ECS / NAT Gateway を採用しなかった判断（ECS は後に EC2 Spot 上で採用。英語）
 - [ADR-002](docs/adr/ADR-002-cognito-authentication.md) — Amazon Cognito による認証への移行の設計（内部 ID の維持、管理者権限の 3 条件、トークンの検証と保管、移行とロールバック。英語）
 - [Phase 5F-3c boot smoke](docs/phase5f3c-boot-smoke.md) — 起動時の自動収束を実環境で確認した記録（英語）
+- [Cognito rollout](docs/cognito-rollout.md) — Cognito の Draft PR の Merge 順序と確認事項、設定の受け渡し、User Pool 作成後の Demo E2E の手順（計画、未実施。英語）
 - [Access Terraform](infra/terraform/access/README.md) — Terraform の Plan / Apply 権限と guardrail
 - [Runtime deployment](infra/runtime/demo/README.md) / [Terraform](infra/terraform/demo/README.md) — 運用手順とインフラ構成
 - [構成図の生成](docs/diagrams/build_diagrams.py) — README の SVG 構成図（[アイコンの出典](docs/diagrams/icons/SOURCE.md)）
