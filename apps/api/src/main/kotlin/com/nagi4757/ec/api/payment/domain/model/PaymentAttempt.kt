@@ -19,7 +19,8 @@ data class PaymentAttempt(
      */
     val providerRequestKey: String? = null,
     /** When the provider-side create was first sent; null until then. */
-    val providerRequestSentAt: LocalDateTime? = null
+    val providerRequestSentAt: LocalDateTime? = null,
+    val providerRequestState: ProviderRequestState? = null
 ) {
     init {
         require(idempotencyKey.isNotBlank()) { "Idempotency key must not be blank" }

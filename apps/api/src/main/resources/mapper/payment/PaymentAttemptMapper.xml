@@ -16,6 +16,7 @@
         <result property="provider" column="provider"/>
         <result property="providerRequestKey" column="provider_request_key"/>
         <result property="providerRequestSentAt" column="provider_request_sent_at"/>
+        <result property="providerRequestState" column="provider_request_state"/>
     </resultMap>
 
     <insert id="insertPaymentAttempt" useGeneratedKeys="true" keyProperty="id">
@@ -52,7 +53,8 @@
             updated_at,
             provider,
             provider_request_key,
-            provider_request_sent_at
+            provider_request_sent_at,
+            provider_request_state
         FROM payment_attempts
         WHERE idempotency_key = #{idempotencyKey}
     </select>
@@ -70,7 +72,8 @@
             updated_at,
             provider,
             provider_request_key,
-            provider_request_sent_at
+            provider_request_sent_at,
+            provider_request_state
         FROM payment_attempts
         WHERE id = #{id}
     </select>
@@ -93,7 +96,8 @@
             a.updated_at,
             a.provider,
             a.provider_request_key,
-            a.provider_request_sent_at
+            a.provider_request_sent_at,
+            a.provider_request_state
         FROM payment_attempts a
         JOIN orders o ON o.id = a.order_id
         WHERE o.user_id = #{userId}
@@ -119,7 +123,8 @@
             updated_at,
             provider,
             provider_request_key,
-            provider_request_sent_at
+            provider_request_sent_at,
+            provider_request_state
         FROM payment_attempts
         WHERE order_id = #{orderId}
           AND status = 'SUCCESS'
@@ -144,7 +149,8 @@
             updated_at,
             provider,
             provider_request_key,
-            provider_request_sent_at
+            provider_request_sent_at,
+            provider_request_state
         FROM payment_attempts
         WHERE order_id = #{orderId}
         ORDER BY id DESC
@@ -152,33 +158,50 @@
     </select>
 
     <!--
-        Records the provider-side create before it is sent. COALESCE keeps the
-        first key and the first send time, so a re-send never moves the 24-hour
-        window the provider keeps the key for.
+        Claims the provider-side create for one request. One row: this caller owns
+        the send and must use the key stored on the row. The key and the first
+        send time are written once (COALESCE), so a re-send never changes the key
+        or moves the 24-hour window the provider keeps it for.
+
+        A send is claimed only from NULL (never sent) or RESENDABLE, and moves the
+        row to SENT, so at most one create is in flight per attempt. A row left in
+        SENT by a request that never recorded its answer stays unsendable: that is
+        the fail-closed side. The hour under the provider's 24-hour retention
+        covers clock differences; the database clock decides.
     -->
-    <update id="updateProviderRequest">
+    <update id="updateProviderRequestClaim">
         UPDATE payment_attempts
         SET provider_request_key = COALESCE(provider_request_key, #{requestKey}),
-            provider_request_sent_at = COALESCE(provider_request_sent_at, CURRENT_TIMESTAMP(6))
+            provider_request_sent_at = COALESCE(provider_request_sent_at, CURRENT_TIMESTAMP(6)),
+            provider_request_state = 'SENT'
         WHERE id = #{id}
           AND status IN ('PENDING', 'TIMEOUT')
           AND external_payment_id IS NULL
+          AND (provider_request_state IS NULL OR provider_request_state = 'RESENDABLE')
+          AND (provider_request_sent_at IS NULL
+               OR provider_request_sent_at > CURRENT_TIMESTAMP(6) - INTERVAL 23 HOUR)
     </update>
 
     <!--
-        1 while the same key may still be re-sent: the attempt is open, has no
-        payment flow yet, and its first send is less than 23 hours old. The hour
-        under the provider's 24-hour retention covers clock differences. The
-        database clock decides, so the application time zone plays no part.
+        The claimed send ended with an answer that allows the same key again.
+        Only the SENT row of that claim moves; BLOCKED never does.
     -->
-    <select id="countProviderRequestResendable" resultType="int">
-        SELECT COUNT(*)
-        FROM payment_attempts
+    <update id="updateProviderRequestResendable">
+        UPDATE payment_attempts
+        SET provider_request_state = 'RESENDABLE'
         WHERE id = #{id}
-          AND status IN ('PENDING', 'TIMEOUT')
-          AND external_payment_id IS NULL
-          AND provider_request_sent_at > CURRENT_TIMESTAMP(6) - INTERVAL 23 HOUR
-    </select>
+          AND provider_request_state = 'SENT'
+    </update>
+
+    <!--
+        The answer must not be replayed. Terminal for sending: no statement moves
+        a row out of BLOCKED.
+    -->
+    <update id="updateProviderRequestBlocked">
+        UPDATE payment_attempts
+        SET provider_request_state = 'BLOCKED'
+        WHERE id = #{id}
+    </update>
 
     <!--
         The fence for handing out a payment: the flow id is stored only on an open

@@ -54,12 +54,19 @@ interface PaymentAttemptRepository {
     fun findByOrderId(orderId: Long): PaymentAttempt?
 
     /**
-     * Records the provider-side create before it is sent: the key and, the first time
-     * only, the send time. [ProviderRequestClaim.resendable] says whether the request
-     * may go out with that key now: the attempt is open, has no payment flow, and the
-     * first send is recent enough that the provider still keeps the key.
+     * Claims the provider-side create before it is sent, recording the key and the
+     * first send time once. [ProviderRequestClaim.granted] is true for exactly one
+     * caller at a time: the attempt is open, has no payment flow, was never sent or
+     * is [ProviderRequestState.RESENDABLE], and its first send is recent enough that
+     * the provider still keeps the key. Only that caller sends, with the stored key.
      */
     fun claimProviderRequest(id: Long, requestKey: String): ProviderRequestClaim
+
+    /** The claimed send ended with an answer that allows the same key again. */
+    fun markProviderRequestResendable(id: Long)
+
+    /** The answer must not be replayed: nothing is sent for this attempt again. */
+    fun blockProviderRequest(id: Long)
 
     /**
      * Stores the provider's payment flow id on an open attempt that has none. This is
@@ -99,7 +106,7 @@ data class AppliedPaymentResult(
 
 data class ProviderRequestClaim(
     val attempt: PaymentAttempt,
-    val resendable: Boolean
+    val granted: Boolean
 )
 
 data class ProviderPaymentIdRecord(

@@ -153,20 +153,27 @@ class PaymentFlowCheckoutService(
 
     private fun createFlow(order: Order, attempt: PaymentAttempt): PaymentFlowCheckout {
         val attemptId = requireNotNull(attempt.id)
-        // The key is recorded, with the first send time, before anything is sent.
-        // Concurrent requests for this attempt read back the same stored key, so
-        // they all send the same request and the provider answers with one flow.
+        // The key is recorded, with the first send time, before anything is sent,
+        // and the claim admits one request at a time: a concurrent request finds
+        // the send taken and waits for the outcome instead of sending too.
         val claim = paymentAttemptRepository.claimProviderRequest(attemptId, newRequestKey(attemptId))
         val current = claim.attempt
         if (current.status.isTerminal()) {
             return PaymentFlowCheckout.Settled(settlement.finalizeAndReport(order, current.status))
         }
         current.externalPaymentId?.let { return decide(order, current, it, handOut = true) }
-        if (!claim.resendable) {
-            // The provider keeps a key for 24 hours. Past that, the same key could
-            // create a second flow, so nothing is sent; reconciliation or a cancel
-            // resolves the attempt, and its stock stays held until then.
-            log.warn("Create for attempt {} is unresolved past the resend window; not re-sent", attemptId)
+        if (!claim.granted) {
+            // Another request owns the send, the last answer must not be replayed,
+            // or the provider may no longer keep the key (past 23 hours), where the
+            // same key could create a second flow. Nothing is sent and no new key
+            // is made: a lookup, reconciliation or a cancel resolves the attempt,
+            // and its stock stays held until then.
+            log.warn(
+                "Create for attempt {} is not sent (state {}, first sent {}); stock stays held",
+                attemptId,
+                current.providerRequestState,
+                current.providerRequestSentAt
+            )
             return PaymentFlowCheckout.Pending(order)
         }
 
@@ -183,6 +190,13 @@ class PaymentFlowCheckoutService(
         ) {
             is PaymentFlowCreateResult.Created -> adopt(order, current, created.flow)
             is PaymentFlowCreateResult.Unknown -> {
+                // Recorded before anything is returned. A late answer or another
+                // request cannot undo a block: nothing moves a row out of BLOCKED.
+                if (created.sameKeyResendable) {
+                    paymentAttemptRepository.markProviderRequestResendable(attemptId)
+                } else {
+                    paymentAttemptRepository.blockProviderRequest(attemptId)
+                }
                 log.warn(
                     "Create for attempt {} has no known outcome (same key resendable: {}); stock stays held",
                     attemptId,

@@ -3,6 +3,7 @@ package com.nagi4757.ec.api.payment.infra
 import com.nagi4757.ec.api.payment.domain.model.PaymentAttempt
 import com.nagi4757.ec.api.payment.domain.model.PaymentAttemptStatus
 import com.nagi4757.ec.api.payment.domain.model.PaymentProvider
+import com.nagi4757.ec.api.payment.domain.model.ProviderRequestState
 import com.nagi4757.ec.api.payment.domain.repository.AppliedPaymentResult
 import com.nagi4757.ec.api.payment.domain.repository.PaymentAttemptRepository
 import com.nagi4757.ec.api.payment.domain.repository.ProviderPaymentIdOutcome
@@ -57,9 +58,16 @@ class MyBatisPaymentAttemptRepository(
         mapper.selectByOrderId(orderId)?.toDomain()
 
     override fun claimProviderRequest(id: Long, requestKey: String): ProviderRequestClaim {
-        mapper.updateProviderRequest(id, requestKey)
-        val resendable = mapper.countProviderRequestResendable(id) == 1
-        return ProviderRequestClaim(attempt = reload(id), resendable = resendable)
+        val granted = mapper.updateProviderRequestClaim(id, requestKey) == 1
+        return ProviderRequestClaim(attempt = reload(id), granted = granted)
+    }
+
+    override fun markProviderRequestResendable(id: Long) {
+        mapper.updateProviderRequestResendable(id)
+    }
+
+    override fun blockProviderRequest(id: Long) {
+        check(mapper.updateProviderRequestBlocked(id) == 1) { "Payment attempt $id could not be blocked" }
     }
 
     override fun recordProviderPaymentId(id: Long, externalPaymentId: String): ProviderPaymentIdRecord {
@@ -109,7 +117,8 @@ class MyBatisPaymentAttemptRepository(
         updatedAt = updatedAt,
         provider = provider.code,
         providerRequestKey = providerRequestKey,
-        providerRequestSentAt = providerRequestSentAt
+        providerRequestSentAt = providerRequestSentAt,
+        providerRequestState = providerRequestState?.name
     )
 
     private fun PaymentAttemptRecord.toDomain() = PaymentAttempt(
@@ -124,6 +133,7 @@ class MyBatisPaymentAttemptRepository(
         updatedAt = updatedAt,
         provider = PaymentProvider.fromCode(provider),
         providerRequestKey = providerRequestKey,
-        providerRequestSentAt = providerRequestSentAt
+        providerRequestSentAt = providerRequestSentAt,
+        providerRequestState = providerRequestState?.let(ProviderRequestState::valueOf)
     )
 }

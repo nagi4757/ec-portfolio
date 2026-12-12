@@ -452,6 +452,10 @@ class RecordingPaymentAttemptRepository : PaymentAttemptRepository {
     override fun claimProviderRequest(id: Long, requestKey: String): ProviderRequestClaim =
         error("not used by T1")
 
+    override fun markProviderRequestResendable(id: Long): Unit = error("not used by T1")
+
+    override fun blockProviderRequest(id: Long): Unit = error("not used by T1")
+
     override fun recordProviderPaymentId(id: Long, externalPaymentId: String): ProviderPaymentIdRecord =
         error("not used by T1")
 

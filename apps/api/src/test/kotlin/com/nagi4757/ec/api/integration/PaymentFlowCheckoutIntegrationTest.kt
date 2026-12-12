@@ -1,14 +1,20 @@
 package com.nagi4757.ec.api.integration
 
+import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
+import com.nagi4757.ec.api.ApiApplication
 import com.nagi4757.ec.api.cart.domain.repository.CartRepository
 import com.nagi4757.ec.api.checkout.application.CheckoutCommand
 import com.nagi4757.ec.api.checkout.application.CheckoutCoordinator
 import com.nagi4757.ec.api.checkout.application.CheckoutOutcome
+import com.nagi4757.ec.api.checkout.application.CheckoutReservationService
+import com.nagi4757.ec.api.checkout.application.CheckoutSettlement
 import com.nagi4757.ec.api.checkout.application.PaymentFlowCheckout
 import com.nagi4757.ec.api.checkout.application.PaymentFlowCheckoutService
+import com.nagi4757.ec.api.checkout.application.PaymentResultService
 import com.nagi4757.ec.api.common.error.PaymentIdempotencyConflictException
 import com.nagi4757.ec.api.common.error.ResourceNotFoundException
 import com.nagi4757.ec.api.order.domain.model.ShippingAddress
+import com.nagi4757.ec.api.order.domain.repository.OrderRepository
 import com.nagi4757.ec.api.payment.application.ClientSecret
 import com.nagi4757.ec.api.payment.application.CreatePaymentFlowRequest
 import com.nagi4757.ec.api.payment.application.PaymentFlowCancelResult
@@ -18,7 +24,9 @@ import com.nagi4757.ec.api.payment.application.PaymentFlowProvider
 import com.nagi4757.ec.api.payment.application.PaymentFlowSnapshot
 import com.nagi4757.ec.api.payment.application.PaymentFlowStatus
 import com.nagi4757.ec.api.payment.application.PaymentGateway
+import com.nagi4757.ec.api.payment.domain.repository.PaymentAttemptRepository
 import com.nagi4757.ec.api.payment.infra.MockPaymentGateway
+import com.nagi4757.ec.api.payment.infra.payjp.PayjpPaymentFlowProvider
 import com.nagi4757.ec.api.product.domain.model.Product
 import com.nagi4757.ec.api.product.domain.repository.ProductRepository
 import org.assertj.core.api.Assertions.assertThat
@@ -27,19 +35,38 @@ import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
 import org.springframework.beans.factory.annotation.Autowired
+import org.springframework.beans.factory.config.BeanDefinitionCustomizer
+import org.springframework.boot.builder.SpringApplicationBuilder
+import org.springframework.boot.context.TypeExcludeFilter
 import org.springframework.boot.test.context.SpringBootTest
+import org.springframework.boot.test.context.TestComponent
 import org.springframework.boot.test.context.TestConfiguration
 import org.springframework.boot.testcontainers.service.connection.ServiceConnection
+import org.springframework.context.ApplicationContextInitializer
+import org.springframework.context.ConfigurableApplicationContext
 import org.springframework.context.annotation.Bean
 import org.springframework.context.annotation.Primary
+import org.springframework.context.support.GenericApplicationContext
+import org.springframework.core.type.classreading.MetadataReader
+import org.springframework.core.type.classreading.MetadataReaderFactory
 import org.springframework.dao.DataIntegrityViolationException
+import org.springframework.http.HttpStatus
+import org.springframework.http.MediaType
 import org.springframework.jdbc.core.JdbcTemplate
+import org.springframework.mock.http.client.MockClientHttpRequest
 import org.springframework.test.context.ActiveProfiles
+import org.springframework.test.web.client.ExpectedCount.once
+import org.springframework.test.web.client.MockRestServiceServer
+import org.springframework.test.web.client.match.MockRestRequestMatchers.requestTo
+import org.springframework.test.web.client.response.MockRestResponseCreators.withStatus
+import org.springframework.test.web.client.response.MockRestResponseCreators.withSuccess
+import org.springframework.web.client.RestClient
 import org.testcontainers.containers.GenericContainer
 import org.testcontainers.containers.MariaDBContainer
 import org.testcontainers.junit.jupiter.Container
 import org.testcontainers.junit.jupiter.Testcontainers
 import java.util.UUID
+import java.util.function.Supplier
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
@@ -72,13 +99,18 @@ class PaymentFlowCheckoutIntegrationTest @Autowired constructor(
     private val cartRepository: CartRepository,
     private val checkout: PaymentFlowCheckoutService,
     private val gatewayCheckout: CheckoutCoordinator,
-    private val provider: ScriptedPaymentFlowProvider
+    private val provider: ScriptedPaymentFlowProvider,
+    private val reservationService: CheckoutReservationService,
+    private val paymentResultService: PaymentResultService,
+    private val settlement: CheckoutSettlement,
+    private val paymentAttemptRepository: PaymentAttemptRepository,
+    private val orderRepository: OrderRepository
 ) {
     @BeforeEach
     fun reset() = provider.reset()
 
     @Test
-    fun `V16 stores the provider, defaults old rows to mock and refuses an unknown provider`() {
+    fun `V16 stores the provider, defaults old rows to mock and refuses unknown values`() {
         val (userId, productId) = customerWithCart(stock = 5, quantity = 1)
         val started = checkout.start(command(userId)) as PaymentFlowCheckout.AwaitingPayment
         val orderId = requireNotNull(started.order.id)
@@ -88,6 +120,9 @@ class PaymentFlowCheckoutIntegrationTest @Autowired constructor(
             .isEqualTo("mock")
         assertThrows<DataIntegrityViolationException> {
             jdbcTemplate.update("UPDATE payment_attempts SET provider = 'other' WHERE order_id = ?", orderId)
+        }
+        assertThrows<DataIntegrityViolationException> {
+            jdbcTemplate.update("UPDATE payment_attempts SET provider_request_state = 'OTHER' WHERE order_id = ?", orderId)
         }
 
         cleanup(userId, productId)
@@ -136,27 +171,31 @@ class PaymentFlowCheckoutIntegrationTest @Autowired constructor(
     }
 
     @Test
-    fun `concurrent starts for one attempt send one key and hand out only that flow`() {
+    fun `concurrent starts for one attempt send one create, and the others wait for its outcome`() {
         val (userId, productId) = customerWithCart(stock = 5, quantity = 1)
         val command = command(userId)
         val release = CountDownLatch(1)
         provider.createGate = release
-        val pool = Executors.newFixedThreadPool(2)
+        val pool = Executors.newFixedThreadPool(3)
         try {
-            val calls = List(2) { pool.submit<PaymentFlowCheckout> { checkout.start(command) } }
-            // Both requests are inside the provider call, or one is still waiting for
-            // the user lock behind the other; either way nothing is stored yet.
+            val first = pool.submit<PaymentFlowCheckout> { checkout.start(command) }
             assertThat(provider.createEntered.await(10, TimeUnit.SECONDS)).isTrue()
-            release.countDown()
-            val results = calls.map { it.get(20, TimeUnit.SECONDS) }
 
-            val handedOut = results.filterIsInstance<PaymentFlowCheckout.AwaitingPayment>()
-            assertThat(handedOut).hasSize(2)
-            assertThat(handedOut.map { it.paymentFlowId }.distinct()).hasSize(1)
-            assertThat(provider.creates.map { it.idempotencyKey }.distinct()).hasSize(1)
+            // The send is claimed: concurrent requests do not send the same key again.
+            val others = List(2) { pool.submit<PaymentFlowCheckout> { checkout.start(command) } }
+                .map { it.get(20, TimeUnit.SECONDS) }
+            assertThat(others).allMatch { it is PaymentFlowCheckout.Pending }
+            assertThat(provider.creates).hasSize(1)
+
+            release.countDown()
+            val handedOut = first.get(20, TimeUnit.SECONDS) as PaymentFlowCheckout.AwaitingPayment
+            val later = checkout.start(command) as PaymentFlowCheckout.AwaitingPayment
+
+            assertThat(later.paymentFlowId).isEqualTo(handedOut.paymentFlowId)
+            assertThat(provider.creates).hasSize(1)
             assertThat(provider.flowCount()).isEqualTo(1)
-            assertThat(attemptRow(requireNotNull(handedOut.first().order.id))["external_payment_id"])
-                .isEqualTo(handedOut.first().paymentFlowId)
+            assertThat(attemptRow(requireNotNull(handedOut.order.id))["external_payment_id"])
+                .isEqualTo(handedOut.paymentFlowId)
             assertThat(stockOf(productId)).isEqualTo(4)
         } finally {
             pool.shutdownNow()
@@ -331,6 +370,7 @@ class PaymentFlowCheckoutIntegrationTest @Autowired constructor(
 
         assertThat(checkout.start(command)).isInstanceOf(PaymentFlowCheckout.Pending::class.java)
         assertThat(stockOf(productId)).isEqualTo(4)
+        assertThat(attemptRow(orderIdOf(command.idempotencyKey))["provider_request_state"]).isEqualTo("RESENDABLE")
         val retried = checkout.start(command) as PaymentFlowCheckout.AwaitingPayment
 
         assertThat(provider.creates.map { it.idempotencyKey }.distinct()).hasSize(1)
@@ -352,11 +392,151 @@ class PaymentFlowCheckoutIntegrationTest @Autowired constructor(
             orderId
         )
 
+        // Resendable by its answer, but the provider may no longer keep the key.
+        assertThat(attemptRow(orderId)["provider_request_state"]).isEqualTo("RESENDABLE")
         assertThat(checkout.start(command)).isInstanceOf(PaymentFlowCheckout.Pending::class.java)
         assertThat(provider.creates).hasSize(1)
         assertThat(stockOf(productId)).isEqualTo(4)
 
         cleanup(userId, productId)
+    }
+
+    @Test
+    fun `a 500 blocks the create for good, and the same checkout key sends nothing again`() {
+        val (userId, productId) = customerWithCart(stock = 5, quantity = 1)
+        val command = command(userId)
+        val (service, payjp) = checkoutOverHttp()
+        payjp.expect(once(), requestTo("$PAYJP/v2/payment_flows"))
+            .andRespond(withStatus(HttpStatus.INTERNAL_SERVER_ERROR).body(errorJson(500, "internal_error")).contentType(MediaType.APPLICATION_JSON))
+
+        assertThat(service.start(command)).isInstanceOf(PaymentFlowCheckout.Pending::class.java)
+        val orderId = orderIdOf(command.idempotencyKey)
+        val key = attemptRow(orderId)["provider_request_key"]
+
+        // The customer presses again, twice; the status is checked. Nothing is sent.
+        assertThat(service.start(command)).isInstanceOf(PaymentFlowCheckout.Pending::class.java)
+        assertThat(service.start(command)).isInstanceOf(PaymentFlowCheckout.Pending::class.java)
+        assertThat(service.refresh(userId, orderId)).isInstanceOf(PaymentFlowCheckout.Pending::class.java)
+
+        payjp.verify()
+        assertThat(attemptRow(orderId)["provider_request_state"]).isEqualTo("BLOCKED")
+        assertThat(attemptRow(orderId)["provider_request_key"]).isEqualTo(key)
+        assertThat(attemptRow(orderId)["status"]).isEqualTo("PENDING")
+        assertThat(stockOf(productId)).isEqualTo(4)
+
+        cleanup(userId, productId)
+    }
+
+    @Test
+    fun `idempotency_conflict blocks the create as well`() {
+        val (userId, productId) = customerWithCart(stock = 5, quantity = 1)
+        val command = command(userId)
+        val (service, payjp) = checkoutOverHttp()
+        payjp.expect(once(), requestTo("$PAYJP/v2/payment_flows"))
+            .andRespond(withStatus(HttpStatus.CONFLICT).body(errorJson(409, "idempotency_conflict")).contentType(MediaType.APPLICATION_JSON))
+
+        assertThat(service.start(command)).isInstanceOf(PaymentFlowCheckout.Pending::class.java)
+        assertThat(service.start(command)).isInstanceOf(PaymentFlowCheckout.Pending::class.java)
+
+        payjp.verify()
+        assertThat(attemptRow(orderIdOf(command.idempotencyKey))["provider_request_state"]).isEqualTo("BLOCKED")
+        assertThat(stockOf(productId)).isEqualTo(4)
+
+        cleanup(userId, productId)
+    }
+
+    @Test
+    fun `a resendable answer keeps the same-key contract`() {
+        val (userId, productId) = customerWithCart(stock = 5, quantity = 1)
+        val command = command(userId)
+        val (service, payjp) = checkoutOverHttp()
+        val keys = CopyOnWriteArrayList<String>()
+        payjp.expect(once(), requestTo("$PAYJP/v2/payment_flows"))
+            .andRespond { request ->
+                keys += requireNotNull(request.headers.getFirst("Idempotency-Key"))
+                withStatus(HttpStatus.SERVICE_UNAVAILABLE).createResponse(request)
+            }
+        payjp.expect(once(), requestTo("$PAYJP/v2/payment_flows"))
+            .andRespond { request ->
+                keys += requireNotNull(request.headers.getFirst("Idempotency-Key"))
+                withSuccess(echoedFlowJson((request as MockClientHttpRequest).bodyAsString), MediaType.APPLICATION_JSON)
+                    .createResponse(request)
+            }
+
+        assertThat(service.start(command)).isInstanceOf(PaymentFlowCheckout.Pending::class.java)
+        val orderId = orderIdOf(command.idempotencyKey)
+        assertThat(attemptRow(orderId)["provider_request_state"]).isEqualTo("RESENDABLE")
+        val started = service.start(command) as PaymentFlowCheckout.AwaitingPayment
+
+        payjp.verify()
+        assertThat(keys).hasSize(2)
+        assertThat(keys.distinct()).containsExactly(attemptRow(orderId)["provider_request_key"] as String)
+        assertThat(attemptRow(orderId)["external_payment_id"]).isEqualTo(started.paymentFlowId)
+
+        cleanup(userId, productId)
+    }
+
+    @Test
+    fun `concurrent requests neither send while one is in flight nor undo a block`() {
+        val (userId, productId) = customerWithCart(stock = 5, quantity = 1)
+        val command = command(userId)
+        val release = CountDownLatch(1)
+        provider.createGate = release
+        provider.nextCreateAnswers += PaymentFlowCreateResult.Unknown(sameKeyResendable = false)
+        val pool = Executors.newFixedThreadPool(3)
+        try {
+            val first = pool.submit<PaymentFlowCheckout> { checkout.start(command) }
+            assertThat(provider.createEntered.await(10, TimeUnit.SECONDS)).isTrue()
+            val attemptId = (attemptRow(orderIdOf(command.idempotencyKey))["id"] as Number).toLong()
+
+            val whileInFlight = List(2) { pool.submit<PaymentFlowCheckout> { checkout.start(command) } }
+                .map { it.get(20, TimeUnit.SECONDS) }
+            release.countDown()
+            assertThat(first.get(20, TimeUnit.SECONDS)).isInstanceOf(PaymentFlowCheckout.Pending::class.java)
+            assertThat(whileInFlight).allMatch { it is PaymentFlowCheckout.Pending }
+
+            // A stale caller that still believes its own send may be repeated.
+            paymentAttemptRepository.markProviderRequestResendable(attemptId)
+            val afterwards = List(3) { pool.submit<PaymentFlowCheckout> { checkout.start(command) } }
+                .map { it.get(20, TimeUnit.SECONDS) }
+
+            assertThat(afterwards).allMatch { it is PaymentFlowCheckout.Pending }
+            assertThat(provider.creates).hasSize(1)
+            assertThat(attemptRow(orderIdOf(command.idempotencyKey))["provider_request_state"]).isEqualTo("BLOCKED")
+            assertThat(stockOf(productId)).isEqualTo(4)
+        } finally {
+            pool.shutdownNow()
+        }
+
+        cleanup(userId, productId)
+    }
+
+    @Test
+    fun `after a restart, a blocked create and a send that never recorded its answer stay unsent`() {
+        val (blockedUser, blockedProduct) = customerWithCart(stock = 5, quantity = 1)
+        val (crashedUser, crashedProduct) = customerWithCart(stock = 5, quantity = 1)
+        val blocked = command(blockedUser)
+        val crashed = command(crashedUser)
+        provider.nextCreateAnswers += PaymentFlowCreateResult.Unknown(sameKeyResendable = false)
+        checkout.start(blocked)
+        // The process dies inside the provider call: no answer is ever recorded.
+        provider.onCreate = { throw IllegalStateException("process stopped") }
+        assertThrows<IllegalStateException> { checkout.start(crashed) }
+        assertThat(attemptRow(orderIdOf(crashed.idempotencyKey))["provider_request_state"]).isEqualTo("SENT")
+
+        restartedApplication().use { restarted ->
+            val service = restarted.getBean(PaymentFlowCheckoutService::class.java)
+            val restartedProvider = restarted.getBean(ScriptedPaymentFlowProvider::class.java)
+
+            assertThat(service.start(blocked)).isInstanceOf(PaymentFlowCheckout.Pending::class.java)
+            assertThat(service.start(crashed)).isInstanceOf(PaymentFlowCheckout.Pending::class.java)
+            assertThat(restartedProvider.creates).isEmpty()
+        }
+        assertThat(attemptRow(orderIdOf(blocked.idempotencyKey))["provider_request_state"]).isEqualTo("BLOCKED")
+        assertThat(attemptRow(orderIdOf(crashed.idempotencyKey))["provider_request_state"]).isEqualTo("SENT")
+
+        cleanup(blockedUser, blockedProduct)
+        cleanup(crashedUser, crashedProduct)
     }
 
     @Test
@@ -405,6 +585,81 @@ class PaymentFlowCheckoutIntegrationTest @Autowired constructor(
     }
 
     // --- helpers -----------------------------------------------------------------
+
+    /** The same service, talking HTTP to a stub of the PAY.JP API. */
+    private fun checkoutOverHttp(): Pair<PaymentFlowCheckoutService, MockRestServiceServer> {
+        val builder = RestClient.builder().baseUrl(PAYJP)
+        val server = MockRestServiceServer.bindTo(builder).build()
+        val service = PaymentFlowCheckoutService(
+            reservationService,
+            paymentResultService,
+            settlement,
+            paymentAttemptRepository,
+            orderRepository,
+            PayjpPaymentFlowProvider(builder.build(), liveMode = false)
+        )
+        return service to server
+    }
+
+    /** A flow as PAY.JP returns it, tied to the request by the metadata it was sent. */
+    private fun echoedFlowJson(requestBody: String): String {
+        val metadata = jacksonObjectMapper().readTree(requestBody)["metadata"]
+        return """
+            {
+              "id": "pfw_http${UUID.randomUUID().toString().replace("-", "").take(24)}",
+              "object": "payment_flow",
+              "livemode": false,
+              "amount": 1000,
+              "amount_received": null,
+              "currency": "jpy",
+              "capture_method": "automatic",
+              "status": "requires_payment_method",
+              "client_secret": "pfw_http_secret_integration",
+              "metadata": $metadata
+            }
+        """.trimIndent()
+    }
+
+    private fun errorJson(status: Int, code: String) = """{"status": $status, "code": "$code", "title": "t"}"""
+
+    /**
+     * A second application on the same database and Redis, as after a restart: new
+     * beans, new connections, no memory of the first. Test configurations of other
+     * test classes are left out of its component scan, as a test context does.
+     */
+    private fun restartedApplication(): ConfigurableApplicationContext =
+        SpringApplicationBuilder(ApiApplication::class.java)
+            .profiles("integration-test")
+            .initializers(
+                ApplicationContextInitializer<ConfigurableApplicationContext> { context ->
+                    context.beanFactory.registerSingleton("excludeTestComponents", ExcludeTestComponents())
+                    (context as GenericApplicationContext).apply {
+                        registerBean(
+                            ScriptedPaymentFlowProvider::class.java,
+                            Supplier { ScriptedPaymentFlowProvider() },
+                            BeanDefinitionCustomizer { it.isPrimary = true }
+                        )
+                        registerBean("refundGateway", PaymentGateway::class.java, Supplier<PaymentGateway> { MockPaymentGateway() })
+                    }
+                }
+            )
+            // Command-line arguments outrank the profile's app.payment.provider=mock.
+            .run(
+                "--spring.datasource.url=${mariaDb.jdbcUrl}",
+                "--spring.datasource.username=${mariaDb.username}",
+                "--spring.datasource.password=${mariaDb.password}",
+                "--spring.data.redis.host=${redis.host}",
+                "--spring.data.redis.port=${redis.getMappedPort(6379)}",
+                "--server.port=0",
+                "--app.payment.provider=payjp",
+                "--app.payment.payjp.secret-key=" + "sk_" + "test_integrationdummy"
+            )
+
+    private class ExcludeTestComponents : TypeExcludeFilter() {
+        override fun match(reader: MetadataReader, factory: MetadataReaderFactory): Boolean =
+            reader.annotationMetadata.hasAnnotation(TestComponent::class.java.name) ||
+                reader.annotationMetadata.hasMetaAnnotation(TestComponent::class.java.name)
+    }
 
     private fun customerWithCart(stock: Int, quantity: Int): Pair<Long, Long> {
         val userId = newUser()
@@ -482,6 +737,8 @@ class PaymentFlowCheckoutIntegrationTest @Autowired constructor(
     }
 
     companion object {
+        private const val PAYJP = "https://api.pay.jp"
+
         private val SHIPPING_ADDRESS = ShippingAddress(
             recipientName = "山田 太郎",
             postalCode = "100-0001",
