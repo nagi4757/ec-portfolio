@@ -308,7 +308,7 @@ Deployment and operations: [infra/runtime/demo/README.md](../infra/runtime/demo/
 
 ### Planned
 
-- A real payment provider adapter. The gateway is a mock today; before adding a provider, either its replay guarantee for the same idempotency key or a status lookup must be confirmed
+- A real payment provider adapter. The gateway is a mock today. The official PAY.JP API v2 documentation guarantees a replay for the same idempotency key for 24 hours only, and money moves when the browser confirms the payment (with 3-D Secure). So instead of replacing the existing charge, a two-step checkout based on a status lookup of the Payment Flow is proposed ([ADR-004](adr/ADR-004-payjp-v2-payment-provider.md), proposed, not implemented)
 - Revisit Valkey persistence. The sidecar does not persist, so a host replacement or the night stop loses the carts (an accepted Demo limitation)
 - Shortening the time the Elastic IP has no association (deferred as a future improvement)
 
@@ -324,6 +324,7 @@ Other open work is tracked in [GitHub Issues](https://github.com/nagi4757/ec-por
 - [Production AWS Architecture](architecture/aws-production.md) — the target design for a production service; not built
 - [ADR-001](adr/ADR-001-cost-optimized-demo-aws.md) — why the original single-EC2 demo had no ALB, ECS or NAT Gateway (ECS was later adopted on EC2 Spot)
 - [ADR-002](adr/ADR-002-cognito-authentication.md) — the move to Amazon Cognito sign-in: the internal ID kept, three conditions for administrator access, token validation and storage, transition and rollback
+- [ADR-004](adr/ADR-004-payjp-v2-payment-provider.md) — the PAY.JP API v2 idempotency and status lookup contracts as checked, and a proposed payment design with the Payment Flow (proposed, not implemented)
 - [Phase 5F-3c boot smoke](phase5f3c-boot-smoke.md) — the record of the boot-time convergence verified on the real host
 - [Access Terraform](../infra/terraform/access/README.md) — Terraform Plan / Apply permissions and guardrails
 - [Runtime deployment](../infra/runtime/demo/README.md) / [Terraform](../infra/terraform/demo/README.md) — operations procedures and infrastructure
