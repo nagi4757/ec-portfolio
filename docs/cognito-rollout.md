@@ -24,14 +24,14 @@ Before each merge:
 1. Rebase the branch onto the current `main` (the parent's squash commit is there), keeping only its own commits, and push. This is a history rewrite of that Draft branch and needs approval.
 2. Check that the PR's diff against `main` is exactly its own change:
 
-| PR | Expected change (verified 2026-12-12 on a local simulation) |
-|---|---|
-| #142 | 34 files, +2027 / −23 (V14, the access token path, `user_identities`) |
-| #143 | 36 files, +1621 / −35 over #142 (registration, V15) |
-| #147 | 8 files, +320 / −6 over #143 (`LegacyAdminAccess`) |
-| #148 | 8 files, +233 / −13 over #147 (legacy enumeration) |
-| #144 | 61 files, +3237 / −16 (frontends, `packages/auth`, CI test steps) |
-| #149 | 5 files, +263 / −4 over #143: `README.md`, `docs/README.en.md`, `docs/README.ko.md`, ADR-002, ADR-003 only |
+   | PR | Expected change (verified 2026-12-12 on a local simulation) |
+   |---|---|
+   | #142 | 34 files, +2027 / −23 (V14, the access token path, `user_identities`) |
+   | #143 | 36 files, +1621 / −35 over #142 (registration, V15) |
+   | #147 | 8 files, +320 / −6 over #143 (`LegacyAdminAccess`) |
+   | #148 | 8 files, +233 / −13 over #147 (legacy enumeration) |
+   | #144 | 61 files, +3237 / −16 (frontends, `packages/auth`, CI test steps) |
+   | #149 | 5 files, +263 / −4 over #143: `README.md`, `docs/README.en.md`, `docs/README.ko.md`, ADR-002, ADR-003 only |
 
 3. For #149 in particular: its diff against `main` touches documents only. Any change under `apps/` (for example to `AuthService.kt`, `JwtAuthenticationFilter.kt` or `LegacyAdminAccess.kt`) means #147 / #148 are being reverted: stop.
 4. The README lines that #143 and #144 both edit are combined, not replaced (a local resolution exists).
