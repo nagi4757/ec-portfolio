@@ -2,7 +2,7 @@
 
 <!-- markdownlint-disable MD013 MD060 -->
 
-- Status: Proposed. The direction (option 3, a two-step checkout decided by a server-side status lookup) was approved on 2026-12-12, and test mode confirmed what it relies on (below). Step 1 of the delivery plan is a Draft PR (#165); the provider stays off by default. Nothing is implemented, no live-mode call is made, and no SSM parameter, IAM or Terraform change is made. The mock gateway stays the only provider.
+- Status: Proposed. The direction (option 3, a two-step checkout decided by a server-side status lookup) was approved on 2026-12-12, and test mode confirmed what it relies on (below). Steps 1 and 2 of the delivery plan are Draft PRs (#165, and #166 stacked on it); the provider stays off by default. Nothing is implemented, no live-mode call is made, and no SSM parameter, IAM or Terraform change is made. The mock gateway stays the only provider.
 - Date: 2026-12-12 (revised the same day: the official OpenAPI specification, the safety contract B1 to B6)
 - Decision owners: Architect / Backend / Frontend
 - Related: #163; README "計画"; `PaymentGateway`, `CheckoutCoordinator` (T1 to T4), `RefundCoordinator` (R1 to R3)
@@ -78,10 +78,10 @@ While the attempt's flow can still be paid (any non-terminal status), no second 
 
 ### B2. Step 1: reserve and create the flow — `POST /api/user/checkout` (provider `payjp`)
 
-New attempt columns (one migration, see Database): `provider`, `provider_request_key`, `provider_request_sent_at` (first send), the flow id in the existing `external_payment_id`, and a closed marker for the PAY.JP path.
+New attempt columns (see Database): `provider`, `provider_request_key`, `provider_request_sent_at` (first send), `provider_request_state` (below), the flow id in the existing `external_payment_id`, and a closed marker for the PAY.JP path.
 
 1. **T1, unchanged**: user lock, stock hold, order `PAYMENT_PENDING`, attempt `PENDING` with the client's checkout key and fingerprint.
-2. **T1b, claim** (attempt row lock): if no flow id and no request recorded, write `provider_request_key = ec-pa-<attemptId>` and `provider_request_sent_at = now`, commit. The key never comes from the request. A concurrent step 1 for the same attempt reads the same key, so both sends are the same request to PAY.JP.
+2. **T1b, claim** (one conditional UPDATE): only an open attempt with no flow id, a send state of none or `RESENDABLE`, and a first send under 23 hours old is claimed. The claim writes `provider_request_key = ec-pa-<attemptId>-<random>` and `provider_request_sent_at` only if they are empty (never replaced), and sets the state to `SENT`. The key never comes from the request. A concurrent step 1 finds the attempt `SENT` and sends nothing, so at most one request is on the wire.
 3. **Create, no transaction**: `POST /v2/payment_flows` with that key, `amount`, `currency=jpy`, `capture_method=automatic`, `redirect_options.include_client_secret=false`, metadata `order_id`, `attempt_id`, `env`.
 4. **T2a, record** (attempt row lock):
    - attempt open, no flow id → store the flow id;
@@ -108,8 +108,9 @@ The implementation tests these races:
 
 **Unknown creation** (timeout, 5xx, connection error; no flow id):
 
-- 502 / 503 / 504 / network / `idempotency_timeout`: re-send with the same key while `provider_request_sent_at` is under 24 hours old. Keys are never shared between operations: in test mode the same key on another endpoint was processed as a new request, and its stored answer would then be replayed for that endpoint.
-- 500, or 24 hours passed: no re-send. Scan `GET /v2/payment_flows` newest first (bounded pages) back to `provider_request_sent_at` minus a margin, match `metadata.attempt_id`; exactly one match is adopted through T2a. No match, or more than one, is left to an operator.
+- 429 / 502 / 503 / 504 / network / `idempotency_timeout`: the state goes from `SENT` to `RESENDABLE`, and a later step 1 re-sends with the same key while `provider_request_sent_at` is under 23 hours old (one hour short of PAY.JP's 24). Keys are never shared between operations: in test mode the same key on another endpoint was processed as a new request, and its stored answer would then be replayed for that endpoint.
+- 500, `idempotency_conflict` and any other 409, or 23 hours passed: the state becomes `BLOCKED` and nothing leaves it, so no late answer, concurrent request or restart re-sends. A request that never recorded its answer stays `SENT`, which is not sendable either.
+- Recovery is by lookup only: step 2 scans `GET /v2/payment_flows` newest first, at most 3 pages of 100, for `metadata.request_key` equal to the stored key; exactly one match that passes the B3 checks is stored through T2a (the status call never returns its `client_secret`). No match, or more than one, is left to an operator. A closed attempt is never looked up again.
 - **Why closing such an attempt is safe**: a `client_secret` leaves the server only from step 5, and step 5 runs only after T2a confirmed, under the row lock, that the attempt is open with that flow id. Closing takes the same lock and marks the attempt closed. After that, a late create answer and a concurrent step 1 both stop at T2a, so no browser can hold a `client_secret` for a flow of this attempt. The server never creates a customer or a payment method, so it cannot confirm the flow itself. Only then is "no `client_secret` was handed out" a proof, and the attempt may become `FAILED` with its stock restored.
 
 ### B3. Step 2: verify — `POST /api/user/checkout/{orderId}/payment-status`
@@ -126,15 +127,20 @@ A browser callback or a webhook payload alone never marks a payment successful.
 
 ### B4. Refunds (full amount only)
 
-- R1 unchanged, plus `provider_request_sent_at` on the refund attempt. The call is `POST /v2/payment_refunds` with the flow id, the full charged amount, the key stored on the refund attempt, and metadata `refund_attempt_id`. R2 stores the refund id.
+- The refund goes to the provider stored on the charge, not the configured one. With the mock configured, R1 refuses a PAY.JP charge before the order changes, and an open PAY.JP refund is left as it is.
+- R1 unchanged. The refund attempt gets the same send columns and states as B2 (`provider_request_key = ec-pr-<refundAttemptId>-<random>`, `provider_request_sent_at`, `provider_request_state`).
+- Before sending, the flow is looked up and must pass the B3 checks and be `succeeded`: a refund object carries no currency, so the currency is checked here.
+- The call is `POST /v2/payment_refunds` with the flow id, the full charged amount, that key, and metadata `order_id`, `payment_attempt_id`, `refund_attempt_id`, `request_key`. R2 stores the refund id.
 - Known refund id → `GET /v2/payment_refunds/{id}`.
-- Unknown refund id → `GET /v2/payment_flows/{id}/refunds`, matched on `metadata.refund_attempt_id`:
+- Sent before, no refund id → `GET /v2/payment_flows/{id}/refunds`, matched on `metadata.refund_attempt_id`, before anything is sent again:
   - exactly one match → its status;
-  - no match → re-send with the same key only for 502 / 503 / 504 / network errors under 24 hours; never after a 500 (its replay is not a confirmation) and never after 24 hours;
-  - more than one match, or a refund on the flow without our metadata → ambiguous, operator.
-- `succeeded` → `REFUNDED`. `pending` and `requires_action` are not success: the attempt stays unresolved. `failed` / `canceled` → `REFUND_FAILED`.
-- `already_refunded` / `refund_exceeds_payment` carry no refund id and are not success: the list lookup above runs, and an operator decides what it cannot.
-- The existing operator reconcile path stays.
+  - no match → re-send with the same key only when the state is `RESENDABLE` and under 23 hours; never after a 500 or a 409 (`BLOCKED`) and never after 23 hours;
+  - more than one match, or a refund on the flow without our metadata that is not `failed` / `canceled` → ambiguous, operator;
+  - the list cannot be read → unresolved.
+- A refund object is used only if its id, flow id, amount, the four metadata values and `livemode` match.
+- `succeeded` → `REFUNDED`. `pending` and `requires_action` are not success: the attempt stays unresolved with the refund id. `failed` / `canceled`, or a 4xx refusal of the original key, → `FAILED` and the order goes back to its status before the refund. This is the only way an unresolved refund becomes `FAILED`; time alone never does it.
+- `already_refunded` / `refund_exceeds_payment` carry no refund id and are not success: the state becomes `BLOCKED`, the list lookup above runs, and an operator decides what it cannot.
+- The existing operator reconcile path stays and runs the same lookups. No operator path sets a payment or refund outcome without provider evidence: the admin order status change refuses `PAYMENT_PENDING` and `REFUND_PENDING`.
 
 ### B5. Webhook — `POST /api/webhooks/payjp`
 
@@ -159,7 +165,7 @@ A browser callback or a webhook payload alone never marks a payment successful.
 
 ### Database
 
-One migration for the attempt columns, the refund attempt column and the webhook inbox. Cognito's open PRs take V14 and V15, and Flyway refuses an out-of-order version, so this one is planned as V16 or later and its number is confirmed when it is merged.
+One migration per step: V16 for the attempt columns (#165), V17 for the refund attempt columns (#166), and a later one for the webhook inbox. Cognito's open PRs take V14 and V15, and Flyway refuses an out-of-order version, so the numbers are confirmed when each is merged.
 
 ## Open questions and their state
 
@@ -181,13 +187,13 @@ Observed test-mode behaviour is recorded apart from what the documentation guara
 ## Delivery plan (each a Draft PR, after test mode)
 
 1. Backend: the REST client, B2 step 1, B3 step 2, B1 mapping (mock path unchanged) — Draft PR #165
-2. Backend: B4 refunds and the reconciliation pass
+2. Backend: B4 full refunds, and lookup-based recovery of unknown creates and refunds — Draft PR #166
 3. Frontend: payments.js, 3-D Secure return, duplicate-click guard, pending and reload recovery
-4. Webhook inbox and processing (B5)
+4. Webhook inbox and processing, and the periodic reconciliation pass (B5)
 
 ## Consequences
 
 - The PAY.JP checkout gains a second step; the mock keeps today's single step, so existing clients and tests are unchanged.
 - The existing safety contracts hold with a different mechanism: one flow per attempt, a fenced hand-out of the `client_secret`, and a server-side lookup instead of "re-drive with the same key".
-- Some unknown outcomes (no match, ambiguous matches, a 500 older than 24 hours) become operator tasks.
+- Some unknown outcomes (no match, ambiguous matches, a flow beyond the scanned pages, a request whose answer was never recorded) become operator tasks.
 - Costs: no AWS cost. PAY.JP fees apply in live mode only.
