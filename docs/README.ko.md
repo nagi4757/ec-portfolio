@@ -308,7 +308,7 @@ docs              아키텍처 설계, ADR, 구성도
 
 ### 계획
 
-- 실제 결제 provider adapter 도입. 현재는 mock gateway입니다. PAY.JP API v2 공식 문서로 확인한 결과, 같은 idempotency key의 replay는 24시간까지만 보장되고 결제는 브라우저의 confirm(3D 시큐어 포함)에서 이루어지므로, 기존 charge를 교체하는 대신 Payment Flow의 status lookup에 기반한 2단계 checkout을 제안하고 있습니다([ADR-004](adr/ADR-004-payjp-v2-payment-provider.md), 제안 중·미구현)
+- 실제 결제 provider adapter 도입. 현재는 mock gateway입니다. PAY.JP API v2 공식 문서로 확인한 결과, 같은 idempotency key의 replay는 24시간까지만 보장되고 결제는 브라우저의 confirm(3D 시큐어 포함)에서 이루어지므로, 기존 charge를 교체하는 대신 Payment Flow의 status lookup에 기반한 2단계 checkout으로 구현할 방침입니다([ADR-004](adr/ADR-004-payjp-v2-payment-provider.md), 방침 승인, Test mode 확인 전·미구현)
 - Valkey 영속화 방침 재검토. 현재 sidecar는 영속화하지 않으므로 host 교체와 야간 정지 시 장바구니 내용이 사라집니다(Demo로서 허용한 제약)
 - EIP가 연결되지 않은 시간의 단축(향후 개선 과제로 보류)
 
@@ -324,7 +324,7 @@ docs              아키텍처 설계, ADR, 구성도
 - [Production AWS Architecture](architecture/aws-production.md) — 운영을 상정한 목표 구성. 미구축(영어)
 - [ADR-001](adr/ADR-001-cost-optimized-demo-aws.md) — 초기 단일 EC2 구성에서 ALB / ECS / NAT Gateway를 채택하지 않은 판단(ECS는 이후 EC2 Spot 위에서 채택. 영어)
 - [ADR-002](adr/ADR-002-cognito-authentication.md) — Amazon Cognito 인증 전환 설계(내부 ID 유지, 관리자 권한의 3가지 조건, 토큰 검증과 보관, 전환과 롤백. 영어)
-- [ADR-004](adr/ADR-004-payjp-v2-payment-provider.md) — PAY.JP API v2의 멱등성과 status lookup 계약 확인, Payment Flow 기반 결제 설계안(제안 중·미구현. 영어)
+- [ADR-004](adr/ADR-004-payjp-v2-payment-provider.md) — PAY.JP API v2의 멱등성과 status lookup 계약 확인, Payment Flow 기반 결제 설계(방침 승인, 미구현. 영어)
 - [Phase 5F-3c boot smoke](phase5f3c-boot-smoke.md) — 기동 시 자동 수렴을 실제 환경에서 확인한 기록(영어)
 - [Access Terraform](../infra/terraform/access/README.md) — Terraform Plan / Apply 권한과 guardrail
 - [Runtime deployment](../infra/runtime/demo/README.md) / [Terraform](../infra/terraform/demo/README.md) — 운영 절차와 인프라 구성

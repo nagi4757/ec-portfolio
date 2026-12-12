@@ -1,139 +1,177 @@
-# ADR-004: PAY.JP API v2 as the Payment Provider (Contract Check and Proposed Design)
+# ADR-004: PAY.JP API v2 as the Payment Provider (Contract Check and Design)
 
 <!-- markdownlint-disable MD013 MD060 -->
 
-- Status: Proposed. Nothing in it is implemented. No PAY.JP API was called (test or live), and no SSM parameter, IAM or Terraform change is made. The mock gateway stays the only provider.
-- Date: 2026-12-12
+- Status: Proposed. The direction (option 3, a two-step checkout decided by a server-side status lookup) was approved on 2026-12-12. The open questions below wait for test-mode verification. Nothing is implemented, no live-mode call is made, and no SSM parameter, IAM or Terraform change is made. The mock gateway stays the only provider.
+- Date: 2026-12-12 (revised the same day: the official OpenAPI specification, the safety contract B1 to B6)
 - Decision owners: Architect / Backend / Frontend
-- Related: README "計画" (a real payment provider must offer either a replay guarantee for the same idempotency key or a status lookup); `PaymentGateway`, `CheckoutCoordinator` (T1 to T4), `RefundCoordinator` (R1 to R3)
+- Related: #163; README "計画"; `PaymentGateway`, `CheckoutCoordinator` (T1 to T4), `RefundCoordinator` (R1 to R3)
 
 ## Context
 
 Checkout and refunds already run against a provider interface, with a deterministic mock behind it.
 
 - `PaymentGateway.charge(amount, paymentMethodId, idempotencyKey)` is one server-side call that returns `SUCCESS`, `DECLINED`, `FAILED`, `TIMEOUT` or `DUPLICATE`.
-- `CheckoutCoordinator` runs T1 (reserve: user lock, stock, order, `PENDING` attempt), the charge outside any transaction, T2 (record the outcome), T3 (finalize the order) and T4 (cart cleanup).
-- An unknown outcome (`TIMEOUT`, or `SUCCESS` without a provider id) keeps the stock held. The next request with the same checkout key re-drives `charge` with that key, and the code relies on the provider replaying the original result for it, with no time limit.
+- `CheckoutCoordinator` runs T1 (reserve: user lock, stock, order `PAYMENT_PENDING`, attempt `PENDING`), the charge outside any transaction, T2 (record the outcome), T3 (finalize the order) and T4 (cart cleanup).
+- An unknown outcome keeps the stock held. The next request with the same checkout key re-drives `charge` with that key, relying on the provider replaying the original result with no time limit.
 - `uk_payment_attempts_successful_order` (V13) allows one successful charge per order.
-- A refund is always the full charged amount. `RefundCoordinator` re-drives an unknown refund with the idempotency key stored on the attempt, again relying on a replay.
+- A refund is always the full charged amount. `RefundCoordinator` re-drives an unknown refund with the key stored on the attempt, again relying on a replay.
 
-Both re-drive paths carry a note that a real provider must be checked before an adapter is written. This ADR records that check for PAY.JP API v2, then proposes a design.
+## Sources (read 2026-12-12)
 
-## What the official documentation says (checked 2026-12-12, API v2)
+- The official OpenAPI specification: <https://docs.pay.jp/v2/openapi.json> (OpenAPI 3.1.0, `info.version` 2.0.0, sha256 `863d3d4f2c9a7a2063291c993cf6411f770158d6cfa7aa8f9d2215309d7e28f5`). It is what <https://docs.pay.jp/v2/api> renders.
+- The v2 guide pages cited in the table.
+- A statement found in neither is marked "not stated". That does not mean the feature is missing: it is listed as an open question for test mode.
 
-Only statements found on docs.pay.jp / help.pay.jp are listed. "Not stated" means the pages read did not say it. The API reference (`https://docs.pay.jp/v2/api`) did not render in a non-browser fetch, so endpoint details come from the guide pages.
+## What the specification and the guide say
 
 | Topic | Statement | Source |
 |---|---|---|
-| Idempotency | `Idempotency-Key` header on POST / PUT / PATCH, at most 255 characters of `A-Z a-z 0-9 - _`. Keys are kept **at least 24 hours**; deletion after that is not guaranteed, so a new request needs a new key | [idempotency](https://docs.pay.jp/v2/guide/developers/idempotency) |
-| Replay | Same key and parameters: the first response is returned, including a stored 400 / 402 / 404 / **500**. 422 and idempotency errors are not stored. Different parameters: 409 `idempotency_conflict`. First request still running: 409 `idempotency_timeout`, retry with the same key | [idempotency](https://docs.pay.jp/v2/guide/developers/idempotency) |
-| Unknown result | 500: whether the request completed is unknown; check the object or the webhook, then retry with a **new** key if needed. 502 / 503 / 504 and network errors: retry with the same key. 429: wait for `Retry-After` | [error-response](https://docs.pay.jp/v2/guide/developers/error-response), [error-handling](https://docs.pay.jp/v2/guide/developers/error-handling) |
-| Payment Flow | Created by the server (`amount`, `currency`, `capture_method` default `automatic`), returns `client_secret`. Statuses: `requires_payment_method`, `requires_confirmation`, `requires_action`, `processing`, `requires_capture`, `succeeded`, `canceled` (terminal) | [payment-flow-lifecycle](https://docs.pay.jp/v2/guide/status-management/payment-flow-lifecycle) |
-| Where money moves | The browser confirms the flow with payments.js (`confirmPayment`); 3-D Secure runs there and returns to `return_url`. A server-side confirm is shown only for a customer's saved payment method, and it can still end in `requires_action` | [paymentwidgets](https://docs.pay.jp/v2/guide/payments/paymentwidgets), [customer-payment](https://docs.pay.jp/v2/guide/payments/customer-payment), [3ds](https://docs.pay.jp/v2/guide/payments/methods/card/3ds) |
-| No double charge per flow | An interrupted authentication or payment is invalidated, so the flow is never charged twice; confirming an already processed flow returns 400 `payment_flow_not_confirmable` | [payment-flow-lifecycle](https://docs.pay.jp/v2/guide/status-management/payment-flow-lifecycle), [error-response](https://docs.pay.jp/v2/guide/developers/error-response) |
-| Status lookup | `GET /v2/payment_flows/{id}`; after the 3-D Secure return the server must check that the flow is `succeeded` | [paymentwidgets](https://docs.pay.jp/v2/guide/payments/paymentwidgets), [3ds](https://docs.pay.jp/v2/guide/payments/methods/card/3ds) |
-| Lookup by our order | Metadata exists (20 keys, 40-character keys, 500-character values). Searching flows by metadata, and a flow list endpoint with filters: not stated. Expiry or automatic cancel of an unconfirmed flow: not stated | [metadata](https://docs.pay.jp/v2/guide/developers/metadata) |
-| Card data | Card fields live in a PAY.JP iframe and never pass the merchant page or server; a card number sent from a server is refused (`card_number_not_allowed`) | [card implementation](https://docs.pay.jp/v2/guide/payments/methods/card/implementation), [error-response](https://docs.pay.jp/v2/guide/developers/error-response) |
-| Refunds | `POST /v2/payment_refunds` with `payment_flow`; no `amount` means a full refund. Partial refunds may not exceed `amount_received`; refunds after a full refund are errors (`already_refunded`, `refund_exceeds_payment`). Statuses `succeeded`, `pending`, `requires_action`, `failed`, `canceled`. `GET /v2/payment_refunds/{id}`. `Idempotency-Key` supported. Card refunds within 180 days. A refund list, or the refunded amount on a flow: not stated | [refund](https://docs.pay.jp/v2/guide/status-management/refund) |
-| Webhooks | Authenticated by a **static token** in `X-Payjp-Webhook-Token` (no signature). Answer 2xx within 10 seconds; failed deliveries are retried 3 times at 3-minute intervals, then stop. Ordering and duplicate delivery: not stated. `GET /v2/events/{id}` exists. Source IPs are published | [event-webhook](https://docs.pay.jp/v2/guide/developers/event-webhook), [ips](https://docs.pay.jp/v2/guide/developers/ips) |
-| Test mode | `pk_test_` / `sk_test_` keys, no real payments, data separate from live; test cards listed (success, declines, a 3-D Secure test screen that lets the tester pick the result) | [testmode-livemode](https://docs.pay.jp/v2/guide/developers/testmode-livemode), [testcards](https://docs.pay.jp/v2/guide/developers/testcards) |
-| SDKs | Server SDKs for Python, PHP, Node.js, Ruby and Go; **no Java / Kotlin SDK**. Browser: `@payjp/payments-js` | [sdk-codes](https://docs.pay.jp/v2/guide/sdk-codes) |
-| v1 / v2 | Same API keys; v2 objects are separate from v1 charges; long-term use of both is not intended | [v2-migration](https://docs.pay.jp/v2/guide/v2-migration), [help](https://help.pay.jp/ja/articles/12503327) |
-| Fees | Card: 3.0% (goods and services) or 3.6% (digital content), set after review. API usage fees: not stated | [card](https://docs.pay.jp/v2/guide/payments/methods/card) |
+| Idempotency | `Idempotency-Key` on POST / PUT / PATCH, at most 255 characters of `A-Z a-z 0-9 - _`. Kept **at least 24 hours**; a new request needs a new key. Same key and parameters: the first response is returned, including a stored 400 / 402 / 404 / **500**. Different parameters: 409 `idempotency_conflict`. Still running: 409 `idempotency_timeout`. The specification itself does not mention the header | guide [idempotency](https://docs.pay.jp/v2/guide/developers/idempotency) |
+| Unknown result | 500: completion unknown, check the object, then retry with a new key if needed. 502 / 503 / 504 and network errors: retry with the same key. 429: wait for `Retry-After` | guide [error-response](https://docs.pay.jp/v2/guide/developers/error-response), [error-handling](https://docs.pay.jp/v2/guide/developers/error-handling) |
+| Payment Flow | `POST /v2/payment_flows` (required: `amount` 50 to 9,999,999, `currency` `jpy`; optional: `capture_method`, `metadata`, `customer_id`, `payment_method_id`, `confirm`, `return_url` only with `confirm=true`, `redirect_options`). Fields: `id`, `livemode`, `amount`, `amount_received`, `amount_capturable`, `currency`, `capture_method`, `status`, `next_action`, `last_payment_error`, `client_secret`, `return_url`, `metadata`, `cancellation_reason`, `canceled_at`, `expired_at` (authorization expiry), `created_at` | spec `PaymentFlow` |
+| Statuses | `requires_payment_method`, `requires_confirmation`, `requires_action`, `processing`, `requires_capture`, `succeeded`, `canceled` | spec `PaymentFlow.status` |
+| `client_secret` | Returned by create **and by** `GET /v2/payment_flows/{id}`. "Do not show it to anyone but the paying customer; do not store it or write it to logs" | spec `PaymentFlow.client_secret` |
+| Redirect | `redirect_options.include_client_secret`: whether `client_secret` is added to the `return_url` query; default `true` | spec `PaymentFlowCreateRequest`, `PaymentFlowUpdateRequest` |
+| Where money moves | The browser confirms with payments.js (3-D Secure there). A server-side confirm needs a customer's saved payment method and can still end in `requires_action` | guide [paymentwidgets](https://docs.pay.jp/v2/guide/payments/paymentwidgets), [customer-payment](https://docs.pay.jp/v2/guide/payments/customer-payment); spec `PaymentFlowConfirmRequest` |
+| No double charge per flow | An interrupted payment is invalidated, so a flow is never charged twice; re-confirming a processed flow returns `payment_flow_not_confirmable` | guide [payment-flow-lifecycle](https://docs.pay.jp/v2/guide/status-management/payment-flow-lifecycle) |
+| Cancel | `POST /v2/payment_flows/{id}/cancel` (no body); error `payment_flow_not_cancelable`. `cancellation_reason` includes `abandoned`, `automatic`, `expired`, `duplicate`, `requested_by_customer`. Automatic expiry of an **unconfirmed** flow: not stated | spec |
+| Lists | `GET /v2/payment_flows` (cursor `limit` ≤ 100 / `starting_after` / `ending_before`, filter `customer_id` only: no metadata or date filter); `GET /v2/payment_refunds` (cursor only); **`GET /v2/payment_flows/{id}/refunds`** (the refunds of one flow); `GET /v2/events` (filters `resource_id`, `object`, `type`). Envelope `object`, `url`, `has_more`, `data` | spec |
+| Refunds | `POST /v2/payment_refunds` (required `payment_flow_id`; `amount` omitted = full; `reason`; **`metadata`**). Fields: `id`, `livemode`, `payment_flow_id`, `amount`, `status` (`succeeded`, `pending`, `requires_action`, `failed`, `canceled`), `metadata`. Errors `already_refunded`, `refund_exceeds_payment`. Card refunds within 180 days | spec `PaymentRefund`; guide [refund](https://docs.pay.jp/v2/guide/status-management/refund) |
+| Webhooks | A static token in `X-Payjp-Webhook-Token` (no signature). 2xx within 10 seconds; 3 retries at 3-minute intervals, then delivery stops. Ordering and duplicates: not stated. An event has `id`, `livemode`, `type`, `data` (**the resource object**), `pending_webhooks`, `created_at` | guide [event-webhook](https://docs.pay.jp/v2/guide/developers/event-webhook); spec `Event` |
+| Card data | Card fields live in a PAY.JP iframe; a card number from a server is refused (`card_number_not_allowed`). In test mode only, `POST /v2/payment_methods` accepts a card number | guide [card implementation](https://docs.pay.jp/v2/guide/payments/methods/card/implementation); spec |
+| Test mode, SDKs, fees | `sk_test_` / `pk_test_`, no real payments, data separate from live, official test cards. Server SDKs for Python, PHP, Node.js, Ruby, Go (no Java / Kotlin). Card fee 3.0% or 3.6% in live mode | guide [testmode-livemode](https://docs.pay.jp/v2/guide/developers/testmode-livemode), [testcards](https://docs.pay.jp/v2/guide/developers/testcards), [sdk-codes](https://docs.pay.jp/v2/guide/sdk-codes), [card](https://docs.pay.jp/v2/guide/payments/methods/card) |
 
 ## Gaps against the current contract
 
-1. **The charge is not a server call.** Money moves when the browser confirms a Payment Flow, with 3-D Secure in between. `charge(paymentMethodId, key)` cannot be implemented without either confirming server-side with a saved card and ignoring `requires_action`, or blocking a server request on a browser step. Both are workarounds this ADR rejects.
-2. **The replay is time-limited and does not resolve a 500.** A key is guaranteed for 24 hours only. A 500 is replayed under the same key, and the documentation says its outcome is unknown and must be found from the object. "Re-drive with the same key" is therefore not a recovery path for PAY.JP. A status lookup by a stored provider id is.
-3. **An unknown refund has no documented lookup without its id.** If the refund response is lost (timeout, 500) the `pyr_` id is unknown. Within 24 hours the same key replays it. After that, no refund list and no refunded amount on the flow are documented. The current full-refund domain is protected by the provider rejecting a second full refund, but that does not tell us the refund id.
-4. **Webhooks are a hint, not a source of truth.** A static token, unknown ordering and duplicates, and at most three retries.
-5. **No Java / Kotlin SDK**, so the adapter is a REST client (Spring `RestClient`, already on the classpath).
-6. **Partial refunds** do not exist in the current domain (a refund is the full charged amount). PAY.JP supports them; adding them is a domain change outside this ADR.
+1. **The charge is not a server call.** Money moves when the browser confirms a Payment Flow, with 3-D Secure in between. A drop-in `charge(paymentMethodId, key)` would need a server-side confirm that ignores `requires_action`, or a server request blocked on a browser step. Both are rejected.
+2. **The replay is time-limited and does not resolve a 500.** "Re-drive with the same key" is not a recovery path. A lookup by a stored id, or a list scan matched on our metadata, is.
+3. **Webhooks are a hint.** A static token, no stated ordering or de-duplication, three retries, and a payload that by schema carries the flow's `client_secret`.
+4. **No Java / Kotlin SDK**: a REST client on Spring `RestClient`.
+5. **Partial refunds** are not in the domain and stay out of scope.
 
 ## Options
 
-### 1. A drop-in `PaymentGateway.charge` adapter (rejected)
+1. **A drop-in `PaymentGateway.charge` adapter**: rejected (gaps 1 and 2).
+2. **Checkout v2 (hosted page)**: not preferred. Completion is judged from the webhook only, and a lost event leaves no documented lookup for the session.
+3. **Payment Flow with payments.js and a server-side status lookup**: **adopted** (approved 2026-12-12). The T1 / T2 / T3 split, the order lock, the stock hold and V13 stay.
 
-Satisfies neither gap 1 nor gap 2. It would rely on an idempotency guarantee PAY.JP does not give beyond 24 hours, and on a server-side confirm that cannot complete 3-D Secure.
+## Design
 
-### 2. Checkout v2 (PAY.JP-hosted page) (not preferred)
+### B1. Status mapping (one place, one table)
 
-The documentation says payment completion is judged only once the webhook is received. With a static-token webhook and three retries, a lost event leaves no documented lookup for the session. Usable later as an external payment page, not as the first integration.
+| Payment Flow status (from a server GET only) | Attempt | Stock | Order |
+|---|---|---|---|
+| `requires_payment_method` | `PENDING` (not terminal: the customer can confirm again with another card) | held | `PAYMENT_PENDING` |
+| `requires_confirmation`, `requires_action`, `processing` | `PENDING` | held | `PAYMENT_PENDING` |
+| `succeeded`, every B3 check passed | `SUCCESS` (T2), then T3 / T4 | sold | `PENDING` (paid) |
+| `canceled`, every B3 check passed | `FAILED` (T2), then T3 compensation | restored | cancelled by the existing path |
+| `requires_capture` | `PENDING`, flagged for an operator. Never captured automatically: the flows are created with `capture_method=automatic`, so this status means something unexpected | held | `PAYMENT_PENDING` |
+| unknown status, GET timeout / 5xx / 429, a B3 mismatch | no change | held | no change |
 
-### 3. Payment Flow with payments.js, server-side status lookup (recommended)
+Ending a checkout (a customer cancel, or an operator closing a stale attempt) never restores stock from the cancel answer:
 
-The browser confirms; the server owns the record and decides only from `GET /v2/payment_flows/{id}`. The T1 / T2 / T3 split, the order lock, the stock hold and V13 stay as they are. The checkout gains a second step.
+1. `POST /v2/payment_flows/{id}/cancel`, whatever it answers (a confirm may be racing it: `payment_flow_not_cancelable` is expected then),
+2. `GET /v2/payment_flows/{id}`, and apply the table above to that final status. Stock is restored only from `canceled`; a `succeeded` found here is recorded as `SUCCESS`.
 
-## Proposed design (option 3)
+While the attempt's flow can still be paid (any non-terminal status), no second flow is created for it and its stock is not restored.
 
-### Checkout, step 1: reserve and create the flow — `POST /api/user/checkout` (provider `payjp`)
+### B2. Step 1: reserve and create the flow — `POST /api/user/checkout` (provider `payjp`)
 
-1. T1, unchanged: user lock, stock hold, order `PAYMENT_PENDING`, attempt `PENDING` with the client's checkout key and fingerprint.
-2. Outside any transaction: `POST /v2/payment_flows` with `amount`, `currency=jpy`, `capture_method=automatic`, `return_url`, metadata `order_id` and `attempt_id`, and an `Idempotency-Key` derived from the attempt (for example `ec-pa-<attemptId>`), never from the request.
-3. T2a: store the flow id (`external_payment_id`) on the attempt, which stays `PENDING`. One attempt has at most one flow; a repeated step 1 with the same checkout key reuses it.
-4. Return the `client_secret` to the browser in the response only. It is not logged. Whether it is persisted or fetched again for a repeated step 1 is an open question below.
+New attempt columns (one migration, see Database): `provider`, `provider_request_key`, `provider_request_sent_at` (first send), the flow id in the existing `external_payment_id`, and a closed marker for the PAY.JP path.
 
-If step 2 times out or fails with 5xx, the attempt stays `PENDING` without a flow id. Retrying with the same derived key within 24 hours replays the response. If no id is ever obtained, no `client_secret` reached a browser, so nobody can confirm that flow and no money can move. The attempt is then closed as `FAILED` and the stock released. This is the one place where a lost response is safe to abandon, and the reason is the browser confirm, not a guess.
+1. **T1, unchanged**: user lock, stock hold, order `PAYMENT_PENDING`, attempt `PENDING` with the client's checkout key and fingerprint.
+2. **T1b, claim** (attempt row lock): if no flow id and no request recorded, write `provider_request_key = ec-pa-<attemptId>` and `provider_request_sent_at = now`, commit. The key never comes from the request. A concurrent step 1 for the same attempt reads the same key, so both sends are the same request to PAY.JP.
+3. **Create, no transaction**: `POST /v2/payment_flows` with that key, `amount`, `currency=jpy`, `capture_method=automatic`, `redirect_options.include_client_secret=false`, metadata `order_id`, `attempt_id`, `env`.
+4. **T2a, record** (attempt row lock):
+   - attempt open, no flow id → store the flow id;
+   - same flow id already stored → nothing to do;
+   - another flow id stored → STOP for this attempt (logged for an operator; nothing returned);
+   - attempt closed → nothing stored, nothing returned; the late flow is cancelled best effort (its `client_secret` never left the server).
+5. **Respond only after T2a commits**, and only while the attempt is open with that flow id: `client_secret` from the create answer, never persisted or logged, `Cache-Control: no-store`.
 
-### Browser
+A repeated step 1 for an open attempt with a stored flow id calls `GET /v2/payment_flows/{id}` and returns the `client_secret` from it (the specification forbids storing it).
 
-payments.js Payment Widgets with the `client_secret`, `confirmPayment` with `return_url`, 3-D Secure in the PAY.JP flow. The submit button is disabled while a confirm is in flight. Card number and CVC never reach our API, database or logs. Only the public key (`pk_`) is in the frontend build.
+**Unknown creation** (timeout, 5xx, connection error; no flow id):
 
-### Checkout, step 2: verify — `POST /api/user/checkout/{orderId}/payment-status`
+- 502 / 503 / 504 / network / `idempotency_timeout`: re-send with the same key while `provider_request_sent_at` is under 24 hours old.
+- 500, or 24 hours passed: no re-send. Scan `GET /v2/payment_flows` newest first (bounded pages) back to `provider_request_sent_at` minus a margin, match `metadata.attempt_id`; exactly one match is adopted through T2a. No match, or more than one, is left to an operator.
+- **Why closing such an attempt is safe**: a `client_secret` leaves the server only from step 5, and step 5 runs only after T2a confirmed, under the row lock, that the attempt is open with that flow id. Closing takes the same lock and marks the attempt closed. After that, a late create answer and a concurrent step 1 both stop at T2a, so no browser can hold a `client_secret` for a flow of this attempt. The server never creates a customer or a payment method, so it cannot confirm the flow itself. Only then is "no `client_secret` was handed out" a proof, and the attempt may become `FAILED` with its stock restored.
 
-Called after the `return_url` redirect, on a page reload, from "check again", and by the webhook handler. Steps:
+### B3. Step 2: verify — `POST /api/user/checkout/{orderId}/payment-status`
 
-1. Load the order and attempt, and check ownership exactly as `resume` does today. The flow id is taken from the attempt; any id in the request or URL is only compared, never trusted.
-2. `GET /v2/payment_flows/{id}` outside any transaction.
-3. Check `amount`, `currency` and `metadata.order_id` against the attempt. A mismatch is a STOP for that attempt: no state change, logged for an operator.
-4. Map the status, then T2 and T3 as today:
-   - `succeeded`: `SUCCESS`, order confirmed, T4 cleanup.
-   - `requires_payment_method` after a failed confirm, or `canceled`: `DECLINED` / `FAILED`, stock released by the existing finalize path.
-   - `requires_confirmation`, `requires_action`, `processing`: stays `PENDING`; stock stays held.
-   - GET timeout, 5xx or 429: no state change (`PENDING_CONFIRMATION` to the client).
+Called after the return, on reload, from "check again", by the webhook processor and by reconciliation. The server:
 
-States only move forward, so repeated or reordered calls cannot undo a `SUCCESS`. V13 still rejects a second successful charge for the order.
+1. loads the order and attempt and checks ownership exactly as `resume` does today (another user's order is a plain conflict);
+2. takes the flow id from the attempt only; an id from the browser or a webhook is compared, never used;
+3. `GET /v2/payment_flows/{id}` outside any transaction;
+4. checks before any state change: `id` equals the stored id; `metadata.order_id` and `metadata.attempt_id` match; `amount` equals the attempt amount, and `amount_received` equals it for `succeeded`; `currency` is `jpy`; `capture_method` is `automatic`; `livemode` equals the configured mode (test: `false`); the provider of the attempt is `payjp`;
+5. applies B1 through T2 / T3 / T4.
 
-### Webhook — `POST /api/webhooks/payjp`
+A browser callback or a webhook payload alone never marks a payment successful.
 
-- Compare `X-Payjp-Webhook-Token` in constant time against a value from SSM; reject with 401 otherwise.
-- Record the event id (unique) to drop duplicates, answer 2xx quickly, and run step 2 for the flow it names. The payload is never applied directly, so ordering does not matter.
-- Webhooks are additional, not required: a missed webhook leaves the attempt `PENDING` until the customer or an operator runs step 2.
+### B4. Refunds (full amount only)
 
-### Refunds
+- R1 unchanged, plus `provider_request_sent_at` on the refund attempt. The call is `POST /v2/payment_refunds` with the flow id, the full charged amount, the key stored on the refund attempt, and metadata `refund_attempt_id`. R2 stores the refund id.
+- Known refund id → `GET /v2/payment_refunds/{id}`.
+- Unknown refund id → `GET /v2/payment_flows/{id}/refunds`, matched on `metadata.refund_attempt_id`:
+  - exactly one match → its status;
+  - no match → re-send with the same key only for 502 / 503 / 504 / network errors under 24 hours; never after a 500 (its replay is not a confirmation) and never after 24 hours;
+  - more than one match, or a refund on the flow without our metadata → ambiguous, operator.
+- `succeeded` → `REFUNDED`. `pending` and `requires_action` are not success: the attempt stays unresolved. `failed` / `canceled` → `REFUND_FAILED`.
+- `already_refunded` / `refund_exceeds_payment` carry no refund id and are not success: the list lookup above runs, and an operator decides what it cannot.
+- The existing operator reconcile path stays.
 
-- R1 and R3 unchanged. The provider call is `POST /v2/payment_refunds` with the flow id, the full charged amount, and the idempotency key stored on the refund attempt. R2 stores the `pyr_` id.
-- An unknown refund is re-driven with the stored key within 24 hours of the first call. After 24 hours it is not re-driven automatically: the attempt stays `REFUND_UNKNOWN` for an operator, who checks the PAY.JP dashboard and reconciles with the existing admin reconcile path. This holds until a refund lookup by flow is confirmed (open question 3).
-- A provider answer of `already_refunded` or `refund_exceeds_payment` is not treated as success, because it carries no refund id; it is also left to the operator.
+### B5. Webhook — `POST /api/webhooks/payjp`
 
-### Configuration and secrets
+- Compare `X-Payjp-Webhook-Token` in constant time; 401 otherwise.
+- Parse only `id`, `type`, `livemode`, `data.object`, `data.id`. **The raw payload is never stored or logged**: `data` is the resource, and a Payment Flow carries its `client_secret`.
+- `livemode` must equal the configured mode; otherwise the event is recorded as ignored.
+- Durable inbox in the existing database: `event_id` unique, `type`, `object`, `resource_id`, `livemode`, `received_at`, `processed_at`, `attempts`, `last_error`. Insert (an existing `event_id` is a no-op), commit, **then** answer 2xx.
+- Processing runs after the commit: B3 for a flow, B4's lookup for a refund. De-duplication is on insert only, so an event whose processing failed stays unprocessed and is retried, never dropped as a duplicate.
+- Processing is claimed per row (a claim time in the row) so two API tasks during a Spot failover do not both work on it.
+- Recovery without webhooks: a bounded reconciliation pass over open PAY.JP attempts older than a few minutes (B3 by id), and `GET /v2/events?object=payment_flow` from the last processed event. Both use the existing backend and database; no new AWS service.
 
-- `app.payment.provider` stays `mock` in every profile. `payjp` is chosen only explicitly; the existing presence check keeps a missing provider a startup failure.
-- The secret key and the webhook token come from SSM Parameter Store SecureString when the time comes (names proposed: `/ec-portfolio/demo/payjp/secret-key`, `/ec-portfolio/demo/payjp/webhook-token`), read the same way as the existing runtime secrets. Creating them, and the IAM read grant, need their own approval.
-- No new AWS infrastructure: the webhook reaches the existing API through the existing CloudFront distribution. No ALB, NAT Gateway, Lambda or extra database.
+### B6. Secrets
+
+- `client_secret`: not stored, not logged, not put in a URL by us (`include_client_secret=false`), returned with `Cache-Control: no-store`, never sent back to our API. If a redirect still carries it, the return page removes the query with `history.replaceState` before rendering and sets `Referrer-Policy: no-referrer`. Today the Demo CloudFront has no access logging and the Store has no analytics; enabling either later must exclude this route's query.
+- Secret key and webhook token: SSM SecureString referenced by the ECS task definition's `secrets` (the pattern already used for `APP_AUTH_JWT_SECRET` and `DB_PASSWORD`), names proposed `/ec-portfolio/demo/payjp/secret-key` and `/ec-portfolio/demo/payjp/webhook-token`. The adapter refuses to start if the key prefix does not match the configured mode (`sk_test_` for test). Creating them and the execution role grant need their own approval.
+- Only the public key (`pk_`) is in the frontend build. Tests, logs, issues and PRs never contain a key, a token or a `client_secret`.
+
+### Configuration
+
+- `app.payment.provider` stays `mock` in every profile; `payjp` only explicitly. A missing provider stays a startup failure.
+- No new AWS infrastructure: no ALB, NAT Gateway, Lambda or extra database. The webhook reaches the existing API through the existing CloudFront distribution.
 
 ### Database
 
-The flow id fits the existing `external_payment_id`. The webhook event table (event id unique) and any new attempt column need a migration. Cognito's open PRs already take V14 and V15, and Flyway refuses an out-of-order version, so the merge order decides the number. The PAY.JP migration must come after whatever is merged first.
+One migration for the attempt columns, the refund attempt column and the webhook inbox. Cognito's open PRs take V14 and V15, and Flyway refuses an out-of-order version, so this one is planned as V16 or later and its number is confirmed when it is merged.
 
-## Open questions (to verify in test mode, which needs its own approval)
+## Open questions and their state
 
-1. Can a repeated step 1 get the `client_secret` back with `GET /v2/payment_flows/{id}`, or does it have to be stored (and then encrypted at rest)?
-2. Do unconfirmed flows expire or need an explicit cancel? Is there a cancel endpoint?
-3. Is there a refund list filtered by flow, or a refunded amount on the flow, to resolve an unknown refund after 24 hours?
-4. Is the idempotency key scoped per API key and mode, and does the same key on another endpoint conflict?
-5. Exact `next_action`, `last_payment_error` and status after a failed 3-D Secure, using the test authentication screen.
-6. Webhook ordering and duplicates in practice, and the exact event payload shape.
-7. The Payment Flow id prefix (`pfw_` in most examples, `pi_` in one error example).
+| # | Question | From the specification | Test mode will check |
+|---|---|---|---|
+| 1 | Can a repeated step 1 get the `client_secret` back? | Yes: `GET` returns it; storing it is forbidden | that `GET` returns it |
+| 2 | Do unconfirmed flows expire; is there a cancel? | Cancel exists; expiry of an unconfirmed flow not stated | cancel of an unconfirmed flow, a second cancel, the status after it. Expiry is not waited for |
+| 3 | Can an unknown refund be found without its id? | Yes: `GET /v2/payment_flows/{id}/refunds` and refund `metadata` | the list, the metadata, a same-key replay, a second full refund |
+| 4 | Idempotency scope | Not in the specification | the same key on another endpoint; replay and 409 |
+| 5 | `next_action`, `last_payment_error`, status after a failed 3-D Secure | Free-form objects | server confirm with test cards; the 3-D Secure test screen (browser) |
+| 6 | Webhook ordering, duplicates, payload | `Event.data` is the resource | events by `resource_id`, whether `data` carries `client_secret`. Delivery needs a public URL: not set up in this phase |
+| 7 | The flow id prefix | Not fixed | observed ids |
+| 8 | `include_client_secret=false` on create (without `confirm`) | Allowed on create and update | that the create accepts it |
+
+Observed test-mode behaviour is recorded apart from what the documentation guarantees. The 24-hour retention is not tested by waiting.
+
+## Delivery plan (each a Draft PR, after test mode)
+
+1. Backend: the REST client, B2 step 1, B3 step 2, B1 mapping (mock path unchanged)
+2. Backend: B4 refunds and the reconciliation pass
+3. Frontend: payments.js, 3-D Secure return, duplicate-click guard, pending and reload recovery
+4. Webhook inbox and processing (B5)
 
 ## Consequences
 
-- The checkout API gains a second step for the PAY.JP provider. The mock provider keeps today's single step, so existing clients and tests are unchanged.
-- The existing safety contracts hold, with a different mechanism behind them: one flow per attempt and a server-side status lookup replace "re-drive with the same key".
-- Unknown refunds older than 24 hours become an operator task until open question 3 is answered.
-- Costs: no AWS cost. PAY.JP charges a per-payment fee in live mode only (3.0% or 3.6%); test mode moves no money.
-
-## References
-
-- PAY.JP v2 guide: <https://docs.pay.jp/v2/guide>
-- Pages cited in the table above (all read 2026-12-12)
+- The PAY.JP checkout gains a second step; the mock keeps today's single step, so existing clients and tests are unchanged.
+- The existing safety contracts hold with a different mechanism: one flow per attempt, a fenced hand-out of the `client_secret`, and a server-side lookup instead of "re-drive with the same key".
+- Some unknown outcomes (no match, ambiguous matches, a 500 older than 24 hours) become operator tasks.
+- Costs: no AWS cost. PAY.JP fees apply in live mode only.
