@@ -2,7 +2,7 @@
 
 <!-- markdownlint-disable MD013 MD060 -->
 
-- Status: Proposed. The direction (option 3, a two-step checkout decided by a server-side status lookup) was approved on 2026-12-12. The open questions below wait for test-mode verification. Nothing is implemented, no live-mode call is made, and no SSM parameter, IAM or Terraform change is made. The mock gateway stays the only provider.
+- Status: Proposed. The direction (option 3, a two-step checkout decided by a server-side status lookup) was approved on 2026-12-12. Test mode phase 1 (no browser) is done; the 3-D Secure outcomes and the refund checks are pending. Nothing is implemented, no live-mode call is made, and no SSM parameter, IAM or Terraform change is made. The mock gateway stays the only provider.
 - Date: 2026-12-12 (revised the same day: the official OpenAPI specification, the safety contract B1 to B6)
 - Decision owners: Architect / Backend / Frontend
 - Related: #163; README "計画"; `PaymentGateway`, `CheckoutCoordinator` (T1 to T4), `RefundCoordinator` (R1 to R3)
@@ -94,7 +94,7 @@ A repeated step 1 for an open attempt with a stored flow id calls `GET /v2/payme
 
 **Unknown creation** (timeout, 5xx, connection error; no flow id):
 
-- 502 / 503 / 504 / network / `idempotency_timeout`: re-send with the same key while `provider_request_sent_at` is under 24 hours old.
+- 502 / 503 / 504 / network / `idempotency_timeout`: re-send with the same key while `provider_request_sent_at` is under 24 hours old. Keys are never shared between operations: in test mode the same key on another endpoint was processed as a new request, and its stored answer would then be replayed for that endpoint.
 - 500, or 24 hours passed: no re-send. Scan `GET /v2/payment_flows` newest first (bounded pages) back to `provider_request_sent_at` minus a margin, match `metadata.attempt_id`; exactly one match is adopted through T2a. No match, or more than one, is left to an operator.
 - **Why closing such an attempt is safe**: a `client_secret` leaves the server only from step 5, and step 5 runs only after T2a confirmed, under the row lock, that the attempt is open with that flow id. Closing takes the same lock and marks the attempt closed. After that, a late create answer and a concurrent step 1 both stop at T2a, so no browser can hold a `client_secret` for a flow of this attempt. The server never creates a customer or a payment method, so it cannot confirm the flow itself. Only then is "no `client_secret` was handed out" a proof, and the attempt may become `FAILED` with its stock restored.
 
@@ -125,7 +125,7 @@ A browser callback or a webhook payload alone never marks a payment successful.
 ### B5. Webhook — `POST /api/webhooks/payjp`
 
 - Compare `X-Payjp-Webhook-Token` in constant time; 401 otherwise.
-- Parse only `id`, `type`, `livemode`, `data.object`, `data.id`. **The raw payload is never stored or logged**: `data` is the resource, and a Payment Flow carries its `client_secret`.
+- Parse only `id`, `type`, `livemode`, `data.object`, `data.id`. **The raw payload is never stored or logged**: `data` is the resource, and a Payment Flow event carries its `client_secret` (seen in test mode). The same holds for flow lists.
 - `livemode` must equal the configured mode; otherwise the event is recorded as ignored.
 - Durable inbox in the existing database: `event_id` unique, `type`, `object`, `resource_id`, `livemode`, `received_at`, `processed_at`, `attempts`, `last_error`. Insert (an existing `event_id` is a no-op), commit, **then** answer 2xx.
 - Processing runs after the commit: B3 for a flow, B4's lookup for a refund. De-duplication is on insert only, so an event whose processing failed stays unprocessed and is retried, never dropped as a duplicate.
@@ -149,16 +149,18 @@ One migration for the attempt columns, the refund attempt column and the webhook
 
 ## Open questions and their state
 
-| # | Question | From the specification | Test mode will check |
+| # | Question | From the specification | Observed in test mode (2026-12-12, phase 1) |
 |---|---|---|---|
-| 1 | Can a repeated step 1 get the `client_secret` back? | Yes: `GET` returns it; storing it is forbidden | that `GET` returns it |
-| 2 | Do unconfirmed flows expire; is there a cancel? | Cancel exists; expiry of an unconfirmed flow not stated | cancel of an unconfirmed flow, a second cancel, the status after it. Expiry is not waited for |
-| 3 | Can an unknown refund be found without its id? | Yes: `GET /v2/payment_flows/{id}/refunds` and refund `metadata` | the list, the metadata, a same-key replay, a second full refund |
-| 4 | Idempotency scope | Not in the specification | the same key on another endpoint; replay and 409 |
-| 5 | `next_action`, `last_payment_error`, status after a failed 3-D Secure | Free-form objects | server confirm with test cards; the 3-D Secure test screen (browser) |
-| 6 | Webhook ordering, duplicates, payload | `Event.data` is the resource | events by `resource_id`, whether `data` carries `client_secret`. Delivery needs a public URL: not set up in this phase |
-| 7 | The flow id prefix | Not fixed | observed ids |
-| 8 | `include_client_secret=false` on create (without `confirm`) | Allowed on create and update | that the create accepts it |
+| 1 | Can a repeated step 1 get the `client_secret` back? | Yes: `GET` returns it; storing it is forbidden | `GET` returned the same `client_secret` as the create. List items carry it too |
+| 2 | Do unconfirmed flows expire; is there a cancel? | Cancel exists; expiry of an unconfirmed flow not stated | Cancel of an unconfirmed flow and of a flow in `requires_action`: 200 `canceled` (`cancellation_reason` stayed `null`). A second cancel and a confirm after cancel: 400 `invalid_status`. Expiry was not waited for |
+| 3 | Can an unknown refund be found without its id? | Yes: `GET /v2/payment_flows/{id}/refunds` and refund `metadata` | Pending: needs a succeeded flow (3-D Secure in a browser) |
+| 4 | Idempotency scope | Not in the specification | Same key and parameters: 200 with the same flow. Other parameters: 409 `idempotency_conflict`. The same key on `POST /v2/payment_refunds` was processed as a new request (400 `invalid_status`), so the key is scoped per endpoint at least |
+| 5 | `next_action`, `last_payment_error`, status after a failed 3-D Secure | Free-form objects | A server confirm with the success card and with the card declined at payment both gave `requires_action`, `next_action.type` `card_three_d_secure` with `redirect_url.url` (a PAY.JP page with the public key, no `client_secret`) and `redirect_url.return_url`. The card declined at create failed at `POST /v2/payment_methods` (402 `card_declined`). The outcome after 3-D Secure: pending (browser) |
+| 6 | Webhook ordering, duplicates, payload | `Event.data` is the resource | Events `payment_flow.created` and `payment_flow.canceled` (newest first); `data` is the flow **with its `client_secret`**. Delivery not tested (needs a public URL) |
+| 7 | The flow id prefix | Not fixed | `pfw_` + 28 hex (also `cus_`, `pm_`, `evnt_`) |
+| 8 | `include_client_secret=false` on create (without `confirm`) | Allowed on create and update | Accepted on create, with and without `confirm`, and returned in `redirect_options` |
+
+Also observed: `GET /v2/payment_flows` lists newest first with `metadata`, so the flows of one run were all found by matching `metadata`; the `customer_id` filter works. Every `livemode` value in the responses (33 across 32 requests) was `false`.
 
 Observed test-mode behaviour is recorded apart from what the documentation guarantees. The 24-hour retention is not tested by waiting.
 
