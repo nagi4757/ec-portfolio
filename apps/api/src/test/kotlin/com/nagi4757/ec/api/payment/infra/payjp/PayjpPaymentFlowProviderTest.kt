@@ -1,10 +1,17 @@
 package com.nagi4757.ec.api.payment.infra.payjp
 
 import com.nagi4757.ec.api.payment.application.CreatePaymentFlowRequest
+import com.nagi4757.ec.api.payment.application.CreateProviderRefundRequest
 import com.nagi4757.ec.api.payment.application.PaymentFlowCancelResult
 import com.nagi4757.ec.api.payment.application.PaymentFlowCreateResult
 import com.nagi4757.ec.api.payment.application.PaymentFlowLookupResult
+import com.nagi4757.ec.api.payment.application.PaymentFlowPageResult
 import com.nagi4757.ec.api.payment.application.PaymentFlowStatus
+import com.nagi4757.ec.api.payment.application.ProviderRefundCreateResult
+import com.nagi4757.ec.api.payment.application.ProviderRefundListResult
+import com.nagi4757.ec.api.payment.application.ProviderRefundLookupResult
+import com.nagi4757.ec.api.payment.application.ProviderRefundSnapshot
+import com.nagi4757.ec.api.payment.application.ProviderRefundStatus
 import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.extension.ExtendWith
@@ -174,6 +181,134 @@ class PayjpPaymentFlowProviderTest {
         assertThat(provider.cancel(FLOW_ID, "cancel-3")).isEqualTo(PaymentFlowCancelResult.UNKNOWN)
     }
 
+    @Test
+    fun `a refund is requested in full with the key, the flow and our metadata`() {
+        server.expect(once(), requestTo("$BASE_URL/v2/payment_refunds"))
+            .andExpect(method(HttpMethod.POST))
+            .andExpect(header("Idempotency-Key", REFUND_KEY))
+            .andExpect(jsonPath("$.payment_flow_id").value(FLOW_ID))
+            .andExpect(jsonPath("$.amount").value(1000))
+            .andExpect(jsonPath("$.metadata.order_id").value("11"))
+            .andExpect(jsonPath("$.metadata.payment_attempt_id").value("22"))
+            .andExpect(jsonPath("$.metadata.refund_attempt_id").value("33"))
+            .andExpect(jsonPath("$.metadata.request_key").value(REFUND_KEY))
+            .andRespond(withSuccess(refundJson("succeeded"), MediaType.APPLICATION_JSON))
+
+        val refund = (provider.createRefund(REFUND) as ProviderRefundCreateResult.Created).refund
+
+        server.verify()
+        assertThat(refund).isEqualTo(
+            ProviderRefundSnapshot(
+                id = REFUND_ID,
+                liveMode = false,
+                paymentFlowId = FLOW_ID,
+                amount = 1000,
+                status = ProviderRefundStatus.SUCCEEDED,
+                metadataOrderId = "11",
+                metadataPaymentAttemptId = "22",
+                metadataRefundAttemptId = "33",
+                metadataRequestKey = REFUND_KEY
+            )
+        )
+    }
+
+    @ParameterizedTest(name = "{0} {1} -> {2}")
+    @CsvSource(
+        "409, idempotency_timeout, unknown-resendable",
+        "429, rate_limit, unknown-resendable",
+        "503, unavailable, unknown-resendable",
+        "409, idempotency_conflict, unknown",
+        "500, internal_error, unknown",
+        "400, already_refunded, refused",
+        "400, refund_exceeds_payment, refused",
+        "400, invalid_status, refused"
+    )
+    fun `refund answers are classified like a create`(status: Int, code: String, expected: String) {
+        server.expect(requestTo("$BASE_URL/v2/payment_refunds"))
+            .andRespond(withStatus(HttpStatus.valueOf(status)).body(errorJson(status, code)).contentType(MediaType.APPLICATION_JSON))
+
+        val result = provider.createRefund(REFUND)
+
+        assertThat(result).isEqualTo(
+            when (expected) {
+                "unknown-resendable" -> ProviderRefundCreateResult.Unknown(sameKeyResendable = true)
+                "unknown" -> ProviderRefundCreateResult.Unknown(sameKeyResendable = false)
+                else -> ProviderRefundCreateResult.Rejected(code)
+            }
+        )
+    }
+
+    @Test
+    fun `a refund request without an answer is unknown and may be re-sent with the same key`() {
+        server.expect(requestTo("$BASE_URL/v2/payment_refunds")).andRespond { throw SocketTimeoutException("Read timed out") }
+
+        assertThat(provider.createRefund(REFUND)).isEqualTo(ProviderRefundCreateResult.Unknown(sameKeyResendable = true))
+    }
+
+    @Test
+    fun `refunds are read by id and from their flow, with every status`() {
+        server.expect(requestTo("$BASE_URL/v2/payment_refunds/$REFUND_ID"))
+            .andExpect(method(HttpMethod.GET))
+            .andRespond(withSuccess(refundJson("requires_action"), MediaType.APPLICATION_JSON))
+        server.expect(requestTo("$BASE_URL/v2/payment_flows/$FLOW_ID/refunds?limit=100"))
+            .andExpect(method(HttpMethod.GET))
+            .andRespond(
+                withSuccess(
+                    """{"object": "list", "has_more": false, "data": [${refundJson("pending")}, ${refundJson("canceled")}, ${refundJson("new_one")}]}""",
+                    MediaType.APPLICATION_JSON
+                )
+            )
+
+        val byId = (provider.getRefund(REFUND_ID) as ProviderRefundLookupResult.Found).refund
+        val listed = provider.listRefunds(FLOW_ID) as ProviderRefundListResult.Found
+
+        assertThat(byId.status).isEqualTo(ProviderRefundStatus.REQUIRES_ACTION)
+        assertThat(listed.hasMore).isFalse()
+        assertThat(listed.refunds.map { it.status })
+            .containsExactly(ProviderRefundStatus.PENDING, ProviderRefundStatus.CANCELED, ProviderRefundStatus.UNKNOWN)
+    }
+
+    @Test
+    fun `a list with an unreadable item or no has_more is no answer at all`() {
+        server.expect(requestTo("$BASE_URL/v2/payment_flows/$FLOW_ID/refunds?limit=100"))
+            .andRespond(withSuccess("""{"has_more": false, "data": [{"id": "pyr_x"}]}""", MediaType.APPLICATION_JSON))
+        server.expect(requestTo("$BASE_URL/v2/payment_flows?limit=100"))
+            .andRespond(withSuccess("""{"data": []}""", MediaType.APPLICATION_JSON))
+
+        assertThat(provider.listRefunds(FLOW_ID)).isEqualTo(ProviderRefundListResult.Unavailable)
+        assertThat(provider.listFlows(null)).isEqualTo(PaymentFlowPageResult.Unavailable)
+    }
+
+    @Test
+    fun `flows are listed a page at a time, and a list never reaches the logs`(output: CapturedOutput) {
+        server.expect(requestTo("$BASE_URL/v2/payment_flows?limit=100&starting_after=pfw_prev"))
+            .andExpect(method(HttpMethod.GET))
+            .andRespond(
+                withSuccess("""{"object": "list", "has_more": true, "data": [${flowJson("succeeded", 1000)}]}""", MediaType.APPLICATION_JSON)
+            )
+
+        val page = provider.listFlows("pfw_prev") as PaymentFlowPageResult.Found
+
+        assertThat(page.hasMore).isTrue()
+        assertThat(page.flows.single().metadataRequestKey).isEqualTo(REQUEST_KEY)
+        assertThat(output.all).doesNotContain(CLIENT_SECRET)
+    }
+
+    private fun refundJson(status: String) = """
+        {
+          "object": "payment_refund",
+          "id": "$REFUND_ID",
+          "livemode": false,
+          "payment_flow_id": "$FLOW_ID",
+          "amount": 1000,
+          "status": "$status",
+          "reason": null,
+          "metadata": {"order_id": "11", "payment_attempt_id": "22", "refund_attempt_id": "33", "request_key": "$REFUND_KEY"},
+          "created_at": "2026-12-12T12:25:19Z",
+          "updated_at": "2026-12-12T12:25:19Z"
+        }
+    """.trimIndent()
+
     private fun flowJson(status: String, amountReceived: Long? = null) = """
         {
           "id": "$FLOW_ID",
@@ -202,5 +337,15 @@ class PayjpPaymentFlowProviderTest {
         const val REQUEST_KEY = "ec-pa-22-6f1c"
         const val CLIENT_SECRET = "pfw_9f009c335a232ef314e01871c52f_secret_unit"
         val REQUEST = CreatePaymentFlowRequest(amountJpy = 1000, idempotencyKey = REQUEST_KEY, orderId = 11, paymentAttemptId = 22)
+        const val REFUND_ID = "pyr_9e55c9d359855d54ec2691f5511d"
+        const val REFUND_KEY = "ec-pr-33-1b2c"
+        val REFUND = CreateProviderRefundRequest(
+            paymentFlowId = FLOW_ID,
+            amountJpy = 1000,
+            idempotencyKey = REFUND_KEY,
+            orderId = 11,
+            paymentAttemptId = 22,
+            refundAttemptId = 33
+        )
     }
 }

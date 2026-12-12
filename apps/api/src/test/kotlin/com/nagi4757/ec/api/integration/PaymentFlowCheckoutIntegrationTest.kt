@@ -15,13 +15,9 @@ import com.nagi4757.ec.api.common.error.PaymentIdempotencyConflictException
 import com.nagi4757.ec.api.common.error.ResourceNotFoundException
 import com.nagi4757.ec.api.order.domain.model.ShippingAddress
 import com.nagi4757.ec.api.order.domain.repository.OrderRepository
-import com.nagi4757.ec.api.payment.application.ClientSecret
-import com.nagi4757.ec.api.payment.application.CreatePaymentFlowRequest
 import com.nagi4757.ec.api.payment.application.PaymentFlowCancelResult
 import com.nagi4757.ec.api.payment.application.PaymentFlowCreateResult
-import com.nagi4757.ec.api.payment.application.PaymentFlowLookupResult
 import com.nagi4757.ec.api.payment.application.PaymentFlowProvider
-import com.nagi4757.ec.api.payment.application.PaymentFlowSnapshot
 import com.nagi4757.ec.api.payment.application.PaymentFlowStatus
 import com.nagi4757.ec.api.payment.application.PaymentGateway
 import com.nagi4757.ec.api.payment.domain.repository.PaymentAttemptRepository
@@ -50,6 +46,7 @@ import org.springframework.context.support.GenericApplicationContext
 import org.springframework.core.type.classreading.MetadataReader
 import org.springframework.core.type.classreading.MetadataReaderFactory
 import org.springframework.dao.DataIntegrityViolationException
+import org.springframework.http.HttpMethod
 import org.springframework.http.HttpStatus
 import org.springframework.http.MediaType
 import org.springframework.jdbc.core.JdbcTemplate
@@ -57,6 +54,7 @@ import org.springframework.mock.http.client.MockClientHttpRequest
 import org.springframework.test.context.ActiveProfiles
 import org.springframework.test.web.client.ExpectedCount.once
 import org.springframework.test.web.client.MockRestServiceServer
+import org.springframework.test.web.client.match.MockRestRequestMatchers.method
 import org.springframework.test.web.client.match.MockRestRequestMatchers.requestTo
 import org.springframework.test.web.client.response.MockRestResponseCreators.withStatus
 import org.springframework.test.web.client.response.MockRestResponseCreators.withSuccess
@@ -67,12 +65,10 @@ import org.testcontainers.junit.jupiter.Container
 import org.testcontainers.junit.jupiter.Testcontainers
 import java.util.UUID
 import java.util.function.Supplier
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * The payment-flow checkout (ADR-004) against real MariaDB and Redis, with a scripted
@@ -408,6 +404,10 @@ class PaymentFlowCheckoutIntegrationTest @Autowired constructor(
         val (service, payjp) = checkoutOverHttp()
         payjp.expect(once(), requestTo("$PAYJP/v2/payment_flows"))
             .andRespond(withStatus(HttpStatus.INTERNAL_SERVER_ERROR).body(errorJson(500, "internal_error")).contentType(MediaType.APPLICATION_JSON))
+        // The status call may only look: one page of flows, with nothing of ours.
+        payjp.expect(once(), requestTo("$PAYJP/v2/payment_flows?limit=100"))
+            .andExpect(method(HttpMethod.GET))
+            .andRespond(withSuccess("""{"object": "list", "has_more": false, "data": []}""", MediaType.APPLICATION_JSON))
 
         assertThat(service.start(command)).isInstanceOf(PaymentFlowCheckout.Pending::class.java)
         val orderId = orderIdOf(command.idempotencyKey)
@@ -566,6 +566,98 @@ class PaymentFlowCheckoutIntegrationTest @Autowired constructor(
         assertThat(attemptRow(orderId)["status"]).isEqualTo("PENDING")
         assertThat(attemptRow(orderId)["external_payment_id"]).isEqualTo(started.paymentFlowId)
         assertThat(stockOf(productId)).isEqualTo(4)
+
+        cleanup(userId, productId)
+    }
+
+    @Test
+    fun `a flow whose create answer was lost is found by its create key and stored, without its secret`() {
+        val (userId, productId) = customerWithCart(stock = 5, quantity = 1)
+        val command = command(userId)
+        // The provider created the flow; what came back was a 500.
+        provider.lostCreateAnswers += PaymentFlowCreateResult.Unknown(sameKeyResendable = false)
+        assertThat(checkout.start(command)).isInstanceOf(PaymentFlowCheckout.Pending::class.java)
+        val orderId = orderIdOf(command.idempotencyKey)
+        // Newer flows of other attempts push it to the third page.
+        provider.flowPageSize = 1
+        repeat(2) { provider.injectFlow(ScriptedFlow(provider.creates.single().copy(idempotencyKey = "ec-pa-other-$it"))) }
+
+        val found = checkout.refresh(userId, orderId) as PaymentFlowCheckout.AwaitingPayment
+
+        assertThat(found.clientSecret).describedAs("a status call never hands out the secret").isNull()
+        assertThat(provider.flowListings.get()).isEqualTo(3)
+        assertThat(attemptRow(orderId)["external_payment_id"]).isEqualTo(found.paymentFlowId)
+        assertThat(provider.creates).hasSize(1)
+        // The next start looks the stored flow up and hands it out; still no create.
+        val resumed = checkout.start(command) as PaymentFlowCheckout.AwaitingPayment
+        assertThat(resumed.paymentFlowId).isEqualTo(found.paymentFlowId)
+        assertThat(resumed.clientSecret?.value).isEqualTo(provider.secretOf(found.paymentFlowId))
+        assertThat(provider.creates).hasSize(1)
+
+        cleanup(userId, productId)
+    }
+
+    @Test
+    fun `a lost flow beyond the scanned pages is not found and nothing changes`() {
+        val (userId, productId) = customerWithCart(stock = 5, quantity = 1)
+        val command = command(userId)
+        provider.lostCreateAnswers += PaymentFlowCreateResult.Unknown(sameKeyResendable = false)
+        checkout.start(command)
+        val orderId = orderIdOf(command.idempotencyKey)
+        provider.flowPageSize = 1
+        repeat(3) { provider.injectFlow(ScriptedFlow(provider.creates.single().copy(idempotencyKey = "ec-pa-other-$it"))) }
+
+        assertThat(checkout.refresh(userId, orderId)).isInstanceOf(PaymentFlowCheckout.Pending::class.java)
+
+        assertThat(provider.flowListings.get()).isEqualTo(3)
+        assertThat(attemptRow(orderId)["external_payment_id"]).isNull()
+        assertThat(attemptRow(orderId)["status"]).isEqualTo("PENDING")
+        assertThat(stockOf(productId)).isEqualTo(4)
+
+        cleanup(userId, productId)
+    }
+
+    @Test
+    fun `two flows with the create key, or one that fails a check, are left for an operator`() {
+        val (userId, productId) = customerWithCart(stock = 5, quantity = 1)
+        val command = command(userId)
+        provider.lostCreateAnswers += PaymentFlowCreateResult.Unknown(sameKeyResendable = false)
+        checkout.start(command)
+        val orderId = orderIdOf(command.idempotencyKey)
+        val lost = provider.creates.single()
+
+        val twin = provider.injectFlow(ScriptedFlow(lost))
+        assertThat(checkout.refresh(userId, orderId)).isInstanceOf(PaymentFlowCheckout.Pending::class.java)
+        assertThat(attemptRow(orderId)["external_payment_id"]).isNull()
+
+        // Only one left, but its amount is not the attempt's.
+        provider.tamper(twin) { it.copy(metadataRequestKey = "ec-pa-retired") }
+        provider.tamper(provider.flowsCarrying(lost.idempotencyKey).single()) { it.copy(amount = 999) }
+        assertThat(checkout.refresh(userId, orderId)).isInstanceOf(PaymentFlowCheckout.Pending::class.java)
+        assertThat(attemptRow(orderId)["external_payment_id"]).isNull()
+        assertThat(attemptRow(orderId)["status"]).isEqualTo("PENDING")
+        assertThat(stockOf(productId)).isEqualTo(4)
+
+        cleanup(userId, productId)
+    }
+
+    @Test
+    fun `a closed attempt is not reopened by a flow found later`() {
+        val (userId, productId) = customerWithCart(stock = 5, quantity = 1)
+        val command = command(userId)
+        provider.lostCreateAnswers += PaymentFlowCreateResult.Unknown(sameKeyResendable = false)
+        checkout.start(command)
+        val orderId = orderIdOf(command.idempotencyKey)
+        // No flow is stored, so no secret can have left: the customer may close it.
+        assertThat((checkout.cancel(userId, orderId) as PaymentFlowCheckout.Settled).result.outcome)
+            .isEqualTo(CheckoutOutcome.FAILED)
+
+        val after = checkout.refresh(userId, orderId) as PaymentFlowCheckout.Settled
+
+        assertThat(after.result.outcome).isEqualTo(CheckoutOutcome.FAILED)
+        assertThat(provider.flowListings.get()).isZero()
+        assertThat(attemptRow(orderId)["external_payment_id"]).isNull()
+        assertThat(stockOf(productId)).isEqualTo(5)
 
         cleanup(userId, productId)
     }
@@ -760,101 +852,5 @@ class PaymentFlowCheckoutIntegrationTest @Autowired constructor(
         val redis = GenericContainer<Nothing>("redis:7").apply {
             withExposedPorts(6379)
         }
-    }
-}
-
-data class ScriptedFlow(
-    val request: CreatePaymentFlowRequest,
-    val status: PaymentFlowStatus = PaymentFlowStatus.REQUIRES_PAYMENT_METHOD,
-    val amount: Long = request.amountJpy,
-    val amountReceived: Long? = null,
-    val liveMode: Boolean = false,
-    val metadataRequestKey: String = request.idempotencyKey
-)
-
-/**
- * A provider that behaves like PAY.JP did in test mode: the same key replays the same
- * flow, a cancel moves an unsettled flow to canceled and is refused otherwise, and a
- * lookup returns the flow with its client secret.
- */
-class ScriptedPaymentFlowProvider : PaymentFlowProvider {
-    override val liveMode = false
-
-    val creates = CopyOnWriteArrayList<CreatePaymentFlowRequest>()
-    val gets = CopyOnWriteArrayList<String>()
-    val cancels = CopyOnWriteArrayList<String>()
-    val seenAtSend = CopyOnWriteArrayList<Map<String, Any?>>()
-    val nextCreateAnswers = CopyOnWriteArrayList<PaymentFlowCreateResult>()
-
-    @Volatile var onCreate: (CreatePaymentFlowRequest) -> Unit = {}
-    @Volatile var createGate: CountDownLatch? = null
-    @Volatile var createEntered = CountDownLatch(1)
-    @Volatile var cancelAnswer: PaymentFlowCancelResult? = null
-    @Volatile var lookupAvailable = true
-
-    private val flows = ConcurrentHashMap<String, ScriptedFlow>()
-    private val flowByKey = ConcurrentHashMap<String, String>()
-    private val sequence = AtomicInteger()
-
-    fun reset() {
-        creates.clear(); gets.clear(); cancels.clear(); seenAtSend.clear(); nextCreateAnswers.clear()
-        onCreate = {}; createGate = null; createEntered = CountDownLatch(1)
-        cancelAnswer = null; lookupAvailable = true
-        flows.clear(); flowByKey.clear()
-    }
-
-    fun flowCount() = flows.size
-    fun statusOf(id: String) = flows.getValue(id).status
-    fun secretOf(id: String) = "${id}_secret_scripted"
-    fun setStatus(id: String, status: PaymentFlowStatus, amountReceived: Long? = null) =
-        tamper(id) { it.copy(status = status, amountReceived = amountReceived) }
-    fun tamper(id: String, change: (ScriptedFlow) -> ScriptedFlow) {
-        flows.computeIfPresent(id) { _, flow -> change(flow) }
-    }
-
-    override fun create(request: CreatePaymentFlowRequest): PaymentFlowCreateResult {
-        creates += request
-        onCreate(request)
-        createEntered.countDown()
-        createGate?.let { check(it.await(15, TimeUnit.SECONDS)) { "the test never released the create" } }
-        if (nextCreateAnswers.isNotEmpty()) return nextCreateAnswers.removeAt(0)
-        val id = flowByKey.computeIfAbsent(request.idempotencyKey) {
-            "pfw_scripted${sequence.incrementAndGet()}".also { flows[it] = ScriptedFlow(request) }
-        }
-        return PaymentFlowCreateResult.Created(snapshot(id))
-    }
-
-    override fun get(paymentFlowId: String): PaymentFlowLookupResult {
-        gets += paymentFlowId
-        if (!lookupAvailable || !flows.containsKey(paymentFlowId)) return PaymentFlowLookupResult.Unavailable
-        return PaymentFlowLookupResult.Found(snapshot(paymentFlowId))
-    }
-
-    override fun cancel(paymentFlowId: String, idempotencyKey: String): PaymentFlowCancelResult {
-        cancels += paymentFlowId
-        cancelAnswer?.let { return it }
-        val flow = flows[paymentFlowId] ?: return PaymentFlowCancelResult.REFUSED
-        if (flow.status == PaymentFlowStatus.SUCCEEDED || flow.status == PaymentFlowStatus.CANCELED) {
-            return PaymentFlowCancelResult.REFUSED
-        }
-        flows[paymentFlowId] = flow.copy(status = PaymentFlowStatus.CANCELED)
-        return PaymentFlowCancelResult.ACCEPTED
-    }
-
-    private fun snapshot(id: String): PaymentFlowSnapshot {
-        val flow = flows.getValue(id)
-        return PaymentFlowSnapshot(
-            id = id,
-            liveMode = flow.liveMode,
-            amount = flow.amount,
-            amountReceived = flow.amountReceived,
-            currency = "jpy",
-            captureMethod = "automatic",
-            status = flow.status,
-            metadataOrderId = flow.request.orderId.toString(),
-            metadataPaymentAttemptId = flow.request.paymentAttemptId.toString(),
-            metadataRequestKey = flow.metadataRequestKey,
-            clientSecret = ClientSecret(secretOf(id))
-        )
     }
 }

@@ -15,6 +15,9 @@
         <result property="orderStatusBefore" column="order_status_before"/>
         <result property="createdAt" column="created_at"/>
         <result property="updatedAt" column="updated_at"/>
+        <result property="providerRequestKey" column="provider_request_key"/>
+        <result property="providerRequestSentAt" column="provider_request_sent_at"/>
+        <result property="providerRequestState" column="provider_request_state"/>
     </resultMap>
 
     <sql id="refundAttemptColumns">
@@ -28,7 +31,10 @@
         external_refund_id,
         order_status_before,
         created_at,
-        updated_at
+        updated_at,
+        provider_request_key,
+        provider_request_sent_at,
+        provider_request_state
     </sql>
 
     <insert id="insertRefundAttempt" useGeneratedKeys="true" keyProperty="id">
@@ -126,6 +132,54 @@
               status = 'PENDING'
               OR (status = 'UNKNOWN' AND #{status} IN ('REFUNDED', 'UNKNOWN'))
           )
+    </update>
+
+    <!--
+        FAILED from evidence about the original refund itself (PAY.JP only): its
+        refund object, found by id or by our exact metadata, says failed or
+        canceled, or the provider refused the very key the original was sent
+        with. Unlike updateRefundAttemptResult this may leave UNKNOWN, which is
+        why it is a statement of its own and never used for a gateway answer.
+    -->
+    <update id="updateProviderFailure">
+        UPDATE refund_attempts
+        SET status = 'FAILED',
+            external_refund_id = COALESCE(NULLIF(TRIM(#{externalRefundId}), ''), external_refund_id)
+        WHERE id = #{id}
+          AND status IN ('PENDING', 'UNKNOWN')
+    </update>
+
+    <!--
+        Claims the refund request for one caller, as updateProviderRequestClaim on
+        payment_attempts does for a payment flow. Only while the attempt is open and
+        no refund id is recorded: once one is known, the refund is looked up by it
+        and never requested again. A row left in SENT stays unsendable.
+    -->
+    <update id="updateProviderRequestClaim">
+        UPDATE refund_attempts
+        SET provider_request_key = COALESCE(provider_request_key, #{requestKey}),
+            provider_request_sent_at = COALESCE(provider_request_sent_at, CURRENT_TIMESTAMP(6)),
+            provider_request_state = 'SENT'
+        WHERE id = #{id}
+          AND status IN ('PENDING', 'UNKNOWN')
+          AND external_refund_id IS NULL
+          AND (provider_request_state IS NULL OR provider_request_state = 'RESENDABLE')
+          AND (provider_request_sent_at IS NULL
+               OR provider_request_sent_at > CURRENT_TIMESTAMP(6) - INTERVAL 23 HOUR)
+    </update>
+
+    <update id="updateProviderRequestResendable">
+        UPDATE refund_attempts
+        SET provider_request_state = 'RESENDABLE'
+        WHERE id = #{id}
+          AND provider_request_state = 'SENT'
+    </update>
+
+    <!-- Terminal for sending: no statement moves a row out of BLOCKED. -->
+    <update id="updateProviderRequestBlocked">
+        UPDATE refund_attempts
+        SET provider_request_state = 'BLOCKED'
+        WHERE id = #{id}
     </update>
 
 </mapper>

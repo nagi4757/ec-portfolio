@@ -12,9 +12,10 @@ import org.springframework.web.client.RestClient
  * Binds the PAY.JP payment-flow client only when `app.payment.provider=payjp`. Every
  * profile in this repository sets `mock`, so nothing here is active unless asked for.
  *
- * Refunds through PAY.JP are the next step (ADR-004); until then no PaymentGateway
- * exists for this provider and the application refuses to start with it, through the
- * existing PaymentGatewayPresenceCheck.
+ * Payments and full refunds through PAY.JP exist on the server, but the browser
+ * checkout (payments.js) and webhooks do not yet (ADR-004). Until they do, no
+ * PaymentGateway exists for this provider and the application refuses to start with
+ * it, through the existing PaymentGatewayPresenceCheck; only tests supply one.
  */
 @Configuration
 @ConditionalOnProperty(prefix = "app.payment", name = ["provider"], havingValue = "payjp")

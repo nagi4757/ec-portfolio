@@ -1,0 +1,246 @@
+package com.nagi4757.ec.api.refund.application
+
+import com.nagi4757.ec.api.payment.application.CreateProviderRefundRequest
+import com.nagi4757.ec.api.payment.application.PaymentFlowLookupResult
+import com.nagi4757.ec.api.payment.application.PaymentFlowProvider
+import com.nagi4757.ec.api.payment.application.PaymentFlowStatus
+import com.nagi4757.ec.api.payment.application.PaymentFlowVerification
+import com.nagi4757.ec.api.payment.application.ProviderRefundCreateResult
+import com.nagi4757.ec.api.payment.application.ProviderRefundListResult
+import com.nagi4757.ec.api.payment.application.ProviderRefundLookupResult
+import com.nagi4757.ec.api.payment.application.ProviderRefundSnapshot
+import com.nagi4757.ec.api.payment.application.ProviderRefundStatus
+import com.nagi4757.ec.api.payment.application.RefundPaymentResult
+import com.nagi4757.ec.api.payment.application.RefundPaymentStatus
+import com.nagi4757.ec.api.payment.domain.model.PaymentAttempt
+import com.nagi4757.ec.api.refund.domain.model.RefundAttempt
+import com.nagi4757.ec.api.refund.domain.repository.RefundAttemptRepository
+import org.slf4j.LoggerFactory
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty
+import org.springframework.stereotype.Service
+import java.util.UUID
+
+/**
+ * Returns the money for a PAY.JP charge, in full, and finds out what happened
+ * (ADR-004 B4). The step between R1 and R3 of [RefundCoordinator] for a charge whose
+ * provider is PAY.JP; R2 ([RefundResultService]) stays the only write of an outcome.
+ *
+ * The provider's refund object decides, never the flow: a refunded flow stays
+ * `succeeded`. In order:
+ *
+ * 1. A refund id is stored: `GET` it.
+ * 2. A request was sent before but no id came back: look among the flow's refunds
+ *    for exactly one carrying this attempt's metadata. This runs even when sending is
+ *    blocked, so a refund whose answer was lost is recovered without sending.
+ * 3. Otherwise, after checking the flow itself (id, amount, amount received,
+ *    currency, capture method, live mode, its metadata, `succeeded`), claim the send
+ *    and request the refund with the key stored on the attempt.
+ *
+ * Anything that cannot be decided (a failed lookup, several candidates, a refund on
+ * the flow that is not ours, a mismatch) changes nothing and sends nothing: the
+ * attempt stays unresolved, its order stays in REFUND_PENDING, and an operator
+ * resolves it. Time alone never turns an unknown refund into a failure.
+ *
+ * No transaction of its own: provider calls stay outside every transaction.
+ */
+@Service
+@ConditionalOnProperty(prefix = "app.payment", name = ["provider"], havingValue = "payjp")
+class PaymentFlowRefundService(
+    private val refundAttemptRepository: RefundAttemptRepository,
+    private val resultService: RefundResultService,
+    private val provider: PaymentFlowProvider
+) {
+    private val log = LoggerFactory.getLogger(javaClass)
+
+    /** Moves the attempt as far as the provider's answers allow and returns it as it now stands. */
+    fun drive(attempt: RefundAttempt, charge: PaymentAttempt): RefundAttempt {
+        val flowId = requireNotNull(charge.externalPaymentId)
+
+        attempt.externalRefundId?.let { refundId ->
+            return when (val lookup = provider.getRefund(refundId)) {
+                is ProviderRefundLookupResult.Found -> apply(attempt, charge, lookup.refund, refundId, fromCreate = false)
+                ProviderRefundLookupResult.Unavailable -> attempt
+            }
+        }
+
+        if (attempt.providerRequestState != null) {
+            when (val found = findOnFlow(attempt, flowId)) {
+                is OnFlow.Ours -> return apply(attempt, charge, found.refund, null, fromCreate = false)
+                OnFlow.Undecidable -> return attempt
+                OnFlow.None -> Unit
+            }
+        }
+
+        return send(attempt, charge, flowId)
+    }
+
+    private fun send(attempt: RefundAttempt, charge: PaymentAttempt, flowId: String): RefundAttempt {
+        val attemptId = requireNotNull(attempt.id)
+        if (!flowIsRefundable(attemptId, charge, flowId)) return attempt
+
+        val claim = refundAttemptRepository.claimProviderRequest(attemptId, newRequestKey(attemptId))
+        val current = claim.attempt
+        if (!claim.granted) {
+            // Another request owns the send, the last answer must not be replayed,
+            // a refund id is already known, or the provider may no longer keep the
+            // key. Nothing is sent and the key is never replaced.
+            log.warn(
+                "Refund request for attempt {} is not sent (status {}, state {}, first sent {})",
+                attemptId,
+                current.status,
+                current.providerRequestState,
+                current.providerRequestSentAt
+            )
+            return current
+        }
+
+        val result = provider.createRefund(
+            CreateProviderRefundRequest(
+                paymentFlowId = flowId,
+                amountJpy = current.amountJpy,
+                idempotencyKey = requireNotNull(current.providerRequestKey),
+                orderId = current.orderId,
+                paymentAttemptId = requireNotNull(charge.id),
+                refundAttemptId = attemptId
+            )
+        )
+        return when (result) {
+            is ProviderRefundCreateResult.Created -> apply(current, charge, result.refund, null, fromCreate = true)
+            is ProviderRefundCreateResult.Unknown -> {
+                if (result.sameKeyResendable) {
+                    refundAttemptRepository.markProviderRequestResendable(attemptId)
+                } else {
+                    refundAttemptRepository.blockProviderRequest(attemptId)
+                }
+                log.warn(
+                    "Refund request for attempt {} has no known outcome (same key resendable: {})",
+                    attemptId,
+                    result.sameKeyResendable
+                )
+                record(attemptId, RefundPaymentStatus.REFUND_UNKNOWN, null)
+            }
+            is ProviderRefundCreateResult.Rejected -> rejected(current, charge, flowId, result.code)
+        }
+    }
+
+    /**
+     * The provider refused the request. Its answer is stored under the key and would
+     * only be replayed, so nothing is sent again. `already_refunded` and
+     * `refund_exceeds_payment` say the flow was refunded by something; that is never
+     * this attempt's success, so only a refund of ours found on the flow may decide.
+     */
+    private fun rejected(attempt: RefundAttempt, charge: PaymentAttempt, flowId: String, code: String?): RefundAttempt {
+        val attemptId = requireNotNull(attempt.id)
+        refundAttemptRepository.blockProviderRequest(attemptId)
+        if (code in FLOW_ALREADY_REFUNDED) {
+            val found = findOnFlow(attempt, flowId)
+            if (found is OnFlow.Ours) return apply(attempt, charge, found.refund, null, fromCreate = false)
+            log.error(
+                "Refund request for attempt {} was refused ({}): the flow is already refunded; left for an operator",
+                attemptId,
+                code
+            )
+            return record(attemptId, RefundPaymentStatus.REFUND_UNKNOWN, null)
+        }
+        // Any other refusal of the key this attempt was sent with: no refund exists
+        // for it, so the original refund failed.
+        log.warn("Refund request for attempt {} was refused by the provider ({})", attemptId, code)
+        return resultService.recordProviderFailure(attemptId, null).attempt
+    }
+
+    private fun apply(
+        attempt: RefundAttempt,
+        charge: PaymentAttempt,
+        refund: ProviderRefundSnapshot,
+        expectedRefundId: String?,
+        fromCreate: Boolean
+    ): RefundAttempt {
+        val attemptId = requireNotNull(attempt.id)
+        val problems = ProviderRefundVerification.mismatches(refund, attempt, charge, expectedRefundId, provider.liveMode)
+        if (problems.isNotEmpty()) {
+            log.error(
+                "Refund {} for attempt {} failed the checks {}; nothing recorded, left for an operator",
+                refund.id,
+                attemptId,
+                problems
+            )
+            if (!fromCreate) return attempt
+            // Something was refunded in answer to our request, but not what we asked
+            // for. Never sent again, and held as unresolved.
+            refundAttemptRepository.blockProviderRequest(attemptId)
+            return record(attemptId, RefundPaymentStatus.REFUND_UNKNOWN, null)
+        }
+
+        return when (refund.status) {
+            ProviderRefundStatus.SUCCEEDED -> record(attemptId, RefundPaymentStatus.REFUNDED, refund.id)
+            // Not a success yet. The id is kept so the next look is a GET.
+            ProviderRefundStatus.PENDING, ProviderRefundStatus.REQUIRES_ACTION ->
+                record(attemptId, RefundPaymentStatus.REFUND_UNKNOWN, refund.id)
+            ProviderRefundStatus.FAILED, ProviderRefundStatus.CANCELED ->
+                resultService.recordProviderFailure(attemptId, refund.id).attempt
+            ProviderRefundStatus.UNKNOWN -> {
+                log.error("Refund {} for attempt {} has a status this code does not know", refund.id, attemptId)
+                record(attemptId, RefundPaymentStatus.REFUND_UNKNOWN, refund.id)
+            }
+        }
+    }
+
+    /**
+     * Exactly one refund of this attempt on the flow, matched on our metadata. Any
+     * refund on the flow that is not ours and may have moved money makes the
+     * question undecidable: something else refunded this payment.
+     */
+    private fun findOnFlow(attempt: RefundAttempt, flowId: String): OnFlow {
+        val listed = provider.listRefunds(flowId) as? ProviderRefundListResult.Found ?: return OnFlow.Undecidable
+        val attemptId = requireNotNull(attempt.id)
+        if (listed.hasMore) {
+            log.error("Payment flow {} has more refunds than one page; attempt {} left for an operator", flowId, attemptId)
+            return OnFlow.Undecidable
+        }
+        val (ours, others) = listed.refunds.partition { it.metadataRefundAttemptId == attemptId.toString() }
+        val foreign = others.filter { it.status != ProviderRefundStatus.FAILED && it.status != ProviderRefundStatus.CANCELED }
+        if (foreign.isNotEmpty() || ours.size > 1) {
+            log.error(
+                "Payment flow {} holds {} refunds of attempt {} and {} other refunds that may have moved money; " +
+                    "left for an operator",
+                flowId,
+                ours.size,
+                attemptId,
+                foreign.size
+            )
+            return OnFlow.Undecidable
+        }
+        return ours.singleOrNull()?.let { OnFlow.Ours(it) } ?: OnFlow.None
+    }
+
+    /** The charge's flow, as the provider sees it now, still matches what we refund. */
+    private fun flowIsRefundable(attemptId: Long, charge: PaymentAttempt, flowId: String): Boolean {
+        val flow = when (val lookup = provider.get(flowId)) {
+            is PaymentFlowLookupResult.Found -> lookup.flow
+            PaymentFlowLookupResult.Unavailable -> return false
+        }
+        val problems = PaymentFlowVerification.mismatches(flow, charge, flowId, provider.liveMode)
+            .let { if (flow.status != PaymentFlowStatus.SUCCEEDED) it + "status ${flow.status}" else it }
+        if (problems.isNotEmpty()) {
+            log.error("Payment flow {} for refund attempt {} failed the checks {}; nothing sent", flowId, attemptId, problems)
+            return false
+        }
+        return true
+    }
+
+    private fun record(attemptId: Long, status: RefundPaymentStatus, refundId: String?): RefundAttempt =
+        resultService.record(attemptId, RefundPaymentResult(status, refundId)).attempt
+
+    /** As for a payment flow: readable for an operator, unique across databases. */
+    private fun newRequestKey(attemptId: Long): String = "ec-pr-$attemptId-${UUID.randomUUID()}"
+
+    private sealed interface OnFlow {
+        data class Ours(val refund: ProviderRefundSnapshot) : OnFlow
+        data object None : OnFlow
+        data object Undecidable : OnFlow
+    }
+
+    private companion object {
+        val FLOW_ALREADY_REFUNDED = setOf("already_refunded", "refund_exceeds_payment")
+    }
+}

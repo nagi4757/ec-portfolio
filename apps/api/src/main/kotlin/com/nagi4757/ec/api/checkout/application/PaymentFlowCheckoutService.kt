@@ -11,6 +11,7 @@ import com.nagi4757.ec.api.payment.application.ClientSecret
 import com.nagi4757.ec.api.payment.application.CreatePaymentFlowRequest
 import com.nagi4757.ec.api.payment.application.PaymentFlowCreateResult
 import com.nagi4757.ec.api.payment.application.PaymentFlowLookupResult
+import com.nagi4757.ec.api.payment.application.PaymentFlowPageResult
 import com.nagi4757.ec.api.payment.application.PaymentFlowProvider
 import com.nagi4757.ec.api.payment.application.PaymentFlowSnapshot
 import com.nagi4757.ec.api.payment.application.PaymentFlowStatus
@@ -82,14 +83,17 @@ class PaymentFlowCheckoutService(
         return decide(order, attempt, flowId, handOut = true)
     }
 
-    /** The server's own lookup; never returns a client secret. */
+    /**
+     * The server's own lookup; never returns a client secret. Without a stored flow id
+     * it looks for a flow whose create answer was lost ([findLostFlow]).
+     */
     fun refresh(userId: Long, orderId: Long): PaymentFlowCheckout {
         val (order, attempt) = owned(userId, orderId)
         if (attempt.status.isTerminal()) {
             return PaymentFlowCheckout.Settled(settlement.finalizeAndReport(order, attempt.status))
         }
         val flowId = attempt.externalPaymentId
-            ?: return PaymentFlowCheckout.Pending(order)
+            ?: return findLostFlow(order, attempt)
         return decide(order, attempt, flowId, handOut = false)
     }
 
@@ -188,7 +192,7 @@ class PaymentFlowCheckoutService(
                 )
             )
         ) {
-            is PaymentFlowCreateResult.Created -> adopt(order, current, created.flow)
+            is PaymentFlowCreateResult.Created -> adopt(order, current, created.flow, handOut = true)
             is PaymentFlowCreateResult.Unknown -> {
                 // Recorded before anything is returned. A late answer or another
                 // request cannot undo a block: nothing moves a row out of BLOCKED.
@@ -213,6 +217,40 @@ class PaymentFlowCheckoutService(
      * paid. Closing goes through the same fence as a cancel, so a flow stored by a
      * concurrent request is never overridden.
      */
+    /**
+     * Finds a flow created for this attempt whose answer never arrived (ADR-004 B2,
+     * unknown creation). The provider cannot filter on metadata, so up to
+     * [LOST_FLOW_SCAN_PAGES] pages of flows are read, newest first, and matched on the
+     * create key the flow carries. Exactly one match is checked like any other flow
+     * and stored through the same fence as a create answer; none, several, or one that
+     * fails a check changes nothing. A settled attempt never gets here, so nothing is
+     * reopened.
+     */
+    private fun findLostFlow(order: Order, attempt: PaymentAttempt): PaymentFlowCheckout {
+        // Never sent: there is nothing to find.
+        val requestKey = attempt.providerRequestKey ?: return PaymentFlowCheckout.Pending(order)
+        val matches = mutableListOf<PaymentFlowSnapshot>()
+        var after: String? = null
+        for (page in 1..LOST_FLOW_SCAN_PAGES) {
+            val listed = provider.listFlows(after) as? PaymentFlowPageResult.Found
+                ?: return PaymentFlowCheckout.Pending(order)
+            matches += listed.flows.filter { it.metadataRequestKey == requestKey }
+            if (!listed.hasMore || listed.flows.isEmpty()) break
+            after = listed.flows.last().id
+        }
+        return when (matches.size) {
+            0 -> {
+                log.info("No payment flow for attempt {} in the newest {} pages", attempt.id, LOST_FLOW_SCAN_PAGES)
+                PaymentFlowCheckout.Pending(order)
+            }
+            1 -> adopt(order, attempt, matches.single(), handOut = false)
+            else -> {
+                log.error("{} payment flows carry the create key of attempt {}; left for an operator", matches.size, attempt.id)
+                PaymentFlowCheckout.Pending(order)
+            }
+        }
+    }
+
     private fun closeRejected(order: Order, attempt: PaymentAttempt, code: String?): PaymentFlowCheckout {
         val attemptId = requireNotNull(attempt.id)
         log.error("Create for attempt {} was refused by the provider ({}); closing the attempt", attemptId, code)
@@ -229,7 +267,12 @@ class PaymentFlowCheckoutService(
         return decide(order, current, flowId, handOut = false)
     }
 
-    private fun adopt(order: Order, attempt: PaymentAttempt, flow: PaymentFlowSnapshot): PaymentFlowCheckout {
+    private fun adopt(
+        order: Order,
+        attempt: PaymentAttempt,
+        flow: PaymentFlowSnapshot,
+        handOut: Boolean
+    ): PaymentFlowCheckout {
         val attemptId = requireNotNull(attempt.id)
         val problems = PaymentFlowVerification.mismatches(flow, attempt, expectedFlowId = null, provider.liveMode)
         if (problems.isNotEmpty()) {
@@ -241,11 +284,11 @@ class PaymentFlowCheckoutService(
         return when (record.outcome) {
             ProviderPaymentIdOutcome.RECORDED, ProviderPaymentIdOutcome.ALREADY_RECORDED -> {
                 val secret = flow.clientSecret
-                if (flow.status.isPayableInBrowser() && secret != null) {
-                    PaymentFlowCheckout.AwaitingPayment(order, flow.id, secret)
+                if (flow.status.isPayableInBrowser() && (secret != null || !handOut)) {
+                    PaymentFlowCheckout.AwaitingPayment(order, flow.id, secret.takeIf { handOut })
                 } else {
                     // Only a server lookup decides anything but "pay now".
-                    decide(order, record.attempt, flow.id, handOut = true)
+                    decide(order, record.attempt, flow.id, handOut)
                 }
             }
             ProviderPaymentIdOutcome.CONFLICT -> {
@@ -316,6 +359,11 @@ class PaymentFlowCheckoutService(
     private fun newRequestKey(attemptId: Long): String = "ec-pa-$attemptId-${UUID.randomUUID()}"
 
     private fun cancelKey(attemptId: Long): String = "ec-pc-$attemptId-${UUID.randomUUID()}"
+
+    private companion object {
+        /** 100 flows a page: a bounded look-back, at most three requests per status call. */
+        const val LOST_FLOW_SCAN_PAGES = 3
+    }
 }
 
 /** What a payment-flow checkout call decided. */
