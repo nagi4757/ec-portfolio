@@ -8,6 +8,7 @@ import com.nagi4757.ec.api.checkout.application.CheckoutCommand
 import com.nagi4757.ec.api.checkout.application.CheckoutCoordinator
 import com.nagi4757.ec.api.checkout.application.CheckoutOutcome
 import com.nagi4757.ec.api.checkout.application.CheckoutResult
+import com.nagi4757.ec.api.checkout.application.PaymentFlowCheckoutService
 import com.nagi4757.ec.api.checkout.presentation.CheckoutController
 import com.nagi4757.ec.api.common.error.GlobalExceptionHandler
 import com.nagi4757.ec.api.common.logging.CorrelationIdFilter
@@ -27,6 +28,7 @@ import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import org.mockito.Mockito.mock
 import org.mockito.Mockito.`when`
+import org.springframework.beans.factory.support.DefaultListableBeanFactory
 import org.springframework.http.MediaType
 import org.springframework.security.core.Authentication
 import org.springframework.security.core.context.SecurityContextHolder
@@ -54,7 +56,11 @@ class HttpSuccessStatusContractTest {
                 CategoryAdminController(categoryService),
                 ProductAdminController(productService),
                 OrderUserController(orderService),
-                CheckoutController(checkoutCoordinator)
+                CheckoutController(
+                    checkoutCoordinator,
+                    // The mock provider: no payment-flow checkout is registered.
+                    DefaultListableBeanFactory().getBeanProvider(PaymentFlowCheckoutService::class.java)
+                )
             )
             .setControllerAdvice(GlobalExceptionHandler())
             .addFilters<StandaloneMockMvcBuilder>(CorrelationIdFilter())

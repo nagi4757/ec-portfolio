@@ -3,6 +3,7 @@ package com.nagi4757.ec.api.checkout.presentation
 import com.nagi4757.ec.api.checkout.application.CheckoutCommand
 import com.nagi4757.ec.api.checkout.application.CheckoutCoordinator
 import com.nagi4757.ec.api.checkout.application.CheckoutOutcome
+import com.nagi4757.ec.api.checkout.application.PaymentFlowCheckoutService
 import com.nagi4757.ec.api.common.config.ApiErrorCodes
 import com.nagi4757.ec.api.common.config.OpenApiConfig
 import com.nagi4757.ec.api.common.error.ApiErrorCode
@@ -19,6 +20,7 @@ import io.swagger.v3.oas.annotations.tags.Tag
 import jakarta.validation.Valid
 import jakarta.validation.constraints.NotBlank
 import jakarta.validation.constraints.Size
+import org.springframework.beans.factory.ObjectProvider
 import org.springframework.http.HttpStatus
 import org.springframework.http.ResponseEntity
 import org.springframework.security.core.context.SecurityContextHolder
@@ -41,7 +43,9 @@ import org.springframework.web.server.ResponseStatusException
 @SecurityRequirement(name = OpenApiConfig.BEARER_AUTH_NAME)
 @ApiErrorCodes(ApiErrorCode.UNAUTHORIZED)
 class CheckoutController(
-    private val checkoutCoordinator: CheckoutCoordinator
+    private val checkoutCoordinator: CheckoutCoordinator,
+    /** Present only with `app.payment.provider=payjp`: the customer then pays in the browser. */
+    private val paymentFlowCheckout: ObjectProvider<PaymentFlowCheckoutService>
 ) {
     @PostMapping
     @Operation(
@@ -51,6 +55,12 @@ class CheckoutController(
     )
     @ApiResponses(
         ApiResponse(responseCode = "201", description = "Charged and confirmed"),
+        ApiResponse(
+            responseCode = "200",
+            description = "PAY.JP only (app.payment.provider=payjp): the order is reserved and the " +
+                "browser pays the returned payment flow. The client secret is returned once, with " +
+                "Cache-Control: no-store, and must not be stored or logged."
+        ),
         ApiResponse(
             responseCode = "202",
             description = "The gateway did not confirm the charge. The order is reserved " +
@@ -76,14 +86,17 @@ class CheckoutController(
         idempotencyKey: String,
         @Valid @RequestBody request: CheckoutRequest
     ): ResponseEntity<CheckoutResponse> {
-        val result = checkoutCoordinator.checkout(
-            CheckoutCommand(
-                userId = currentUserId(),
-                shippingAddress = request.shippingAddress.toDomain(),
-                paymentMethodId = request.paymentMethodId,
-                idempotencyKey = idempotencyKey
-            )
+        val command = CheckoutCommand(
+            userId = currentUserId(),
+            shippingAddress = request.shippingAddress.toDomain(),
+            paymentMethodId = request.paymentMethodId,
+            idempotencyKey = idempotencyKey
         )
+        paymentFlowCheckout.ifAvailable?.let { service ->
+            return service.start(command).toResponseEntity(PaymentFlowCall.START)
+        }
+
+        val result = checkoutCoordinator.checkout(command)
 
         val body = CheckoutResponse(
             outcome = result.outcome.name,
@@ -103,6 +116,8 @@ class CheckoutController(
             CheckoutOutcome.PENDING_CONFIRMATION -> ResponseEntity.accepted().body(body)
             CheckoutOutcome.DECLINED -> throw PaymentDeclinedException()
             CheckoutOutcome.FAILED -> throw PaymentFailedException()
+            CheckoutOutcome.AWAITING_PAYMENT, CheckoutOutcome.CANCELLED ->
+                error("The gateway checkout does not produce ${result.outcome}")
         }
     }
 

@@ -52,5 +52,14 @@ enum class CheckoutOutcome {
      * stock so it can be reconciled; it is never silently cancelled, because the
      * charge may well have succeeded.
      */
-    PENDING_CONFIRMATION
+    PENDING_CONFIRMATION,
+
+    /**
+     * The customer pays in the browser against a payment flow (PAY.JP). The order is
+     * reserved and holds its stock until the server's own lookup settles the flow.
+     */
+    AWAITING_PAYMENT,
+
+    /** The customer abandoned the payment; the flow was cancelled and the stock returned. */
+    CANCELLED
 }
