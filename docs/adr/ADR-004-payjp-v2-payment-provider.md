@@ -92,6 +92,20 @@ New attempt columns (one migration, see Database): `provider`, `provider_request
 
 A repeated step 1 for an open attempt with a stored flow id calls `GET /v2/payment_flows/{id}` and returns the `client_secret` from it (the specification forbids storing it).
 
+**Concurrency rules.** The row lock orders database writes; it does not make the HTTP response atomic with them. A response can still be on its way after the lock is released, so:
+
+- Once T2a committed a flow id, that flow is treated as payable, whether or not its `client_secret` reached a browser.
+- An attempt with a stored flow id is closed only by "cancel, then GET". Its stock is restored only when the GET shows `canceled`; `succeeded` is recorded as a payment.
+- While that flow is not terminal, no new flow is created for the attempt.
+- An attempt with no stored flow id can be closed, because no `client_secret` of it can have left: step 5 needs the stored id.
+
+The implementation tests these races:
+
+- two concurrent step 1 calls;
+- a create answer arriving after the close;
+- a close between T2a and the response;
+- a close while a confirm is in progress (decided by the final GET).
+
 **Unknown creation** (timeout, 5xx, connection error; no flow id):
 
 - 502 / 503 / 504 / network / `idempotency_timeout`: re-send with the same key while `provider_request_sent_at` is under 24 hours old. Keys are never shared between operations: in test mode the same key on another endpoint was processed as a new request, and its stored answer would then be replayed for that endpoint.
