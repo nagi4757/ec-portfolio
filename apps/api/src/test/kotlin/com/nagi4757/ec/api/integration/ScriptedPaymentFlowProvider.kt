@@ -88,12 +88,18 @@ class ScriptedPaymentFlowProvider : PaymentFlowProvider {
     @Volatile var lookupAvailable = true
     @Volatile var flowPageSize = 100
 
+    /** Replaces a page of the flow list, by its cursor; null keeps the provider's page. */
+    @Volatile var flowPageOverride: (String?) -> PaymentFlowPageResult? = { null }
+
     /** Runs after the provider created the refund, before any answer leaves. */
     @Volatile var afterRefundCreated: (ProviderRefundSnapshot) -> Unit = {}
     @Volatile var refundGate: CountDownLatch? = null
     @Volatile var refundEntered = CountDownLatch(1)
     @Volatile var refundStatusOnCreate = ProviderRefundStatus.SUCCEEDED
     @Volatile var refundLookupAvailable = true
+
+    /** Replaces the answer of the flow's refund list. */
+    @Volatile var refundListOverride: ProviderRefundListResult? = null
 
     private val flows = ConcurrentHashMap<String, ScriptedFlow>()
     private val flowByKey = ConcurrentHashMap<String, String>()
@@ -108,9 +114,9 @@ class ScriptedPaymentFlowProvider : PaymentFlowProvider {
         refundCreates.clear(); refundGets.clear(); refundListings.clear()
         nextRefundAnswers.clear(); lostRefundAnswers.clear()
         onCreate = {}; createGate = null; createEntered = CountDownLatch(1)
-        cancelAnswer = null; lookupAvailable = true; flowPageSize = 100
+        cancelAnswer = null; lookupAvailable = true; flowPageSize = 100; flowPageOverride = { null }
         afterRefundCreated = {}; refundGate = null; refundEntered = CountDownLatch(1)
-        refundStatusOnCreate = ProviderRefundStatus.SUCCEEDED; refundLookupAvailable = true
+        refundStatusOnCreate = ProviderRefundStatus.SUCCEEDED; refundLookupAvailable = true; refundListOverride = null
         flows.clear(); flowByKey.clear(); refunds.clear(); refundByKey.clear()
     }
 
@@ -176,6 +182,12 @@ class ScriptedPaymentFlowProvider : PaymentFlowProvider {
     override fun listFlows(startingAfter: String?): PaymentFlowPageResult {
         flowListings.incrementAndGet()
         if (!lookupAvailable) return PaymentFlowPageResult.Unavailable
+        flowPageOverride(startingAfter)?.let { return it }
+        return listFlowsUnscripted(startingAfter)
+    }
+
+    /** The provider's own page, without the script. */
+    fun listFlowsUnscripted(startingAfter: String?): PaymentFlowPageResult {
         val newestFirst = flows.entries.sortedByDescending { it.value.sequence }.map { it.key }
         val from = startingAfter?.let { newestFirst.indexOf(it) + 1 } ?: 0
         val page = newestFirst.drop(from).take(flowPageSize)
@@ -221,6 +233,7 @@ class ScriptedPaymentFlowProvider : PaymentFlowProvider {
     override fun listRefunds(paymentFlowId: String): ProviderRefundListResult {
         refundListings += paymentFlowId
         if (!refundLookupAvailable) return ProviderRefundListResult.Unavailable
+        refundListOverride?.let { return it }
         return ProviderRefundListResult.Found(refundsOf(paymentFlowId).map { refundSnapshot(it.id) }, hasMore = false)
     }
 

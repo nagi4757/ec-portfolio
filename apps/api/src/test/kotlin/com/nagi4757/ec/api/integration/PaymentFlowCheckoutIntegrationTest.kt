@@ -17,6 +17,7 @@ import com.nagi4757.ec.api.order.domain.model.ShippingAddress
 import com.nagi4757.ec.api.order.domain.repository.OrderRepository
 import com.nagi4757.ec.api.payment.application.PaymentFlowCancelResult
 import com.nagi4757.ec.api.payment.application.PaymentFlowCreateResult
+import com.nagi4757.ec.api.payment.application.PaymentFlowPageResult
 import com.nagi4757.ec.api.payment.application.PaymentFlowProvider
 import com.nagi4757.ec.api.payment.application.PaymentFlowStatus
 import com.nagi4757.ec.api.payment.application.PaymentGateway
@@ -637,6 +638,54 @@ class PaymentFlowCheckoutIntegrationTest @Autowired constructor(
         assertThat(attemptRow(orderId)["external_payment_id"]).isNull()
         assertThat(attemptRow(orderId)["status"]).isEqualTo("PENDING")
         assertThat(stockOf(productId)).isEqualTo(4)
+
+        cleanup(userId, productId)
+    }
+
+    @Test
+    fun `a flow list that cannot be paged through adopts nothing`() {
+        val (userId, productId) = customerWithCart(stock = 5, quantity = 1)
+        val command = command(userId)
+        provider.lostCreateAnswers += PaymentFlowCreateResult.Unknown(sameKeyResendable = false)
+        checkout.start(command)
+        val orderId = orderIdOf(command.idempotencyKey)
+        val lost = provider.flowsCarrying(provider.creates.single().idempotencyKey).single()
+        provider.flowPageSize = 1
+        provider.injectFlow(ScriptedFlow(provider.creates.single().copy(idempotencyKey = "ec-pa-other")))
+
+        // The second page promises more but is empty.
+        provider.flowPageOverride = { after -> if (after == null) null else PaymentFlowPageResult.Found(emptyList(), hasMore = true) }
+        assertThat(checkout.refresh(userId, orderId)).isInstanceOf(PaymentFlowCheckout.Pending::class.java)
+        // The second page repeats the first.
+        provider.flowPageOverride = { after -> if (after == null) null else provider.listFlowsUnscripted(null) }
+        assertThat(checkout.refresh(userId, orderId)).isInstanceOf(PaymentFlowCheckout.Pending::class.java)
+
+        assertThat(attemptRow(orderId)["external_payment_id"]).isNull()
+        provider.flowPageOverride = { null }
+        assertThat((checkout.refresh(userId, orderId) as PaymentFlowCheckout.AwaitingPayment).paymentFlowId).isEqualTo(lost)
+
+        cleanup(userId, productId)
+    }
+
+    @Test
+    fun `a create re-send refused after a lost answer closes the attempt, and its lost flow is never handed out`() {
+        val (userId, productId) = customerWithCart(stock = 5, quantity = 1)
+        val command = command(userId)
+        // The original created a flow; its answer was lost.
+        provider.lostCreateAnswers += PaymentFlowCreateResult.Unknown(sameKeyResendable = true)
+        checkout.start(command)
+        val orderId = orderIdOf(command.idempotencyKey)
+        provider.nextCreateAnswers += PaymentFlowCreateResult.Rejected("unauthorized")
+
+        val closed = checkout.start(command) as PaymentFlowCheckout.Settled
+
+        assertThat(closed.result.outcome).isEqualTo(CheckoutOutcome.FAILED)
+        assertThat(stockOf(productId)).isEqualTo(5)
+        assertThat((checkout.refresh(userId, orderId) as PaymentFlowCheckout.Settled).result.outcome)
+            .isEqualTo(CheckoutOutcome.FAILED)
+        assertThat(provider.flowListings.get()).isZero()
+        assertThat(attemptRow(orderId)["external_payment_id"]).isNull()
+        assertThat(provider.gets).isEmpty()
 
         cleanup(userId, productId)
     }

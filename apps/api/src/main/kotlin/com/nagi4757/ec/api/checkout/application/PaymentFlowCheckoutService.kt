@@ -230,12 +230,19 @@ class PaymentFlowCheckoutService(
         // Never sent: there is nothing to find.
         val requestKey = attempt.providerRequestKey ?: return PaymentFlowCheckout.Pending(order)
         val matches = mutableListOf<PaymentFlowSnapshot>()
+        val seen = mutableSetOf<String>()
         var after: String? = null
         for (page in 1..LOST_FLOW_SCAN_PAGES) {
             val listed = provider.listFlows(after) as? PaymentFlowPageResult.Found
                 ?: return PaymentFlowCheckout.Pending(order)
+            // A page that promises more but holds nothing, or repeats a flow, cannot
+            // be paged through: nothing found in it is trusted to be the only match.
+            if ((listed.hasMore && listed.flows.isEmpty()) || listed.flows.any { !seen.add(it.id) }) {
+                log.error("The payment flow list for attempt {} could not be paged through; nothing adopted", attempt.id)
+                return PaymentFlowCheckout.Pending(order)
+            }
             matches += listed.flows.filter { it.metadataRequestKey == requestKey }
-            if (!listed.hasMore || listed.flows.isEmpty()) break
+            if (!listed.hasMore) break
             after = listed.flows.last().id
         }
         return when (matches.size) {
@@ -251,6 +258,12 @@ class PaymentFlowCheckoutService(
         }
     }
 
+    /**
+     * Closes an attempt whose create was refused. A refused re-send says nothing about
+     * a flow the lost original may have created, and closing is still safe: no flow id
+     * is stored, so no `client_secret` of that flow can have left the server, and a
+     * closed attempt never adopts one later (B2). Nobody can pay such a flow.
+     */
     private fun closeRejected(order: Order, attempt: PaymentAttempt, code: String?): PaymentFlowCheckout {
         val attemptId = requireNotNull(attempt.id)
         log.error("Create for attempt {} was refused by the provider ({}); closing the attempt", attemptId, code)

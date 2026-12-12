@@ -78,8 +78,12 @@ class PaymentFlowRefundService(
         val attemptId = requireNotNull(attempt.id)
         if (!flowIsRefundable(attemptId, charge, flowId)) return attempt
 
-        val claim = refundAttemptRepository.claimProviderRequest(attemptId, newRequestKey(attemptId))
+        val newKey = newRequestKey(attemptId)
+        val claim = refundAttemptRepository.claimProviderRequest(attemptId, newKey)
         val current = claim.attempt
+        // The key is written once, so it is the new one only if no request was ever
+        // sent for this attempt: this send is then the original request.
+        val original = current.providerRequestKey == newKey
         if (!claim.granted) {
             // Another request owns the send, the last answer must not be replayed,
             // a refund id is already known, or the provider may no longer keep the
@@ -119,20 +123,34 @@ class PaymentFlowRefundService(
                 )
                 record(attemptId, RefundPaymentStatus.REFUND_UNKNOWN, null)
             }
-            is ProviderRefundCreateResult.Rejected -> rejected(current, charge, flowId, result.code)
+            is ProviderRefundCreateResult.Rejected -> rejected(current, charge, flowId, result.code, original)
         }
     }
 
     /**
-     * The provider refused the request. Its answer is stored under the key and would
-     * only be replayed, so nothing is sent again. `already_refunded` and
-     * `refund_exceeds_payment` say the flow was refunded by something; that is never
-     * this attempt's success, so only a refund of ours found on the flow may decide.
+     * The provider refused the request.
+     *
+     * - `already_refunded` and `refund_exceeds_payment` say the flow was refunded by
+     *   something; that is never this attempt's success, so only a refund of ours
+     *   found on the flow may decide, and nothing is sent again.
+     * - A refusal of the original request is the provider's answer about this refund:
+     *   none was made, so the refund failed. Its answer is stored under the key and
+     *   would only be replayed, so nothing is sent again.
+     * - A refusal of a re-send says nothing about the original request, whose answer
+     *   was lost: PAY.JP may refuse a request before it reaches the key (401, 403),
+     *   or replay a refusal it stored for it. The original stays unknown and may
+     *   still be sent with the same key while it is kept.
      */
-    private fun rejected(attempt: RefundAttempt, charge: PaymentAttempt, flowId: String, code: String?): RefundAttempt {
+    private fun rejected(
+        attempt: RefundAttempt,
+        charge: PaymentAttempt,
+        flowId: String,
+        code: String?,
+        original: Boolean
+    ): RefundAttempt {
         val attemptId = requireNotNull(attempt.id)
-        refundAttemptRepository.blockProviderRequest(attemptId)
         if (code in FLOW_ALREADY_REFUNDED) {
+            refundAttemptRepository.blockProviderRequest(attemptId)
             val found = findOnFlow(attempt, flowId)
             if (found is OnFlow.Ours) return apply(attempt, charge, found.refund, null, fromCreate = false)
             log.error(
@@ -142,8 +160,12 @@ class PaymentFlowRefundService(
             )
             return record(attemptId, RefundPaymentStatus.REFUND_UNKNOWN, null)
         }
-        // Any other refusal of the key this attempt was sent with: no refund exists
-        // for it, so the original refund failed.
+        if (!original) {
+            refundAttemptRepository.markProviderRequestResendable(attemptId)
+            log.warn("Re-sent refund request for attempt {} was refused ({}); the original stays unknown", attemptId, code)
+            return record(attemptId, RefundPaymentStatus.REFUND_UNKNOWN, null)
+        }
+        refundAttemptRepository.blockProviderRequest(attemptId)
         log.warn("Refund request for attempt {} was refused by the provider ({})", attemptId, code)
         return resultService.recordProviderFailure(attemptId, null).attempt
     }

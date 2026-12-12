@@ -274,9 +274,17 @@ class PayjpPaymentFlowProviderTest {
             .andRespond(withSuccess("""{"has_more": false, "data": [{"id": "pyr_x"}]}""", MediaType.APPLICATION_JSON))
         server.expect(requestTo("$BASE_URL/v2/payment_flows?limit=100"))
             .andRespond(withSuccess("""{"data": []}""", MediaType.APPLICATION_JSON))
+        // Without `data`, or with `data: null`, it is not an empty list either.
+        server.expect(requestTo("$BASE_URL/v2/payment_flows/$FLOW_ID/refunds?limit=100"))
+            .andRespond(withSuccess("""{"object": "list", "has_more": false}""", MediaType.APPLICATION_JSON))
+        server.expect(requestTo("$BASE_URL/v2/payment_flows?limit=100"))
+            .andRespond(withSuccess("""{"object": "list", "has_more": false, "data": null}""", MediaType.APPLICATION_JSON))
 
         assertThat(provider.listRefunds(FLOW_ID)).isEqualTo(ProviderRefundListResult.Unavailable)
         assertThat(provider.listFlows(null)).isEqualTo(PaymentFlowPageResult.Unavailable)
+        assertThat(provider.listRefunds(FLOW_ID)).isEqualTo(ProviderRefundListResult.Unavailable)
+        assertThat(provider.listFlows(null)).isEqualTo(PaymentFlowPageResult.Unavailable)
+        server.verify()
     }
 
     @Test

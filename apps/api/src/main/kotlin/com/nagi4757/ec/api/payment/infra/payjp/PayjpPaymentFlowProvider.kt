@@ -115,7 +115,7 @@ class PayjpPaymentFlowProvider(
             }
         }
         val page = (answer as? Answer.Ok)?.let { parseList(it.body) } ?: return PaymentFlowPageResult.Unavailable
-        val flows = page.data.map { parseFlow(it) ?: return PaymentFlowPageResult.Unavailable }
+        val flows = requireNotNull(page.data).map { parseFlow(it) ?: return PaymentFlowPageResult.Unavailable }
         return PaymentFlowPageResult.Found(flows, page.hasMore == true)
     }
 
@@ -162,7 +162,7 @@ class PayjpPaymentFlowProvider(
             restClient.get().uri("/v2/payment_flows/{id}/refunds?limit={limit}", paymentFlowId, PAGE_LIMIT)
         }
         val page = (answer as? Answer.Ok)?.let { parseList(it.body) } ?: return ProviderRefundListResult.Unavailable
-        val refunds = page.data.map { parseRefund(it) ?: return ProviderRefundListResult.Unavailable }
+        val refunds = requireNotNull(page.data).map { parseRefund(it) ?: return ProviderRefundListResult.Unavailable }
         return ProviderRefundListResult.Found(refunds, page.hasMore == true)
     }
 
@@ -259,7 +259,9 @@ class PayjpPaymentFlowProvider(
         runCatching { json.readValue<PayjpListBody>(body) }
             .onFailure { log.error("PAY.JP list could not be read ({})", it.javaClass.simpleName) }
             .getOrNull()
-            ?.takeIf { it.hasMore != null }
+            // A list without `has_more` or `data` is not an empty, complete list: a
+            // caller would otherwise read "nothing there" and act on it.
+            ?.takeIf { it.hasMore != null && it.data != null }
 
     private sealed interface Answer {
         class Ok(val body: ByteArray) : Answer
@@ -292,9 +294,9 @@ class PayjpPaymentFlowProvider(
 
     private class PayjpListBody(
         @JsonProperty("has_more") val hasMore: Boolean? = null,
-        val data: List<JsonNode> = emptyList()
+        val data: List<JsonNode>? = null
     ) {
-        override fun toString(): String = "PayjpListBody(size=${data.size}, hasMore=$hasMore)"
+        override fun toString(): String = "PayjpListBody(size=${data?.size}, hasMore=$hasMore)"
     }
 
     private class PayjpErrorBody(val code: String? = null)

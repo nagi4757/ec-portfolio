@@ -13,6 +13,7 @@ import com.nagi4757.ec.api.payment.application.ChargePaymentResult
 import com.nagi4757.ec.api.payment.application.PaymentFlowStatus
 import com.nagi4757.ec.api.payment.application.PaymentGateway
 import com.nagi4757.ec.api.payment.application.ProviderRefundCreateResult
+import com.nagi4757.ec.api.payment.application.ProviderRefundListResult
 import com.nagi4757.ec.api.payment.application.ProviderRefundStatus
 import com.nagi4757.ec.api.payment.application.RefundPaymentRequest
 import com.nagi4757.ec.api.payment.application.RefundPaymentResult
@@ -268,6 +269,72 @@ class PaymentFlowRefundIntegrationTest @Autowired constructor(
         assertThat(provider.refundCreates).hasSize(1)
         assertThat(refundRow(paid)["external_refund_id"]).isEqualTo("pyr_after500")
         assertThat(stockOf(paid)).isEqualTo(5)
+
+        cleanup(paid)
+    }
+
+    @Test
+    fun `a re-send refused after a lost answer, such as with 401 or 403, fails nothing`() {
+        val paid = paidOrder()
+        val command = refundCommand(paid)
+        // The answer to the original request is lost; nothing was refunded.
+        provider.nextRefundAnswers += ProviderRefundCreateResult.Unknown(sameKeyResendable = true)
+        refunds.refund(command)
+
+        listOf("unauthorized", "forbidden", "invalid_request_error").forEach { code ->
+            provider.nextRefundAnswers += ProviderRefundCreateResult.Rejected(code)
+
+            assertThat(refunds.refund(command).outcome).isEqualTo(RefundOutcome.PENDING_CONFIRMATION)
+
+            assertThat(refundRow(paid)["status"]).isEqualTo("UNKNOWN")
+            assertThat(refundRow(paid)["provider_request_state"]).isEqualTo("RESENDABLE")
+            assertThat(orderStatus(paid)).isEqualTo("REFUND_PENDING")
+            assertThat(stockOf(paid)).isEqualTo(4)
+        }
+
+        // The provider answers again: the same key, one refund.
+        assertThat(refunds.refund(command).outcome).isEqualTo(RefundOutcome.REFUNDED)
+        assertThat(provider.refundCreates.map { it.idempotencyKey }.distinct()).hasSize(1)
+        assertThat(provider.refundCreates).hasSize(5)
+        assertThat(provider.refundsOf(paid.flowId)).hasSize(1)
+        assertThat(stockOf(paid)).isEqualTo(5)
+
+        cleanup(paid)
+    }
+
+    @Test
+    fun `a refusal of the original request fails the refund and is not requested again`() {
+        val paid = paidOrder()
+        val command = refundCommand(paid)
+        provider.nextRefundAnswers += ProviderRefundCreateResult.Rejected("invalid_request_error")
+
+        assertThat(refunds.refund(command).outcome).isEqualTo(RefundOutcome.FAILED)
+
+        assertThat(refundRow(paid)["status"]).isEqualTo("FAILED")
+        assertThat(refundRow(paid)["provider_request_state"]).isEqualTo("BLOCKED")
+        assertThat(orderStatus(paid)).isEqualTo("PENDING")
+        assertThat(refunds.refund(command).outcome).isEqualTo(RefundOutcome.FAILED)
+        assertThat(provider.refundCreates).hasSize(1)
+
+        cleanup(paid)
+    }
+
+    @Test
+    fun `a refund list that cannot be read or is not complete sends nothing`() {
+        val paid = paidOrder()
+        val command = refundCommand(paid)
+        provider.nextRefundAnswers += ProviderRefundCreateResult.Unknown(sameKeyResendable = true)
+        refunds.refund(command)
+
+        provider.refundLookupAvailable = false
+        assertThat(refunds.refund(command).outcome).isEqualTo(RefundOutcome.PENDING_CONFIRMATION)
+        provider.refundLookupAvailable = true
+        provider.refundListOverride = ProviderRefundListResult.Found(emptyList(), hasMore = true)
+        assertThat(refunds.refund(command).outcome).isEqualTo(RefundOutcome.PENDING_CONFIRMATION)
+
+        assertThat(provider.refundCreates).hasSize(1)
+        assertThat(refundRow(paid)["status"]).isEqualTo("UNKNOWN")
+        assertThat(refundRow(paid)["provider_request_state"]).isEqualTo("RESENDABLE")
 
         cleanup(paid)
     }
