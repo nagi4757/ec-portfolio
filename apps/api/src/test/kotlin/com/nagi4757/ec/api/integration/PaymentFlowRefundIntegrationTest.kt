@@ -18,7 +18,6 @@ import com.nagi4757.ec.api.payment.application.ProviderRefundStatus
 import com.nagi4757.ec.api.payment.application.RefundPaymentRequest
 import com.nagi4757.ec.api.payment.application.RefundPaymentResult
 import com.nagi4757.ec.api.payment.domain.repository.PaymentAttemptRepository
-import com.nagi4757.ec.api.payment.infra.MockPaymentGateway
 import com.nagi4757.ec.api.product.domain.model.Product
 import com.nagi4757.ec.api.product.domain.repository.ProductRepository
 import com.nagi4757.ec.api.refund.application.PaymentFlowRefundService
@@ -527,7 +526,11 @@ class PaymentFlowRefundIntegrationTest @Autowired constructor(
     @Test
     fun `with PAY_JP not configured, a PAY_JP charge is never refunded through the mock gateway`() {
         val gateway = RecordingGateway()
-        val mockOnly = RefundRouting(DefaultListableBeanFactory().getBeanProvider(PaymentFlowRefundService::class.java))
+        val beans = DefaultListableBeanFactory().apply { registerSingleton("mockGateway", gateway) }
+        val mockOnly = RefundRouting(
+            beans.getBeanProvider(PaymentGateway::class.java),
+            beans.getBeanProvider(PaymentFlowRefundService::class.java)
+        )
         val coordinator = RefundCoordinator(
             requestService = RefundRequestService(orderRepository, paymentAttemptRepository, refundAttemptRepository, mockOnly),
             reconcileService = reconcileService,
@@ -536,7 +539,6 @@ class PaymentFlowRefundIntegrationTest @Autowired constructor(
             refundAttemptRepository = refundAttemptRepository,
             paymentAttemptRepository = paymentAttemptRepository,
             orderRepository = orderRepository,
-            paymentGateway = gateway,
             refundRouting = mockOnly
         )
 
@@ -658,13 +660,10 @@ class PaymentFlowRefundIntegrationTest @Autowired constructor(
 
     @TestConfiguration
     class Providers {
+        // No PaymentGateway: with PAY.JP none is bound, as on a developer machine.
         @Bean
         @Primary
         fun scriptedPaymentFlowProvider() = ScriptedPaymentFlowProvider()
-
-        /** Mock charges still refund through the gateway; PAY.JP ones never do. */
-        @Bean
-        fun mockGateway(): PaymentGateway = MockPaymentGateway()
     }
 
     companion object {

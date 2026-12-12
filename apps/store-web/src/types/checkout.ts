@@ -36,9 +36,31 @@ export type CheckoutRequest = {
     paymentMethodId: string
 }
 
-export type CheckoutOutcome = 'PAID' | 'PENDING_CONFIRMATION'
+/**
+ * The method sent when the customer pays with PAY.JP in the browser. The server does
+ * not charge it: it reserves the order and returns a payment flow to pay.
+ */
+export const PAYJP_PAYMENT_METHOD_ID = 'payjp'
+
+/**
+ * AWAITING_PAYMENT and CANCELLED come only from the PAY.JP checkout: the order is
+ * reserved and paid in the browser, or the customer abandoned it.
+ */
+export type CheckoutOutcome = 'PAID' | 'PENDING_CONFIRMATION' | 'AWAITING_PAYMENT' | 'CANCELLED'
+
+/**
+ * What the browser needs to pay a PAY.JP payment flow. The client secret is kept in
+ * memory only: never stored, logged, or put in a URL.
+ */
+export type CheckoutPayment = {
+    provider: 'payjp'
+    paymentFlowId: string
+    clientSecret: string
+}
 
 export type CheckoutResponse = {
     outcome: CheckoutOutcome
     order: Order
+    /** Present only when the order is paid in the browser and this call may hand it out. */
+    payment?: CheckoutPayment
 }

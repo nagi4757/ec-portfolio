@@ -5,13 +5,21 @@ import { Link, useNavigate } from 'react-router-dom'
 import { CartAPI } from '@/features/cart/api'
 import { CheckoutAPI } from '@/features/checkout/api'
 import { cartSignature, clearIdempotencyKey, resolveIdempotencyKey } from '@/features/checkout/idempotency'
+import { payjpConfig } from '@/features/checkout/payjp/config'
+import {
+    handOffClientSecret,
+    openPaymentOrderId,
+    rememberOpenPayment,
+} from '@/features/checkout/payjp/openPayment'
 import { isApiErrorCode } from '@/lib/api'
 import { authStore } from '@/lib/authStore'
 import { cartStore } from '@/lib/cartStore'
 import type { CartResponse } from '@/types/cart'
-import { DEMO_PAYMENT_METHODS, DEMO_PAYMENT_METHOD_TRANSLATION_KEY } from '@/types/checkout'
-import type { DemoPaymentMethodId } from '@/types/checkout'
+import { DEMO_PAYMENT_METHODS, DEMO_PAYMENT_METHOD_TRANSLATION_KEY, PAYJP_PAYMENT_METHOD_ID } from '@/types/checkout'
 import type { ShippingAddress } from '@/types/order'
+
+// PAY.JP test mode is on only for a local build given the switch and a test public key.
+const PAYJP = payjpConfig()
 
 const EMPTY_ADDRESS: ShippingAddress = {
     recipientName: '',
@@ -31,7 +39,10 @@ export default function CheckoutPage() {
     const [loading, setLoading] = useState(true)
     const [submitting, setSubmitting] = useState(false)
     const [errorKey, setErrorKey] = useState<string | null>(null)
-    const [paymentMethodId, setPaymentMethodId] = useState<DemoPaymentMethodId>('mock:success')
+    const [paymentMethodId, setPaymentMethodId] = useState<string>(PAYJP ? PAYJP_PAYMENT_METHOD_ID : 'mock:success')
+    // A PAY.JP payment this tab has not finished. It is continued, never replaced by
+    // a second checkout with a new key, until the server settles it.
+    const [openOrderId] = useState(() => (PAYJP ? openPaymentOrderId() : null))
     // An unconfirmed charge is not an error and not a success. It gets its own state
     // so the page can offer a re-check without pretending the order is paid.
     const [pendingConfirmation, setPendingConfirmation] = useState(false)
@@ -81,6 +92,17 @@ export default function CheckoutPage() {
                 idempotencyKey,
             )
 
+            if (result.outcome === 'AWAITING_PAYMENT' || (PAYJP && result.outcome !== 'PAID')) {
+                // PAY.JP: the order is reserved and paid in the browser, on the next
+                // page. The key is kept until the server settles the payment, and the
+                // client secret only passes through memory.
+                const orderId = result.order.id
+                if (result.payment) handOffClientSecret(orderId, result.payment.clientSecret)
+                rememberOpenPayment(orderId)
+                navigate(`/checkout/payment/${orderId}`)
+                return
+            }
+
             if (result.outcome === 'PENDING_CONFIRMATION') {
                 // Not a success. The order is reserved, the charge is unresolved, and
                 // the key is kept so a re-check continues the same attempt.
@@ -118,6 +140,15 @@ export default function CheckoutPage() {
                 setErrorKey('store.errors.api.productNotAvailable')
             } else if (isApiErrorCode(cause, 'INSUFFICIENT_STOCK')) {
                 setErrorKey('store.stock.insufficient')
+            } else if (isApiErrorCode(cause, 'PAYMENT_ATTEMPT_IN_PROGRESS')) {
+                // Another payment of this customer is still open: it is continued,
+                // not replaced. Without a record of it here, the orders list has it.
+                const open = PAYJP ? openPaymentOrderId() : null
+                if (open) {
+                    navigate(`/checkout/payment/${open}`)
+                } else {
+                    setErrorKey('store.checkout.attemptInProgress')
+                }
             } else {
                 // Network failures and unknown errors leave the key in place: the
                 // charge may have reached the server, so a retry must be the same
@@ -236,6 +267,16 @@ export default function CheckoutPage() {
                     autoComplete="tel"
                 />
 
+                {PAYJP ? (
+                    <fieldset style={demoPaymentStyle}>
+                        <legend style={{ fontWeight: 700 }}>{t('store.payjp.methodTitle')}</legend>
+                        <label style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                            <input type="radio" name="paymentMethodId" value={PAYJP_PAYMENT_METHOD_ID} checked readOnly />
+                            <span>{t('store.payjp.methodCard')}</span>
+                        </label>
+                        <p style={demoNoticeStyle}>{t('store.payjp.methodNotice')}</p>
+                    </fieldset>
+                ) : (
                 <fieldset style={demoPaymentStyle}>
                     <legend style={{ fontWeight: 700 }}>{t('store.checkout.demoPayment.title')}</legend>
                     <p style={demoNoticeStyle}>{t('store.checkout.demoPayment.notice')}</p>
@@ -253,6 +294,15 @@ export default function CheckoutPage() {
                         </label>
                     ))}
                 </fieldset>
+                )}
+
+                {openOrderId !== null && (
+                    <div role="status" style={pendingStyle}>
+                        <strong>{t('store.payjp.openPaymentTitle')}</strong>
+                        <p style={{ margin: '6px 0' }}>{t('store.payjp.openPaymentDescription')}</p>
+                        <Link to={`/checkout/payment/${openOrderId}`}>{t('store.payjp.continuePayment')}</Link>
+                    </div>
+                )}
 
                 {pendingConfirmation && (
                     <div role="status" style={pendingStyle}>
@@ -264,7 +314,7 @@ export default function CheckoutPage() {
                     <div role="alert" style={{ color: 'crimson' }}>{t('store.checkout.unavailableItems')}</div>
                 )}
                 {errorKey && <div role="alert" style={{ color: 'crimson' }}>{t(errorKey)}</div>}
-                <button type="submit" disabled={submitting || hasUnavailableItems} style={submitStyle}>
+                <button type="submit" disabled={submitting || hasUnavailableItems || openOrderId !== null} style={submitStyle}>
                     {submitting
                         ? t('store.checkout.submitting')
                         : pendingConfirmation
