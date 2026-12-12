@@ -2,17 +2,25 @@ package com.nagi4757.ec.api.payment.infra.payjp
 
 import com.fasterxml.jackson.annotation.JsonProperty
 import com.fasterxml.jackson.databind.DeserializationFeature
+import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
 import com.fasterxml.jackson.module.kotlin.readValue
 import com.nagi4757.ec.api.payment.application.ClientSecret
 import com.nagi4757.ec.api.payment.application.CreatePaymentFlowRequest
+import com.nagi4757.ec.api.payment.application.CreateProviderRefundRequest
 import com.nagi4757.ec.api.payment.application.PaymentFlowCancelResult
 import com.nagi4757.ec.api.payment.application.PaymentFlowCreateResult
 import com.nagi4757.ec.api.payment.application.PaymentFlowLookupResult
+import com.nagi4757.ec.api.payment.application.PaymentFlowPageResult
 import com.nagi4757.ec.api.payment.application.PaymentFlowProvider
 import com.nagi4757.ec.api.payment.application.PaymentFlowSnapshot
 import com.nagi4757.ec.api.payment.application.PaymentFlowStatus
 import com.nagi4757.ec.api.payment.application.PaymentFlowVerification
+import com.nagi4757.ec.api.payment.application.ProviderRefundCreateResult
+import com.nagi4757.ec.api.payment.application.ProviderRefundListResult
+import com.nagi4757.ec.api.payment.application.ProviderRefundLookupResult
+import com.nagi4757.ec.api.payment.application.ProviderRefundSnapshot
+import com.nagi4757.ec.api.payment.application.ProviderRefundStatus
 import org.slf4j.LoggerFactory
 import org.springframework.http.MediaType
 import org.springframework.web.client.RestClient
@@ -33,6 +41,9 @@ import org.springframework.web.client.RestClientException
  * - 409 `idempotency_conflict`, 500 and other 5xx: unknown, and the same key would
  *   only replay that answer.
  * - Any other 4xx: refused; no flow exists for the key.
+ *
+ * A refund is classified the same way. Lists are read one page at a time and never
+ * logged: a flow list carries every flow's client secret.
  */
 class PayjpPaymentFlowProvider(
     private val restClient: RestClient,
@@ -95,14 +106,81 @@ class PayjpPaymentFlowProvider(
         }
     }
 
-    private fun classifyCreateFailure(answer: Answer.Failed): PaymentFlowCreateResult = when {
-        answer.status == 409 && answer.code == "idempotency_timeout" ->
-            PaymentFlowCreateResult.Unknown(sameKeyResendable = true)
-        answer.status == 409 -> PaymentFlowCreateResult.Unknown(sameKeyResendable = false)
-        answer.status in RESENDABLE_STATUSES -> PaymentFlowCreateResult.Unknown(sameKeyResendable = true)
-        answer.status >= 500 -> PaymentFlowCreateResult.Unknown(sameKeyResendable = false)
-        else -> PaymentFlowCreateResult.Rejected(answer.code)
+    override fun listFlows(startingAfter: String?): PaymentFlowPageResult {
+        val answer = send("GET /v2/payment_flows") {
+            restClient.get().uri { builder ->
+                builder.path("/v2/payment_flows").queryParam("limit", PAGE_LIMIT)
+                    .apply { startingAfter?.let { queryParam("starting_after", it) } }
+                    .build()
+            }
+        }
+        val page = (answer as? Answer.Ok)?.let { parseList(it.body) } ?: return PaymentFlowPageResult.Unavailable
+        val flows = requireNotNull(page.data).map { parseFlow(it) ?: return PaymentFlowPageResult.Unavailable }
+        return PaymentFlowPageResult.Found(flows, page.hasMore == true)
     }
+
+    override fun createRefund(request: CreateProviderRefundRequest): ProviderRefundCreateResult {
+        val body = mapOf(
+            "payment_flow_id" to request.paymentFlowId,
+            "amount" to request.amountJpy,
+            "metadata" to mapOf(
+                METADATA_ORDER_ID to request.orderId.toString(),
+                METADATA_PAYMENT_ATTEMPT_ID to request.paymentAttemptId.toString(),
+                METADATA_REFUND_ATTEMPT_ID to request.refundAttemptId.toString(),
+                METADATA_REQUEST_KEY to request.idempotencyKey
+            )
+        )
+        val answer = send("POST /v2/payment_refunds") {
+            restClient.post()
+                .uri("/v2/payment_refunds")
+                .header(IDEMPOTENCY_KEY, request.idempotencyKey)
+                .contentType(MediaType.APPLICATION_JSON)
+                .body(json.writeValueAsString(body))
+        }
+        return when (answer) {
+            is Answer.Ok -> parseRefund(answer.body)?.let { ProviderRefundCreateResult.Created(it) }
+                ?: ProviderRefundCreateResult.Unknown(sameKeyResendable = true)
+            is Answer.Failed -> when (val failure = classifyFailure(answer)) {
+                Failure.Resendable -> ProviderRefundCreateResult.Unknown(sameKeyResendable = true)
+                Failure.NotResendable -> ProviderRefundCreateResult.Unknown(sameKeyResendable = false)
+                Failure.Refused -> ProviderRefundCreateResult.Rejected(answer.code)
+            }
+            Answer.NoResponse -> ProviderRefundCreateResult.Unknown(sameKeyResendable = true)
+        }
+    }
+
+    override fun getRefund(refundId: String): ProviderRefundLookupResult {
+        val answer = send("GET /v2/payment_refunds/{id}") {
+            restClient.get().uri("/v2/payment_refunds/{id}", refundId)
+        }
+        val refund = (answer as? Answer.Ok)?.let { parseRefund(it.body) }
+        return refund?.let { ProviderRefundLookupResult.Found(it) } ?: ProviderRefundLookupResult.Unavailable
+    }
+
+    override fun listRefunds(paymentFlowId: String): ProviderRefundListResult {
+        val answer = send("GET /v2/payment_flows/{id}/refunds") {
+            restClient.get().uri("/v2/payment_flows/{id}/refunds?limit={limit}", paymentFlowId, PAGE_LIMIT)
+        }
+        val page = (answer as? Answer.Ok)?.let { parseList(it.body) } ?: return ProviderRefundListResult.Unavailable
+        val refunds = requireNotNull(page.data).map { parseRefund(it) ?: return ProviderRefundListResult.Unavailable }
+        return ProviderRefundListResult.Found(refunds, page.hasMore == true)
+    }
+
+    private fun classifyCreateFailure(answer: Answer.Failed): PaymentFlowCreateResult = when (classifyFailure(answer)) {
+        Failure.Resendable -> PaymentFlowCreateResult.Unknown(sameKeyResendable = true)
+        Failure.NotResendable -> PaymentFlowCreateResult.Unknown(sameKeyResendable = false)
+        Failure.Refused -> PaymentFlowCreateResult.Rejected(answer.code)
+    }
+
+    private fun classifyFailure(answer: Answer.Failed): Failure = when {
+        answer.status == 409 && answer.code == "idempotency_timeout" -> Failure.Resendable
+        answer.status == 409 -> Failure.NotResendable
+        answer.status in RESENDABLE_STATUSES -> Failure.Resendable
+        answer.status >= 500 -> Failure.NotResendable
+        else -> Failure.Refused
+    }
+
+    private enum class Failure { Resendable, NotResendable, Refused }
 
     private fun send(label: String, request: () -> RestClient.RequestHeadersSpec<*>): Answer =
         try {
@@ -127,11 +205,16 @@ class PayjpPaymentFlowProvider(
     private fun errorCode(body: ByteArray): String? =
         runCatching { json.readValue<PayjpErrorBody>(body).code }.getOrNull()
 
-    private fun parseFlow(body: ByteArray): PaymentFlowSnapshot? {
-        val parsed = runCatching { json.readValue<PayjpFlowBody>(body) }.getOrElse { error ->
-            log.error("PAY.JP payment flow could not be read ({})", error.javaClass.simpleName)
-            return null
-        }
+    private fun parseFlow(body: ByteArray): PaymentFlowSnapshot? =
+        runCatching { json.readValue<PayjpFlowBody>(body) }
+            .onFailure { log.error("PAY.JP payment flow could not be read ({})", it.javaClass.simpleName) }
+            .getOrNull()
+            ?.let(::parseFlow)
+
+    private fun parseFlow(node: JsonNode): PaymentFlowSnapshot? =
+        runCatching { json.treeToValue(node, PayjpFlowBody::class.java) }.getOrNull()?.let(::parseFlow)
+
+    private fun parseFlow(parsed: PayjpFlowBody): PaymentFlowSnapshot? {
         val id = parsed.id ?: return null
         return PaymentFlowSnapshot(
             id = id,
@@ -147,6 +230,38 @@ class PayjpPaymentFlowProvider(
             clientSecret = parsed.clientSecret?.takeIf { it.isNotBlank() }?.let(::ClientSecret)
         )
     }
+
+    private fun parseRefund(body: ByteArray): ProviderRefundSnapshot? =
+        runCatching { json.readValue<PayjpRefundBody>(body) }
+            .onFailure { log.error("PAY.JP refund could not be read ({})", it.javaClass.simpleName) }
+            .getOrNull()
+            ?.let(::parseRefund)
+
+    private fun parseRefund(node: JsonNode): ProviderRefundSnapshot? =
+        runCatching { json.treeToValue(node, PayjpRefundBody::class.java) }.getOrNull()?.let(::parseRefund)
+
+    private fun parseRefund(parsed: PayjpRefundBody): ProviderRefundSnapshot? {
+        return ProviderRefundSnapshot(
+            id = parsed.id ?: return null,
+            liveMode = parsed.livemode ?: return null,
+            paymentFlowId = parsed.paymentFlowId ?: return null,
+            amount = parsed.amount ?: return null,
+            status = REFUND_STATUSES[parsed.status] ?: ProviderRefundStatus.UNKNOWN,
+            metadataOrderId = parsed.metadata?.get(METADATA_ORDER_ID),
+            metadataPaymentAttemptId = parsed.metadata?.get(METADATA_PAYMENT_ATTEMPT_ID),
+            metadataRefundAttemptId = parsed.metadata?.get(METADATA_REFUND_ATTEMPT_ID),
+            metadataRequestKey = parsed.metadata?.get(METADATA_REQUEST_KEY)
+        )
+    }
+
+    /** A list envelope; an unreadable one is no answer. */
+    private fun parseList(body: ByteArray): PayjpListBody? =
+        runCatching { json.readValue<PayjpListBody>(body) }
+            .onFailure { log.error("PAY.JP list could not be read ({})", it.javaClass.simpleName) }
+            .getOrNull()
+            // A list without `has_more` or `data` is not an empty, complete list: a
+            // caller would otherwise read "nothing there" and act on it.
+            ?.takeIf { it.hasMore != null && it.data != null }
 
     private sealed interface Answer {
         class Ok(val body: ByteArray) : Answer
@@ -168,6 +283,22 @@ class PayjpPaymentFlowProvider(
         override fun toString(): String = "PayjpFlowBody(id=$id, status=$status)"
     }
 
+    private class PayjpRefundBody(
+        val id: String? = null,
+        val livemode: Boolean? = null,
+        @JsonProperty("payment_flow_id") val paymentFlowId: String? = null,
+        val amount: Long? = null,
+        val status: String? = null,
+        val metadata: Map<String, String>? = null
+    )
+
+    private class PayjpListBody(
+        @JsonProperty("has_more") val hasMore: Boolean? = null,
+        val data: List<JsonNode>? = null
+    ) {
+        override fun toString(): String = "PayjpListBody(size=${data?.size}, hasMore=$hasMore)"
+    }
+
     private class PayjpErrorBody(val code: String? = null)
 
     private companion object {
@@ -175,7 +306,17 @@ class PayjpPaymentFlowProvider(
         const val METADATA_ORDER_ID = "order_id"
         const val METADATA_ATTEMPT_ID = "attempt_id"
         const val METADATA_REQUEST_KEY = "request_key"
+        const val METADATA_PAYMENT_ATTEMPT_ID = "payment_attempt_id"
+        const val METADATA_REFUND_ATTEMPT_ID = "refund_attempt_id"
+        const val PAGE_LIMIT = 100
         val RESENDABLE_STATUSES = setOf(429, 502, 503, 504)
+        val REFUND_STATUSES = mapOf(
+            "succeeded" to ProviderRefundStatus.SUCCEEDED,
+            "pending" to ProviderRefundStatus.PENDING,
+            "requires_action" to ProviderRefundStatus.REQUIRES_ACTION,
+            "failed" to ProviderRefundStatus.FAILED,
+            "canceled" to ProviderRefundStatus.CANCELED
+        )
         val STATUSES = mapOf(
             "requires_payment_method" to PaymentFlowStatus.REQUIRES_PAYMENT_METHOD,
             "requires_confirmation" to PaymentFlowStatus.REQUIRES_CONFIRMATION,

@@ -121,14 +121,14 @@ class InfrastructureIntegrationTest @Autowired constructor(
     }
 
     @Test
-    fun `applies Flyway migrations V1 through V13 and V16 and initializes existing products`() {
+    fun `applies Flyway migrations V1 through V13, V16 and V17 and initializes existing products`() {
         val appliedVersions = flyway.info().applied()
             .mapNotNull { it.version?.version }
 
         assertThat(appliedVersions).containsExactly(
             // V14 and V15 are taken by the open Cognito changes; the PAY.JP
-            // migration's number is confirmed against main when it is merged.
-            "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "16"
+            // migrations' numbers are confirmed against main when they are merged.
+            "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "16", "17"
         )
         val existingStock = jdbcTemplate.queryForList(
             "SELECT stock_quantity FROM products WHERE id IN (1, 2, 3) ORDER BY id",
@@ -410,7 +410,7 @@ class InfrastructureIntegrationTest @Autowired constructor(
                 .load()
                 .migrate()
 
-            assertThat(migrationResult.migrationsExecuted).isEqualTo(9)
+            assertThat(migrationResult.migrationsExecuted).isEqualTo(10)
             assertThat(legacyJdbcTemplate.queryForObject(
                 "SELECT status FROM orders LIMIT 1",
                 String::class.java
