@@ -2,7 +2,7 @@
 
 <!-- markdownlint-disable MD013 MD060 -->
 
-- Status: Proposed. The direction (option 3, a two-step checkout decided by a server-side status lookup) was approved on 2026-12-12. Test mode phase 1 (no browser) is done; the 3-D Secure outcomes and the refund checks are pending. Nothing is implemented, no live-mode call is made, and no SSM parameter, IAM or Terraform change is made. The mock gateway stays the only provider.
+- Status: Proposed. The direction (option 3, a two-step checkout decided by a server-side status lookup) was approved on 2026-12-12, and test mode confirmed what it relies on (below). Step 1 of the delivery plan is a Draft PR (#165); the provider stays off by default. Nothing is implemented, no live-mode call is made, and no SSM parameter, IAM or Terraform change is made. The mock gateway stays the only provider.
 - Date: 2026-12-12 (revised the same day: the official OpenAPI specification, the safety contract B1 to B6)
 - Decision owners: Architect / Backend / Frontend
 - Related: #163; README "計画"; `PaymentGateway`, `CheckoutCoordinator` (T1 to T4), `RefundCoordinator` (R1 to R3)
@@ -163,24 +163,24 @@ One migration for the attempt columns, the refund attempt column and the webhook
 
 ## Open questions and their state
 
-| # | Question | From the specification | Observed in test mode (2026-12-12, phase 1) |
+| # | Question | From the specification | Observed in test mode (2026-12-12) |
 |---|---|---|---|
 | 1 | Can a repeated step 1 get the `client_secret` back? | Yes: `GET` returns it; storing it is forbidden | `GET` returned the same `client_secret` as the create. List items carry it too |
 | 2 | Do unconfirmed flows expire; is there a cancel? | Cancel exists; expiry of an unconfirmed flow not stated | Cancel of an unconfirmed flow and of a flow in `requires_action`: 200 `canceled` (`cancellation_reason` stayed `null`). A second cancel and a confirm after cancel: 400 `invalid_status`. Expiry was not waited for |
-| 3 | Can an unknown refund be found without its id? | Yes: `GET /v2/payment_flows/{id}/refunds` and refund `metadata` | Pending: needs a succeeded flow (3-D Secure in a browser) |
+| 3 | Can an unknown refund be found without its id? | Yes: `GET /v2/payment_flows/{id}/refunds` and refund `metadata` | Yes. A full refund (`pyr_` id) succeeded at once; the same key replayed the same refund; the flow's refund list held exactly that refund with our `metadata`; a second full refund with a new key: 400 `already_refunded`. The flow itself stays `succeeded` with `amount_received` unchanged, so refunds are judged from refund objects only |
 | 4 | Idempotency scope | Not in the specification | Same key and parameters: 200 with the same flow. Other parameters: 409 `idempotency_conflict`. The same key on `POST /v2/payment_refunds` was processed as a new request (400 `invalid_status`), so the key is scoped per endpoint at least |
-| 5 | `next_action`, `last_payment_error`, status after a failed 3-D Secure | Free-form objects | A server confirm with the success card and with the card declined at payment both gave `requires_action`, `next_action.type` `card_three_d_secure` with `redirect_url.url` (a PAY.JP page with the public key, no `client_secret`) and `redirect_url.return_url`. The card declined at create failed at `POST /v2/payment_methods` (402 `card_declined`). The outcome after 3-D Secure: pending (browser) |
+| 5 | `next_action`, `last_payment_error`, status after a failed 3-D Secure | Free-form objects | A server confirm gave `requires_action` (`next_action.type` `card_three_d_secure`, a PAY.JP page with the public key, no `client_secret`). After the 3-D Secure screen: success → `succeeded`; failure → `requires_payment_method` (`three_d_secure_failed`); success with the card declined at payment → `requires_payment_method` (`card_declined`). A flow in `requires_payment_method` accepted a new confirm (back to `requires_action`), so it is not terminal. `last_payment_error` keeps the old error after the new confirm: the status decides, never this field. An abandoned 3-D Secure stayed `requires_action`. A flow cancelled while in `requires_action`, then authenticated in the browser, stayed `canceled` with no amount received and no later event |
 | 6 | Webhook ordering, duplicates, payload | `Event.data` is the resource | Events `payment_flow.created` and `payment_flow.canceled` (newest first); `data` is the flow **with its `client_secret`**. Delivery not tested (needs a public URL) |
 | 7 | The flow id prefix | Not fixed | `pfw_` + 28 hex (also `cus_`, `pm_`, `evnt_`) |
 | 8 | `include_client_secret=false` on create (without `confirm`) | Allowed on create and update | Accepted on create, with and without `confirm`, and returned in `redirect_options` |
 
-Also observed: `GET /v2/payment_flows` lists newest first with `metadata`, so the flows of one run were all found by matching `metadata`; the `customer_id` filter works. Every `livemode` value in the responses (33 across 32 requests) was `false`.
+Also observed: `GET /v2/payment_flows` lists newest first with `metadata`, so the flows of one run were all found by matching `metadata`; the `customer_id` filter works. Every `livemode` value in the responses was `false` (53 requests in total, at most 30 per run, no polling or automatic retry).
 
 Observed test-mode behaviour is recorded apart from what the documentation guarantees. The 24-hour retention is not tested by waiting.
 
 ## Delivery plan (each a Draft PR, after test mode)
 
-1. Backend: the REST client, B2 step 1, B3 step 2, B1 mapping (mock path unchanged)
+1. Backend: the REST client, B2 step 1, B3 step 2, B1 mapping (mock path unchanged) — Draft PR #165
 2. Backend: B4 refunds and the reconciliation pass
 3. Frontend: payments.js, 3-D Secure return, duplicate-click guard, pending and reload recovery
 4. Webhook inbox and processing (B5)
