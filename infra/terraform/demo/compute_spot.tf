@@ -1,5 +1,6 @@
 # Phase 6C-3: the launch template, Auto Scaling group and launch lifecycle hook
-# for ECS EC2 Spot hosts.
+# for ECS EC2 Spot hosts. Since #155 Stage 1 the group draws Spot hosts from two
+# instance types (t3a.medium, t3.medium) in its one subnet.
 #
 # The group is created empty. Its desired capacity stays at zero until Phase
 # 6C-4 gives the cluster something to run, so this phase adds capacity that can
@@ -52,20 +53,14 @@ resource "aws_launch_template" "ecs_spot" {
 
   image_id = local.ecs_ami_id
 
-  # One instance type, matching the On-Demand origin host this will eventually
-  # replace. A MixedInstancesPolicy would widen the Spot pools the group can
-  # draw from, but the public app subnet is a single Availability Zone, which
-  # removes half of what that buys, and no second type has been reviewed yet.
+  # The type of the On-Demand origin host. The group's MixedInstancesPolicy
+  # overrides it with its own list of types (#155), so this value only matters
+  # to a launch outside the group; it is kept to keep the template unchanged.
   instance_type = "t3a.medium"
 
-  # The whole point of Phase 6C. Without this block the Auto Scaling group
-  # launches On-Demand instances at On-Demand prices.
-  instance_market_options {
-    market_type = "spot"
-  }
-
-  # No max price is set, so the Spot price is capped at the On-Demand rate.
-  # A lower cap would trade availability for a saving that Spot already gives.
+  # No instance_market_options (#155): a group with a MixedInstancesPolicy
+  # cannot use a launch template that requests Spot itself. The group's
+  # instances_distribution asks for Spot instead, at 0% On-Demand.
 
   # T instances default to unlimited, which bills for sustained CPU above the
   # baseline. The On-Demand host runs standard; matching it keeps a burst from
@@ -184,14 +179,43 @@ resource "aws_autoscaling_group" "ecs_spot" {
   # separation from the heartbeat is visible.
   health_check_grace_period = 300
 
-  # A concrete version number, never "$Latest". "$Latest" is a moving pointer
-  # evaluated by AWS at launch time, which means a launch template edit changes
-  # what the group launches without any plan showing it. Referencing
-  # latest_version stores the number in the group, so a template change is an
-  # Auto Scaling group change too.
-  launch_template {
-    id      = aws_launch_template.ecs_spot.id
-    version = tostring(aws_launch_template.ecs_spot.latest_version)
+  # #155 Stage 1: two Spot capacity pools instead of one, in the same subnet and
+  # Availability Zone. On 2026-12-09 and 12-10 the replacement Spot failed to
+  # launch for lack of t3a.medium capacity. t3.medium is the same size (2 vCPU,
+  # 4 GiB, x86_64, the same ENI and IP limits) and runs the same AMI and user
+  # data. Every instance is Spot: no On-Demand base and 0% On-Demand above it,
+  # so the runtime, which accepts only InstanceLifecycle "spot", sees the same
+  # kind of host as before; the On-Demand cold standby stays outside the group.
+  # price-capacity-optimized picks from the pools with the most spare capacity,
+  # then the cheaper one. No max price, as before: the Spot price is capped at
+  # the On-Demand rate. No instance refresh: a running Spot is never replaced
+  # by this change.
+  mixed_instances_policy {
+    instances_distribution {
+      on_demand_base_capacity                  = 0
+      on_demand_percentage_above_base_capacity = 0
+      spot_allocation_strategy                 = "price-capacity-optimized"
+    }
+
+    launch_template {
+      # A concrete version number, never "$Latest". "$Latest" is a moving
+      # pointer evaluated by AWS at launch time, which means a launch template
+      # edit changes what the group launches without any plan showing it.
+      # Referencing latest_version stores the number in the group, so a
+      # template change is an Auto Scaling group change too.
+      launch_template_specification {
+        launch_template_id = aws_launch_template.ecs_spot.id
+        version            = tostring(aws_launch_template.ecs_spot.latest_version)
+      }
+
+      override {
+        instance_type = "t3a.medium"
+      }
+
+      override {
+        instance_type = "t3.medium"
+      }
+    }
   }
 
   # Required, not cosmetic. ECS adds this tag to a group when a capacity

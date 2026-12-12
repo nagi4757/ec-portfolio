@@ -2802,6 +2802,7 @@ def suite():
                                unittest.defaultTestLoader.loadTestsFromTestCase(P3c1Tests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(P3c2Tests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(P3c3Tests),
+                               unittest.defaultTestLoader.loadTestsFromTestCase(SpotMixedTests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(CutoverDriftTests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(CognitoTests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(EntryTests)])
@@ -4684,6 +4685,459 @@ class P3c3Tests(CutoverCase):
         self.assertIn("cold-standby-plan-gate.sh p3c3 <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>", G.USAGE)
 
 
+TEMPLATE = "aws_launch_template.ecs_spot"
+SPOTMIX_SPOT = [{"market_type": "spot", "spot_options": []}]
+
+
+def spot_mixed_policy():
+    """The MixedInstancesPolicy the reviewed source plans, as AWS provider 6.62.0 writes a new nested block: unknown
+    leaves left out, unset optional ones null. Written out here, not taken from the gate."""
+    override = lambda kind: {"instance_type": kind, "weighted_capacity": None, "instance_requirements": [], "launch_template_specification": []}
+    return [{"instances_distribution": [{"on_demand_base_capacity": 0, "on_demand_percentage_above_base_capacity": 0,
+                                         "spot_allocation_strategy": "price-capacity-optimized", "spot_max_price": None}],
+             "launch_template": [{"launch_template_specification": [{"launch_template_id": "lt-MOCK"}],
+                                  "override": [override("t3a.medium"), override("t3.medium")]}]}]
+
+
+SPOTMIX_SERVICE = "aws_ecs_service.api"
+SPOTMIX_AT_REST = {SPOTMIX_SERVICE: {"desired_count": 0, "scheduling_strategy": "DAEMON"}, "aws_instance.demo": {"instance_state": "stopped"},
+                   "aws_db_instance.demo": {"status": "stopped"}}
+
+
+def night_drift(plan, address, before=1):
+    """The refresh after day-close against the daytime state P3-c3 left: one capacity the runtime owns, 1 then, now
+    the refreshed value (as the real plan of 2026-12-07 22:38 JST showed both)."""
+    field = {GROUP: "desired_capacity", SPOTMIX_SERVICE: "desired_count"}[address]
+    refreshed = copy.deepcopy(prior_entry(plan, address)["values"])
+    return {"address": address, "mode": "managed", "type": address.split(".")[0], "name": address.split(".")[1], "change": {
+        "actions": ["update"], "before": {**refreshed, field: before}, "after": refreshed, "after_unknown": {}}}
+
+
+def rds_night_drift(plan):
+    """RDS stopped at 22:30 against the state that recorded it available (allowed by the shared list)."""
+    refreshed = copy.deepcopy(prior_entry(plan, "aws_db_instance.demo")["values"])
+    return {"address": "aws_db_instance.demo", "mode": "managed", "type": "aws_db_instance", "name": "demo", "change": {
+        "actions": ["update"], "before": {**refreshed, "status": "available"}, "after": refreshed, "after_unknown": {}}}
+
+
+def spot_mixed_plan():
+    """#155 Stage 1 on the state P3-c3 left (every definition the reviewed source): the Spot template stops requesting
+    Spot itself and the group's launch_template block becomes the MixedInstancesPolicy, both in place; everything else
+    no-op. The template and group are as the 2026-12-11 saved plan of main 95ce286 refreshed them (template version 5,
+    rebalance off, no instance refresh), with MOCK identifiers."""
+    plan = p3c3_plan()
+    for address in (GUARD, STANDBY):
+        bind_refreshed(plan, address, after(plan, address))
+        noop(plan, address)
+    template = {"name": "ec-portfolio-demo-ecs-spot", "latest_version": 5, "default_version": 1, "instance_type": "t3a.medium",
+                "instance_market_options": copy.deepcopy(SPOTMIX_SPOT), "user_data": "IyEvYmluL2Jhc2gK", "block_device_mappings": []}
+    group = {"name": "ec-portfolio-demo-ecs-spot", "arn": after(plan, GROUP)["arn"], "capacity_rebalance": False, "min_size": 0, "desired_capacity": 0,
+             "max_size": 2, "launch_template": [{"id": "lt-MOCK", "name": "ec-portfolio-demo-ecs-spot", "version": "5"}], "mixed_instances_policy": [],
+             "instance_refresh": [], "vpc_zone_identifier": ["subnet-MOCK"], "health_check_type": "EC2", "tag": []}
+    bind_refreshed(plan, TEMPLATE, template)
+    bind_refreshed(plan, GROUP, group)
+    # Made at rest, after day-close: the API service (DAEMON) at 0, the On-Demand host and RDS stopped.
+    for address, values in SPOTMIX_AT_REST.items():
+        bind_refreshed(plan, address, {**prior_entry(plan, address)["values"], **values})
+    resource(plan, TEMPLATE)["change"].update(actions=["update"], after={**{k: v for k, v in template.items() if k != "latest_version"}, "instance_market_options": []},
+                                              after_unknown={"latest_version": True, "block_device_mappings": [], "instance_market_options": []})
+    override = {"instance_requirements": [], "launch_template_specification": []}
+    resource(plan, GROUP)["change"].update(actions=["update"], after={**group, "launch_template": [], "mixed_instances_policy": spot_mixed_policy()}, after_unknown={
+        "launch_template": [], "tag": [], "mixed_instances_policy": [{"instances_distribution": [{"on_demand_allocation_strategy": True, "spot_instance_pools": True}],
+                                                                       "launch_template": [{"launch_template_specification": [{"launch_template_name": True, "version": True}],
+                                                                                            "override": [dict(override), dict(override)]}]}]})
+    plan["output_changes"]["ecs_spot_launch_template_version"] = {"actions": ["update"], "before": 5, "after_unknown": True}
+    spotmix_sync(plan)
+    return plan
+
+
+def spotmix_sync(plan):
+    """The planned values of the resources, and the planned outputs: the prior ones, the template version unknown."""
+    p3a3_sync(plan)
+    plan["planned_values"]["outputs"]["ecs_spot_launch_template_version"] = {"sensitive": False}
+
+
+def drop_unknown(plan, *path):
+    """Marks one leaf of the group's MixedInstancesPolicy known: its after_unknown entry removed."""
+    node = resource(plan, GROUP)["change"]["after_unknown"]["mixed_instances_policy"][0]
+    for step in path[:-1]:
+        node = node[step][0]
+    del node[path[-1]]
+
+
+class SpotMixedTests(CutoverCase):
+    """validate_spot_mixed on the exact 0 / 2 / 0 plan over the state P3-c3 left (#155 Stage 1)."""
+
+    def reject(self, mutate, prefix, rendered=None, ignores=None, sync=True, read_back=P3C1_READ_BACK):
+        plan = spot_mixed_plan()
+        mutate(plan)
+        if sync:
+            spotmix_sync(plan)
+        self.judge(lambda: G.validate_spot_mixed(plan, rendered or RENDERED_LIVE, GRANTS, read_back, ignores), prefix)
+
+    def passes(self, plan, read_back=P3C1_READ_BACK):
+        """A positive case: a refusal fails the test, so a mutant that refuses the exact plan is killed too."""
+        try:
+            return G.validate_spot_mixed(plan, RENDERED_LIVE, GRANTS, read_back)
+        except G.Rejected as error:
+            self.fail("the exact plan was refused: %s" % error)
+
+    def policy(self, plan):
+        return self.change(plan, GROUP)["after"]["mixed_instances_policy"][0]
+
+    def distribution(self, plan):
+        return self.policy(plan)["instances_distribution"][0]
+
+    def launch(self, plan):
+        return self.policy(plan)["launch_template"][0]
+
+    def bound(self, plan, address, **values):
+        """The refreshed value and the plan both carry the edit (a different state, not a different plan)."""
+        before = {**self.change(plan, address)["before"], **values}
+        planned, unknown, actions = {**self.change(plan, address)["after"], **values}, self.change(plan, address)["after_unknown"], self.change(plan, address)["actions"]
+        bind_refreshed(plan, address, before)
+        self.change(plan, address).update(after=planned, after_unknown=unknown, actions=actions)
+
+    def test_exact_plan_passes_with_and_without_allowed_drift(self):
+        plan = spot_mixed_plan()
+        result = self.passes(plan)
+        self.assertEqual({k: result[k] for k in ("result", "mode", "creates", "changes", "destroys", "instance_types", "spot_allocation_strategy", "desired_image_sha", "desired_version")},
+                         {"result": "PASS", "mode": "spot-mixed", "creates": 0, "changes": 2, "destroys": 0, "instance_types": ["t3a.medium", "t3.medium"],
+                          "spot_allocation_strategy": "price-capacity-optimized", "desired_image_sha": P3C1_SHA, "desired_version": 31})
+        actions = [r["change"]["actions"] for r in plan["resource_changes"]]
+        self.assertEqual((actions.count(["update"]), sum(a not in (["update"], ["no-op"]) for a in actions)), (2, 0))
+        self.assertEqual({r["address"] for r in plan["resource_changes"] if r["change"]["actions"] == ["update"]}, {TEMPLATE, GROUP})
+        plan["resource_drift"] = [backstop_drift(plan), desired_drift(plan)]
+        self.passes(plan)
+        # The origin moved by the runtime (a Spot reclaim, an On-Demand failover): only the allow-listed EIP fields.
+        plan = spot_mixed_plan()
+        refreshed = {**after(plan, "aws_eip.ec2_origin"), "instance": "i-0fedcba9876543210", "network_interface": "eni-0fedcba9876543210", "public_ipv4_pool": "amazon"}
+        bind_refreshed(plan, "aws_eip.ec2_origin", refreshed)
+        plan["resource_drift"] = [{"address": "aws_eip.ec2_origin", "mode": "managed", "type": "aws_eip", "change": {
+            "actions": ["update"], "before": {**refreshed, "instance": "i-0123456789abcdef0", "network_interface": "eni-0123456789abcdef0"}, "after": copy.deepcopy(refreshed), "after_unknown": {}}}]
+        self.passes(plan)
+
+    def test_the_contract_is_written_out(self):
+        self.assertEqual((G.SPOTMIX_TEMPLATE, G.SPOTMIX_GROUP, G.SPOTMIX_OUTPUT, G.SPOTMIX_VERSION, G.SPOTMIX_NAME), (TEMPLATE, GROUP, "ecs_spot_launch_template_version", 5, "ec-portfolio-demo-ecs-spot"))
+        self.assertEqual(G.SPOTMIX_TYPES, ["t3a.medium", "t3.medium"])
+        self.assertEqual(G.SPOTMIX_DISTRIBUTION, {"on_demand_base_capacity": 0, "on_demand_percentage_above_base_capacity": 0, "spot_allocation_strategy": "price-capacity-optimized"})
+        self.assertEqual(G.SPOTMIX_MARKET, SPOTMIX_SPOT)
+        self.assertEqual(G.SPOTMIX_UNKNOWN, "/mixed_instances_policy/0/launch_template/0/launch_template_specification/0/version")
+        self.assertEqual(G.SPOTMIX_COMPUTED, {"/mixed_instances_policy/0/instances_distribution/0/on_demand_allocation_strategy": "prioritized",
+                                              "/mixed_instances_policy/0/instances_distribution/0/spot_instance_pools": 0,
+                                              "/mixed_instances_policy/0/launch_template/0/launch_template_specification/0/launch_template_name": "ec-portfolio-demo-ecs-spot"})
+
+    def test_the_source_is_the_contract(self):
+        """compute_spot.tf as committed: the template requests no Spot itself, and the group's one MixedInstancesPolicy
+        is the gate's contract, with no launch_template block, no instance refresh and rebalance off."""
+        _, blocks = ORIGINAL.exporter.body((ORIGINAL.exporter.DEMO / "compute_spot.tf").read_text())
+        def one(kind, name):
+            found = [contents for block, labels, contents in blocks if block == "resource" and labels == [kind, name]]
+            self.assertEqual(len(found), 1, name)
+            return found[0]
+        nested = lambda contents, name: [inner for block, labels, inner in contents[1] if block == name]
+        template = one("aws_launch_template", "ecs_spot")
+        self.assertEqual((template[0]["instance_type"], nested(template, "instance_market_options")), ('"t3a.medium"', []))
+        group = one("aws_autoscaling_group", "ecs_spot")
+        self.assertEqual((group[0]["capacity_rebalance"], group[0]["vpc_zone_identifier"]), ("false", "[aws_subnet.public_app.id]"))
+        self.assertEqual((nested(group, "launch_template"), nested(group, "instance_refresh"), nested(group, "warm_pool")), ([], [], []))
+        policies = nested(group, "mixed_instances_policy")
+        self.assertEqual(len(policies), 1)
+        self.assertEqual(policies[0][0], {})
+        distribution, launch = nested(policies[0], "instances_distribution"), nested(policies[0], "launch_template")
+        self.assertEqual([d[0] for d in distribution], [{"on_demand_base_capacity": "0", "on_demand_percentage_above_base_capacity": "0", "spot_allocation_strategy": '"price-capacity-optimized"'}])
+        self.assertEqual(len(launch), 1)
+        self.assertEqual([s[0] for s in nested(launch[0], "launch_template_specification")],
+                         [{"launch_template_id": "aws_launch_template.ecs_spot.id", "version": "tostring(aws_launch_template.ecs_spot.latest_version)"}])
+        self.assertEqual([o for o in nested(launch[0], "override")], [({"instance_type": '"t3a.medium"'}, []), ({"instance_type": '"t3.medium"'}, [])])
+        self.assertEqual(sorted(block for block, _, _ in launch[0][1]), ["launch_template_specification", "override", "override"])
+
+    def test_computed_settings_and_empty_values(self):
+        """Each setting left to AWS may be known with its one value; unset optional ones may be null, "" or []."""
+        plan = spot_mixed_plan()
+        for path, value in (((0, "instances_distribution"), ("on_demand_allocation_strategy", "prioritized")), ((0, "instances_distribution"), ("spot_instance_pools", 0))):
+            drop_unknown(plan, "instances_distribution", value[0])
+            self.distribution(plan)[value[0]] = value[1]
+        drop_unknown(plan, "launch_template", "launch_template_specification", "launch_template_name")
+        self.launch(plan)["launch_template_specification"][0]["launch_template_name"] = "ec-portfolio-demo-ecs-spot"
+        self.distribution(plan)["spot_max_price"] = ""
+        for entry in self.launch(plan)["override"]:
+            entry.update(weighted_capacity="", instance_requirements=None)
+        self.change(plan, TEMPLATE)["after"]["instance_market_options"] = None
+        self.change(plan, GROUP)["after"]["launch_template"] = None
+        spotmix_sync(plan)
+        self.passes(plan)
+        for path, other in ((("instances_distribution", "on_demand_allocation_strategy"), "lowest-price"), (("instances_distribution", "spot_instance_pools"), 2),
+                            (("launch_template", "launch_template_specification", "launch_template_name"), "ec-portfolio-demo-other")):
+            def known(p, path=path, other=other):
+                drop_unknown(p, *path)
+                node = self.policy(p)
+                for step in path[:-1]:
+                    node = node[step][0]
+                node[path[-1]] = other
+            self.reject(known, "SPOTMIX group computed /mixed_instances_policy/0/" + "/0/".join(path))
+
+    def test_anything_else_changing_rejects(self):
+        for other in (OPEN, CLOSE, GUARD, STANDBY, 'aws_sfn_state_machine.runtime["ready_check"]', "aws_iam_role_policy.runtime_orchestrator", BACKSTOP,
+                      'aws_scheduler_schedule.runtime["ec2_start"]', "aws_instance.demo", "aws_eip.ec2_origin", "aws_db_instance.demo", "aws_ecs_service.api", DESIRED, LAST_GOOD):
+            self.reject(lambda p, a=other: self.change(p, a).update(actions=["update"]), "SPOTMIX exact updates")
+        for address in (TEMPLATE, GROUP):
+            self.reject(lambda p, a=address: self.change(p, a).update(actions=["no-op"]), "SPOTMIX exact updates")
+        self.reject(lambda p: self.change(p, TEMPLATE).update(actions=["delete", "create"]), "SPOTMIX template update in place")
+        self.reject(lambda p: self.change(p, GROUP).update(actions=["create", "delete"]), "SPOTMIX group update in place")
+        self.reject(lambda p: self.change(p, TEMPLATE).update(importing={"id": "lt-MOCK"}), "SPOTMIX template update in place")
+        self.reject(lambda p: resource(p, GROUP).update(previous_address="aws_autoscaling_group.old"), "SPOTMIX group update in place")
+        self.reject(lambda p: p["resource_changes"].append({"address": "aws_x.new", "mode": "managed", "type": "aws_x", "change": {"actions": ["create"], "before": None, "after": {}, "after_unknown": {}}}),
+                    "SPOTMIX exact updates")
+        self.reject(lambda p: p["resource_changes"].remove(resource(p, "aws_instance.demo")), "SPOTMIX all prior resources represented")
+        self.reject(lambda p: self.change(p, OPEN)["after"].update(definition="{}"), "SPOTMIX existing changed " + OPEN)
+        self.reject(lambda p: self.change(p, OPEN).update(after_unknown={"definition": True}), "SPOTMIX existing unknown/moved")
+        self.reject(lambda p: resource(p, "aws_instance.demo").update(previous_address="aws_instance.old"), "SPOTMIX existing unknown/moved")
+        self.reject(lambda p: self.change(p, "aws_instance.demo").update(importing={"id": "i-0123456789abcdef0"}), "SPOTMIX existing unknown/moved")
+        self.reject(lambda p: self.change(p, "aws_instance.demo").update(before={"MOCK": "other"}, after={"MOCK": "other"}), "SPOTMIX existing changed")
+
+    def test_the_state_p3c3_left_is_required(self):
+        """Every definition the reviewed source (P3-c3 applied), the P3-c state, and the group's desired_capacity left to the runtime."""
+        def p3c3_not_applied(plan):
+            previous = without_launch_breaker(GUARD, RENDERED_LIVE["resources"][GUARD]["definition"])
+            bind_refreshed(plan, GUARD, {**after(plan, GUARD), "definition": previous})
+        self.reject(p3c3_not_applied, "SPOTMIX machine definition " + GUARD)
+        for address, today in list(LEGACY_TODAY.items())[:1]:
+            self.reject(lambda p, a=address, t=today: bind_refreshed(p, a, {**after(p, a), "state": t[0], "schedule_expression": t[1]}), "SPOTMIX legacy schedule " + address)
+        self.reject(lambda p: None, "SPOTMIX group desired owner", ignores=["[desired_capacity]", "[min_size]"])
+
+    def test_template_update(self):
+        t = TEMPLATE
+        self.reject(lambda p: self.change(p, t)["after"].update(instance_type="t3.medium"), "SPOTMIX template changed fields")
+        self.reject(lambda p: self.change(p, t)["after"].update(user_data="other"), "SPOTMIX template changed fields")
+        self.reject(lambda p: self.change(p, t)["after"].update(instance_market_options=copy.deepcopy(SPOTMIX_SPOT)), "SPOTMIX template changed fields")
+        self.reject(lambda p: self.bound(p, t, instance_market_options=[{"market_type": "capacity-block", "spot_options": []}]), "SPOTMIX template changed fields")
+        self.reject(lambda p: self.change(p, t)["before"].update(instance_market_options=[{"market_type": "capacity-block", "spot_options": []}]) or
+                    bind_refreshed_keep(p, t), "SPOTMIX template market")
+        self.reject(lambda p: self.change(p, t)["after"].update(instance_market_options=[{"market_type": "spot", "spot_options": [{"max_price": "0.01"}]}]), "SPOTMIX template market")
+        for version in (4, 6):
+            self.reject(lambda p, v=version: self.change(p, t)["before"].update(latest_version=v) or bind_refreshed_keep(p, t), "SPOTMIX template version")
+        self.reject(lambda p: self.change(p, t)["after"].update(latest_version=6), "SPOTMIX template version")
+        self.reject(lambda p: self.change(p, t).update(after={**self.change(p, t)["after"], "latest_version": 6}, after_unknown={}), "SPOTMIX template unknown")
+        self.reject(lambda p: self.change(p, t)["after_unknown"].update(user_data=True), "SPOTMIX template unknown")
+        self.reject(lambda p: self.change(p, t)["before"].update(latest_version=4), "SPOTMIX template not bound to refreshed state")
+        self.reject(lambda p: self.bound(p, t, name="ec-portfolio-demo-other"), "SPOTMIX template identity")
+
+    def test_group_update(self):
+        g = GROUP
+        for key, value in (("capacity_rebalance", True), ("min_size", 1), ("max_size", 3), ("vpc_zone_identifier", ["subnet-MOCK", "subnet-OTHER"]),
+                           ("instance_refresh", [{"strategy": "Rolling", "preferences": [], "triggers": []}]), ("health_check_type", "ELB")):
+            self.reject(lambda p, k=key, v=value: self.change(p, g)["after"].update({k: v}), "SPOTMIX group changed fields")
+        # The update setting a capacity is refused before the field comparison: the group stays at rest.
+        self.reject(lambda p: self.change(p, g)["after"].update(desired_capacity=1), "SPOTMIX group desired")
+        self.reject(lambda p: self.change(p, g)["after"].update(launch_template=copy.deepcopy(self.change(p, g)["before"]["launch_template"])), "SPOTMIX group changed fields")
+        for key, value in (("capacity_rebalance", True), ("max_size", 3), ("min_size", 1), ("instance_refresh", [{"strategy": "Rolling"}])):
+            self.reject(lambda p, k=key, v=value: self.bound(p, g, **{k: v}), "SPOTMIX group settings")
+        for reference in ([{"id": "lt-MOCK", "name": "ec-portfolio-demo-ecs-spot", "version": "4"}], [{"id": "lt-MOCK", "name": "other", "version": "5"}],
+                          [{"id": "", "name": "ec-portfolio-demo-ecs-spot", "version": "5"}], [{"id": "lt-MOCK", "name": "ec-portfolio-demo-ecs-spot", "version": "5", "x": 1}],
+                          [{"id": "lt-MOCK", "name": "ec-portfolio-demo-ecs-spot", "version": "5"}] * 2, ["lt-MOCK"]):
+            self.reject(lambda p, r=reference: self.change(p, g)["before"].update(launch_template=copy.deepcopy(r)) or bind_refreshed_keep(p, g), "SPOTMIX group template reference")
+        def policy_before(plan):
+            policy = spot_mixed_policy()
+            policy[0]["launch_template"][0]["override"].pop()
+            self.change(plan, g)["before"]["mixed_instances_policy"] = policy
+            bind_refreshed_keep(plan, g)
+        self.reject(policy_before, "SPOTMIX group template reference")
+        self.reject(lambda p: self.change(p, g)["after"].update(launch_template=[{"id": "lt-MOCK"}]), "SPOTMIX group template reference")
+        self.reject(lambda p: self.change(p, g)["before"].update(desired_capacity=1), "SPOTMIX group not bound to refreshed state")
+
+    def test_group_unknown(self):
+        def known_version(plan):
+            drop_unknown(plan, "launch_template", "launch_template_specification", "version")
+            self.launch(plan)["launch_template_specification"][0]["version"] = "6"
+        self.reject(known_version, "SPOTMIX group unknown")
+        self.reject(lambda p: self.change(p, GROUP)["after_unknown"].update(min_size=True), "SPOTMIX group unknown")
+        self.reject(lambda p: self.change(p, GROUP)["after_unknown"]["mixed_instances_policy"][0]["instances_distribution"][0].update(spot_max_price=True), "SPOTMIX group unknown")
+        self.reject(lambda p: self.launch(p)["launch_template_specification"][0].update(version="5"), "SPOTMIX template specification")
+
+    def test_policy(self):
+        self.reject(lambda p: self.change(p, GROUP)["after"]["mixed_instances_policy"].append(copy.deepcopy(self.policy(p))), "SPOTMIX policy shape")
+        self.reject(lambda p: self.policy(p).update(extra=[]), "SPOTMIX policy shape")
+        self.reject(lambda p: self.change(p, GROUP)["after"].update(mixed_instances_policy=[]), "SPOTMIX group changed fields")
+        for key, value in (("on_demand_base_capacity", 1), ("on_demand_percentage_above_base_capacity", 100), ("on_demand_percentage_above_base_capacity", 50),
+                           ("spot_allocation_strategy", "capacity-optimized"), ("spot_allocation_strategy", "lowest-price"), ("spot_allocation_strategy", None)):
+            self.reject(lambda p, k=key, v=value: self.distribution(p).update({k: v}), "SPOTMIX distribution")
+        self.reject(lambda p: self.policy(p)["instances_distribution"].append({}), "SPOTMIX distribution")
+        self.reject(lambda p: self.distribution(p).update(spot_max_price="0.05"), "SPOTMIX distribution extras")
+        self.reject(lambda p: self.distribution(p).update(spot_max_price_percentage_over_lowest_price=10), "SPOTMIX distribution extras")
+        self.reject(lambda p: self.launch(p).update(extra=[]), "SPOTMIX launch shape")
+        self.reject(lambda p: self.policy(p)["launch_template"].append(copy.deepcopy(self.launch(p))), "SPOTMIX launch shape")
+        for specification in ([{"launch_template_id": "lt-other"}], [{"launch_template_id": "lt-MOCK", "launch_template_x": "y"}], [{"launch_template_id": "lt-MOCK"}] * 2, []):
+            self.reject(lambda p, s=specification: self.launch(p).update(launch_template_specification=copy.deepcopy(s)), "SPOTMIX template specification")
+        for types in (["t3a.medium"], ["t3.medium", "t3a.medium"], ["t3a.medium", "t3.medium", "t3.large"], ["t3a.medium", "t3.large"], []):
+            self.reject(lambda p, k=types: self.launch(p).update(override=[{"instance_type": kind, "weighted_capacity": None} for kind in k]), "SPOTMIX instance types")
+        self.reject(lambda p: self.launch(p)["override"][1].update(weighted_capacity="2"), "SPOTMIX override extras")
+        self.reject(lambda p: self.launch(p)["override"][0].update(launch_template_specification=[{"launch_template_id": "lt-other"}]), "SPOTMIX override extras")
+        self.reject(lambda p: self.launch(p)["override"][0].update(instance_requirements=[{"vcpu_count": [{"min": 2}]}]), "SPOTMIX override extras")
+
+    def test_outputs_planned_values_and_drift(self):
+        version = "ecs_spot_launch_template_version"
+        self.reject(lambda p: p["output_changes"].update({version: {"actions": ["no-op"], "before": 5, "after": 5, "after_unknown": False}}), "SPOTMIX version output")
+        self.reject(lambda p: p["output_changes"][version].update(before=4), "SPOTMIX version output")
+        self.reject(lambda p: p["output_changes"][version].update(after=6, after_unknown=False), "SPOTMIX version output")
+        self.reject(lambda p: p["output_changes"].pop(version), "SPOTMIX version output")
+        self.reject(lambda p: p["output_changes"]["ecs_spot_launch_template_id"].update(actions=["update"], after="lt-other"), "SPOTMIX output changed")
+        self.reject(lambda p: p["output_changes"]["ecs_spot_launch_template_id"].update(after_unknown=True), "SPOTMIX output changed")
+        def snapshot(plan):
+            spotmix_sync(plan)
+            plan["planned_values"]["outputs"]["ecs_spot_launch_template_id"] = {"sensitive": False, "value": "lt-other"}
+        self.reject(snapshot, "SPOTMIX output snapshot changed", sync=False)
+        def version_known(plan):
+            spotmix_sync(plan)
+            plan["planned_values"]["outputs"][version] = {"sensitive": False, "value": 6}
+        self.reject(version_known, "SPOTMIX output snapshot changed", sync=False)
+        def planned_missing(plan):
+            plan["planned_values"]["root_module"]["resources"] = [r for r in plan["planned_values"]["root_module"]["resources"] if r["address"] != GROUP]
+        self.reject(planned_missing, "SPOTMIX planned resource coverage", sync=False)
+        def planned_other(plan):
+            next(r for r in plan["planned_values"]["root_module"]["resources"] if r["address"] == GROUP)["values"] = {**after(plan, GROUP), "max_size": 3}
+        self.reject(planned_other, "SPOTMIX planned value inconsistency", sync=False)
+        self.reject(lambda p: p["resource_drift"].append(other_drift(p, LAST_GOOD)), "PG4 unexpected drift")
+        self.reject(lambda p: p3a7_mirrors(p, (P3A7_ROLE,)), "PG4 unexpected drift")
+        self.reject(lambda p: p["resource_drift"].append(desired_drift(p, after={"value": "0" * 40})), "P3C1 desired drift")
+        self.reject(lambda p: p["resource_drift"].append(desired_drift(p)), "P3C1 desired read-back", read_back=P3C1_SHA + "@30")
+
+    def test_the_night_plan_at_rest(self):
+        """Planned after day-close: the state already at rest (no drift), the two night drifts together with the shared
+        ones, and each night drift alone (the state may have recorded the group launching before the service ran)."""
+        self.passes(spot_mixed_plan())
+        plan = spot_mixed_plan()
+        plan["resource_drift"] = [night_drift(plan, GROUP), night_drift(plan, SPOTMIX_SERVICE), rds_night_drift(plan), backstop_drift(plan), desired_drift(plan)]
+        result = self.passes(plan)
+        self.assertEqual((result["changes"], result["desired_version"]), (2, 31))
+        for address in (GROUP, SPOTMIX_SERVICE):
+            plan = spot_mixed_plan()
+            plan["resource_drift"] = [night_drift(plan, address)]
+            self.passes(plan)
+
+    def test_the_night_drift_is_exact(self):
+        def drift(address, before=1, **edits):
+            def mutate(p):
+                item = night_drift(p, address, before)
+                for key, value in edits.items():
+                    if key == "change":
+                        item["change"].update(value)
+                    else:
+                        item[key] = value
+                p["resource_drift"].append(item)
+            return mutate
+        def refreshed(address, **values):
+            return lambda p: bind_refreshed(p, address, {**prior_entry(p, address)["values"], **values})
+        both = lambda *steps: lambda p: [step(p) for step in steps]
+        # Another direction or value.
+        self.reject(both(lambda p: self.bound(p, GROUP, desired_capacity=1), drift(GROUP, before=0)), "SPOTMIX group desired")
+        self.reject(both(refreshed(SPOTMIX_SERVICE, desired_count=1), drift(SPOTMIX_SERVICE, before=0)), "SPOTMIX night drift desired_count")
+        self.reject(drift(GROUP, before=2), "SPOTMIX night drift desired_capacity")
+        self.reject(drift(SPOTMIX_SERVICE, before=2), "SPOTMIX night drift desired_count")
+        self.reject(both(lambda p: self.bound(p, GROUP, desired_capacity=2), drift(GROUP)), "SPOTMIX group desired")
+        self.reject(both(refreshed(SPOTMIX_SERVICE, desired_count=2), drift(SPOTMIX_SERVICE)), "SPOTMIX night drift desired_count")
+        self.reject(drift(GROUP, before=0), "SPOTMIX night drift desired_capacity")
+        # Another field with it, or another resource.
+        def extra(address, key, value):
+            def mutate(p):
+                item = night_drift(p, address)
+                item["change"]["before"][key] = value
+                p["resource_drift"].append(item)
+            return mutate
+        self.reject(extra(GROUP, "max_size", 3), "SPOTMIX night drift desired_capacity")
+        self.reject(extra(SPOTMIX_SERVICE, "task_definition", "ec-portfolio-demo-api:1"), "SPOTMIX night drift desired_count")
+        self.reject(lambda p: p["resource_drift"].append(other_drift(p, LAST_GOOD)), "PG4 unexpected drift")
+        self.reject(both(drift(GROUP), lambda p: p["resource_drift"].append(other_drift(p, LAST_GOOD))), "PG4 unexpected drift")
+        # Not bound to the refreshed state, or not a plain update.
+        def unbound(address):
+            def mutate(p):
+                item = night_drift(p, address)
+                item["change"]["after"]["name"] = "other"
+                item["change"]["before"]["name"] = "other"
+                p["resource_drift"].append(item)
+            return mutate
+        self.reject(unbound(GROUP), "SPOTMIX night drift refreshed binding")
+        self.reject(unbound(SPOTMIX_SERVICE), "SPOTMIX night drift refreshed binding")
+        self.reject(drift(GROUP, change={"actions": ["delete", "create"]}), "SPOTMIX night drift action/unknown")
+        self.reject(drift(GROUP, change={"after_unknown": {"desired_capacity": True}}), "SPOTMIX night drift action/unknown")
+        self.reject(drift(SPOTMIX_SERVICE, change={"importing": {"id": "MOCK"}}), "SPOTMIX night drift action/unknown")
+        self.reject(drift(SPOTMIX_SERVICE, previous_address="aws_ecs_service.old"), "SPOTMIX night drift action/unknown")
+        self.reject(both(drift(GROUP), drift(GROUP)), "SPOTMIX night drift duplicate")
+        self.reject(both(drift(SPOTMIX_SERVICE), drift(SPOTMIX_SERVICE)), "SPOTMIX night drift duplicate")
+        # The update keeps the group at rest, the runtime keeps owning the capacity, and nothing else changes.
+        self.reject(both(drift(GROUP), lambda p: self.change(p, GROUP)["after"].update(desired_capacity=1)), "SPOTMIX group desired")
+        self.reject(drift(GROUP), "SPOTMIX group desired owner", ignores=["[]"])
+        self.reject(both(drift(GROUP), lambda p: self.change(p, GROUP).update(actions=["delete", "create"])), "SPOTMIX group update in place")
+        self.reject(both(drift(GROUP), lambda p: self.change(p, GROUP)["after"].update(max_size=3)), "SPOTMIX group changed fields")
+        self.reject(both(drift(SPOTMIX_SERVICE), lambda p: self.change(p, SPOTMIX_SERVICE)["after"].update(desired_count=1)), "SPOTMIX existing changed")
+
+    def test_the_plan_is_made_at_rest(self):
+        """The daytime posture is refused, drift or not: the group or the service running, the hosts not stopped."""
+        self.reject(lambda p: self.bound(p, GROUP, desired_capacity=1), "SPOTMIX group desired")
+        refreshed = lambda address, **values: lambda p: bind_refreshed(p, address, {**prior_entry(p, address)["values"], **values})
+        self.reject(refreshed(SPOTMIX_SERVICE, desired_count=1), "SPOTMIX at rest service")
+        self.reject(refreshed(SPOTMIX_SERVICE, scheduling_strategy="REPLICA"), "SPOTMIX at rest service")
+        self.reject(refreshed("aws_instance.demo", instance_state="running"), "SPOTMIX at rest hosts")
+        self.reject(refreshed("aws_db_instance.demo", status="available"), "SPOTMIX at rest hosts")
+        self.reject(refreshed("aws_db_instance.demo", status="stopping"), "SPOTMIX at rest hosts")
+
+    def test_no_other_mode_takes_the_night_drift(self):
+        """The shared allow-list has neither capacity, and the other modes refuse the night drift (cognito, p3c3)."""
+        self.assertFalse({GROUP, SPOTMIX_SERVICE} & set(G.DRIFT))
+        for address in (GROUP, SPOTMIX_SERVICE):
+            plan = cognito_plan()
+            plan["resource_drift"] = [night_drift(plan, address)]
+            self.judge(lambda: G.validate_cognito(plan, RENDERED_LIVE, GRANTS, P3C1_READ_BACK, COGNITO_INPUTS), "PG4 unexpected drift")
+            plan = p3c3_plan()
+            plan["resource_drift"] = [night_drift(plan, address)]
+            self.judge(lambda: G.validate_p3c3(plan, RENDERED_LIVE, GRANTS, P3C1_READ_BACK), "PG4 unexpected drift")
+
+    def test_every_mode_stays_exact(self):
+        self.judge(lambda: G.validate_spot_mixed(p3c3_plan(), RENDERED_LIVE, GRANTS, P3C1_READ_BACK), "SPOTMIX machine definition " + GUARD)
+        self.judge(lambda: G.validate_spot_mixed(p3c_converged(), RENDERED_LIVE, GRANTS, P3C1_READ_BACK), "SPOTMIX exact updates")
+        self.judge(lambda: G.validate_p3c3(spot_mixed_plan(), RENDERED_LIVE, GRANTS, P3C1_READ_BACK), "P3C3 exact updates")
+        self.judge(lambda: G.validate_p3c1(spot_mixed_plan(), RENDERED_LIVE, GRANTS, P3C1_READ_BACK), "P3C1 exact updates")
+
+    def test_entry_point_and_mode_separation(self):
+        entry = EntryTests("test_p3a3_mode_runs_its_own_validation")
+        entry.setUp()
+        with tempfile.TemporaryDirectory() as temporary:
+            plan = spot_mixed_plan()
+            entry.show_plan = plan
+            saved, path = entry.files(temporary, plan)
+            code, out, err = entry.call("spot-mixed", str(saved), str(path), ACCOUNT_SHA, P3C1_READ_BACK)
+            self.assertEqual(code, 0, err)
+            self.assertEqual({k: json.loads(out)[k] for k in ("mode", "creates", "changes", "destroys", "instance_types", "desired_image_sha", "desired_version")},
+                             {"mode": "spot-mixed", "creates": 0, "changes": 2, "destroys": 0, "instance_types": ["t3a.medium", "t3.medium"], "desired_image_sha": P3C1_SHA, "desired_version": 31})
+            code, out, err = entry.call("spot-mixed", str(saved), str(path), ACCOUNT_SHA, P3C1_SHA + "@30")
+            self.assertEqual(code, 1)
+            self.assertIn("REJECT P3C1 desired read-back", err)
+            self.assertEqual(entry.call("spot-mixed", str(saved), str(path), ACCOUNT_SHA)[0], 2)
+            for other, refusal in (("p3c3", "REJECT P3C3 exact updates"), ("cognito", "REJECT COGNITO ")):
+                code, out, err = entry.call(other, str(saved), str(path), ACCOUNT_SHA, P3C1_READ_BACK)
+                self.assertEqual(code, 1, other)
+                self.assertIn(refusal, err)
+            code, out, err = entry.call("p3c", str(saved), str(path), ACCOUNT_SHA)
+            self.assertEqual(code, 1)
+            self.assertIn("REJECT P3C ", err)
+        with tempfile.TemporaryDirectory() as temporary:
+            plan = p3c3_plan()
+            entry.show_plan = plan
+            saved, path = entry.files(temporary, plan)
+            code, out, err = entry.call("spot-mixed", str(saved), str(path), ACCOUNT_SHA, P3C1_READ_BACK)
+            self.assertEqual(code, 1)
+            # The plan of the P3-c3 apply: P3-c3 is not applied yet, so this mode refuses it before reading its changes.
+            self.assertIn("REJECT SPOTMIX machine definition " + GUARD, err)
+        self.assertIn("cold-standby-plan-gate.sh spot-mixed <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>", G.USAGE)
+
+
+def bind_refreshed_keep(plan, address):
+    """The refreshed state takes the plan's before value, as if AWS had refreshed it so; the plan itself is kept."""
+    for r in plan["prior_state"]["values"]["root_module"]["resources"]:
+        if r["address"] == address:
+            r["values"] = copy.deepcopy(resource(plan, address)["change"]["before"])
+
+
 def vars_profile():
     """The Spot instance profile ARN as fixture_context() renders it into the definitions."""
     found = set(re.findall(r"IamInstanceProfile\.Arn='([^']*)'", json.loads(RENDERED_LIVE["resources"][STANDBY]["definition"])["States"]["FailbackIdentity"]["Choices"][0]["Condition"]))
@@ -5364,6 +5818,39 @@ SCOPE_MUTATIONS = [
     ("provider: ACM blocks off the alias", 'check(bound == US_EAST_1_RESOURCES, "PG0 us-east-1 provider scope")', 'check(bound >= US_EAST_1_RESOURCES, "PG0 us-east-1 provider scope")'),
     ("provider: without the alias, a resource names it", 'check(not bound and not US_EAST_1_RESOURCES & set(configuration)', 'check(not US_EAST_1_RESOURCES & set(configuration)'),
     ("provider: without the alias, ACM on the default provider", 'check(not bound and not US_EAST_1_RESOURCES & set(configuration)', 'check(not bound'),
+    ("spot-mixed: the mode has no entry", 'elif mode == "spot-mixed":', 'elif mode == "never":'),
+    ("spot-mixed: the drift check skipped", '    drift_check(settled)\n', ''),
+    ("spot-mixed: the mode accepts the mirrors", 'drift_check(settled)', 'drift_check(settled, P3A7_DRIFT_RULES)'),
+    ("spot-mixed: the desired drift not taken out", 'settled = p3c1_desired(spotmix_night(plan, prior_managed), prior_managed, read_back)', 'settled = spotmix_night(plan, prior_managed)'),
+    ("spot-mixed: the night drift not taken out", 'p3c1_desired(spotmix_night(plan, prior_managed), ', 'p3c1_desired(plan, '),
+    ("spot-mixed: every drift taken out with the night ones", 'if not any(drift is entry for entry in night)]', 'if False]'),
+    ("spot-mixed: the night rule on any address", 'drift.get("address") in SPOTMIX_NIGHT]', 'drift.get("address") is not None]'),
+    ("spot-mixed: a night drift to any value", ' and (before.get(field), after.get(field)) == (1, 0),', ','),
+    ("spot-mixed: a night drift of more fields", '{key for key in set(before) | set(after) if before.get(key) != after.get(key)} == {field} and ', ''),
+    ("spot-mixed: the group planned off rest", ' and after.get("desired_capacity") == 0, "SPOTMIX group desired"', ', "SPOTMIX group desired"'),
+    ("spot-mixed: the hosts read for one only", '.get("instance_state"), prior_managed["aws_db_instance.demo"].get("values", {}).get("status")) == ("stopped", "stopped")',
+     '.get("instance_state"), "stopped") == ("stopped", "stopped")'),
+    ("spot-mixed: the state P3-c left not read", '    p3c_state(prior_managed, rendered, ignores, "SPOTMIX")\n', ''),
+    ("spot-mixed: the planned values not compared", '    planned_check(plan, managed, "SPOTMIX")\n', ''),
+    ("spot-mixed: the template not read", '    spotmix_template(managed, prior)\n', ''),
+    ("spot-mixed: the group not read", '    spotmix_group(managed, prior)\n', ''),
+    ("spot-mixed: an existing value other than the state", 'check(change.get("before") == change.get("after") == resource.get("values"), "SPOTMIX existing changed "',
+     'check(change.get("before") == change.get("after"), "SPOTMIX existing changed "'),
+    ("spot-mixed: an existing resource turned unknown", 'check(not change.get("after_unknown") and not managed[address].get("previous_address") and not change.get("importing"), "SPOTMIX existing',
+     'check(not managed[address].get("previous_address") and not change.get("importing"), "SPOTMIX existing'),
+    ("spot-mixed: an existing resource moved", 'and not managed[address].get("previous_address") and not change.get("importing"), "SPOTMIX existing', 'and not change.get("importing"), "SPOTMIX existing'),
+    ("spot-mixed: an existing resource imported", ' and not change.get("importing"), "SPOTMIX existing unknown/moved"', ', "SPOTMIX existing unknown/moved"'),
+    ("spot-mixed: the template bound to the plan only", 'check(isinstance(before, dict) and before == prior[SPOTMIX_TEMPLATE].get("values") and', 'check(isinstance(before, dict) and'),
+    ("spot-mixed: the group bound to the plan only", 'check(isinstance(before, dict) and before == prior[SPOTMIX_GROUP].get("values") and', 'check(isinstance(before, dict) and'),
+    ("spot-mixed: any template version before", 'check(before.get("latest_version") == SPOTMIX_VERSION and ', 'check('),
+    ("spot-mixed: the template keeps a market", ' and after.get("instance_market_options") in SPOTMIX_EMPTY, "SPOTMIX template market"', ', "SPOTMIX template market"'),
+    ("spot-mixed: a max price", 'check(distribution[0].get("spot_max_price") in SPOTMIX_EMPTY and ', 'check('),
+    ("spot-mixed: the specification of another template", 'and specification[0].get("launch_template_id") == template[0]["id"] and specification[0].get("version") is None',
+     'and specification[0].get("version") is None'),
+    ("spot-mixed: a known version in the specification", ' and specification[0].get("version") is None\n', '\n'),
+    ("spot-mixed: the version left known", 'check(SPOTMIX_UNKNOWN in unknown and ', 'check('),
+    ("spot-mixed: the group kept on a template", '\n          and before.get("mixed_instances_policy") in SPOTMIX_EMPTY and after.get("launch_template") in SPOTMIX_EMPTY, "SPOTMIX group template reference"',
+     '\n          and before.get("mixed_instances_policy") in SPOTMIX_EMPTY, "SPOTMIX group template reference"'),
     ("cognito: the mode has no entry", 'elif mode == "cognito":', 'elif mode == "never":'),
     ("cognito: the drift check skipped", '    drift_check(p3c1_desired(plan, prior_managed, read_back))\n', '    p3c1_desired(plan, prior_managed, read_back)\n'),
     ("cognito: the mode accepts the mirrors", 'drift_check(p3c1_desired(plan, prior_managed, read_back))', 'drift_check(p3c1_desired(plan, prior_managed, read_back), P3A7_DRIFT_RULES)'),
@@ -5527,7 +6014,7 @@ def mutation_runs(source):
         if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name) or call.func.id != "check" or len(call.args) != 2:
             continue
         code = message_code(call.args[1])
-        if code in selected or code in prefixes or (code or "").startswith(("P3A2 ", "P3A3 ", "P3A6 ", "P3C0 ", "P3A7 ", "P3A8 ", "P3C ", "P3R ", "P3C1 ", "P3C2 ", "P3C3 ", "COGNITO ", "<label> ", "PG4 removed inline")):
+        if code in selected or code in prefixes or (code or "").startswith(("P3A2 ", "P3A3 ", "P3A6 ", "P3C0 ", "P3A7 ", "P3A8 ", "P3C ", "P3R ", "P3C1 ", "P3C2 ", "P3C3 ", "SPOTMIX ", "COGNITO ", "<label> ", "PG4 removed inline")):
             chosen.append((call, code))
     lines = source.splitlines(keepends=True)
     runs = []

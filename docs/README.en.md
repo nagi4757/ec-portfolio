@@ -306,6 +306,8 @@ Deployment and operations: [infra/runtime/demo/README.md](../infra/runtime/demo/
 
 - Amazon Cognito authentication: the authentication design moved from Auth0 to Amazon Cognito and work has started. The IAM permissions Terraform needs to create and read a Cognito user pool and the Terraform definition of the Demo Cognito resources (the user pool, the Store and Admin app clients and the rest) are merged to main; neither is applied to AWS and no user pool exists yet. The Demo Cognito definition is moved out of the Demo root for now (`infra/terraform/demo/deferred/`), so that the fix for the Spot interruption recovery defect (#138) can be applied first. The design is in [ADR-002](adr/ADR-002-cognito-authentication.md). The API currently uses its own JWT
 
+- Diversifying the Spot capacity ([#155](https://github.com/nagi4757/ec-portfolio/issues/155) Stage 1): the Spot Auto Scaling group moves, in the same subnet (ap-northeast-1a), to a MixedInstancesPolicy of `t3a.medium` and `t3.medium` (`price-capacity-optimized`, 0% On-Demand), to reduce replacement launches that fail for lack of capacity. The On-Demand cold standby is unchanged. The Terraform change and its plan gate (`spot-mixed`) are ready; not applied to AWS
+
 ### Planned
 
 - A real payment provider adapter. The gateway is a mock today; before adding a provider, either its replay guarantee for the same idempotency key or a status lookup must be confirmed
