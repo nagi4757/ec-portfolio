@@ -143,7 +143,10 @@ class PayjpPaymentFlowProvider(
             is Answer.Failed -> when (val failure = classifyFailure(answer)) {
                 Failure.Resendable -> ProviderRefundCreateResult.Unknown(sameKeyResendable = true)
                 Failure.NotResendable -> ProviderRefundCreateResult.Unknown(sameKeyResendable = false)
-                Failure.Refused -> ProviderRefundCreateResult.Rejected(answer.code)
+                Failure.Refused -> ProviderRefundCreateResult.Rejected(
+                    answer.code,
+                    credentialsRefused = answer.status in CREDENTIAL_STATUSES
+                )
             }
             Answer.NoResponse -> ProviderRefundCreateResult.Unknown(sameKeyResendable = true)
         }
@@ -310,6 +313,7 @@ class PayjpPaymentFlowProvider(
         const val METADATA_REFUND_ATTEMPT_ID = "refund_attempt_id"
         const val PAGE_LIMIT = 100
         val RESENDABLE_STATUSES = setOf(429, 502, 503, 504)
+        val CREDENTIAL_STATUSES = setOf(401, 403)
         val REFUND_STATUSES = mapOf(
             "succeeded" to ProviderRefundStatus.SUCCEEDED,
             "pending" to ProviderRefundStatus.PENDING,

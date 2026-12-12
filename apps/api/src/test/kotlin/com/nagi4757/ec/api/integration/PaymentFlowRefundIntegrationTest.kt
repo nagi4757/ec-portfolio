@@ -38,6 +38,8 @@ import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
+import org.junit.jupiter.params.ParameterizedTest
+import org.junit.jupiter.params.provider.ValueSource
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.beans.factory.support.DefaultListableBeanFactory
 import org.springframework.boot.test.context.SpringBootTest
@@ -274,15 +276,15 @@ class PaymentFlowRefundIntegrationTest @Autowired constructor(
     }
 
     @Test
-    fun `a re-send refused after a lost answer, such as with 401 or 403, fails nothing`() {
+    fun `a re-send refused after a lost answer fails nothing and may be sent again`() {
         val paid = paidOrder()
         val command = refundCommand(paid)
         // The answer to the original request is lost; nothing was refunded.
         provider.nextRefundAnswers += ProviderRefundCreateResult.Unknown(sameKeyResendable = true)
         refunds.refund(command)
 
-        listOf("unauthorized", "forbidden", "invalid_request_error").forEach { code ->
-            provider.nextRefundAnswers += ProviderRefundCreateResult.Rejected(code)
+        repeat(2) {
+            provider.nextRefundAnswers += ProviderRefundCreateResult.Rejected("invalid_request_error")
 
             assertThat(refunds.refund(command).outcome).isEqualTo(RefundOutcome.PENDING_CONFIRMATION)
 
@@ -295,8 +297,42 @@ class PaymentFlowRefundIntegrationTest @Autowired constructor(
         // The provider answers again: the same key, one refund.
         assertThat(refunds.refund(command).outcome).isEqualTo(RefundOutcome.REFUNDED)
         assertThat(provider.refundCreates.map { it.idempotencyKey }.distinct()).hasSize(1)
-        assertThat(provider.refundCreates).hasSize(5)
+        assertThat(provider.refundCreates).hasSize(4)
         assertThat(provider.refundsOf(paid.flowId)).hasSize(1)
+        assertThat(stockOf(paid)).isEqualTo(5)
+
+        cleanup(paid)
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @ValueSource(strings = ["unauthorized", "forbidden"])
+    fun `a re-send refused for the credentials stays unknown and is never sent again`(code: String) {
+        val paid = paidOrder()
+        val command = refundCommand(paid)
+        // The answer to the original request is lost.
+        provider.nextRefundAnswers += ProviderRefundCreateResult.Unknown(sameKeyResendable = true)
+        refunds.refund(command)
+        provider.nextRefundAnswers += ProviderRefundCreateResult.Rejected(code, credentialsRefused = true)
+
+        assertThat(refunds.refund(command).outcome).isEqualTo(RefundOutcome.PENDING_CONFIRMATION)
+        assertThat(refundRow(paid)["status"]).isEqualTo("UNKNOWN")
+        assertThat(refundRow(paid)["provider_request_state"]).isEqualTo("BLOCKED")
+
+        // More requests from the customer and the operator only look; none is sent.
+        assertThat(refunds.refund(command).outcome).isEqualTo(RefundOutcome.PENDING_CONFIRMATION)
+        assertThat(refunds.reconcile(RefundReconcileCommand(paid.orderId, null)).outcome)
+            .isEqualTo(RefundOutcome.PENDING_CONFIRMATION)
+        assertThat(provider.refundCreates).hasSize(2)
+        assertThat(refundRow(paid)["status"]).isEqualTo("UNKNOWN")
+        assertThat(orderStatus(paid)).isEqualTo("REFUND_PENDING")
+        assertThat(stockOf(paid)).isEqualTo(4)
+
+        // The original had in fact refunded: a lookup still finds it.
+        provider.injectRefund(ourRefund(paid, id = "pyr_beforeAuth", status = ProviderRefundStatus.SUCCEEDED))
+
+        assertThat(refunds.refund(command).outcome).isEqualTo(RefundOutcome.REFUNDED)
+        assertThat(provider.refundCreates).hasSize(2)
+        assertThat(refundRow(paid)["external_refund_id"]).isEqualTo("pyr_beforeAuth")
         assertThat(stockOf(paid)).isEqualTo(5)
 
         cleanup(paid)

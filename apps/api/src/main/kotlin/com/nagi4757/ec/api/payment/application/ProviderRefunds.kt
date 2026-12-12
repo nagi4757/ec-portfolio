@@ -29,8 +29,12 @@ sealed interface ProviderRefundCreateResult {
      * The provider refused this request; no refund exists for this key.
      * `already_refunded` and `refund_exceeds_payment` are refusals too, but they say
      * something else refunded the flow, so they are never read as success or failure.
+     *
+     * [credentialsRefused] marks a refusal of the credentials (401, 403): the request
+     * never reached the key, and every request is refused alike until the
+     * credentials change.
      */
-    data class Rejected(val code: String?) : ProviderRefundCreateResult
+    data class Rejected(val code: String?, val credentialsRefused: Boolean = false) : ProviderRefundCreateResult
 }
 
 sealed interface ProviderRefundLookupResult {

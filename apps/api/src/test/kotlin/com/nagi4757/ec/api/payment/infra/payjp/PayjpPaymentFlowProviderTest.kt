@@ -221,7 +221,9 @@ class PayjpPaymentFlowProviderTest {
         "500, internal_error, unknown",
         "400, already_refunded, refused",
         "400, refund_exceeds_payment, refused",
-        "400, invalid_status, refused"
+        "400, invalid_status, refused",
+        "401, unauthorized, refused-credentials",
+        "403, forbidden, refused-credentials"
     )
     fun `refund answers are classified like a create`(status: Int, code: String, expected: String) {
         server.expect(requestTo("$BASE_URL/v2/payment_refunds"))
@@ -233,6 +235,7 @@ class PayjpPaymentFlowProviderTest {
             when (expected) {
                 "unknown-resendable" -> ProviderRefundCreateResult.Unknown(sameKeyResendable = true)
                 "unknown" -> ProviderRefundCreateResult.Unknown(sameKeyResendable = false)
+                "refused-credentials" -> ProviderRefundCreateResult.Rejected(code, credentialsRefused = true)
                 else -> ProviderRefundCreateResult.Rejected(code)
             }
         )
