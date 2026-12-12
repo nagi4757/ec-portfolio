@@ -13,6 +13,9 @@
         <result property="orderId" column="order_id"/>
         <result property="createdAt" column="created_at"/>
         <result property="updatedAt" column="updated_at"/>
+        <result property="provider" column="provider"/>
+        <result property="providerRequestKey" column="provider_request_key"/>
+        <result property="providerRequestSentAt" column="provider_request_sent_at"/>
     </resultMap>
 
     <insert id="insertPaymentAttempt" useGeneratedKeys="true" keyProperty="id">
@@ -22,7 +25,8 @@
             amount_jpy,
             status,
             external_payment_id,
-            order_id
+            order_id,
+            provider
         )
         VALUES (
             #{idempotencyKey},
@@ -30,7 +34,8 @@
             #{amountJpy},
             #{status},
             #{externalPaymentId},
-            #{orderId}
+            #{orderId},
+            #{provider}
         )
     </insert>
 
@@ -44,7 +49,10 @@
             external_payment_id,
             order_id,
             created_at,
-            updated_at
+            updated_at,
+            provider,
+            provider_request_key,
+            provider_request_sent_at
         FROM payment_attempts
         WHERE idempotency_key = #{idempotencyKey}
     </select>
@@ -59,7 +67,10 @@
             external_payment_id,
             order_id,
             created_at,
-            updated_at
+            updated_at,
+            provider,
+            provider_request_key,
+            provider_request_sent_at
         FROM payment_attempts
         WHERE id = #{id}
     </select>
@@ -79,7 +90,10 @@
             a.external_payment_id,
             a.order_id,
             a.created_at,
-            a.updated_at
+            a.updated_at,
+            a.provider,
+            a.provider_request_key,
+            a.provider_request_sent_at
         FROM payment_attempts a
         JOIN orders o ON o.id = a.order_id
         WHERE o.user_id = #{userId}
@@ -102,13 +116,95 @@
             external_payment_id,
             order_id,
             created_at,
-            updated_at
+            updated_at,
+            provider,
+            provider_request_key,
+            provider_request_sent_at
         FROM payment_attempts
         WHERE order_id = #{orderId}
           AND status = 'SUCCESS'
         ORDER BY id
         LIMIT 1
     </select>
+
+    <!--
+        The attempt opened for an order. Checkout opens exactly one per order, in
+        the same transaction that creates the order.
+    -->
+    <select id="selectByOrderId" resultMap="paymentAttemptResultMap">
+        SELECT
+            id,
+            idempotency_key,
+            request_fingerprint,
+            amount_jpy,
+            status,
+            external_payment_id,
+            order_id,
+            created_at,
+            updated_at,
+            provider,
+            provider_request_key,
+            provider_request_sent_at
+        FROM payment_attempts
+        WHERE order_id = #{orderId}
+        ORDER BY id DESC
+        LIMIT 1
+    </select>
+
+    <!--
+        Records the provider-side create before it is sent. COALESCE keeps the
+        first key and the first send time, so a re-send never moves the 24-hour
+        window the provider keeps the key for.
+    -->
+    <update id="updateProviderRequest">
+        UPDATE payment_attempts
+        SET provider_request_key = COALESCE(provider_request_key, #{requestKey}),
+            provider_request_sent_at = COALESCE(provider_request_sent_at, CURRENT_TIMESTAMP(6))
+        WHERE id = #{id}
+          AND status IN ('PENDING', 'TIMEOUT')
+          AND external_payment_id IS NULL
+    </update>
+
+    <!--
+        1 while the same key may still be re-sent: the attempt is open, has no
+        payment flow yet, and its first send is less than 23 hours old. The hour
+        under the provider's 24-hour retention covers clock differences. The
+        database clock decides, so the application time zone plays no part.
+    -->
+    <select id="countProviderRequestResendable" resultType="int">
+        SELECT COUNT(*)
+        FROM payment_attempts
+        WHERE id = #{id}
+          AND status IN ('PENDING', 'TIMEOUT')
+          AND external_payment_id IS NULL
+          AND provider_request_sent_at > CURRENT_TIMESTAMP(6) - INTERVAL 23 HOUR
+    </select>
+
+    <!--
+        The fence for handing out a payment: the flow id is stored only on an open
+        attempt that has none. Zero rows means the attempt was closed, or another
+        request stored a flow first; the caller reloads to find out which.
+    -->
+    <update id="updateProviderPaymentId">
+        UPDATE payment_attempts
+        SET external_payment_id = #{externalPaymentId}
+        WHERE id = #{id}
+          AND status IN ('PENDING', 'TIMEOUT')
+          AND external_payment_id IS NULL
+    </update>
+
+    <!--
+        Closes an attempt that has no payment flow. Its client secret can never
+        have been handed out, because that needs a stored flow id; this statement
+        and updateProviderPaymentId exclude each other on the same row.
+    -->
+    <update id="updateClosedWithoutProviderPayment">
+        UPDATE payment_attempts
+        SET status = 'FAILED'
+        WHERE id = #{id}
+          AND status IN ('PENDING', 'TIMEOUT')
+          AND external_payment_id IS NULL
+    </update>
 
     <!--
         Only a non-terminal attempt may be written. Without the status guard a

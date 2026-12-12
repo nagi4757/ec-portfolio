@@ -13,6 +13,7 @@ import com.nagi4757.ec.api.order.domain.model.OrderItem
 import com.nagi4757.ec.api.order.domain.model.OrderStatus
 import com.nagi4757.ec.api.order.domain.repository.OrderRepository
 import com.nagi4757.ec.api.payment.domain.model.PaymentAttempt
+import com.nagi4757.ec.api.payment.domain.model.PaymentProvider
 import com.nagi4757.ec.api.payment.domain.repository.PaymentAttemptRepository
 import com.nagi4757.ec.api.product.domain.repository.ProductRepository
 import org.springframework.stereotype.Service
@@ -38,8 +39,12 @@ class CheckoutReservationService(
     private val orderRepository: OrderRepository,
     private val paymentAttemptRepository: PaymentAttemptRepository
 ) {
+    /**
+     * [provider] is stored on the new attempt, so a replay of this key is always
+     * continued with the provider it was opened with.
+     */
     @Transactional(isolation = Isolation.READ_COMMITTED)
-    fun reserve(command: CheckoutCommand): ReserveOutcome {
+    fun reserve(command: CheckoutCommand, provider: PaymentProvider = PaymentProvider.MOCK): ReserveOutcome {
         // Serialise this customer's checkouts before reading anything. Two requests
         // that both look for an in-flight payment and both find none would each start
         // a charge; the lock is what makes that read trustworthy. Every new checkout
@@ -132,7 +137,8 @@ class CheckoutReservationService(
             idempotencyKey = command.idempotencyKey,
             requestFingerprint = fingerprint,
             amountJpy = cart.totalAmount,
-            orderId = orderId
+            orderId = orderId,
+            provider = provider
         )
 
         return ReserveOutcome.Reserved(

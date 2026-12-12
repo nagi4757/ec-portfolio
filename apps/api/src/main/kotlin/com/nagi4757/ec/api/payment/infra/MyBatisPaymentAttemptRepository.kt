@@ -2,8 +2,12 @@ package com.nagi4757.ec.api.payment.infra
 
 import com.nagi4757.ec.api.payment.domain.model.PaymentAttempt
 import com.nagi4757.ec.api.payment.domain.model.PaymentAttemptStatus
+import com.nagi4757.ec.api.payment.domain.model.PaymentProvider
 import com.nagi4757.ec.api.payment.domain.repository.AppliedPaymentResult
 import com.nagi4757.ec.api.payment.domain.repository.PaymentAttemptRepository
+import com.nagi4757.ec.api.payment.domain.repository.ProviderPaymentIdOutcome
+import com.nagi4757.ec.api.payment.domain.repository.ProviderPaymentIdRecord
+import com.nagi4757.ec.api.payment.domain.repository.ProviderRequestClaim
 import com.nagi4757.ec.api.payment.infra.mapper.PaymentAttemptMapper
 import com.nagi4757.ec.api.payment.infra.mapper.PaymentAttemptRecord
 import org.springframework.stereotype.Repository
@@ -16,7 +20,8 @@ class MyBatisPaymentAttemptRepository(
         idempotencyKey: String,
         requestFingerprint: String,
         amountJpy: Long,
-        orderId: Long
+        orderId: Long,
+        provider: PaymentProvider
     ): PaymentAttempt {
         val pending = PaymentAttempt(
             id = null,
@@ -27,7 +32,8 @@ class MyBatisPaymentAttemptRepository(
             externalPaymentId = null,
             orderId = orderId,
             createdAt = null,
-            updatedAt = null
+            updatedAt = null,
+            provider = provider
         )
         val record = pending.toRecord()
         check(mapper.insertPaymentAttempt(record) == 1) { "Failed to create payment attempt" }
@@ -46,6 +52,33 @@ class MyBatisPaymentAttemptRepository(
 
     override fun findSuccessfulByOrderId(orderId: Long): PaymentAttempt? =
         mapper.selectSuccessfulByOrderId(orderId)?.toDomain()
+
+    override fun findByOrderId(orderId: Long): PaymentAttempt? =
+        mapper.selectByOrderId(orderId)?.toDomain()
+
+    override fun claimProviderRequest(id: Long, requestKey: String): ProviderRequestClaim {
+        mapper.updateProviderRequest(id, requestKey)
+        val resendable = mapper.countProviderRequestResendable(id) == 1
+        return ProviderRequestClaim(attempt = reload(id), resendable = resendable)
+    }
+
+    override fun recordProviderPaymentId(id: Long, externalPaymentId: String): ProviderPaymentIdRecord {
+        val stored = mapper.updateProviderPaymentId(id, externalPaymentId) == 1
+        val attempt = reload(id)
+        val outcome = when {
+            stored -> ProviderPaymentIdOutcome.RECORDED
+            attempt.status.isTerminal() -> ProviderPaymentIdOutcome.CLOSED
+            attempt.externalPaymentId == externalPaymentId -> ProviderPaymentIdOutcome.ALREADY_RECORDED
+            else -> ProviderPaymentIdOutcome.CONFLICT
+        }
+        return ProviderPaymentIdRecord(attempt = attempt, outcome = outcome)
+    }
+
+    override fun closeWithoutProviderPayment(id: Long): Boolean =
+        mapper.updateClosedWithoutProviderPayment(id) == 1
+
+    private fun reload(id: Long): PaymentAttempt =
+        mapper.selectById(id)?.toDomain() ?: error("Payment attempt $id could not be reloaded")
 
     override fun applyResult(
         id: Long,
@@ -73,7 +106,10 @@ class MyBatisPaymentAttemptRepository(
         externalPaymentId = externalPaymentId,
         orderId = orderId,
         createdAt = createdAt,
-        updatedAt = updatedAt
+        updatedAt = updatedAt,
+        provider = provider.code,
+        providerRequestKey = providerRequestKey,
+        providerRequestSentAt = providerRequestSentAt
     )
 
     private fun PaymentAttemptRecord.toDomain() = PaymentAttempt(
@@ -85,6 +121,9 @@ class MyBatisPaymentAttemptRepository(
         externalPaymentId = externalPaymentId,
         orderId = orderId,
         createdAt = createdAt,
-        updatedAt = updatedAt
+        updatedAt = updatedAt,
+        provider = PaymentProvider.fromCode(provider),
+        providerRequestKey = providerRequestKey,
+        providerRequestSentAt = providerRequestSentAt
     )
 }

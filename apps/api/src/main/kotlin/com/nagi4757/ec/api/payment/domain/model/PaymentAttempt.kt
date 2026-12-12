@@ -11,7 +11,15 @@ data class PaymentAttempt(
     val externalPaymentId: String?,
     val orderId: Long?,
     val createdAt: LocalDateTime?,
-    val updatedAt: LocalDateTime?
+    val updatedAt: LocalDateTime?,
+    val provider: PaymentProvider = PaymentProvider.MOCK,
+    /**
+     * The idempotency key of the provider-side create, recorded before the request is
+     * sent. Null for the mock gateway, which is charged with the checkout key itself.
+     */
+    val providerRequestKey: String? = null,
+    /** When the provider-side create was first sent; null until then. */
+    val providerRequestSentAt: LocalDateTime? = null
 ) {
     init {
         require(idempotencyKey.isNotBlank()) { "Idempotency key must not be blank" }
@@ -26,6 +34,17 @@ data class PaymentAttempt(
 
     private companion object {
         val FINGERPRINT_PATTERN = Regex("^[0-9a-f]{64}$")
+    }
+}
+
+/** The provider an attempt was opened with. Stored, so a replay never switches provider. */
+enum class PaymentProvider(val code: String) {
+    MOCK("mock"),
+    PAYJP("payjp");
+
+    companion object {
+        fun fromCode(code: String): PaymentProvider =
+            entries.firstOrNull { it.code == code } ?: error("Unknown payment provider $code")
     }
 }
 
