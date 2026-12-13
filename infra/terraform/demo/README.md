@@ -1717,6 +1717,8 @@ The address was on no host for about 9 minutes (measured: it lost the Spot host 
 
    **Known limit.** A failed adoption is one outcome, whatever failed: the host's new readiness, or the promotion (for example the P0 retries exhausted while the interrupted host's interface lingers). Both end `degraded` with the adoption counted, so the next tick stops a host that may have been able to serve. With the day's three starts used, nothing starts it again that day. This change does not tell the two apart; a test holds the current behavior.
 
+   After that stop, with the starts used, the origin comes back the same day only through a new Spot host (#141, replayed). A healthy Spot of the group with a valid readiness attestation that has moved the address to itself (`ec-portfolio-spot-eip-promotion.service`, once after it is accepted InService) is recovered by the next tick (`RecoverObserved`, then `spot-active`), with no start. The guard does not promote a Spot to an address that no instance holds: while the address stays unheld, every tick asks for a prepare, which `starts<3` refuses. So if the Spot host's one promotion fails, or no Spot is launched, the address stays unheld until the host is promoted by hand or until `day-close`. Tests hold both outcomes.
+
 The definitions call no new API. They read and write only existing control-table keys (`ready#`, `day#`), and they start the child execution. `scripts/runtime-iam.test.py` passes with no IAM change. `day-open`, `ready-check` and `day-close` do not change.
 
 ### Tests

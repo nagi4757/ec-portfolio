@@ -1120,6 +1120,23 @@ async function eipRetryAdoptTests(test){
   const {child,from}=await adoptRun(m,{keepStale:true});assert.equal(child.status,'FAIL');assert.ok(calls(m,'Associate')>1,'the promotion retried');assert.equal(mode(m),'degraded');assert.equal(day(m).adopts.N,'1');assert.equal(day(m).starts.N,'3');assert.equal(ops(m,'startInstances',from),0);
   m.now+=1800000;const next=await adoptRun(m);assert.equal(next.child,undefined);assert.ok(odStopRequested(m,next.from));
   m.o.odState='stopped';const prep=await replay(standby,m,{trigger:'manual',scheduledTime:'manual-after-promotion-stop',action:'prepare'},1500);assert.equal(prep.status,'FAIL');assert.equal(ops(m,'startInstances'),0);assert.equal(day(m).starts.N,'3')});
+ // #141: after that stop the origin can come back to Spot the same day only through a new Spot host. A healthy, attested Spot
+ // of the group that has moved the address to itself (ec-portfolio-spot-eip-promotion.service, once after InService) is
+ // recovered by the next tick (RecoverObserved), with no start; one that has not moved it is not promoted by the guard: the
+ // tick asks for a prepare, which the spent starts refuse, so the address stays unheld. Both held here, as found.
+ const spentAfterFailedAdoption=async()=>{const m=unheldOd({day:{starts:{N:'3'}}});m.o.failures={Associate:Array.from({length:8},()=>staleEniError(SPOT_ENI))};
+  await adoptRun(m,{keepStale:true});m.now+=1800000;await adoptRun(m);m.o.odState='stopped';delete m.o.failures;m.now+=1800000;
+  m.o.spots=[SPOT];m.o.desired=1;delete m.o.staleEni;m.o.spotState='running';
+  m.store.set('ready#'+SPOT,{pk:{S:'ready#'+SPOT},instanceId:{S:SPOT},sha:{S:vars.expected_image_sha},taskDefinition:{S:TD},readyAt:{N:String(m.now-1000)},validUntil:{N:String(m.now+600000)}});return m};
+ await test('#141 starts spent after a failed adoption: a new healthy Spot that took the address is recovered to spot-active by the next tick, with no start',async()=>{const m=await spentAfterFailedAdoption();m.o.holder=SPOT;
+  const from=m.writes.length,t=await replay(guard,m,{trigger:'manual',scheduledTime:'manual-141-spot-holder',intent:'reconcile'},2000,'t141-holder');
+  assert.equal(t.status,'PASS',m.trace.slice(-8).join(','));assert.ok(m.trace.includes('RecoverObserved'));assert.equal(mode(m),'spot-active');assert.equal(m.store.get('promotion').holder.S,SPOT);
+  assert.equal(ops(m,'startInstances',from),0);assert.equal(day(m).starts.N,'3');assert.ok(!m.store.has('lock#runtime'))});
+ await test('#141 starts spent after a failed adoption: a new healthy Spot that has not taken the address is not promoted by the guard; the tick asks only for a prepare, which is refused',async()=>{const m=await spentAfterFailedAdoption();
+  const from=m.writes.length,t=await replay(guard,m,{trigger:'manual',scheduledTime:'manual-141-unheld',intent:'reconcile'},1500,'t141-unheld');assert.equal(t.status,'PASS');
+  const children=m.writes.slice(from).filter(x=>x.operation==='startExecution').map(x=>JSON.parse(x.args.Input));
+  assert.deepEqual(children.map(x=>x.action),['prepare']);assert.ok(!children.some(x=>x.intent==='promote-spot'));assert.ok(!m.trace.includes('RecoverObserved'));assert.equal(mode(m),'degraded');
+  const prep=await replay(standby,m,children[0],1500);assert.equal(prep.status,'FAIL');assert.equal(ops(m,'startInstances',from),0);assert.equal(day(m).starts.N,'3');assert.equal(m.o.holder,'')});
  await test('P1 a request that no longer qualifies (standby-hold) ends with no lease and no write',async()=>{const m=unheldOd({hold:true});const {tick,child,from}=await adoptRun(m);assert.equal(tick.status,'PASS');assert.equal(child.status,'PASS');assert.equal(m.trace.at(-1),'AdoptDeclined');
   assert.equal(m.writes.slice(from).filter(x=>x.key&&x.key!=='lock#runtime'&&!x.key.startsWith('run#')).length,0,'only the tick\'s own lease and run record');assert.equal(mode(m),'degraded');assert.equal(day(m).adopts,undefined)});
  await test('P1 an adoption request goes nowhere else: in od-active it is declined, never refreshed, failed back or stopped',async()=>{const m=unheldOd();m.store.get('mode').state.S='od-active';m.o.holder=od;delete m.o.staleEni;const r=await replay(standby,m,{trigger:'manual',scheduledTime:'manual-stale-adopt',action:'supervise',reason:'unheld-od-adopt'},1500);
