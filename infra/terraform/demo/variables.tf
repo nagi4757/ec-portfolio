@@ -95,6 +95,42 @@ variable "auth_jwt_secret_version" {
   }
 }
 
+# The API's Cognito settings (cognito_settings.tf, docs/cognito-rollout.md).
+# Off by default: the API keeps its defaults and a plan of a merged build has
+# no change.
+variable "cognito_api_stage" {
+  description = "The API's Cognito settings on the Demo: off (default), settings (the pool's issuer, managed login URL and client IDs with Cognito still off), or on (Cognito on)."
+  type        = string
+  default     = "off"
+
+  validation {
+    condition     = contains(["off", "settings", "on"], var.cognito_api_stage)
+    error_message = "cognito_api_stage must be off, settings or on."
+  }
+}
+
+variable "legacy_admin_sign_in_enabled" {
+  description = "False turns legacy ADMIN sign-in off (APP_AUTH_LEGACY_ADMIN_ENABLED=false). Only with cognito_api_stage on, before the Admin frontend's Cognito flag."
+  type        = bool
+  default     = true
+
+  validation {
+    condition     = var.legacy_admin_sign_in_enabled || var.cognito_api_stage == "on"
+    error_message = "Legacy ADMIN sign-in may be turned off only with cognito_api_stage on."
+  }
+}
+
+variable "legacy_signup_enabled" {
+  description = "False turns legacy sign-up off (APP_AUTH_LEGACY_SIGNUP_ENABLED=false). Only with cognito_api_stage on."
+  type        = bool
+  default     = true
+
+  validation {
+    condition     = var.legacy_signup_enabled || var.cognito_api_stage == "on"
+    error_message = "Legacy sign-up may be turned off only with cognito_api_stage on."
+  }
+}
+
 variable "route53_public_hosted_zone_id" {
   description = "ID of the existing public Route 53 hosted zone for yoonec.dev. Supply this at runtime and never hardcode an account-specific value."
   type        = string

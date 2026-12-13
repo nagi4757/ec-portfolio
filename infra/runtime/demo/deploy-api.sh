@@ -154,6 +154,74 @@ validate_inputs() {
 
     ecr_registry="${BASH_REMATCH[1]}"
     ecr_region="${BASH_REMATCH[2]}"
+
+    validate_auth_settings
+}
+
+# The API's Cognito and legacy sign-in settings (cognito_settings.tf), as
+# space-separated NAME=value pairs in APP_AUTH_SETTINGS, or nothing for the
+# API's defaults. Every name must be known and each value in its own shape;
+# Cognito comes with all five of its settings or none, and a legacy flag may be
+# off only with Cognito on. The values are public, but a refusal still names
+# the setting, not its value.
+validate_auth_settings() {
+    local pair name value names=" " cognito_count=0 cognito_enabled=""
+    local -a pairs=()
+
+    [[ -n "${APP_AUTH_SETTINGS-}" ]] || return 0
+    [[ "$APP_AUTH_SETTINGS" =~ ^APP_AUTH_[A-Z_]+=[^[:space:]]+(\ APP_AUTH_[A-Z_]+=[^[:space:]]+)*$ ]] ||
+        fail "APP_AUTH_SETTINGS must be space-separated APP_AUTH_ NAME=value pairs."
+    read -r -a pairs <<<"$APP_AUTH_SETTINGS"
+
+    for pair in "${pairs[@]}"; do
+        name="${pair%%=*}"
+        value="${pair#*=}"
+        [[ "$names" != *" $name "* ]] || fail "APP_AUTH_SETTINGS names $name twice."
+        names+="$name "
+        case "$name" in
+            APP_AUTH_COGNITO_ENABLED)
+                [[ "$value" =~ ^(true|false)$ ]] || fail "$name must be true or false."
+                cognito_enabled="$value"
+                cognito_count=$((cognito_count + 1))
+                ;;
+            APP_AUTH_COGNITO_ISSUER)
+                [[ "$value" =~ ^https://cognito-idp\.ap-northeast-1\.amazonaws\.com/ap-northeast-1_[A-Za-z0-9]+$ ]] ||
+                    fail "$name must be the issuer of a Demo user pool."
+                cognito_count=$((cognito_count + 1))
+                ;;
+            APP_AUTH_COGNITO_MANAGED_LOGIN_URL)
+                [[ "$value" =~ ^https://[a-z0-9-]+\.auth\.ap-northeast-1\.amazoncognito\.com$ ]] ||
+                    fail "$name must be the managed login URL of a Demo user pool domain."
+                cognito_count=$((cognito_count + 1))
+                ;;
+            APP_AUTH_COGNITO_STORE_CLIENT_ID | APP_AUTH_COGNITO_ADMIN_CLIENT_ID)
+                [[ "$value" =~ ^[a-z0-9]{1,128}$ ]] || fail "$name must be an app client ID."
+                cognito_count=$((cognito_count + 1))
+                ;;
+            APP_AUTH_LEGACY_ADMIN_ENABLED | APP_AUTH_LEGACY_SIGNUP_ENABLED)
+                [[ "$value" =~ ^(true|false)$ ]] || fail "$name must be true or false."
+                ;;
+            *)
+                fail "APP_AUTH_SETTINGS names an unknown setting: $name"
+                ;;
+        esac
+    done
+
+    (( cognito_count == 0 || cognito_count == 5 )) ||
+        fail "APP_AUTH_SETTINGS must carry all five Cognito settings or none."
+    if [[ "$names" == *" APP_AUTH_LEGACY_ADMIN_ENABLED "* || "$names" == *" APP_AUTH_LEGACY_SIGNUP_ENABLED "* ]]; then
+        [[ "$cognito_enabled" == "true" ]] ||
+            fail "A legacy sign-in flag may be set only with APP_AUTH_COGNITO_ENABLED=true."
+    fi
+}
+
+# The env file lines of the auth settings, one pair per line, or nothing.
+api_auth_runtime_environment() {
+    local -a pairs=()
+
+    [[ -n "${APP_AUTH_SETTINGS-}" ]] || return 0
+    read -r -a pairs <<<"$APP_AUTH_SETTINGS"
+    printf '%s\n' "${pairs[@]}"
 }
 
 validate_prerequisites() {
@@ -319,6 +387,7 @@ write_runtime_environment() {
         "APP_AUTH_JWT_SECRET=$jwt_secret_value" \
         "APP_CORS_ALLOWED_ORIGINS=$APP_CORS_ALLOWED_ORIGINS" \
         'APP_OPENAPI_ENABLED=false' >"$runtime_environment_file"
+    api_auth_runtime_environment >>"$runtime_environment_file"
 }
 
 readiness_response_is_up() {
