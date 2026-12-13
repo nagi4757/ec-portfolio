@@ -86,6 +86,14 @@ case "${1-} ${2-}" in
             */runtime/db-name) printf '%s\n' "${MOCK_DB_NAME-}" ;;
             */runtime/db-username) printf '%s\n' "${MOCK_DB_USERNAME-}" ;;
             */runtime/cors-allowed-origins) printf '%s\n' "${MOCK_CORS-}" ;;
+            */runtime/api-auth-settings)
+                case "${MOCK_AUTH_SETTINGS:-missing}" in
+                    missing) printf 'An error occurred (ParameterNotFound)\n' >&2; exit 254 ;;
+                    denied) printf 'An error occurred (AccessDeniedException)\n' >&2; exit 254 ;;
+                    throttled) printf 'An error occurred (ThrottlingException)\n' >&2; exit 254 ;;
+                    *) printf '%s\n' "$MOCK_AUTH_SETTINGS" ;;
+                esac
+                ;;
             *)
                 printf 'unexpected parameter: %s\n' "$parameter_name" >&2
                 exit 64
@@ -164,6 +172,7 @@ printf '%s\n' "deploy-api $*" >>"$MOCK_CALL_LOG"
     printf 'DB_NAME=%s\n' "${DB_NAME-}"
     printf 'DB_USERNAME=%s\n' "${DB_USERNAME-}"
     printf 'APP_CORS_ALLOWED_ORIGINS=%s\n' "${APP_CORS_ALLOWED_ORIGINS-}"
+    printf 'APP_AUTH_SETTINGS=%s\n' "${APP_AUTH_SETTINGS-unset}"
     printf 'DB_PASSWORD_PRESENT=%s\n' "${DB_PASSWORD+yes}"
     printf 'APP_AUTH_JWT_SECRET_PRESENT=%s\n' "${APP_AUTH_JWT_SECRET+yes}"
 } >"$DEPLOY_ENV_LOG"
@@ -519,10 +528,11 @@ wrapper_parameter_path() {
     printf '%s' "$value"
 }
 
-# Every parameter the wrapper reads, resolved from its read_required_parameter calls.
+# Every parameter the wrapper reads, resolved from its read_required_parameter
+# and read_optional_parameter calls.
 wrapper_read_paths="$(
-    grep -oE 'read_required_parameter "\$[A-Z_]+"' "$WRAPPER_SCRIPT" |
-        sed -e 's/read_required_parameter "\$//' -e 's/"$//' | sort -u |
+    grep -oE 'read_(required|optional)_parameter "\$[A-Z_]+"' "$WRAPPER_SCRIPT" |
+        sed -E -e 's/read_(required|optional)_parameter "\$//' -e 's/"$//' | sort -u |
         while read -r variable_name; do
             wrapper_parameter_path "$variable_name"
             printf '\n'
@@ -547,13 +557,33 @@ iam_statement_paths() {
         /resource "aws_iam_role_policy" "ec2_deployment_state"/ { inside_policy = 1 }
         inside_policy && $0 ~ "Sid[[:space:]]*=[[:space:]]*\"" sid "\"" { inside_statement = 1; next }
         inside_statement && /^      \},/ { exit }
-        inside_statement && /aws_ssm_parameter\./ { print }
-    ' "$IAM_FILE" |
-        grep -oE 'aws_ssm_parameter\.[a-z_]+' | sed 's/aws_ssm_parameter\.//' | sort -u |
-        while read -r resource_name; do
-            terraform_parameter_path "$resource_name"
+        inside_statement && /aws_ssm_parameter\.|local\.api_auth_settings_arns/ { print }
+    ' "$IAM_FILE" >"$work_directory/statement-$statement_sid.tf"
+
+    {
+        grep -oE 'aws_ssm_parameter\.[a-z_]+' "$work_directory/statement-$statement_sid.tf" |
+            sed 's/aws_ssm_parameter\.//' | sort -u |
+            while read -r resource_name; do
+                terraform_parameter_path "$resource_name"
+                printf '\n'
+            done
+        if grep -q 'local\.api_auth_settings_arns' "$work_directory/statement-$statement_sid.tf"; then
+            api_auth_settings_path
             printf '\n'
-        done | sort -u
+        fi
+    } | sort -u
+}
+
+# The path behind local.api_auth_settings_arns: cognito_settings.tf builds it
+# from local.api_auth_settings_name.
+api_auth_settings_path() {
+    local expression
+
+    expression="$(sed -n 's/^  api_auth_settings_name[[:space:]]*=[[:space:]]*"\(.*\)"$/\1/p' "$TERRAFORM_DIRECTORY/cognito_settings.tf")"
+    [[ -n "$expression" ]] || fail "No api_auth_settings_name local in cognito_settings.tf."
+    grep -Fq 'parameter${local.api_auth_settings_name}"' "$TERRAFORM_DIRECTORY/cognito_settings.tf" ||
+        fail "api_auth_settings_arns must be built from api_auth_settings_name."
+    printf '%s' "$expression" | sed -e 's|${local.runtime_parameter_prefix}|/ec-portfolio/demo/runtime|'
 }
 
 iam_read_paths="$(iam_statement_paths "ReadDeploymentState")"
@@ -594,6 +624,37 @@ for forbidden in "last_known_good" "last-known-good" "GetParameter" "PutParamete
     "StartInstances" "ListCommands" "CancelCommand" "GetDocument" "DescribeDocument"; do
     assert_absent "$runtime_policy_document" "$forbidden" \
         "The GitHub runtime deploy policy must not grant: $forbidden"
+done
+
+# --- the API auth settings (cognito_settings.tf) ----------------------------
+# Absent or withheld: the API keeps its defaults, and the deploy gets an empty value.
+for state in missing denied; do
+    output="$(run_wrapper MOCK_AUTH_SETTINGS="$state" 2>&1)" ||
+        fail "Auth settings that are $state must leave the API its defaults."
+    assert_contains "$output" "No API auth settings for the Demo; the API keeps its defaults." \
+        "Auth settings that are $state must be reported as absent."
+    assert_contains "$(cat "$work_directory/deploy-env.log")" "APP_AUTH_SETTINGS=" \
+        "Auth settings that are $state must reach the deploy empty."
+    assert_absent "$(cat "$work_directory/deploy-env.log")" "APP_AUTH_SETTINGS=APP_" \
+        "Auth settings that are $state must not reach the deploy."
+done
+
+auth_settings="APP_AUTH_COGNITO_ADMIN_CLIENT_ID=mockadminclient0000000000a APP_AUTH_COGNITO_ENABLED=true"
+auth_settings+=" APP_AUTH_COGNITO_ISSUER=https://cognito-idp.ap-northeast-1.amazonaws.com/ap-northeast-1_MOCK0000"
+auth_settings+=" APP_AUTH_COGNITO_MANAGED_LOGIN_URL=https://ec-portfolio-demo.auth.ap-northeast-1.amazoncognito.com"
+auth_settings+=" APP_AUTH_COGNITO_STORE_CLIENT_ID=mockstoreclient0000000000a"
+output="$(run_wrapper MOCK_AUTH_SETTINGS="$auth_settings" 2>&1)" ||
+    fail "Auth settings of the expected shape must deploy."
+assert_contains "$output" "The API auth settings are set for the Demo." "Present auth settings must be reported."
+assert_contains "$(cat "$work_directory/deploy-env.log")" "APP_AUTH_SETTINGS=$auth_settings" \
+    "The auth settings must reach the deploy verbatim."
+
+# Any other read failure, or another shape, stops before the deployment.
+for value in throttled "APP_AUTH_COGNITO_ENABLED=true  APP_AUTH_X=1" "DB_PASSWORD=x" "APP_AUTH_COGNITO_ENABLED=" "APP_AUTH_COGNITO_ENABLED=true;x=1 y"; do
+    status=0
+    output="$(run_wrapper MOCK_AUTH_SETTINGS="$value" 2>&1)" || status=$?
+    (( status != 0 )) || fail "Auth settings '$value' must stop the deployment."
+    assert_absent "$(cat "$work_directory/calls.log")" "deploy-api" "Auth settings '$value' must not deploy."
 done
 
 printf '[deploy-from-ssm-test] PASS\n'

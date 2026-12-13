@@ -1886,6 +1886,86 @@ from the code, and the plan then fails on `prevent_destroy` instead of deleting
 it. An unused pool costs nothing. Deleting it needs deletion protection turned
 off and the administrator's own access, with its own approval.
 
+## Cognito settings of the API and the frontends (`cognito_api_stage`, code only)
+
+`cognito_settings.tf` gives the API the user pool's settings (the rollout
+runbook `docs/cognito-rollout.md` of #164, section 3) on both serving paths. **Default off, not applied**: with every variable at its
+default, the plan of a merged build has no change. It is separate from the
+pool's create window: the stages below come only after the pool exists, each
+its own plan, review and apply.
+
+| `cognito_api_stage` | The API gets | Purpose |
+|---|---|---|
+| `off` (default) | nothing: Cognito off, legacy sign-in and sign-up on | today |
+| `settings` | `APP_AUTH_COGNITO_ISSUER`, `..._MANAGED_LOGIN_URL`, `..._STORE_CLIENT_ID`, `..._ADMIN_CLIENT_ID` from the pool, with `APP_AUTH_COGNITO_ENABLED=false` | the values reach both paths with no change in behaviour |
+| `on` | the same, with `APP_AUTH_COGNITO_ENABLED=true` | the API accepts Cognito tokens |
+
+`legacy_admin_sign_in_enabled = false` and `legacy_signup_enabled = false` add
+`APP_AUTH_LEGACY_ADMIN_ENABLED=false` and `APP_AUTH_LEGACY_SIGNUP_ENABLED=false`.
+A validation accepts either only with the stage `on`, so no plan turns legacy
+sign-in off while Cognito sign-in is off.
+
+- **Spot (ECS)**: the pairs are merged into the API container's environment
+  (`ecs_api_environment`), so a stage change is a new task definition revision
+  and a service update, as for any other environment value.
+- **On-Demand standby (host)**: the same pairs, sorted by name, in one String
+  parameter `/ec-portfolio/demo/runtime/api-auth-settings`, which exists only
+  when there is a pair. Its ARN is built from the name (a postcondition checks
+  it against the one AWS returns) and added to `ReadDeploymentState` only then.
+  `deploy-api-from-ssm.sh` reads it as optional (absent or withheld means the
+  API's defaults; any other error stops), and `deploy-api.sh` checks each name
+  and value before any change and writes one line per pair to the env file.
+  A running standby takes a new stage at its next deployment.
+- **Frontends**: the Store and Admin production builds set
+  `VITE_AUTH_COGNITO_ENABLED`, `VITE_COGNITO_MANAGED_LOGIN_URL` and
+  `VITE_COGNITO_CLIENT_ID` (and, for the Store, `VITE_COGNITO_ACCOUNT_SETTINGS_ENABLED`)
+  as reviewed literals on the build step, off today.
+  `infra/runtime/demo/check-frontend-auth.sh` refuses a malformed or half-set
+  value before the build. The values are the Terraform outputs
+  `cognito_managed_login_url` and `cognito_app_client_ids`, copied in a
+  reviewed PR; the account settings flag stays false (#145).
+
+None of these values is a secret: the issuer and the client IDs are in every
+token, and the app clients are public clients with PKCE. They only take effect
+in builds that read them (#142, #147, #148 for the API; #144 for the
+frontends); a build without those changes ignores them.
+
+### Order and rollback
+
+1. The pool exists (the create window above).
+2. `cognito_api_stage = "settings"`: plan, review, apply. Expected: the
+   parameter added, the host role policy, the task definition replaced with the
+   ECS service updated in place. Then the standby's next deployment.
+3. `cognito_api_stage = "on"`, then the frontends' literals in a reviewed PR
+   (the runbook's section 4).
+4. Legacy flags, one at a time, after the checks of the runbook.
+
+Rollback is the previous value of the same variable, planned and applied the
+same way: `on` → `settings` turns Cognito off with the values kept; `settings`
+→ `off` removes the parameter and the grant, and the standby keeps the API's
+defaults (absent parameter). A legacy flag goes back to `true` before the stage
+leaves `on`; the validation refuses the other order. The frontends roll back
+with their literals.
+
+There is no plan gate mode for these stages: the change is small and the plan
+is reviewed by hand against the list above. The first real plan of each stage
+is the check of these expectations.
+
+### Tests
+
+- `tests/cognito_settings.tftest.hcl` (CI: "Cognito settings offline tests"):
+  `terraform test` with mock providers and the pool's values overridden (MOCK
+  values only, no AWS call). Off changes nothing; settings gives both paths the
+  same values with Cognito off and grants the parameter only; on and the legacy
+  flags reach both paths; an unknown stage, a legacy flag off without `on`, and
+  a parameter ARN other than the built one are refused.
+- `../../runtime/demo/deploy-api-auth.test.sh`: what `deploy-api.sh` accepts,
+  refuses and writes (bash 3.2 and 5.2).
+- `../../runtime/demo/deploy-api-from-ssm.test.sh`: absent, withheld, present
+  and broken parameter reads, and the host role's grant contract.
+- `../../runtime/demo/check-frontend-auth.test.sh`: the frontend check and the
+  build step literals.
+
 ## Local validation
 
 Run static checks in the isolated code worktree without AWS credentials or runtime input files:
@@ -1895,6 +1975,8 @@ node --test functions/frontend-spa-rewrite.test.mjs
 ../../runtime/demo/deploy-frontends.test.sh
 ../../runtime/demo/publish-api-image.test.sh
 python3 -I -B scripts/cognito.test.py
+../../runtime/demo/deploy-api-auth.test.sh
+../../runtime/demo/check-frontend-auth.test.sh
 terraform init -backend=false -input=false -lockfile=readonly
 terraform fmt -check -recursive
 terraform validate

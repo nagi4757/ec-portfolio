@@ -302,7 +302,7 @@ docs              아키텍처 설계, ADR, 구성도
 
 ### 진행 중
 
-- Amazon Cognito 인증: 인증 설계 방침을 Auth0에서 Amazon Cognito로 바꾸고 착수했습니다. Terraform이 Cognito user pool을 생성·조회하기 위한 IAM 권한은 2026-12-10에 AWS에 적용했습니다(Apply용 customer managed policy `ECPortfolioTerraformApplyCognito` 생성·attach, Plan 읽기 권한 추가. Access root의 convergence plan은 `No changes`). 이 권한은 `CreateUserPool`을 허용하지 않습니다. user pool은 검토된 절차로 잠시 여는 create window 안에서만 생성합니다. Demo의 Cognito 리소스(user pool, Store / Admin App Client 등) Terraform 정의는 Demo root에 있지만 AWS 미적용이며, user pool은 아직 없습니다. 설계는 [ADR-002](adr/ADR-002-cognito-authentication.md)에 정리했습니다. 현재 인증은 자체 JWT입니다
+- Amazon Cognito 인증: 인증 설계 방침을 Auth0에서 Amazon Cognito로 바꾸고 착수했습니다. Terraform이 Cognito user pool을 생성·조회하기 위한 IAM 권한은 2026-12-10에 AWS에 적용했습니다(Apply용 customer managed policy `ECPortfolioTerraformApplyCognito` 생성·attach, Plan 읽기 권한 추가. Access root의 convergence plan은 `No changes`). 이 권한은 `CreateUserPool`을 허용하지 않습니다. user pool은 검토된 절차로 잠시 여는 create window 안에서만 생성합니다. Demo의 Cognito 리소스(user pool, Store / Admin App Client 등) Terraform 정의는 Demo root에 있지만 AWS 미적용이며, user pool은 아직 없습니다. 설계는 [ADR-002](adr/ADR-002-cognito-authentication.md)에 정리했습니다. API와 Store / Admin에 user pool 설정을 전달하는 코드(`cognito_api_stage`, 기본값 off)도 준비했지만 미적용입니다. 현재 인증은 자체 JWT입니다
 
 ### 계획
 

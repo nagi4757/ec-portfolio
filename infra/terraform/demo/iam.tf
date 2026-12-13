@@ -98,7 +98,8 @@ resource "aws_iam_role_policy" "ec2_deployment_state" {
         # deploy-api-from-ssm.sh reads the last known good image on the already
         # converged path to decide whether the rollback reference still has to
         # be reconciled, so it needs read access alongside the write below.
-        Resource = [
+        # The auth settings exist only with a Cognito stage or a legacy flag off (cognito_settings.tf).
+        Resource = concat([
           aws_ssm_parameter.runtime_db_host.arn,
           aws_ssm_parameter.runtime_db_port.arn,
           aws_ssm_parameter.runtime_db_name.arn,
@@ -106,7 +107,7 @@ resource "aws_iam_role_policy" "ec2_deployment_state" {
           aws_ssm_parameter.runtime_cors_allowed_origins.arn,
           aws_ssm_parameter.deploy_desired_image_sha.arn,
           aws_ssm_parameter.deploy_last_known_good_image_sha.arn,
-        ]
+        ], local.api_auth_settings_arns)
       },
       {
         Sid      = "RecordLastKnownGoodImage"

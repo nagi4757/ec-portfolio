@@ -47,6 +47,8 @@ readonly RUNTIME_DB_PORT_PARAMETER="/ec-portfolio/demo/runtime/db-port"
 readonly RUNTIME_DB_NAME_PARAMETER="/ec-portfolio/demo/runtime/db-name"
 readonly RUNTIME_DB_USERNAME_PARAMETER="/ec-portfolio/demo/runtime/db-username"
 readonly RUNTIME_CORS_PARAMETER="/ec-portfolio/demo/runtime/cors-allowed-origins"
+# Exists only with a Cognito stage or a legacy sign-in flag off (cognito_settings.tf).
+readonly RUNTIME_API_AUTH_SETTINGS_PARAMETER="/ec-portfolio/demo/runtime/api-auth-settings"
 
 readonly SHA_PATTERN='^[0-9a-f]{40}$'
 readonly ACCOUNT_PATTERN='^[0-9]{12}$'
@@ -54,6 +56,8 @@ readonly DB_HOST_PATTERN='^[A-Za-z0-9.-]{1,255}$'
 readonly DB_PORT_PATTERN='^[0-9]{1,5}$'
 readonly DB_IDENTIFIER_PATTERN='^[A-Za-z0-9_]{1,64}$'
 readonly CORS_PATTERN='^https?://[A-Za-z0-9.:-]+(,https?://[A-Za-z0-9.:-]+)*$'
+# The shape only; deploy-api.sh checks every name and value.
+readonly API_AUTH_SETTINGS_PATTERN='^APP_AUTH_[A-Z_]+=[^[:space:]]+( APP_AUTH_[A-Z_]+=[^[:space:]]+)*$'
 
 converged_readiness_attempts=""
 converged_readiness_interval_seconds=""
@@ -65,6 +69,7 @@ db_port=""
 db_name=""
 db_username=""
 cors_allowed_origins=""
+api_auth_settings=""
 
 log() {
     printf '[deploy-from-ssm] %s\n' "$*"
@@ -111,6 +116,30 @@ read_required_parameter() {
 
     value="$(read_parameter "$parameter_name")" ||
         fail "Unable to read $parameter_name."
+    [[ -n "$value" && "$value" != "None" ]] ||
+        fail "$parameter_name returned no value."
+    printf '%s' "$value"
+}
+
+# A parameter that may be absent or withheld from this host: prints nothing
+# for ParameterNotFound or AccessDeniedException, the value otherwise, and
+# fails on any other error, so a throttled or broken read never passes as
+# "absent".
+read_optional_parameter() {
+    local parameter_name="$1"
+    local error_file value status=0
+
+    error_file="$(mktemp)"
+    value="$(read_parameter "$parameter_name" 2>"$error_file")" || status=$?
+    if (( status != 0 )); then
+        if grep -Eq '\((ParameterNotFound|AccessDeniedException)\)' "$error_file"; then
+            rm -f -- "$error_file"
+            return 0
+        fi
+        rm -f -- "$error_file"
+        fail "Unable to read $parameter_name."
+    fi
+    rm -f -- "$error_file"
     [[ -n "$value" && "$value" != "None" ]] ||
         fail "$parameter_name returned no value."
     printf '%s' "$value"
@@ -227,6 +256,14 @@ load_runtime_configuration() {
 
     (( 10#$db_port >= 1 && 10#$db_port <= 65535 )) ||
         fail "The database port must be between 1 and 65535."
+
+    api_auth_settings="$(read_optional_parameter "$RUNTIME_API_AUTH_SETTINGS_PARAMETER")"
+    if [[ -z "$api_auth_settings" ]]; then
+        log "No API auth settings for the Demo; the API keeps its defaults."
+        return 0
+    fi
+    validate_value "The API auth settings" "$API_AUTH_SETTINGS_PATTERN" "$api_auth_settings"
+    log "The API auth settings are set for the Demo."
 }
 
 run_deployment() {
@@ -243,6 +280,7 @@ run_deployment() {
         DB_NAME="$db_name" \
         DB_USERNAME="$db_username" \
         APP_CORS_ALLOWED_ORIGINS="$cors_allowed_origins" \
+        APP_AUTH_SETTINGS="$api_auth_settings" \
         "$deploy_script" || status=$?
 
     if (( status != 0 )); then

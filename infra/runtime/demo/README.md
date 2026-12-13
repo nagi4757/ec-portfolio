@@ -73,6 +73,9 @@ scriptは再実行可能です。Docker daemonをenable/startし、`ec-portfolio
 | `DB_NAME` | database name |
 | `DB_USERNAME` | database username |
 | `APP_CORS_ALLOWED_ORIGINS` | 承認済みStore/Admin origin |
+| `APP_AUTH_SETTINGS` | 任意。APIのCognito・legacy sign-in設定を空白区切りの`NAME=value`で渡す。空または未設定ならAPIの既定値 |
+
+`APP_AUTH_SETTINGS`は`cognito_api_stage`（`infra/terraform/demo/cognito_settings.tf`）が作るruntime parameter `/ec-portfolio/demo/runtime/api-auth-settings`の値です。`deploy-api-from-ssm.sh`はこのparameterを任意で読み、存在しない・読めない（`ParameterNotFound`/`AccessDeniedException`）ときはAPIの既定値のままdeployし、それ以外のerrorでは停止します。`deploy-api.sh`は変更前に、名前が既知の7つ（`APP_AUTH_COGNITO_ENABLED`、`..._ISSUER`、`..._MANAGED_LOGIN_URL`、`..._STORE_CLIENT_ID`、`..._ADMIN_CLIENT_ID`、`APP_AUTH_LEGACY_ADMIN_ENABLED`、`APP_AUTH_LEGACY_SIGNUP_ENABLED`のいずれか）であること、値の形式、Cognitoの5項目が揃っていること、legacyのflagが`APP_AUTH_COGNITO_ENABLED=true`のときだけであることを確認し、1組ずつenv fileに書きます。いずれもsecretではありません。
 
 `IMAGE_REF`は次の形式です。AWS account IDをrepositoryにハードコードせず、承認済みinfra handoffから`ECR_REGISTRY`を取得します。
 
