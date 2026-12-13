@@ -16,6 +16,8 @@ import com.nagi4757.ec.api.payment.application.PaymentFlowProvider
 import com.nagi4757.ec.api.payment.application.PaymentFlowSnapshot
 import com.nagi4757.ec.api.payment.application.PaymentFlowStatus
 import com.nagi4757.ec.api.payment.application.PaymentFlowVerification
+import com.nagi4757.ec.api.payment.application.ProviderEventLookupResult
+import com.nagi4757.ec.api.payment.application.ProviderEventSnapshot
 import com.nagi4757.ec.api.payment.application.ProviderRefundCreateResult
 import com.nagi4757.ec.api.payment.application.ProviderRefundListResult
 import com.nagi4757.ec.api.payment.application.ProviderRefundLookupResult
@@ -43,7 +45,8 @@ import org.springframework.web.client.RestClientException
  * - Any other 4xx: refused; no flow exists for the key.
  *
  * A refund is classified the same way. Lists are read one page at a time and never
- * logged: a flow list carries every flow's client secret.
+ * logged: a flow list carries every flow's client secret. So does an event of a flow,
+ * of which only the identity and the resource id are read.
  */
 class PayjpPaymentFlowProvider(
     private val restClient: RestClient,
@@ -172,6 +175,18 @@ class PayjpPaymentFlowProvider(
         return ProviderRefundListResult.Found(refunds, page.hasMore == true)
     }
 
+    override fun getEvent(eventId: String): ProviderEventLookupResult {
+        val answer = send("GET /v2/events/{id}") {
+            restClient.get().uri("/v2/events/{id}", eventId)
+        }
+        return when {
+            answer is Answer.Ok -> parseEvent(answer.body)?.let { ProviderEventLookupResult.Found(it) }
+                ?: ProviderEventLookupResult.Unavailable
+            answer is Answer.Failed && answer.status == 404 -> ProviderEventLookupResult.NotFound
+            else -> ProviderEventLookupResult.Unavailable
+        }
+    }
+
     private fun classifyCreateFailure(answer: Answer.Failed): PaymentFlowCreateResult = when (classifyFailure(answer)) {
         Failure.Resendable -> PaymentFlowCreateResult.Unknown(sameKeyResendable = true)
         Failure.NotResendable -> PaymentFlowCreateResult.Unknown(sameKeyResendable = false)
@@ -260,6 +275,21 @@ class PayjpPaymentFlowProvider(
         )
     }
 
+    /** Only the event's identity and `data.object` / `data.id`; the rest of `data` is skipped. */
+    private fun parseEvent(body: ByteArray): ProviderEventSnapshot? {
+        val parsed = runCatching { json.readValue<PayjpEventBody>(body) }
+            .onFailure { log.error("PAY.JP event could not be read ({})", it.javaClass.simpleName) }
+            .getOrNull()
+            ?: return null
+        return ProviderEventSnapshot(
+            id = parsed.id ?: return null,
+            type = parsed.type ?: return null,
+            liveMode = parsed.livemode ?: return null,
+            resourceObject = parsed.data?.objectType,
+            resourceId = parsed.data?.id
+        )
+    }
+
     /** A list envelope; an unreadable one is no answer. */
     private fun parseList(body: ByteArray): PayjpListBody? =
         runCatching { json.readValue<PayjpListBody>(body) }
@@ -304,6 +334,21 @@ class PayjpPaymentFlowProvider(
     ) {
         override fun toString(): String = "PayjpListBody(size=${data?.size}, hasMore=$hasMore)"
     }
+
+    private class PayjpEventBody(
+        val id: String? = null,
+        val type: String? = null,
+        val livemode: Boolean? = null,
+        val data: PayjpEventData? = null
+    ) {
+        override fun toString(): String = "PayjpEventBody(id=$id, type=$type)"
+    }
+
+    /** The two fields read from an event's resource; everything else in it is skipped. */
+    private class PayjpEventData(
+        val id: String? = null,
+        @JsonProperty("object") val objectType: String? = null
+    )
 
     private class PayjpErrorBody(val code: String? = null)
 

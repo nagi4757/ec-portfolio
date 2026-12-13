@@ -7,6 +7,8 @@ import com.nagi4757.ec.api.payment.application.PaymentFlowCreateResult
 import com.nagi4757.ec.api.payment.application.PaymentFlowLookupResult
 import com.nagi4757.ec.api.payment.application.PaymentFlowPageResult
 import com.nagi4757.ec.api.payment.application.PaymentFlowStatus
+import com.nagi4757.ec.api.payment.application.ProviderEventLookupResult
+import com.nagi4757.ec.api.payment.application.ProviderEventSnapshot
 import com.nagi4757.ec.api.payment.application.ProviderRefundCreateResult
 import com.nagi4757.ec.api.payment.application.ProviderRefundListResult
 import com.nagi4757.ec.api.payment.application.ProviderRefundLookupResult
@@ -317,6 +319,50 @@ class PayjpPaymentFlowProviderTest {
         assertThat(output.all).doesNotContain(CLIENT_SECRET)
     }
 
+    @Test
+    fun `an event is read by id, reduced to its type, mode and resource, and the secret it carries never shows`(output: CapturedOutput) {
+        server.expect(once(), requestTo("$BASE_URL/v2/events/$EVENT_ID"))
+            .andExpect(method(HttpMethod.GET))
+            .andRespond(withSuccess(eventJson(flowJson("succeeded", 1000)), MediaType.APPLICATION_JSON))
+
+        val found = provider.getEvent(EVENT_ID) as ProviderEventLookupResult.Found
+
+        assertThat(found.event).isEqualTo(
+            ProviderEventSnapshot(EVENT_ID, "payment_flow.succeeded", liveMode = false, resourceObject = "payment_flow", resourceId = FLOW_ID)
+        )
+        assertThat(found.toString() + output.all).doesNotContain(CLIENT_SECRET)
+        server.verify()
+    }
+
+    @Test
+    fun `an unknown event is not found, and a failed or unreadable one is unavailable`() {
+        server.expect(requestTo("$BASE_URL/v2/events/$EVENT_ID"))
+            .andRespond(withStatus(HttpStatus.NOT_FOUND).contentType(MediaType.APPLICATION_JSON).body(errorJson(404, "not_found")))
+        server.expect(requestTo("$BASE_URL/v2/events/$EVENT_ID")).andRespond(withStatus(HttpStatus.BAD_GATEWAY))
+        server.expect(requestTo("$BASE_URL/v2/events/$EVENT_ID"))
+            .andRespond(withSuccess("""{"id": "$EVENT_ID", "object": "event"}""", MediaType.APPLICATION_JSON))
+
+        assertThat(provider.getEvent(EVENT_ID)).isEqualTo(ProviderEventLookupResult.NotFound)
+        assertThat(provider.getEvent(EVENT_ID)).isEqualTo(ProviderEventLookupResult.Unavailable)
+        // No type or livemode: nothing to check the delivery against.
+        assertThat(provider.getEvent(EVENT_ID)).isEqualTo(ProviderEventLookupResult.Unavailable)
+        server.verify()
+    }
+
+    /** The shape of GET /v2/events/{id} (EventResponse): the resource sits in data. */
+    private fun eventJson(data: String) = """
+        {
+          "id": "$EVENT_ID",
+          "object": "event",
+          "livemode": false,
+          "type": "payment_flow.succeeded",
+          "pending_webhooks": 0,
+          "data": $data,
+          "created_at": "2026-12-12T12:25:19Z",
+          "updated_at": "2026-12-12T12:25:19Z"
+        }
+    """.trimIndent()
+
     private fun refundJson(status: String) = """
         {
           "object": "payment_refund",
@@ -357,6 +403,7 @@ class PayjpPaymentFlowProviderTest {
     private companion object {
         const val BASE_URL = "https://api.pay.jp"
         const val FLOW_ID = "pfw_9f009c335a232ef314e01871c52f"
+        const val EVENT_ID = "evnt_5c1e3b0f6a1d4e2c9b7a8f30"
         const val REQUEST_KEY = "ec-pa-22-6f1c"
         const val CLIENT_SECRET = "pfw_9f009c335a232ef314e01871c52f_secret_unit"
         val REQUEST = CreatePaymentFlowRequest(amountJpy = 1000, idempotencyKey = REQUEST_KEY, orderId = 11, paymentAttemptId = 22)

@@ -50,6 +50,9 @@ class MyBatisRefundAttemptRepository(
     override fun findLatestByOrderId(orderId: Long): RefundAttempt? =
         mapper.selectLatestByOrderId(orderId)?.toDomain()
 
+    override fun findByPayjpRefundId(externalRefundId: String): RefundAttempt? =
+        mapper.selectByPayjpRefundId(externalRefundId)?.toDomain()
+
     override fun applyResult(
         id: Long,
         status: RefundAttemptStatus,

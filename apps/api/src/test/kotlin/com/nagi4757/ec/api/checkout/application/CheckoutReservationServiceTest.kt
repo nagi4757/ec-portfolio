@@ -447,6 +447,9 @@ class RecordingPaymentAttemptRepository : PaymentAttemptRepository {
     override fun findByOrderId(orderId: Long): PaymentAttempt? =
         byKey.values.lastOrNull { it.orderId == orderId }
 
+    override fun findByProviderPaymentId(provider: PaymentProvider, externalPaymentId: String): PaymentAttempt? =
+        byKey.values.firstOrNull { it.provider == provider && it.externalPaymentId == externalPaymentId }
+
     // The provider-flow fences are exercised against MariaDB in the integration
     // tests; T1 never calls them.
     override fun claimProviderRequest(id: Long, requestKey: String): ProviderRequestClaim =

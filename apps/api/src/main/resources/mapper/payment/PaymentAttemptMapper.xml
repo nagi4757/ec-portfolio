@@ -158,6 +158,32 @@
     </select>
 
     <!--
+        The PAY.JP attempt holding a payment flow, for a webhook that names the flow.
+        The fence stores a flow id on one attempt only, after its metadata matched.
+    -->
+    <select id="selectByProviderPaymentId" resultMap="paymentAttemptResultMap">
+        SELECT
+            id,
+            idempotency_key,
+            request_fingerprint,
+            amount_jpy,
+            status,
+            external_payment_id,
+            order_id,
+            created_at,
+            updated_at,
+            provider,
+            provider_request_key,
+            provider_request_sent_at,
+            provider_request_state
+        FROM payment_attempts
+        WHERE external_payment_id = #{externalPaymentId}
+          AND provider = #{provider}
+        ORDER BY id
+        LIMIT 1
+    </select>
+
+    <!--
         Claims the provider-side create for one request. One row: this caller owns
         the send and must use the key stored on the row. The key and the first
         send time are written once (COALESCE), so a re-send never changes the key

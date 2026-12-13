@@ -3,6 +3,7 @@ package com.nagi4757.ec.api.checkout.application
 import com.nagi4757.ec.api.common.error.ApiErrorCode
 import com.nagi4757.ec.api.common.error.PaymentIdempotencyConflictException
 import com.nagi4757.ec.api.common.error.ResourceNotFoundException
+import com.nagi4757.ec.api.common.error.TooManyRequestsException
 import com.nagi4757.ec.api.order.domain.model.Order
 import com.nagi4757.ec.api.order.domain.repository.OrderRepository
 import com.nagi4757.ec.api.payment.application.ChargePaymentResult
@@ -16,6 +17,9 @@ import com.nagi4757.ec.api.payment.application.PaymentFlowProvider
 import com.nagi4757.ec.api.payment.application.PaymentFlowSnapshot
 import com.nagi4757.ec.api.payment.application.PaymentFlowStatus
 import com.nagi4757.ec.api.payment.application.PaymentFlowVerification
+import com.nagi4757.ec.api.payment.application.ProviderCallLimit
+import com.nagi4757.ec.api.payment.application.ProviderCallLimiter
+import com.nagi4757.ec.api.payment.application.ReconcileOutcome
 import com.nagi4757.ec.api.payment.domain.model.PaymentAttempt
 import com.nagi4757.ec.api.payment.domain.model.PaymentAttemptStatus
 import com.nagi4757.ec.api.payment.domain.model.PaymentProvider
@@ -37,9 +41,12 @@ import java.util.UUID
  *              the client secret (reload, return from 3-D Secure) gets it again
  *   refresh -> the server looks the flow up and settles it (T2 / T3 / T4)
  *   cancel  -> the flow is cancelled at the provider and decided by a lookup
+ *   reconcile -> the automatic pass and the webhook processor, without a customer:
+ *              lookups only, never a create, a cancel or a new key
  *
  * No transaction of its own: provider calls stay outside every transaction, as the
- * gateway call does in [CheckoutCoordinator].
+ * gateway call does in [CheckoutCoordinator]. Every customer call counts against the
+ * customer's limit before anything is read ([ProviderCallLimit.CUSTOMER]).
  *
  * ## The hand-out fence
  *
@@ -65,11 +72,13 @@ class PaymentFlowCheckoutService(
     private val settlement: CheckoutSettlement,
     private val paymentAttemptRepository: PaymentAttemptRepository,
     private val orderRepository: OrderRepository,
-    private val provider: PaymentFlowProvider
+    private val provider: PaymentFlowProvider,
+    private val limiter: ProviderCallLimiter
 ) {
     private val log = LoggerFactory.getLogger(javaClass)
 
     fun start(command: CheckoutCommand): PaymentFlowCheckout {
+        admitCustomer(command.userId)
         val attempt = reserveOrAdopt(command)
         val order = settlement.ownedOrder(command, attempt)
         if (attempt.provider != PaymentProvider.PAYJP) {
@@ -89,6 +98,7 @@ class PaymentFlowCheckoutService(
      * for a stored flow, and through the send claim for one not created yet.
      */
     fun resume(userId: Long, orderId: Long): PaymentFlowCheckout {
+        admitCustomer(userId)
         val (order, attempt) = owned(userId, orderId)
         return continueAttempt(order, attempt)
     }
@@ -107,12 +117,67 @@ class PaymentFlowCheckoutService(
      * it looks for a flow whose create answer was lost ([findLostFlow]).
      */
     fun refresh(userId: Long, orderId: Long): PaymentFlowCheckout {
+        admitCustomer(userId)
         val (order, attempt) = owned(userId, orderId)
+        return lookUp(order, attempt, allowCancel = true)
+    }
+
+    /**
+     * The automatic reconciliation of one attempt (ADR-004 B5), with no customer:
+     *
+     * - a settled attempt whose order was left in PAYMENT_PENDING (T2 recorded, T3
+     *   failed) is finalised from the stored outcome, without asking the provider;
+     * - a stored flow is looked up and decided as a status call decides it;
+     * - without a flow id, a create whose answer was lost is looked for in the flow
+     *   list (bounded like every scan), and adopted through the fence.
+     *
+     * Nothing is created or cancelled and no key is made. Time alone settles nothing,
+     * and a settled attempt is never reopened.
+     */
+    fun reconcile(attemptId: Long): ReconcileOutcome {
+        val attempt = paymentAttemptRepository.findById(attemptId)
+            ?.takeIf { it.provider == PaymentProvider.PAYJP }
+            ?: return ReconcileOutcome.NOT_OURS
+        return lookUp(orderOf(attempt), attempt, allowCancel = false).toOutcome()
+    }
+
+    /**
+     * For a webhook event about [flowId], after PAY.JP's copy of the event confirmed
+     * it. The attempt holding the flow is reconciled as above. A flow that no attempt
+     * holds may be the lost create of an open attempt: it is looked up, tied to the
+     * attempt by the create key it carries, and adopted only through the checks and
+     * the fence a create answer goes through, without handing anything out.
+     */
+    fun reconcileFlow(flowId: String): ReconcileOutcome {
+        paymentAttemptRepository.findByProviderPaymentId(PaymentProvider.PAYJP, flowId)
+            ?.let { return reconcile(requireNotNull(it.id)) }
+
+        val flow = when (val lookup = provider.get(flowId)) {
+            is PaymentFlowLookupResult.Found -> lookup.flow
+            PaymentFlowLookupResult.Unavailable -> return ReconcileOutcome.UNDECIDED
+        }
+        val attempt = flow.metadataPaymentAttemptId?.toLongOrNull()
+            ?.let(paymentAttemptRepository::findById)
+            ?.takeIf { it.provider == PaymentProvider.PAYJP }
+            // The attempt id alone repeats across databases; the create key does not.
+            ?.takeIf { it.providerRequestKey != null && it.providerRequestKey == flow.metadataRequestKey }
+            ?: return ReconcileOutcome.NOT_OURS
+        if (attempt.externalPaymentId == flowId) return reconcile(requireNotNull(attempt.id))
+        if (attempt.status.isTerminal() || attempt.externalPaymentId != null) {
+            // A settled attempt never adopts a flow, and one that holds another flow
+            // already has its payment.
+            log.warn("Payment flow {} names attempt {}, which is settled or holds another flow; not adopted", flowId, attempt.id)
+            return ReconcileOutcome.NOT_OURS
+        }
+        return adopt(orderOf(attempt), attempt, flow, handOut = false, allowCancel = false).toOutcome()
+    }
+
+    private fun lookUp(order: Order, attempt: PaymentAttempt, allowCancel: Boolean): PaymentFlowCheckout {
         if (attempt.status.isTerminal()) {
             return PaymentFlowCheckout.Settled(settlement.finalizeAndReport(order, attempt.status))
         }
         val flowId = attempt.externalPaymentId
-            ?: return findLostFlow(order, attempt)
+            ?: return findLostFlow(order, attempt, allowCancel)
         return decide(order, attempt, flowId, handOut = false)
     }
 
@@ -122,6 +187,7 @@ class PaymentFlowCheckoutService(
      * flow that turned out paid is recorded as paid.
      */
     fun cancel(userId: Long, orderId: Long): PaymentFlowCheckout {
+        admitCustomer(userId)
         val (order, attempt) = owned(userId, orderId)
         if (attempt.status.isTerminal()) {
             return PaymentFlowCheckout.Settled(settlement.finalizeAndReport(order, attempt.status))
@@ -163,6 +229,21 @@ class PaymentFlowCheckoutService(
             log.info("Idempotency key {} was claimed concurrently; adopting stored attempt", command.idempotencyKey)
             paymentAttemptRepository.findByIdempotencyKey(command.idempotencyKey) ?: throw conflict
         }
+    }
+
+    /**
+     * Counted before the order is read, by the authenticated customer: a stranger's
+     * calls never use up the owner's allowance.
+     */
+    private fun admitCustomer(userId: Long) {
+        if (!limiter.tryAcquire(ProviderCallLimit.CUSTOMER, userId.toString())) {
+            throw TooManyRequestsException()
+        }
+    }
+
+    private fun orderOf(attempt: PaymentAttempt): Order {
+        val orderId = requireNotNull(attempt.orderId) { "Payment attempt ${attempt.id} has no order" }
+        return orderRepository.findById(orderId) ?: error("Order $orderId of attempt ${attempt.id} is missing")
     }
 
     private fun owned(userId: Long, orderId: Long): Pair<Order, PaymentAttempt> {
@@ -232,22 +313,22 @@ class PaymentFlowCheckoutService(
     }
 
     /**
-     * The provider refused the create, so no flow exists for this key and none can be
-     * paid. Closing goes through the same fence as a cancel, so a flow stored by a
-     * concurrent request is never overridden.
-     */
-    /**
      * Finds a flow created for this attempt whose answer never arrived (ADR-004 B2,
      * unknown creation). The provider cannot filter on metadata, so up to
      * [LOST_FLOW_SCAN_PAGES] pages of flows are read, newest first, and matched on the
      * create key the flow carries. Exactly one match is checked like any other flow
      * and stored through the same fence as a create answer; none, several, or one that
      * fails a check changes nothing. A settled attempt never gets here, so nothing is
-     * reopened.
+     * reopened. The scan runs at most [ProviderCallLimit.FLOW_SCAN] times a minute per
+     * attempt, whoever asks.
      */
-    private fun findLostFlow(order: Order, attempt: PaymentAttempt): PaymentFlowCheckout {
+    private fun findLostFlow(order: Order, attempt: PaymentAttempt, allowCancel: Boolean): PaymentFlowCheckout {
         // Never sent: there is nothing to find.
         val requestKey = attempt.providerRequestKey ?: return PaymentFlowCheckout.Pending(order)
+        if (!limiter.tryAcquire(ProviderCallLimit.FLOW_SCAN, requireNotNull(attempt.id).toString())) {
+            log.info("The flow list was scanned for attempt {} within this minute; not again yet", attempt.id)
+            return PaymentFlowCheckout.Pending(order)
+        }
         val matches = mutableListOf<PaymentFlowSnapshot>()
         val seen = mutableSetOf<String>()
         var after: String? = null
@@ -269,7 +350,7 @@ class PaymentFlowCheckoutService(
                 log.info("No payment flow for attempt {} in the newest {} pages", attempt.id, LOST_FLOW_SCAN_PAGES)
                 PaymentFlowCheckout.Pending(order)
             }
-            1 -> adopt(order, attempt, matches.single(), handOut = false)
+            1 -> adopt(order, attempt, matches.single(), handOut = false, allowCancel = allowCancel)
             else -> {
                 log.error("{} payment flows carry the create key of attempt {}; left for an operator", matches.size, attempt.id)
                 PaymentFlowCheckout.Pending(order)
@@ -299,11 +380,18 @@ class PaymentFlowCheckoutService(
         return decide(order, current, flowId, handOut = false)
     }
 
+    /**
+     * Stores a created or found flow through the fence. [allowCancel] is false for the
+     * automatic paths, which send nothing: a flow that arrives for an attempt closed in
+     * the meantime is then left as it is. Its secret never left the server, so nobody
+     * can pay it.
+     */
     private fun adopt(
         order: Order,
         attempt: PaymentAttempt,
         flow: PaymentFlowSnapshot,
-        handOut: Boolean
+        handOut: Boolean,
+        allowCancel: Boolean = true
     ): PaymentFlowCheckout {
         val attemptId = requireNotNull(attempt.id)
         val problems = PaymentFlowVerification.mismatches(flow, attempt, expectedFlowId = null, provider.liveMode)
@@ -334,8 +422,12 @@ class PaymentFlowCheckoutService(
             ProviderPaymentIdOutcome.CLOSED -> {
                 // A late answer for an attempt closed in the meantime. Its secret
                 // never left the server; the flow is cancelled so it does not linger.
-                val answer = provider.cancel(flow.id, cancelKey(attemptId))
-                log.warn("Payment flow {} arrived after attempt {} was closed; cancel answered {}", flow.id, attemptId, answer)
+                if (allowCancel) {
+                    val answer = provider.cancel(flow.id, cancelKey(attemptId))
+                    log.warn("Payment flow {} arrived after attempt {} was closed; cancel answered {}", flow.id, attemptId, answer)
+                } else {
+                    log.warn("Payment flow {} arrived after attempt {} was closed; left unpaid, not cancelled", flow.id, attemptId)
+                }
                 PaymentFlowCheckout.Settled(settlement.finalizeAndReport(order, record.attempt.status))
             }
         }
@@ -381,6 +473,12 @@ class PaymentFlowCheckoutService(
     ): PaymentFlowCheckout {
         val applied = paymentResultService.record(requireNotNull(attempt.id), ChargePaymentResult(status, flowId))
         return PaymentFlowCheckout.Settled(settlement.finalizeAndReport(order, applied.attempt.status))
+    }
+
+    private fun PaymentFlowCheckout.toOutcome(): ReconcileOutcome = when (this) {
+        is PaymentFlowCheckout.Settled -> ReconcileOutcome.SETTLED
+        is PaymentFlowCheckout.AwaitingPayment -> ReconcileOutcome.OPEN
+        is PaymentFlowCheckout.Pending -> ReconcileOutcome.UNDECIDED
     }
 
     /**

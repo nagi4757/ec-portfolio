@@ -5,6 +5,8 @@ import com.nagi4757.ec.api.payment.application.PaymentFlowLookupResult
 import com.nagi4757.ec.api.payment.application.PaymentFlowProvider
 import com.nagi4757.ec.api.payment.application.PaymentFlowStatus
 import com.nagi4757.ec.api.payment.application.PaymentFlowVerification
+import com.nagi4757.ec.api.payment.application.ProviderCallLimit
+import com.nagi4757.ec.api.payment.application.ProviderCallLimiter
 import com.nagi4757.ec.api.payment.application.ProviderRefundCreateResult
 import com.nagi4757.ec.api.payment.application.ProviderRefundListResult
 import com.nagi4757.ec.api.payment.application.ProviderRefundLookupResult
@@ -41,6 +43,9 @@ import java.util.UUID
  * attempt stays unresolved, its order stays in REFUND_PENDING, and an operator
  * resolves it. Time alone never turns an unknown refund into a failure.
  *
+ * [lookUp] runs steps 1 and 2 alone, for the automatic reconciliation: it never sends,
+ * not even with the stored key.
+ *
  * No transaction of its own: provider calls stay outside every transaction.
  */
 @Service
@@ -48,12 +53,31 @@ import java.util.UUID
 class PaymentFlowRefundService(
     private val refundAttemptRepository: RefundAttemptRepository,
     private val resultService: RefundResultService,
-    private val provider: PaymentFlowProvider
+    private val provider: PaymentFlowProvider,
+    private val limiter: ProviderCallLimiter
 ) {
     private val log = LoggerFactory.getLogger(javaClass)
 
     /** Moves the attempt as far as the provider's answers allow and returns it as it now stands. */
-    fun drive(attempt: RefundAttempt, charge: PaymentAttempt): RefundAttempt {
+    fun drive(attempt: RefundAttempt, charge: PaymentAttempt): RefundAttempt =
+        findExisting(attempt, charge) ?: send(attempt, charge, requireNotNull(charge.externalPaymentId))
+
+    /**
+     * Steps 1 and 2 without step 3: the refund by its stored id, or ours on the flow
+     * when a request was sent before. A refund that was never sent, or that nothing
+     * was found for, stays as it is; only a customer's or an operator's request sends.
+     */
+    fun lookUp(attempt: RefundAttempt, charge: PaymentAttempt): RefundAttempt =
+        findExisting(attempt, charge) ?: attempt
+
+    /** A customer's retry of a refund counts against the customer's limit. */
+    fun admitsCustomer(userId: Long): Boolean = limiter.tryAcquire(ProviderCallLimit.CUSTOMER, userId.toString())
+
+    /** An operator's reconcile counts against the order's limit. */
+    fun admitsOperator(orderId: Long): Boolean = limiter.tryAcquire(ProviderCallLimit.OPERATOR_ORDER, orderId.toString())
+
+    /** The attempt as the lookups leave it, or null when nothing was found and a send is next. */
+    private fun findExisting(attempt: RefundAttempt, charge: PaymentAttempt): RefundAttempt? {
         val flowId = requireNotNull(charge.externalPaymentId)
 
         attempt.externalRefundId?.let { refundId ->
@@ -63,15 +87,12 @@ class PaymentFlowRefundService(
             }
         }
 
-        if (attempt.providerRequestState != null) {
-            when (val found = findOnFlow(attempt, flowId)) {
-                is OnFlow.Ours -> return apply(attempt, charge, found.refund, null, fromCreate = false)
-                OnFlow.Undecidable -> return attempt
-                OnFlow.None -> Unit
-            }
+        if (attempt.providerRequestState == null) return null
+        return when (val found = findOnFlow(attempt, flowId)) {
+            is OnFlow.Ours -> apply(attempt, charge, found.refund, null, fromCreate = false)
+            OnFlow.Undecidable -> attempt
+            OnFlow.None -> null
         }
-
-        return send(attempt, charge, flowId)
     }
 
     private fun send(attempt: RefundAttempt, charge: PaymentAttempt, flowId: String): RefundAttempt {
