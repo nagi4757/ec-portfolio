@@ -21,6 +21,7 @@ Checkout and refunds already run against a provider interface, with a determinis
 
 - The official OpenAPI specification: <https://docs.pay.jp/v2/openapi.json> (OpenAPI 3.1.0, `info.version` 2.0.0, sha256 `863d3d4f2c9a7a2063291c993cf6411f770158d6cfa7aa8f9d2215309d7e28f5`). It is what <https://docs.pay.jp/v2/api> renders.
 - The v2 guide pages cited in the table, and the webhook guide <https://docs.pay.jp/v2/guide/developers/event-webhook> (read 2026-12-13 for B5).
+- Read again on 2026-12-13 for B7 and the Demo design: [error-response](https://docs.pay.jp/v2/guide/developers/error-response), [error-handling](https://docs.pay.jp/v2/guide/developers/error-handling), [idempotency](https://docs.pay.jp/v2/guide/developers/idempotency) and the payments.js reference's CSP section ([paymentsjs-reference](https://docs.pay.jp/v2/guide/payments/paymentsjs-reference)). No v2 page on rate limits was found: `https://docs.pay.jp/v2/guide/developers/rate-limit` answers 404, and the v1 page `https://pay.jp/docs/rate-limit` redirects to a 404. v1 values are not assumed to hold for v2.
 - A statement found in neither is marked "not stated". That does not mean the feature is missing: it is listed as an open question for test mode.
 
 ## What the specification and the guide say
@@ -188,7 +189,7 @@ Processing (`PayjpEventProcessor`, the inbox worker):
   - It is tied to the attempt holding its id, or else through the refund's metadata: the attempt id and the request key.
   - Then B4's lookups alone run: the refund by its id, or ours on the flow when a request was sent. **Nothing is sent, not even with the stored key.**
 - Anything else, such as an unknown order or another database or test run, is `IGNORED` (`not_ours`).
-- An undecided event stays `PENDING` and is retried 30 s × 2ⁿ apart, up to 1 h. After 8 attempts it is `FAILED`, left for an operator, with an ERROR log.
+- An undecided event stays `PENDING` and is retried 30 s × 2ⁿ after the attempt ends, up to 1 h. After 8 attempts it is `FAILED`, left for an operator, with an ERROR log.
 
 Automatic reconciliation (`ReconciliationJobs.reconcileOpenAttempts`) runs whether or not any webhook arrived. Its candidates are PAY.JP attempts older than 2 minutes, with fewer than 12 checks, whose next check is due:
 
@@ -203,16 +204,27 @@ Rules for every check:
 - No create, cancel or refund request, and no new idempotency key.
 - Nothing is failed, and no stock is returned, because of elapsed time. A terminal attempt is only finalised, never reopened.
 - An attempt never sent has nothing to find and is left to the customer's cancel or a person's request.
-- After 12 checks (2 min × 2ⁿ apart, up to 6 h; about 1.5 days of runtime), the attempt is left for the customer or an operator, with an ERROR log.
+- After 12 checks (3 min × 2ⁿ apart, up to 6 h; about 1.5 days of runtime), the attempt is left for the customer or an operator. A WARN line names the attempt and its order before the last check, so a process that dies during it still leaves a record; an ERROR line follows when the last check leaves it undecided.
 
 Claims and recovery:
 
-- Every event and every check is claimed in the database before any work. A conditional `UPDATE` counts the attempt and moves the next time ahead, on the database clock, only if the count read is still current.
+- Every event and every check is claimed in the database before any work. A conditional `UPDATE` counts the attempt and moves the next time ahead, on the database clock, only if the count read is still current **and below the maximum**. The maximum is also in the query that picks due items, so no restart, stale copy or second task ever runs a 9th event attempt or a 13th check.
   - Of two API tasks during a Spot failover, one claims.
-  - A process that dies mid-work leaves the item to be retried after its delay.
+  - An inbox claim holds the event for a lease, `jobs.claim-lease` (3 min by default). Startup refuses a lease shorter than six provider calls at the HTTP timeouts (6 × (3 s + 10 s) = 78 s), so a live worker is never overtaken. A reconciliation claim holds its attempt until the next check (3 min × 2ⁿ, never below the lease).
+  - An inbox event is finished, or its retry recorded, only by the claim that is still its latest (`attempts = claimed attempt`). A worker overtaken after its lease records nothing; what it did went through the same conditional writes as any other check, so no payment, refund or stock change happens twice.
+  - A process that dies mid-work leaves the item to the next claim once the lease ends. If it held the last allowed claim, the event ends `FAILED` (`attempts_exhausted`) once that lease ends, with an ERROR line naming the event and its resource.
+  - A refusal by the per-minute job limit comes before the claim and uses no attempt or check. A lookup refused by the shared lookup budget, or answered 429, is "unavailable": the check is used, and the item stays undecided, never failed.
   - Nothing loops.
 - PAY.JP stops after 3 retries (about 9 minutes). A payment made during the nightly or weekend stop, or in a failover gap, is found by the reconciliation pass after the next start.
 - The jobs run on Spring's single scheduler thread with a fixed delay: the inbox every 30 s, the reconciliation every 60 s, the first run 60 s after startup. `app.payment.payjp.jobs.enabled` switches them (on by default, off in tests).
+
+Recovery after automation gives up (operator procedure):
+
+- Nothing changes from elapsed time: an exhausted event or attempt leaves the order, payment, refund and stock as they are.
+- A payment still `PAYMENT_PENDING`: `POST /api/admin/orders/{orderId}/payment/reconcile` (admin only, payjp only). It runs the reconciliation's lookup on request: GET only, `allowCancel=false`, no client secret in the answer, independent of the automatic check count, and counted against the order's operator limit. 200 settled, 202 still open or undecided, 402 failed (`PAYMENT_FAILED`), 404 no PAY.JP payment, 429 limit.
+- A refund still `REFUND_PENDING` / unknown: the existing `POST /api/admin/orders/{orderId}/refund/reconcile` (B4), which sends only under B4's rules.
+- A `FAILED` inbox event needs no action of its own: it only prompted a lookup that the two endpoints above repeat. The ERROR lines carry the event, attempt and order ids, so the operator starts from the log.
+- The admin screen has a button for the refund reconcile only; a button for the payment reconcile is a pre-activation item (`docs/payjp-demo-activation.md`).
 
 ### B6. Secrets
 
@@ -222,20 +234,36 @@ Claims and recovery:
 
 ### B7. Provider call limits (#168)
 
-Fixed one-minute windows in Valkey: `INCR`, and `PEXPIRE` on the first count, in one Lua script, with the window in the key.
+Fixed windows in Valkey, shared by every API task: `INCR`, and `PEXPIRE` on the first count, in one Lua script, with the window in the key.
 
-| Limit | Counted per | Default | Paths |
-|---|---|---|---|
-| Customer | user | 20 a minute | checkout start, payment-status, resume, cancel, a customer's refund retry and reconcile |
-| Operator | order | 6 a minute | the admin refund reconcile |
-| Flow scan | attempt | 1 a minute | the flow list scan for a lost create (3 pages at most) |
-| Automatic | all API tasks | 15 items a minute | the inbox worker and the reconciliation |
-| Provider lookups | all API tasks | 120 GET a minute | every PAY.JP GET: flow, flow list, refund, refund list, event |
+| Limit | Counted per | Default | Window | Paths |
+|---|---|---|---|---|
+| Customer | user | 20 a minute | 1 min | checkout start, payment-status, resume, cancel, a customer's refund retry and reconcile |
+| Operator | order | 6 a minute | 1 min | the admin refund reconcile and the admin payment reconcile, together |
+| Flow scan | attempt | 1 a minute | 1 min | the flow list scan for a lost create (3 pages at most) |
+| Automatic | all API tasks | 15 items a minute | 1 min | the inbox worker and the reconciliation |
+| Provider lookups | all API tasks | 120 GET a minute | 10 s, 20 per window | every PAY.JP GET: flow, flow list, refund, refund list, event |
 
-- The count lives in Valkey, so neither a restart nor a second task resets it.
-- Any Valkey failure refuses the call (fail closed). A customer then gets 429 `TOO_MANY_REQUESTS`, which the store shows as its "unknown, check later" view; the jobs stop for that run.
-- Requests that move money (create, cancel, refund) never count against the lookup budget: they are sent after their send claim. A new refund request is not limited, because R1 opens one per order.
+- The count lives in Valkey, so neither an API restart nor a second task resets it.
+- Any Valkey failure refuses the call (fail closed). A customer then gets 429 `TOO_MANY_REQUESTS`, which the store shows as its "unknown, check later" view; the jobs stop for that run. A Valkey restart loses the counters: at most one extra window of calls follows.
+- **Window boundaries.** A fixed window lets up to twice its limit through around a boundary. For the shared lookup budget that would be 240 GET within seconds, so it counts in 10-second windows: at most 40 GET across a boundary. The per-subject limits stay at one minute: a boundary burst there is at most 40 calls of one customer, of which only the money-free lookups reach the shared budget.
+- **PAY.JP's 429.** Any 429 from PAY.JP sets a shared pause in Valkey for its `Retry-After`. The value is read as seconds or as an HTTP date, because the guide does not say which. It is bounded to 1 s – 10 min, a minute when absent or unreadable, and a shorter value never cuts a running pause short. While it runs, every limited call on every task is refused before it changes anything. The webhook receipt is not limited: a delivery is still stored.
+  - A 429 on a GET is "unavailable": nothing changes.
+  - A 429 on a create, cancel or refund marks the send `RESENDABLE` (B2), and the next step re-sends with the same key while the key is valid. The guide does not say whether a 429 means "not processed"; either way the same key settles it, because a processed request is replayed. A refused re-send keeps the outcome unknown, and the lookups decide.
+- **Money-moving requests.** Create, cancel and refund requests never count against the lookup budget: they are sent after their send claim. They are limited only at the customer's entry (20 a minute each). Many customers paying at once each send one create; a burst large enough to meet PAY.JP's own limit is answered 429, recovered as above, and pauses the jobs. A new refund request is not limited, because R1 opens one per order.
 - One run handles at most 5 events, 5 payment attempts and 5 refund attempts, one at a time.
+
+PAY.JP's documented limits, as checked on 2026-12-13:
+
+| Point | The v2 documentation | Our handling |
+|---|---|---|
+| Numeric rate limit (test or live) | Not stated (no v2 page; the v1 page is gone) | Unknown; our budgets are our own, not PAY.JP's |
+| 429 | `rate_limit_exceeded`, "too many requests in a short time"; retry after `Retry-After` (unit not stated) | Shared pause, as above |
+| Whether a 429 was processed | Not stated | Same-key re-send for POST; lookups decide |
+| 429 in the retryable list | Neither in the retryable (502/503/504, network) nor in the non-retryable list (400/401/402/404/422) | Treated as retryable with the same key, after the pause |
+| GET vs POST, per endpoint, per key | Not stated | One shared lookup budget; POSTs limited per customer |
+| payments.js (browser, public key) vs secret-key calls | Not stated | The browser's calls are outside our budgets; they use the customer's own connection |
+| Test mode vs live mode | Not stated | Not assumed equal; no load test against the real API |
 
 Expected PAY.JP calls (estimates, not measured under load):
 
@@ -244,24 +272,19 @@ Expected PAY.JP calls (estimates, not measured under load):
 | A card payment | create 1, payment-status GET 1, resume GET 0 or 1 |
 | Its webhook | none when the browser settled the payment first; otherwise event GET + flow GET = 2 |
 | An admin refund | flow GET + refund POST = 2; its refund webhooks usually none |
-| An abandoned flow | at most 12 GETs, 2, 4, 8 ... minutes apart, up to 6 h |
+| An abandoned flow | at most 12 GETs, 3, 6, 12 ... minutes apart, up to 6 h |
 | A lost create | up to 3 list pages per check, at most one scan per attempt a minute |
-| The jobs at most | 15 items a minute × up to 4 calls ≈ 60 GET a minute, within the 120 GET budget for all GETs |
+| The jobs at most | 15 items a minute × up to 6 calls, but never more than 20 GET per 10 s for all GETs together |
 
-PAY.JP's own rate limits were not checked in this step; they are checked before Demo activation.
+### Demo activation (design only; each step needs its own approval)
 
-### Demo activation: AWS follow-ups (not done; each needs its own approval)
+The design, the expected Terraform change scope and the runbook are in `docs/payjp-demo-activation.md`. In short:
 
-- CloudFront: a behavior for `/api/webhooks/payjp` to the API origin, with:
-  - `CachingDisabled`, and `POST` among the allowed methods;
-  - an origin request policy that forwards `X-Payjp-Webhook-Token`;
-  - the existing origin-verify header, so the API stays reachable only through CloudFront.
-- The store's CSP: `https://js.pay.jp` for scripts and frames, and `https://api.pay.jp` for connections. The exact directives are confirmed against the payments.js documentation first.
-- SSM SecureString `/ec-portfolio/demo/payjp/secret-key` and `/ec-portfolio/demo/payjp/webhook-token`, referenced by the task definition's `secrets`. The execution role is granted exactly these names (B6).
-- The webhook URL in the PAY.JP dashboard (test mode), and the webhook token copied from it into SSM.
-- `PayjpProperties.checked` still refuses the `demo` profile. Lifting that is a code change with its own review.
-- The night and weekend stop and the Spot / On-Demand failover stay as they are. The reconciliation pass recovers what PAY.JP's retries miss, so webhook receipt is not needed for recovery. The estimated EIP gap of a failover (about 1.5 minutes) is within PAY.JP's retry window.
-- Optional: a CloudWatch Logs metric filter on the ERROR lines for `FAILED` events and exhausted checks.
+- CloudFront: the API distribution has one default behavior for every path (all methods, `CachingDisabled`, the origin-verify header). The webhook reuses it; only `X-Payjp-Webhook-Token` is added to the origin request policy's header list. No new behavior, ALB, NAT Gateway, Lambda or SQS.
+- The store's CSP: none exists today. If one is added, the payments.js reference states `script-src https://js.pay.jp` and `frame-src https://js.pay.jp` (`https://applepay.cdn-apple.com` only for Apple Pay, which the card-only flow does not use). It does not state `connect-src`, `img-src`, `style-src` or the 3-D Secure origins, so a CSP starts as Report-Only and is enforced only after the observed origins are reviewed.
+- SSM SecureString `/ec-portfolio/demo/payjp/secret-key` and `/ec-portfolio/demo/payjp/webhook-token`, referenced by the task definition's `secrets`, with the execution role granted exactly these ARNs (B6).
+- `PayjpProperties.checked` still refuses the `demo` profile. A Demo test-mode switch is a code change with its own review; `prod` and live mode stay refused.
+- The night and weekend stop and the Spot / On-Demand failover stay as they are. The reconciliation pass recovers what PAY.JP's retries miss.
 
 ### Configuration
 
@@ -308,7 +331,7 @@ Observed test-mode behaviour is recorded apart from what the documentation guara
 1. Backend: the REST client, B2 step 1, B3 step 2, B1 mapping (mock path unchanged) — Draft PR #165
 2. Backend: B4 full refunds, and lookup-based recovery of unknown creates and refunds — Draft PR #166
 3. Frontend: payments.js, 3-D Secure return, duplicate-click guard, pending and reload recovery (resume), local test-mode activation — Draft PR #167; local E2E E1 to E7 passed 2026-12-13
-4. Webhook inbox and processing, the automatic reconciliation pass (B5), and the provider call limits (B7) — Draft PR #168
+4. Webhook inbox and processing, the automatic reconciliation pass (B5), and the provider call limits (B7) — Draft PR #168, with the retry bound, claim lease and fencing, the operator payment reconcile and the 429 pause
 
 ## Consequences
 
