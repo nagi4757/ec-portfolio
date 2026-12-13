@@ -64,6 +64,10 @@ definition. Start only the database and Valkey with Compose:
 docker compose up -d mariadb redis
 ```
 
+Flyway applies this branch's migrations at startup. If the Compose database also serves
+other work, run a throwaway MariaDB and Valkey on other loopback ports instead, and
+remove them afterwards.
+
 API on `127.0.0.1:8081`, where the Vite proxy expects it:
 
 ```zsh
@@ -119,6 +123,8 @@ After the build, inside the same kind of subshell (counts only, no values):
 ## How a payment runs
 
 1. Checkout (`POST /api/user/checkout`) reserves the order and creates the payment flow.
+   The flow offers cards only (`payment_method_types: ["card"]`). Without that list
+   PAY.JP offers every method the account enables, PayPay and Apple Pay included.
    The answer carries the flow's client secret once, with `Cache-Control: no-store`.
 2. The store opens `/checkout/payment/{orderId}`. The client secret stays in memory.
    Only the order id is kept in `sessionStorage`, so a reload continues the same order.
@@ -128,6 +134,9 @@ After the build, inside the same kind of subshell (counts only, no values):
    error:
    - a declined card (`payment_error`) can be retried on the same flow;
    - any other error is followed by a status check.
+
+   In test mode, 3-D Secure was asked for `4242 4242 4242 4242` too. Its test screen
+   lets you choose success or failure.
 5. The return page (`/checkout/payment/{orderId}/return`):
    - removes PAY.JP's query from the address with `history.replaceState`;
    - sends no referrer while it is shown;
@@ -143,49 +152,67 @@ After the build, inside the same kind of subshell (counts only, no values):
    flow's client secret again, for the order's owner only. No new checkout key is made
    while the tab has an open payment.
 
-## Real-API E2E (not run yet)
+## Real-API E2E (run 2026-12-13)
 
-Run these only when approved, in one session, against test mode only. Use the official
-test cards: https://docs.pay.jp/v2/guide/developers/testcards
+Run these only when approved, against test mode only. Use the official test cards:
+https://docs.pay.jp/v2/guide/developers/testcards
 
 Stop the session at once if any of these happen:
 - an answer shows `livemode: true`;
 - startup or any check refuses a key;
 - the API logs a verification mismatch.
 
-The first column counts calls the API makes to PAY.JP; this repository counts them
-from its own code. The second estimates calls the PAY.JP script makes from the browser
-(widget start-up and confirms), which this application does not make or log.
+The run used the build of `4649e8e` (step 3 before the card-only and refund-credentials
+fixes), a throwaway MariaDB and Valkey on loopback, and E2E-only users and products.
+"API → PAY.JP" was measured: the API ran with `-Dhttps.proxyHost=127.0.0.1
+-Dhttps.proxyPort=<port> -Dhttp.keepAlive=false` through a loopback CONNECT proxy that
+allowed `api.pay.jp:443` only and logged one line per connection, without decrypting
+anything. Browser calls to PAY.JP were not measured.
 
-| # | Scenario | API → PAY.JP | Browser → PAY.JP (est.) |
-| --- | --- | --- | --- |
-| E1 | Normal payment, with a double click on Pay. Checks that only one confirm runs and the order becomes paid. | 2 (create, get) | 2–3 |
-| E2 | 3-D Secure succeeds. Checks the return page, the stripped query, and the order becoming paid. | 2 (create, get) | 2–3 + 3-D Secure pages |
-| E3 | 3-D Secure fails, then "pay again" with a normal card on the same flow. | 4 (create, get, get, get) | 4–6 + 3-D Secure pages |
-| E4 | Declined card, then another card on the same flow without leaving the page. | 2 (create, get) | 3–4 |
-| E5 | Cancel before paying. Checks that the stock comes back and the cart shows the items again. | 3 (create, cancel, get) | 1–2 |
-| E6 | Reload on the payment page, then pay. Checks that the same order and flow continue. | 3 (create, get, get) | 3–5 |
-| E7 | Full refund of E1 from the admin screen. A reconcile runs only if the refund stays pending. | 2–3 (get, refund, [get refund]) | 0 |
-| | Total | 18–19 | about 15–25 |
+| # | Scenario | API → PAY.JP planned | Measured | Result |
+| --- | --- | --- | --- | --- |
+| E1 | Normal payment, with a double click on Pay | 2 (create, get) | 4 | PASS: one 3-D Secure, one payment (`amount_received` = amount). The first 3-D Secure screen was left open for about two hours; reloading it then gave HTTP 400, so the order's payment page was reopened twice (two `resume`, the second after logging in again) and the same flow was paid |
+| E2 | 3-D Secure succeeds | 2 (create, get) | 3 | PASS. The payment page was opened in a second tab, which adds one `resume` |
+| E5 | Cancel before paying | 3 (create, cancel, get) | 3 | PASS: order cancelled, flow `canceled`, stock back, items back in the cart |
+| E7 | Full refund of E1 from the admin screen | 2–3 | 2 (get, refund) | PASS: refund `succeeded` at once, the only refund on the flow, order cancelled, stock back |
+| E3 | 3-D Secure fails, then "pay again" on the same flow | 4 (create, get, get, get) | 4 | PASS: one attempt and one flow for the order |
+| E4 | Declined card, then another card | 2 (create, get) | 4 | PASS: one attempt and one flow for the order. The page took the "pay again" path (a status check, then `resume`), not the in-page decline notice. Whether 3-D Secure came before the decline, or the confirm error was not a `payment_error`, was not recorded |
+| E6 | Reload on the payment page, then pay | 3 (create, get, get) | 3 | PASS: same order and flow after the reload |
 
-Two checks need no further PAY.JP call:
-- **Order ownership.** Open another customer's `/checkout/payment/{orderId}`. The API
-  answers 404 before it asks PAY.JP.
-- **Startup refusal.** Start the API with the `demo` profile and the same settings. It
-  refuses before any call.
+Also checked, with no PAY.JP call:
+- **Order ownership.** Another customer's `resume`, `payment-status` and `cancel` for a
+  paid order all answered 404 `ORDER_NOT_FOUND`.
+- **Open payment.** While an order waits for payment, the checkout page shows it and
+  disables "place order".
+- **Settled order.** Opening the payment page of a paid order calls no PAY.JP API, clears
+  the tab's records and shows the order.
+- **Startup refusal.** With `local,demo` and `local,prod` the built API refused to start
+  (`IllegalStateException`, no key in the message).
+- **Secrets.** The store bundle held the public key in one file and no secret key. The
+  API, proxy, build and preview logs held no key, client secret, card number, bearer
+  token or idempotency key. `sessionStorage` held only the order id and the checkout key
+  while a payment was open, and nothing after it settled.
+
+What the run showed:
+- Before the card-only fix, the payment form offered PayPay, and the flows listed
+  `["card", "paypay", "apple_pay"]`. A test-mode flow created afterwards with
+  `["card"]` listed only `card`.
+- A 3-D Secure screen left open for a long time cannot be resumed. Reopen the order's
+  payment page instead: it pays the same flow.
+- `last_payment_error` keeps the earlier failure (`three_d_secure_failed`,
+  `card_declined`) after the flow succeeds; the status decides.
+- Browser automation needs site access to the PAY.JP domains for the 3-D Secure screen.
+  Without it, a person completes that screen.
 
 The following are covered by integration tests with a stubbed PAY.JP, not by the real
 API:
 - a confirm racing a cancel;
 - a lost answer after payment;
-- a lost answer to a create or refund, and its re-send rules;
+- a lost answer to a create or refund, and its re-send rules (a re-send refused with
+  401 or 403 is not sent again);
 - broken list pagination;
 - the mock regression.
 
-After the run, record:
-- the flow and refund ids (test objects only);
-- the order states;
-- the bundle check counts;
-- the number of calls made.
-
-Leave nothing outside the test objects this run created.
+After a run, delete the throwaway database, Valkey and `dist/`, and leave nothing outside
+the test objects the run created. The paid test orders of this run were left paid; test
+mode moves no money.
