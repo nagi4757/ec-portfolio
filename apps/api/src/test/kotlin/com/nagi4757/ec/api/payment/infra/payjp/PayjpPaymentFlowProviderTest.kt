@@ -75,6 +75,18 @@ class PayjpPaymentFlowProviderTest {
     }
 
     @Test
+    fun `create offers the card alone, so the payment form shows neither PayPay nor Apple Pay`() {
+        server.expect(once(), requestTo("$BASE_URL/v2/payment_flows"))
+            .andExpect(jsonPath("$.payment_method_types.length()").value(1))
+            .andExpect(jsonPath("$.payment_method_types[0]").value("card"))
+            .andRespond(withSuccess(flowJson("requires_payment_method"), MediaType.APPLICATION_JSON))
+
+        provider.create(REQUEST)
+
+        server.verify()
+    }
+
+    @Test
     fun `the client secret never shows in a toString or in the logs`(output: CapturedOutput) {
         server.expect(requestTo("$BASE_URL/v2/payment_flows"))
             .andRespond(withSuccess(flowJson("requires_payment_method"), MediaType.APPLICATION_JSON))

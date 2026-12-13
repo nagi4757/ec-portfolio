@@ -57,6 +57,9 @@ class PayjpPaymentFlowProvider(
             "amount" to request.amountJpy,
             "currency" to PaymentFlowVerification.CURRENCY,
             "capture_method" to PaymentFlowVerification.CAPTURE_METHOD,
+            // Cards only (ADR-004). Without this list PAY.JP offers every method the
+            // account enables, PayPay and Apple Pay included.
+            "payment_method_types" to PAYMENT_METHOD_TYPES,
             // The return URL must not carry the client secret (ADR-004 B6).
             "redirect_options" to mapOf("include_client_secret" to false),
             "metadata" to mapOf(
@@ -314,6 +317,7 @@ class PayjpPaymentFlowProvider(
         const val PAGE_LIMIT = 100
         val RESENDABLE_STATUSES = setOf(429, 502, 503, 504)
         val CREDENTIAL_STATUSES = setOf(401, 403)
+        val PAYMENT_METHOD_TYPES = listOf("card")
         val REFUND_STATUSES = mapOf(
             "succeeded" to ProviderRefundStatus.SUCCEEDED,
             "pending" to ProviderRefundStatus.PENDING,
