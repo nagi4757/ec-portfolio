@@ -248,17 +248,60 @@ So the fallback is in two steps (#170):
    - While draining, the reconciliation job logs
      `PAY.JP drain: N payment and M refund attempts are still open` when the
      counts change. The counts come from the database, so every host reports
-     the same numbers.
-2. **Switch.** Only when all of these hold, set the provider back to `mock` and
-   remove the PAY.JP settings in a reviewed plan:
-   - the job has logged
-     `PAY.JP drain: no open payment or refund attempt is left`;
-   - no attempt that automation gave up on is left: those are counted as open
-     until an admin reconcile settles them (section 7);
-   - no order is `PAYMENT_PENDING` or `REFUND_PENDING` with a PAY.JP attempt
-     (the same condition as the log, read once more just before the plan);
-   - the dashboard webhook URL is removed first, so PAY.JP stops delivering to
-     a path that will answer 404.
+     the same numbers. Each API process logs for itself and knows nothing of
+     other hosts or revisions: its zero line alone does not end the drain.
+2. **Drain complete.** Judge it only after the drained setting serves
+   everywhere, in this order:
+   - **The rollout is finished.** The API service (DAEMON) has one deployment,
+     on the drained task definition revision, with its rollout completed;
+     every running task of the service runs that revision; no task of an older
+     revision is still running or stopping. Read-only checks with
+     `ec-portfolio-plan`: `aws ecs describe-services`, `list-tasks`,
+     `describe-tasks`.
+   - **On every host that can serve.** That is the Spot host and, while it
+     runs, the On-Demand standby. A host started later (the od-standby
+     workflow, a new Spot instance) gets the service's current revision, so it
+     is drained too. The revision and its image are set only by Terraform
+     (`aws_ecs_task_definition.api`, `ecs_api_image_sha`), so a rollback through
+     the same configuration keeps the setting. Nothing may register or pin an
+     older revision while draining. If the host deploy path
+     (`deploy-api-from-ssm.sh`) is still live, it must run with the same
+     setting too.
+   - **Then the counts.** The latest drain line of every serving task is
+     `PAY.JP drain: no open payment or refund attempt is left`, logged at least
+     one reconcile interval (60 s) after the last task of an older revision
+     stopped. A new task logs its counts at its first run (60 s after start),
+     and any task logs again when the database count changes, so a checkout
+     that an older revision accepted before it stopped shows up here.
+   - Exhausted attempts are included: they stay open until an admin reconcile
+     settles them (section 7).
+3. **Switch.** Only then set the provider back to `mock` and remove the PAY.JP
+   settings in a reviewed plan. Remove the dashboard webhook URL first, so
+   PAY.JP stops delivering to a path that will answer 404.
+
+**Refunds after the switch.** Under the mock, a paid PAY.JP order can no
+longer be refunded. The drain counts do not include these orders: they are
+settled, not open. Their order stays `PENDING` or `PREPARING`, and a refund
+request (customer or admin) is refused before the order is touched: 409
+`REFUND_NOT_ELIGIBLE`, with WARN `Order ... was paid with PAYJP, which is not
+configured; refund refused`. The admin page shows its "cannot be refunded"
+message.
+
+A PAY.JP charge never goes to the mock gateway, which would report a refund
+without returning any money (`RefundRouting`; integration test
+`with PAY_JP not configured, a PAY_JP charge is never refunded through the mock
+gateway`).
+
+So a later refund of such an order needs PAY.JP switched back on, as a
+reviewed plan: provider `payjp` with its settings, new checkouts kept off
+(`APP_PAYMENT_PAYJP_NEWCHECKOUTSENABLED=false`), the jobs on. Refund through the
+admin page, then drain and switch again as above. Before the switch, settle
+the refunds already asked for. The list of paid PAY.JP orders that are still
+refundable comes from a read-only query:
+`SELECT o.id, o.status FROM orders o JOIN payment_attempts a ON a.order_id =
+o.id WHERE a.provider = 'payjp' AND a.status = 'SUCCESS' AND o.status IN
+('PENDING', 'PREPARING')`. How long PAY.JP itself accepts a refund after the
+payment was not checked.
 
 If the mock starts while PAY.JP attempts are still open, the API logs
 `... PAY.JP payment and ... refund attempts are open while the provider is the
@@ -268,7 +311,7 @@ mock` (ERROR) and changes nothing; switch back to `payjp` and drain again.
 changes in either direction.
 
 In an emergency (PAY.JP unreachable), step 1 alone stops new payments. Never
-skip to step 2 while attempts are open. Elapsed time never fails a payment or
+skip to step 3 while attempts are open. Elapsed time never fails a payment or
 returns stock; frozen orders are resolved by switching back and reconciling.
 
 ## 7. Operating checks
@@ -401,4 +444,8 @@ most 20 per 10 seconds, and only while the API runs (weekday daytime).
   PAY.JP's 429 pause are per host and restart from zero on a task restart or a
   Spot / On-Demand switch; during an overlap of two hosts, up to twice the
   totals can reach PAY.JP. The database claims keep each item to one worker
-  regardless. A shared budget would need a shared store and is not planned.
+  regardless. Decided on 2026-12-13: no ElastiCache or other shared store for
+  the budget; this risk is accepted, and PAY.JP's own 429 stays the outer
+  limit.
+- After a drain and the switch to the mock, paid PAY.JP orders can be
+  refunded only after PAY.JP is switched back on (section 6).
