@@ -28,6 +28,11 @@ set -euo pipefail
 # A protected job approved between the reads and the cancellation fails its
 # stale check first, so the cancellation can only stop a job that cannot
 # release anything.
+#
+# The job runs when this run's protected jobs are about to queue, after the
+# jobs they need. An older run that joined the queue before them is waiting by
+# then, and is seen. One that joins the queue later queues behind this run's
+# jobs and does not block them; the next main push judges it.
 
 readonly RUN_SCAN_LIMIT=30
 readonly WORKFLOW_FILE_NAME=ci.yml

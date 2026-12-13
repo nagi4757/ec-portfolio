@@ -408,9 +408,19 @@ jobs:
   # run for the current main head cancels older main runs whose protected jobs
   # are waiting for approval and have not started; it never cancels a running
   # Publish or deployment. It takes no protected environment and no release slot.
+  # It runs when this run's protected jobs are about to queue (after the jobs
+  # they need), not at its start: an older run pushed a few minutes earlier is
+  # usually still in its tests at that start, and only joins the queue later.
+  # It also runs when those jobs failed: the older run is stale either way.
   supersede-waiting-releases:
     name: Supersede waiting releases
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: >-
+      !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs:
+      - release-scope
+      - backend
+      - frontend
+      - docker
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:

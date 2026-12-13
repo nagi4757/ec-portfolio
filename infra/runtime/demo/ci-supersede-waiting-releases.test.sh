@@ -237,7 +237,7 @@ CURRENT_RUN_ID="abc" run_script
 
 job_block="$(awk '/^  supersede-waiting-releases:$/ { found = 1; print; next } found && /^  [a-z]/ { exit } found { print }' "$WORKFLOW_FILE")"
 [[ -n "$job_block" ]] || fail "ci.yml has no supersede-waiting-releases job"
-assert_contains "$job_block" "if: github.event_name == 'push' && github.ref == 'refs/heads/main'" "the job runs only for main pushes"
+assert_contains "$job_block" "      !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main'" "the job runs only for main pushes, also after a failed prerequisite"
 assert_contains "$job_block" "actions: write" "the job can cancel runs"
 assert_contains "$job_block" "contents: read" "the job reads the repository"
 assert_contains "$job_block" "RELEASE_SHA: \${{ github.sha }}" "the job passes its own commit"
@@ -246,7 +246,15 @@ assert_contains "$job_block" "run: infra/runtime/demo/ci-supersede-waiting-relea
 assert_absent "$job_block" "environment:" "the job uses no protected environment"
 assert_absent "$job_block" "id-token" "the job requests no AWS credentials"
 assert_absent "$job_block" "concurrency:" "the job takes no release slot"
-assert_absent "$job_block" "needs:" "the job starts at once, before the protected jobs queue"
+# It runs when the protected jobs are about to queue, once the jobs they need are done.
+needs_block="$(printf '%s\n' "$job_block" | awk '/^    needs:$/ { found = 1; next } found && /^      - / { print; next } found { exit }')"
+[[ "$needs_block" == "$(printf '      - release-scope\n      - backend\n      - frontend\n      - docker')" ]] ||
+    fail "the job needs exactly the jobs the protected jobs wait for: $needs_block"
+for protected_job in build-and-push-api deploy-frontends; do
+    protected_block="$(awk -v job="  $protected_job:" '$0 == job { found = 1; print; next } found && /^  [a-z]/ { exit } found { print }' "$WORKFLOW_FILE")"
+    [[ -n "$protected_block" ]] || fail "ci.yml has no $protected_job job"
+    assert_absent "$protected_block" "supersede-waiting-releases" "$protected_job does not wait for the supersede job"
+done
 assert_contains "$(cat "$WORKFLOW_FILE")" "          infra/runtime/demo/ci-supersede-waiting-releases.test.sh" "the test runs in CI"
 [[ "$(grep -c 'actions: write' "$WORKFLOW_FILE")" == 1 ]] || fail "only the supersede job may hold actions: write"
 

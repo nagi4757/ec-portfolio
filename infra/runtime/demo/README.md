@@ -251,7 +251,7 @@ gh api "repos/{owner}/{repo}/actions/runs/$RUN_ID/pending_deployments" --jq '.[]
 
 承認待ちの job は、承認・却下・キャンセル・30 日の timeout まで concurrency のスロット（`demo-backend-publish` / `demo-frontend-deploy`）を保持し、後続の run の保護された job はその後ろで `pending` になります。main が進んだ後の古い run は、承認しても各 job の最初のステップ（stale な run の拒否）で AWS 認証の前に失敗します。また、release scope の基準は直近の成功記録で、キャンセルした run は基準を進めないため、古い run の差分は新しい run の判定に含まれます。
 
-そこで CI の `Supersede waiting releases` job（`infra/runtime/demo/ci-supersede-waiting-releases.sh`）が、main への push のたびに、次の条件をすべて満たす古い run だけをキャンセルします。
+そこで CI の `Supersede waiting releases` job（`infra/runtime/demo/ci-supersede-waiting-releases.sh`）が、main への push のたびに、その run の保護された job が並ぶ直前（`release-scope`、`backend`、`frontend`、`docker` の完了後。失敗した場合も実行）に、次の条件をすべて満たす古い run だけをキャンセルします。
 
 - この job を実行している run の commit が、現在の remote `main` の HEAD である（自身が stale な run は何もしない）
 - 対象は未完了の main の push run で、その commit はこの run の commit の祖先（同じ commit、祖先でない commit、checkout にない commit は対象外）
@@ -260,7 +260,7 @@ gh api "repos/{owner}/{repo}/actions/runs/$RUN_ID/pending_deployments" --jq '.[]
 
 実行中の Publish・配信はキャンセルしません。読み取りに失敗した場合は、それ以上キャンセルせずに job が失敗します。キャンセルした run と残した run は理由とともに job summary に表示されます。この job は Environment、AWS 認証、release のスロットを使わず、権限は `actions: write` と `contents: read` だけです。
 
-制限: この job は push の直後に 1 回だけ判定します。その時点でまだテスト中で、後から承認待ちになった古い run は対象になりません。その場合は上の手順で確認し、承認を得てキャンセルするか、次の main push の判定を待ちます。
+判定の時点: この job は run の開始時ではなく、保護された job が並ぶ直前に 1 回だけ判定します。数分前に push された古い run は、新しい run の開始時にはまだテスト中のことが多く、後から承認待ちになるためです。この時点より前にスロットを取った古い run は承認待ちになっているので対象になります。この時点より後に並んだ古い run は新しい run の job の後ろに並ぶため、新しい run を止めません。その run は次の main push の判定で対象になるか、上の手順で確認し、承認を得てキャンセルします。
 
 ### release scope と runtime 導入の順序（Phase 6C-5c M1）
 
