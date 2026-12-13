@@ -418,13 +418,15 @@ write_staged_configuration() {
             '    limit_conn ec_portfolio_conn 20;' \
             '    error_page 429 = @ec_portfolio_rate_limited;' \
             '' \
-            '    # Password sign-in and sign-up: a stricter limit against online guessing (#146).' \
+            '    # Password sign-in and sign-up: the API limit and a stricter one against online guessing (#146).' \
             '    location = /api/public/auth/login {' \
+            '        limit_req zone=ec_portfolio_api burst=40 nodelay;' \
             '        limit_req zone=ec_portfolio_auth burst=5 nodelay;' \
             '        proxy_pass http://127.0.0.1:8080;' \
             '    }' \
             '' \
             '    location = /api/public/auth/signup {' \
+            '        limit_req zone=ec_portfolio_api burst=40 nodelay;' \
             '        limit_req zone=ec_portfolio_auth burst=5 nodelay;' \
             '        proxy_pass http://127.0.0.1:8080;' \
             '    }' \

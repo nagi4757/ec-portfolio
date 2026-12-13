@@ -161,6 +161,8 @@ for directive in 'limit_conn ec_portfolio_conn 20;' 'error_page 429 = @ec_portfo
 done
 [[ "$(grep -c 'limit_req zone=ec_portfolio_auth burst=5 nodelay;' <<<"$server_config")" == 2 ]] ||
     fail "Both password endpoints must take the auth limit."
+[[ "$(grep -c 'limit_req zone=ec_portfolio_api burst=40 nodelay;' <<<"$server_config")" == 3 ]] ||
+    fail "Every location, the password endpoints included, must take the API limit."
 [[ "$(grep -c 'proxy_pass http://127.0.0.1:8080;' <<<"$server_config")" == 3 ]] ||
     fail "Each of the three locations must proxy to the API."
 [[ "$(grep -c 'proxy_set_header X-Origin-Verify "";' <<<"$server_config")" == 1 ]] ||
