@@ -2,9 +2,9 @@
 
 The store can pay with PAY.JP (ADR-004) **only on a developer machine, in test mode**.
 Every other environment uses the mock provider, and the demo and production profiles
-refuse to start with PAY.JP. The server decides every payment by asking PAY.JP for
-the flow. Webhooks and the automatic reconciliation (step 4) only trigger those same
-lookups; no webhook reaches a developer machine (see
+refuse to start with PAY.JP. The server decides every payment by asking PAY.JP
+for the flow. Webhooks and the automatic reconciliation (step 4) only trigger
+those same lookups; no webhook reaches a developer machine (see
 [Webhooks and automatic reconciliation](#webhooks-and-automatic-reconciliation)).
 
 ## When PAY.JP is switched on
@@ -159,20 +159,21 @@ After the build, inside the same kind of subshell (counts only, no values):
 Step 4 (ADR-004 B5 and B7). Nothing here is needed for a local payment.
 
 - `POST /api/webhooks/payjp` accepts a delivery only with the token in
-  `app.payment.payjp.webhook-token` (`APP_PAYMENT_PAYJP_WEBHOOK_TOKEN`). PAY.JP cannot
-  reach a developer machine, and no public tunnel is used, so leave it unset: every
-  delivery is then refused with 401. The token is never an API key, and it is never
-  printed.
+  `app.payment.payjp.webhook-token` (`APP_PAYMENT_PAYJP_WEBHOOK_TOKEN`). PAY.JP
+  cannot reach a developer machine, and no public tunnel is used, so leave it
+  unset: every delivery is then refused with 401. The token is never an API key,
+  and it is never printed.
 - The automatic jobs run locally too, 60 seconds after startup: the inbox every
-  30 seconds and the reconciliation every 60 seconds. They only look up (flow, flow
-  list, refund, refund list, event); they never create, cancel or refund. Each open
-  PAY.JP attempt in the local database older than 2 minutes is checked at most 12 times,
-  2, 4, 8 ... minutes apart, up to 6 hours. To keep a measured run's calls exact, set
-  `APP_PAYMENT_PAYJP_JOBS_ENABLED=false`.
-- Call limits are counted in the `redis` service started above. A customer may send
-  20 requests a minute to the PAY.JP paths (checkout, status, resume, cancel, refund
-  retry); more get 429, which the store shows as "unknown, check later". If the service
-  is down, every limited request gets 429: the limits fail closed.
+  30 seconds and the reconciliation every 60 seconds. They only look up (flow,
+  flow list, refund, refund list, event); they never create, cancel or refund.
+  Each open PAY.JP attempt in the local database older than 2 minutes is checked
+  at most 12 times, 2, 4, 8 ... minutes apart, up to 6 hours. To keep a measured
+  run's calls exact, set `APP_PAYMENT_PAYJP_JOBS_ENABLED=false`.
+- Call limits are counted in the `redis` service started above. A customer may
+  send 20 requests a minute to the PAY.JP paths (checkout, status, resume,
+  cancel, refund retry); more get 429, which the store shows as "unknown, check
+  later". If the service is down, every limited request gets 429: the limits
+  fail closed.
 
 ## Real-API E2E (run 2026-12-13)
 
