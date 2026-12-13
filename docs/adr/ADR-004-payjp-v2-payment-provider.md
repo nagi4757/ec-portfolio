@@ -2,8 +2,8 @@
 
 <!-- markdownlint-disable MD013 MD060 -->
 
-- Status: Proposed. The direction (option 3, a two-step checkout decided by a server-side status lookup) was approved on 2026-12-12, and test mode confirmed what it relies on (below). Steps 1 and 2 of the delivery plan are Draft PRs (#165, and #166 stacked on it); the provider stays off by default. Nothing is implemented, no live-mode call is made, and no SSM parameter, IAM or Terraform change is made. The mock gateway stays the only provider.
-- Date: 2026-12-12 (revised the same day: the official OpenAPI specification, the safety contract B1 to B6)
+- Status: Proposed. The direction (option 3, a two-step checkout decided by a server-side status lookup) was approved on 2026-12-12, and test mode confirmed what it relies on (below). Steps 1 to 3 of the delivery plan are stacked Draft PRs (#165, #166, #167), and a local test-mode E2E of them (E1 to E7) passed on 2026-12-13. The provider stays off by default and starts only in a local test setup (Configuration). Nothing is merged or deployed, no live-mode call is made, and no SSM parameter, IAM or Terraform change is made. The mock gateway stays the only provider outside a developer machine.
+- Date: 2026-12-12 (revised the same day: the official OpenAPI specification, the safety contract B1 to B6; revised 2026-12-13: resume, local activation, card only, re-sends refused for the credentials, the local E2E)
 - Decision owners: Architect / Backend / Frontend
 - Related: #163; README "計画"; `PaymentGateway`, `CheckoutCoordinator` (T1 to T4), `RefundCoordinator` (R1 to R3)
 
@@ -29,7 +29,7 @@ Checkout and refunds already run against a provider interface, with a determinis
 |---|---|---|
 | Idempotency | `Idempotency-Key` on POST / PUT / PATCH, at most 255 characters of `A-Z a-z 0-9 - _`. Kept **at least 24 hours**; a new request needs a new key. Same key and parameters: the first response is returned, including a stored 400 / 402 / 404 / **500**. Different parameters: 409 `idempotency_conflict`. Still running: 409 `idempotency_timeout`. The specification itself does not mention the header | guide [idempotency](https://docs.pay.jp/v2/guide/developers/idempotency) |
 | Unknown result | 500: completion unknown, check the object, then retry with a new key if needed. 502 / 503 / 504 and network errors: retry with the same key. 429: wait for `Retry-After` | guide [error-response](https://docs.pay.jp/v2/guide/developers/error-response), [error-handling](https://docs.pay.jp/v2/guide/developers/error-handling) |
-| Payment Flow | `POST /v2/payment_flows` (required: `amount` 50 to 9,999,999, `currency` `jpy`; optional: `capture_method`, `metadata`, `customer_id`, `payment_method_id`, `confirm`, `return_url` only with `confirm=true`, `redirect_options`). Fields: `id`, `livemode`, `amount`, `amount_received`, `amount_capturable`, `currency`, `capture_method`, `status`, `next_action`, `last_payment_error`, `client_secret`, `return_url`, `metadata`, `cancellation_reason`, `canceled_at`, `expired_at` (authorization expiry), `created_at` | spec `PaymentFlow` |
+| Payment Flow | `POST /v2/payment_flows` (required: `amount` 50 to 9,999,999, `currency` `jpy`; optional: `capture_method`, `metadata`, `customer_id`, `payment_method_id`, `payment_method_types` (any of `card`, `paypay`, `apple_pay`; omitted, PAY.JP offers the methods of the account's payment method configuration), `confirm`, `return_url` only with `confirm=true`, `redirect_options`). Fields: `id`, `livemode`, `amount`, `amount_received`, `amount_capturable`, `currency`, `capture_method`, `status`, `next_action`, `last_payment_error`, `client_secret`, `return_url`, `metadata`, `cancellation_reason`, `canceled_at`, `expired_at` (authorization expiry), `created_at` | spec `PaymentFlow` |
 | Statuses | `requires_payment_method`, `requires_confirmation`, `requires_action`, `processing`, `requires_capture`, `succeeded`, `canceled` | spec `PaymentFlow.status` |
 | `client_secret` | Returned by create **and by** `GET /v2/payment_flows/{id}`. "Do not show it to anyone but the paying customer; do not store it or write it to logs" | spec `PaymentFlow.client_secret` |
 | Redirect | `redirect_options.include_client_secret`: whether `client_secret` is added to the `return_url` query; default `true` | spec `PaymentFlowCreateRequest`, `PaymentFlowUpdateRequest` |
@@ -82,7 +82,7 @@ New attempt columns (see Database): `provider`, `provider_request_key`, `provide
 
 1. **T1, unchanged**: user lock, stock hold, order `PAYMENT_PENDING`, attempt `PENDING` with the client's checkout key and fingerprint.
 2. **T1b, claim** (one conditional UPDATE): only an open attempt with no flow id, a send state of none or `RESENDABLE`, and a first send under 23 hours old is claimed. The claim writes `provider_request_key = ec-pa-<attemptId>-<random>` and `provider_request_sent_at` only if they are empty (never replaced), and sets the state to `SENT`. The key never comes from the request. A concurrent step 1 finds the attempt `SENT` and sends nothing, so at most one request is on the wire.
-3. **Create, no transaction**: `POST /v2/payment_flows` with that key, `amount`, `currency=jpy`, `capture_method=automatic`, `redirect_options.include_client_secret=false`, metadata `order_id`, `attempt_id`, `env`.
+3. **Create, no transaction**: `POST /v2/payment_flows` with that key, `amount`, `currency=jpy`, `capture_method=automatic`, `payment_method_types=["card"]` (cards only: without it the payment form also offered PayPay in test mode), `redirect_options.include_client_secret=false`, metadata `order_id`, `attempt_id`, `request_key`.
 4. **T2a, record** (attempt row lock):
    - attempt open, no flow id → store the flow id;
    - same flow id already stored → nothing to do;
@@ -91,6 +91,13 @@ New attempt columns (see Database): `provider`, `provider_request_key`, `provide
 5. **Respond only after T2a commits**, and only while the attempt is open with that flow id: `client_secret` from the create answer, never persisted or logged, `Cache-Control: no-store`.
 
 A repeated step 1 for an open attempt with a stored flow id calls `GET /v2/payment_flows/{id}` and returns the `client_secret` from it (the specification forbids storing it).
+
+**Resume — `POST /api/user/checkout/{orderId}/resume` (#167).** A reload of the payment page, its return after a failed 3-D Secure or a declined card, and the "pay again" button continue the same attempt. Only the order's owner may: another user's order answers 404 `ORDER_NOT_FOUND` before any PAY.JP call. No checkout key or request body is needed, because nothing new is bought.
+
+- A settled attempt answers from the database, with no PAY.JP call.
+- A stored flow goes through the same GET and hand-out fence as a repeated step 1, and its `client_secret` is handed out again while the flow can be paid.
+- An attempt whose create answer was lost goes through the T1b claim.
+- No second flow is created while the attempt's flow can be paid. The store keeps only the order id in `sessionStorage` and blocks a new checkout while that order waits for payment.
 
 **Concurrency rules.** The row lock orders database writes; it does not make the HTTP response atomic with them. A response can still be on its way after the lock is released, so:
 
@@ -117,7 +124,7 @@ The implementation tests these races:
 
 Called after the return, on reload, from "check again", by the webhook processor and by reconciliation. The server:
 
-1. loads the order and attempt and checks ownership exactly as `resume` does today (another user's order is a plain conflict);
+1. loads the order and attempt and checks ownership as `resume` does (another user's order answers 404 `ORDER_NOT_FOUND`);
 2. takes the flow id from the attempt only; an id from the browser or a webhook is compared, never used;
 3. `GET /v2/payment_flows/{id}` outside any transaction;
 4. checks before any state change: `id` equals the stored id; `metadata.order_id` and `metadata.attempt_id` match; `amount` equals the attempt amount, and `amount_received` equals it for `succeeded`; `currency` is `jpy`; `capture_method` is `automatic`; `livemode` equals the configured mode (test: `false`); the provider of the attempt is `payjp`;
@@ -139,6 +146,9 @@ A browser callback or a webhook payload alone never marks a payment successful.
   - the list cannot be read → unresolved.
 - A refund object is used only if its id, flow id, amount, the four metadata values and `livemode` match.
 - `succeeded` → `REFUNDED`. `pending` and `requires_action` are not success: the attempt stays unresolved with the refund id. `failed` / `canceled`, or a 4xx refusal of the original key, → `FAILED` and the order goes back to its status before the refund. This is the only way an unresolved refund becomes `FAILED`; time alone never does it.
+- A refusal of a re-send says nothing about the original request, whose answer was lost, so the refund stays unresolved (`REFUND_UNKNOWN`, order `REFUND_PENDING`).
+  - Refused for the credentials (401 / 403): the state becomes `BLOCKED`, because every send is refused alike until the credentials change. The lookups still run and recover the original refund if it was made; otherwise an operator resolves the attempt.
+  - Any other refusal: the state stays `RESENDABLE`, within the 23 hours above.
 - `already_refunded` / `refund_exceeds_payment` carry no refund id and are not success: the state becomes `BLOCKED`, the list lookup above runs, and an operator decides what it cannot.
 - The existing operator reconcile path stays and runs the same lookups. No operator path sets a payment or refund outcome without provider evidence: the admin order status change refuses `PAYMENT_PENDING` and `REFUND_PENDING`.
 
@@ -161,6 +171,13 @@ A browser callback or a webhook payload alone never marks a payment successful.
 ### Configuration
 
 - `app.payment.provider` stays `mock` in every profile; `payjp` only explicitly. A missing provider stays a startup failure.
+- Until the delivery of the production settings (B6) is approved, `payjp` starts only in a local test setup (#167, `PayjpProperties.checked`). Every one of these must hold, or startup fails without naming a key:
+  - the `local` profile, and neither `demo` nor `prod`;
+  - `app.payment.payjp.local-test-enabled=true`;
+  - mode `test`;
+  - an `sk_test_` secret key and a `pk_test_` public key;
+  - the default base URL `https://api.pay.jp`.
+- The store shows PAY.JP only when its build has `VITE_PAYJP_LOCAL_TEST_ENABLED=true` and a `pk_test_` public key. The build refuses a `VITE_*` value that looks like a secret key or a live public key. The demo workflows set neither, so the demo build keeps the mock. The procedure is in `docs/payjp-local-test-mode.md` (#167).
 - No new AWS infrastructure: no ALB, NAT Gateway, Lambda or extra database. The webhook reaches the existing API through the existing CloudFront distribution.
 
 ### Database
@@ -184,11 +201,18 @@ Also observed: `GET /v2/payment_flows` lists newest first with `metadata`, so th
 
 Observed test-mode behaviour is recorded apart from what the documentation guarantees. The 24-hour retention is not tested by waiting.
 
+**Local E2E of steps 1 to 3 (2026-12-13).** E1 to E7 passed against the build of `4649e8e`, with one flow and one attempt per order, one payment per paid flow and one refund on the refunded flow. The API made 23 PAY.JP calls in two sessions; read-only checks made 10 more, and the card-only check below 2 (create, cancel). Every `livemode` was `false`. The run, its counts and its checks are in `docs/payjp-local-test-mode.md`. It also showed:
+
+- 3-D Secure was asked for the test card `4242 4242 4242 4242` too.
+- Without `payment_method_types`, the payment form offered PayPay, and the flows listed `["card", "paypay", "apple_pay"]` (a field the `PaymentFlow` schema does not list). A flow created with `["card"]` listed only `card`. The create request now sends it (#165).
+- A 3-D Secure start page reloaded after about two hours answered 400. Reopening the order's payment page (resume) paid the same flow.
+- `last_payment_error` kept `three_d_secure_failed` or `card_declined` after the flow succeeded, as in question 5.
+
 ## Delivery plan (each a Draft PR, after test mode)
 
 1. Backend: the REST client, B2 step 1, B3 step 2, B1 mapping (mock path unchanged) — Draft PR #165
 2. Backend: B4 full refunds, and lookup-based recovery of unknown creates and refunds — Draft PR #166
-3. Frontend: payments.js, 3-D Secure return, duplicate-click guard, pending and reload recovery
+3. Frontend: payments.js, 3-D Secure return, duplicate-click guard, pending and reload recovery (resume), local test-mode activation — Draft PR #167; local E2E E1 to E7 passed 2026-12-13
 4. Webhook inbox and processing, and the periodic reconciliation pass (B5)
 
 ## Consequences
