@@ -14,6 +14,7 @@
 
     <resultMap id="reconcileItemResultMap" type="com.nagi4757.ec.api.reconciliation.infra.mapper.ReconcileItemRecord">
         <id property="id" column="id"/>
+        <result property="orderId" column="order_id"/>
         <result property="checks" column="reconcile_checks"/>
     </resultMap>
 
@@ -41,6 +42,18 @@
         SELECT id, event_id, event_type, resource_id, status, attempts
         FROM payjp_webhook_events
         WHERE status = 'PENDING'
+          AND attempts &lt; #{maxAttempts}
+          AND next_attempt_at &lt;= CURRENT_TIMESTAMP(6)
+        ORDER BY next_attempt_at, id
+        LIMIT #{limit}
+    </select>
+
+    <!-- The last allowed attempt was claimed and its lease ended without a finish. -->
+    <select id="selectExhaustedWebhookEvents" resultMap="webhookEventResultMap">
+        SELECT id, event_id, event_type, resource_id, status, attempts
+        FROM payjp_webhook_events
+        WHERE status = 'PENDING'
+          AND attempts &gt;= #{maxAttempts}
           AND next_attempt_at &lt;= CURRENT_TIMESTAMP(6)
         ORDER BY next_attempt_at, id
         LIMIT #{limit}
@@ -48,19 +61,26 @@
 
     <!--
         One row: this worker owns the attempt. The attempt count it read must still be
-        current and the attempt due, so of two workers that read the same row only one
-        moves it. The database clock decides, as for every send claim.
+        current, below the limit, and the attempt due, so of two workers that read the
+        same row only one moves it, and no restart claims past the limit. The lease
+        holds the row while the worker runs. The database clock decides, as for every
+        send claim.
     -->
     <update id="updateWebhookEventClaim">
         UPDATE payjp_webhook_events
         SET attempts = attempts + 1,
-            next_attempt_at = CURRENT_TIMESTAMP(6) + INTERVAL #{delaySeconds} SECOND
+            next_attempt_at = CURRENT_TIMESTAMP(6) + INTERVAL #{leaseSeconds} SECOND
         WHERE id = #{id}
           AND status = 'PENDING'
           AND attempts = #{attempts}
+          AND attempts &lt; #{maxAttempts}
           AND next_attempt_at &lt;= CURRENT_TIMESTAMP(6)
     </update>
 
+    <!--
+        Fenced by the claimed attempt: a worker whose claim was superseded (its lease
+        ended and another worker claimed the row) changes nothing.
+    -->
     <update id="updateWebhookEventFinished">
         UPDATE payjp_webhook_events
         SET status = #{status},
@@ -68,13 +88,16 @@
             processed_at = CURRENT_TIMESTAMP(6)
         WHERE id = #{id}
           AND status = 'PENDING'
+          AND attempts = #{claimedAttempt}
     </update>
 
     <update id="updateWebhookEventRetry">
         UPDATE payjp_webhook_events
-        SET last_error = #{code}
+        SET last_error = #{code},
+            next_attempt_at = CURRENT_TIMESTAMP(6) + INTERVAL #{delaySeconds} SECOND
         WHERE id = #{id}
           AND status = 'PENDING'
+          AND attempts = #{claimedAttempt}
     </update>
 
     <!--
@@ -84,7 +107,7 @@
         and is left to the customer's cancel.
     -->
     <select id="selectDuePaymentAttempts" resultMap="reconcileItemResultMap">
-        SELECT a.id, a.reconcile_checks
+        SELECT a.id, a.order_id, a.reconcile_checks
         FROM payment_attempts a
         JOIN orders o ON o.id = a.order_id
         WHERE a.provider = 'payjp'
@@ -107,7 +130,7 @@
         sent has nothing to find: only a customer's or an operator's request sends it.
     -->
     <select id="selectDueRefundAttempts" resultMap="reconcileItemResultMap">
-        SELECT r.id, r.reconcile_checks
+        SELECT r.id, r.order_id, r.reconcile_checks
         FROM refund_attempts r
         JOIN payment_attempts p ON p.id = r.payment_attempt_id
         JOIN orders o ON o.id = r.order_id

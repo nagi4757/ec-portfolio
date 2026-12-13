@@ -19,7 +19,9 @@ import com.nagi4757.ec.api.payment.infra.payjp.PayjpProperties
 import com.nagi4757.ec.api.payment.infra.payjp.RedisProviderCallLimiter
 import com.nagi4757.ec.api.product.domain.model.Product
 import com.nagi4757.ec.api.product.domain.repository.ProductRepository
+import com.nagi4757.ec.api.reconciliation.application.PayjpEventProcessor
 import com.nagi4757.ec.api.reconciliation.application.ReconciliationJobs
+import com.nagi4757.ec.api.reconciliation.domain.model.WebhookEventStatus
 import com.nagi4757.ec.api.reconciliation.domain.repository.WebhookEventRepository
 import com.nagi4757.ec.api.refund.application.RefundCommand
 import com.nagi4757.ec.api.refund.application.RefundCoordinator
@@ -100,7 +102,9 @@ class PayjpWebhookReconciliationIntegrationTest @Autowired constructor(
     private val checkout: PaymentFlowCheckoutService,
     private val refunds: RefundCoordinator,
     private val jobs: ReconciliationJobs,
+    private val processor: PayjpEventProcessor,
     private val inbox: WebhookEventRepository,
+    private val limiter: ProviderCallLimiter,
     private val properties: PayjpProperties,
     private val provider: ScriptedPaymentFlowProvider,
     private val clock: MutableClock
@@ -109,6 +113,7 @@ class PayjpWebhookReconciliationIntegrationTest @Autowired constructor(
     fun reset() {
         provider.reset()
         clock.advance(Duration.ofMinutes(1))
+        redisTemplate.delete(PAUSE_KEY)
         // This class owns its database: start every case without other cases' rows,
         // which the jobs would otherwise pick up.
         listOf("payjp_webhook_events", "refund_attempts", "payment_attempts", "order_items", "orders")
@@ -359,7 +364,7 @@ class PayjpWebhookReconciliationIntegrationTest @Autowired constructor(
         val eventId = publishedEvent("payment_flow.succeeded", order.flowId)
         deliver(delivery(eventId, "payment_flow.succeeded", order.flowId))
         // The claim commits, then the process dies before any work.
-        assertThat(inbox.claim(requireNotNull(inbox.findByEventId(eventId)), Duration.ofSeconds(30))).isTrue()
+        assertThat(inbox.claim(requireNotNull(inbox.findByEventId(eventId)), Duration.ofSeconds(30), properties.jobs.inboxMaxAttempts)).isTrue()
 
         assertThat(jobs.processInbox()).describedAs("not before the claim's delay").isZero()
         jdbcTemplate.update("UPDATE payjp_webhook_events SET next_attempt_at = CURRENT_TIMESTAMP(6) WHERE event_id = ?", eventId)
@@ -522,14 +527,14 @@ class PayjpWebhookReconciliationIntegrationTest @Autowired constructor(
 
         assertThat(jobs.reconcileOpenAttempts()).isEqualTo(1)
         assertThat(attemptRow(order.orderId)["reconcile_checks"]).isEqualTo(1)
-        assertThat(secondsUntilNextCheck(order.orderId)).isBetween(115L, 121L)
+        assertThat(secondsUntilNextCheck(order.orderId)).isBetween(175L, 181L)
         assertThat(jobs.reconcileOpenAttempts()).describedAs("not due yet").isZero()
         assertThat(provider.gets).hasSize(1)
 
         // The fourth check waits 2 x 2 x 2 x the base.
         jdbcTemplate.update("UPDATE payment_attempts SET reconcile_checks = 3, reconcile_next_at = NULL WHERE order_id = ?", order.orderId)
         jobs.reconcileOpenAttempts()
-        assertThat(secondsUntilNextCheck(order.orderId)).isBetween(955L, 961L)
+        assertThat(secondsUntilNextCheck(order.orderId)).isBetween(1435L, 1441L)
 
         // The last check, then never again.
         val max = properties.jobs.reconcileMaxChecks
@@ -672,7 +677,173 @@ class PayjpWebhookReconciliationIntegrationTest @Autowired constructor(
         assertThat(refundRow(blocked.orderId)["provider_request_state"]).isEqualTo("BLOCKED")
     }
 
+    // --- retry limits, leases and operator recovery ------------------------------------
+
+    @Test
+    fun `the attempt limit holds in the query and the claim, and a last attempt that died ends FAILED once its lease ends`() {
+        val order = awaitingPayment()
+        provider.setStatus(order.flowId, PaymentFlowStatus.SUCCEEDED, amountReceived = 1_000)
+        val eventId = publishedEvent("payment_flow.succeeded", order.flowId)
+        deliver(delivery(eventId, "payment_flow.succeeded", order.flowId))
+        val max = properties.jobs.inboxMaxAttempts
+        jdbcTemplate.update("UPDATE payjp_webhook_events SET attempts = ? WHERE event_id = ?", max - 1, eventId)
+        // The last allowed attempt is claimed, then the process dies.
+        assertThat(inbox.claim(requireNotNull(inbox.findByEventId(eventId)), properties.jobs.claimLease, max)).isTrue()
+        assertThat(inbox.findDue(10, max)).isEmpty()
+
+        assertThat(jobs.processInbox()).describedAs("its lease still runs").isZero()
+        assertThat(inboxRow(eventId)["status"]).isEqualTo("PENDING")
+        jdbcTemplate.update("UPDATE payjp_webhook_events SET next_attempt_at = CURRENT_TIMESTAMP(6) WHERE event_id = ?", eventId)
+        // Even a stale copy of the row cannot be claimed past the limit.
+        assertThat(inbox.claim(requireNotNull(inbox.findByEventId(eventId)), properties.jobs.claimLease, max)).isFalse()
+
+        restartedApplication().use { restarted ->
+            assertThat(restarted.getBean(ReconciliationJobs::class.java).processInbox()).isZero()
+        }
+
+        assertThat(inboxRow(eventId)).containsEntry("status", "FAILED").containsEntry("attempts", max)
+            .containsEntry("last_error", "attempts_exhausted")
+        assertThat(provider.eventGets).isEmpty()
+        // The event is only a prompt: the payment itself is still recovered by reconciliation.
+        assertThat(orderStatus(order.orderId)).isEqualTo("PAYMENT_PENDING")
+        ageAttempts(Duration.ofMinutes(10))
+        assertThat(jobs.reconcileOpenAttempts()).isEqualTo(1)
+        assertThat(orderStatus(order.orderId)).isEqualTo(PAID_ORDER)
+    }
+
+    @Test
+    fun `a worker overtaken after its lease cannot overwrite the newer claim, and its late work records nothing twice`() {
+        val order = awaitingPayment(stock = 5, quantity = 2)
+        provider.setStatus(order.flowId, PaymentFlowStatus.SUCCEEDED, amountReceived = 2_000)
+        val eventId = publishedEvent("payment_flow.succeeded", order.flowId)
+        deliver(delivery(eventId, "payment_flow.succeeded", order.flowId))
+        val max = properties.jobs.inboxMaxAttempts
+        // Worker A claims attempt 1 and stalls longer than its lease.
+        val seenByA = requireNotNull(inbox.findByEventId(eventId))
+        assertThat(inbox.claim(seenByA, properties.jobs.claimLease, max)).isTrue()
+        jdbcTemplate.update("UPDATE payjp_webhook_events SET next_attempt_at = CURRENT_TIMESTAMP(6) WHERE event_id = ?", eventId)
+        // Worker B claims attempt 2 and is still working on it.
+        val seenByB = requireNotNull(inbox.findByEventId(eventId))
+        assertThat(inbox.claim(seenByB, properties.jobs.claimLease, max)).isTrue()
+        val heldUntil = inboxRow(eventId)["next_attempt_at"]
+
+        // A wakes up: its work goes through the same idempotent writes, and its result is fenced off.
+        processor.process(seenByA)
+        assertThat(inbox.finish(seenByA.id, 1, WebhookEventStatus.IGNORED, "late")).isFalse()
+        assertThat(inbox.recordRetry(seenByA.id, 1, "late", Duration.ofSeconds(1))).isFalse()
+        assertThat(inboxRow(eventId)).containsEntry("status", "PENDING").containsEntry("attempts", 2)
+            .containsEntry("last_error", null).containsEntry("next_attempt_at", heldUntil)
+
+        // B finishes; its claim is still the latest.
+        assertThat(processor.process(seenByB).status).isEqualTo(WebhookEventStatus.DONE)
+        assertThat(inbox.finish(seenByB.id, 2, WebhookEventStatus.DONE, null)).isTrue()
+
+        assertThat(inboxRow(eventId)).containsEntry("status", "DONE").containsEntry("attempts", 2)
+        assertThat(orderStatus(order.orderId)).isEqualTo(PAID_ORDER)
+        assertThat(stockOf(order.productId)).isEqualTo(3)
+        assertThat(jdbcTemplate.queryForObject("SELECT COUNT(*) FROM payment_attempts WHERE order_id = ?", Int::class.java, order.orderId))
+            .isEqualTo(1)
+    }
+
+    @Test
+    fun `a last check lost to a crash or to an unavailable lookup is recovered by the operator's check, without any create or cancel`() {
+        val crashed = awaitingPayment()
+        provider.setStatus(crashed.flowId, PaymentFlowStatus.SUCCEEDED, amountReceived = 1_000)
+        val refused = awaitingPayment()
+        provider.setStatus(refused.flowId, PaymentFlowStatus.SUCCEEDED, amountReceived = 1_000)
+        ageAttempts(Duration.ofMinutes(10))
+        val max = properties.jobs.reconcileMaxChecks
+        // The last check was claimed, then the process died.
+        jdbcTemplate.update("UPDATE payment_attempts SET reconcile_checks = ? WHERE id = ?", max, crashed.attemptId)
+        // The last check ran while the lookups were refused.
+        jdbcTemplate.update("UPDATE payment_attempts SET reconcile_checks = ? WHERE id = ?", max - 1, refused.attemptId)
+        provider.lookupAvailable = false
+        assertThat(jobs.reconcileOpenAttempts()).isEqualTo(1)
+        provider.lookupAvailable = true
+
+        assertThat(jobs.reconcileOpenAttempts()).describedAs("automation is done with both").isZero()
+        assertThat(orderStatus(crashed.orderId)).isEqualTo("PAYMENT_PENDING")
+        assertThat(orderStatus(refused.orderId)).isEqualTo("PAYMENT_PENDING")
+
+        listOf(crashed, refused).forEach { order ->
+            val checked = checkout.reconcileForOperator(order.orderId) as PaymentFlowCheckout.Settled
+            assertThat(checked.result.outcome).isEqualTo(CheckoutOutcome.PAID)
+            assertThat(orderStatus(order.orderId)).isEqualTo(PAID_ORDER)
+            assertThat(attemptRow(order.orderId)["reconcile_checks"]).isEqualTo(max)
+        }
+        assertThat(provider.creates).hasSize(2)
+        assertThat(provider.cancels).isEmpty()
+    }
+
+    @Test
+    fun `the operator's check of an open flow hands out no secret, cancels nothing, and counts per order`() {
+        val order = awaitingPayment()
+        val limit = properties.limits.operatorOrderPerMinute
+
+        repeat(limit) {
+            val open = checkout.reconcileForOperator(order.orderId) as PaymentFlowCheckout.AwaitingPayment
+            assertThat(open.clientSecret).isNull()
+        }
+        assertThrows<TooManyRequestsException> { checkout.reconcileForOperator(order.orderId) }
+        assertThrows<com.nagi4757.ec.api.common.error.ResourceNotFoundException> { checkout.reconcileForOperator(999_999) }
+
+        assertThat(provider.cancels).isEmpty()
+        assertThat(attemptRow(order.orderId)["status"]).isEqualTo("PENDING")
+        assertThat(stockOf(order.productId)).isEqualTo(4)
+    }
+
+    @Test
+    fun `a refund whose automatic checks ran out is recovered by the operator's refund reconcile, sending nothing`() {
+        val paid = paidOrder(stock = 5, quantity = 1)
+        provider.lostRefundAnswers += ProviderRefundCreateResult.Unknown(sameKeyResendable = true)
+        refunds.refund(refundCommand(paid))
+        ageAttempts(Duration.ofMinutes(10))
+        jdbcTemplate.update("UPDATE refund_attempts SET reconcile_checks = ? WHERE order_id = ?", properties.jobs.reconcileMaxChecks, paid.orderId)
+
+        assertThat(jobs.reconcileOpenAttempts()).isZero()
+        assertThat(refunds.reconcile(RefundReconcileCommand(paid.orderId, null)).outcome).isEqualTo(RefundOutcome.REFUNDED)
+
+        assertThat(provider.refundCreates).hasSize(1)
+        assertThat(orderStatus(paid.orderId)).isEqualTo("CANCELLED")
+        assertThat(stockOf(paid.productId)).isEqualTo(5)
+    }
+
     // --- limits ----------------------------------------------------------------------
+
+    @Test
+    fun `PAY JP's Retry-After pauses every limited call on every task, and a shorter one never cuts it short`() {
+        val order = awaitingPayment()
+        val eventId = publishedEvent("payment_flow.succeeded", order.flowId)
+        deliver(delivery(eventId, "payment_flow.succeeded", order.flowId))
+
+        limiter.pause(Duration.ofMinutes(2))
+        limiter.pause(Duration.ofSeconds(1))
+
+        assertThat(requireNotNull(redisTemplate.getExpire(PAUSE_KEY))).isGreaterThan(100L)
+        assertThrows<TooManyRequestsException> { checkout.refresh(order.userId, order.orderId) }
+        assertThat(jobs.processInbox()).isZero()
+        val restarted = RedisProviderCallLimiter(redisTemplate, properties.limits, clock)
+        ProviderCallLimit.entries.forEach { assertThat(restarted.tryAcquire(it, "any")).describedAs(it.name).isFalse() }
+        assertThat(provider.gets + provider.eventGets).isEmpty()
+        // Receipt does not depend on the limiter: a delivery is still stored.
+        assertThat(deliver(delivery(newEventId(), "payment_flow.succeeded", order.flowId))).isEqualTo(200)
+
+        redisTemplate.delete(PAUSE_KEY)
+        checkout.refresh(order.userId, order.orderId)
+        assertThat(jobs.processInbox()).isEqualTo(2)
+    }
+
+    @Test
+    fun `the shared lookup budget counts in ten-second windows, so a window boundary lets through at most a third of a minute's budget`() {
+        val perWindow = (properties.limits.providerLookupsPerMinute + 5) / 6
+
+        repeat(perWindow) { assertThat(limiter.tryAcquire(ProviderCallLimit.PROVIDER_LOOKUP, "all")).isTrue() }
+        assertThat(limiter.tryAcquire(ProviderCallLimit.PROVIDER_LOOKUP, "all")).isFalse()
+
+        clock.advance(Duration.ofSeconds(10))
+        repeat(perWindow) { assertThat(limiter.tryAcquire(ProviderCallLimit.PROVIDER_LOOKUP, "all")).isTrue() }
+        assertThat(limiter.tryAcquire(ProviderCallLimit.PROVIDER_LOOKUP, "all")).isFalse()
+    }
 
     @Test
     fun `a customer's status calls stop at the limit within the minute, without asking PAY JP, and resume in the next`() {
@@ -962,6 +1133,8 @@ class PayjpWebhookReconciliationIntegrationTest @Autowired constructor(
     }
 
     companion object {
+        private const val PAUSE_KEY = "ec:payjp:pause"
+
         /** The order status T3 sets for a paid order: the start of fulfilment. */
         private const val PAID_ORDER = "PENDING"
 

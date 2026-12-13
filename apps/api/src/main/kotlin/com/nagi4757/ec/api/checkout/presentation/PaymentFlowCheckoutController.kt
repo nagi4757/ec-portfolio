@@ -36,7 +36,7 @@ import org.springframework.web.server.ResponseStatusException
 @ConditionalOnProperty(prefix = "app.payment", name = ["provider"], havingValue = "payjp")
 @Tag(name = "User - Checkout")
 @SecurityRequirement(name = OpenApiConfig.BEARER_AUTH_NAME)
-@ApiErrorCodes(ApiErrorCode.UNAUTHORIZED, ApiErrorCode.ORDER_NOT_FOUND)
+@ApiErrorCodes(ApiErrorCode.UNAUTHORIZED, ApiErrorCode.ORDER_NOT_FOUND, ApiErrorCode.TOO_MANY_REQUESTS)
 class PaymentFlowCheckoutController(
     private val paymentFlowCheckout: PaymentFlowCheckoutService
 ) {

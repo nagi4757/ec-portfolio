@@ -15,14 +15,26 @@ interface ReconciliationMapper {
     ): Int
 
     fun selectWebhookEventByEventId(eventId: String): WebhookEventRecord?
-    fun selectDueWebhookEvents(limit: Int): List<WebhookEventRecord>
+    fun selectDueWebhookEvents(@Param("limit") limit: Int, @Param("maxAttempts") maxAttempts: Int): List<WebhookEventRecord>
+    fun selectExhaustedWebhookEvents(@Param("limit") limit: Int, @Param("maxAttempts") maxAttempts: Int): List<WebhookEventRecord>
     fun updateWebhookEventClaim(
         @Param("id") id: Long,
         @Param("attempts") attempts: Int,
+        @Param("maxAttempts") maxAttempts: Int,
+        @Param("leaseSeconds") leaseSeconds: Long
+    ): Int
+    fun updateWebhookEventFinished(
+        @Param("id") id: Long,
+        @Param("claimedAttempt") claimedAttempt: Int,
+        @Param("status") status: String,
+        @Param("code") code: String?
+    ): Int
+    fun updateWebhookEventRetry(
+        @Param("id") id: Long,
+        @Param("claimedAttempt") claimedAttempt: Int,
+        @Param("code") code: String,
         @Param("delaySeconds") delaySeconds: Long
     ): Int
-    fun updateWebhookEventFinished(@Param("id") id: Long, @Param("status") status: String, @Param("code") code: String?): Int
-    fun updateWebhookEventRetry(@Param("id") id: Long, @Param("code") code: String): Int
 
     fun selectDuePaymentAttempts(
         @Param("limit") limit: Int,
@@ -57,5 +69,6 @@ data class WebhookEventRecord(
 
 data class ReconcileItemRecord(
     var id: Long = 0,
+    val orderId: Long = 0,
     val checks: Int = 0
 )

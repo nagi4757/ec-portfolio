@@ -39,4 +39,4 @@ enum class WebhookEventStatus {
 }
 
 /** An attempt the automatic reconciliation may check, with the checks it already had. */
-data class ReconcileItem(val id: Long, val checks: Int)
+data class ReconcileItem(val id: Long, val orderId: Long, val checks: Int)

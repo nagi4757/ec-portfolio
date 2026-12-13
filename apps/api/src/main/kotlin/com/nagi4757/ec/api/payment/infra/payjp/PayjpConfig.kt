@@ -48,6 +48,9 @@ class PayjpConfig {
             .requestFactory(requestFactory)
             .defaultHeaders { it.setBasicAuth(checked.secretKey, "") }
             .build()
-        return LookupBudgetedPaymentFlowProvider(PayjpPaymentFlowProvider(client, liveMode = false), limiter)
+        return LookupBudgetedPaymentFlowProvider(
+            PayjpPaymentFlowProvider(client, liveMode = false, onRateLimited = limiter::pause),
+            limiter
+        )
     }
 }

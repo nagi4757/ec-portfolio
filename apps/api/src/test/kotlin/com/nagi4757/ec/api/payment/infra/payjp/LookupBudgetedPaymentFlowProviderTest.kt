@@ -18,6 +18,7 @@ import org.springframework.data.redis.connection.RedisStandaloneConfiguration
 import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory
 import org.springframework.data.redis.core.StringRedisTemplate
 import java.net.ServerSocket
+import java.time.Duration
 
 /** The shared lookup budget (ADR-004 B7) and the limiter's behaviour when Valkey fails. */
 class LookupBudgetedPaymentFlowProviderTest {
@@ -79,6 +80,8 @@ class LookupBudgetedPaymentFlowProviderTest {
             ProviderCallLimit.entries.forEach { limit ->
                 assertThat(valkeyDown.tryAcquire(limit, "subject")).describedAs(limit.name).isFalse()
             }
+            // Storing a pause fails quietly: the calls are refused anyway.
+            valkeyDown.pause(Duration.ofSeconds(30))
         } finally {
             factory.destroy()
         }
@@ -92,5 +95,7 @@ class LookupBudgetedPaymentFlowProviderTest {
             asked += limit to subject
             return allow
         }
+
+        override fun pause(duration: Duration) = Unit
     }
 }

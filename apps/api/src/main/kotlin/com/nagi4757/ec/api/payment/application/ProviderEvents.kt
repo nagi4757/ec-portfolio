@@ -33,14 +33,22 @@ sealed interface ProviderEventLookupResult {
 interface ProviderCallLimiter {
     /**
      * Counts one call against [limit] for [subject] and says whether it may go ahead.
-     * False when the limit of the current window is used up, and also when the
-     * counter cannot be read: an outage of the counter never becomes unlimited calls.
+     * False when the limit of the current window is used up, while the provider asked
+     * us to wait ([pause]), and also when the counter cannot be read: an outage of the
+     * counter never becomes unlimited calls.
      */
     fun tryAcquire(limit: ProviderCallLimit, subject: String): Boolean
+
+    /**
+     * The provider answered 429: refuse every limited call, on every API task, for
+     * [duration]. Requests already past their send claim are not affected; the next
+     * customer and job calls are refused before they change anything.
+     */
+    fun pause(duration: java.time.Duration)
 }
 
 enum class ProviderCallLimit {
-    /** payment-status, resume, cancel and a refund retry, per customer. */
+    /** Checkout start, payment-status, resume, cancel and a refund retry, per customer. */
     CUSTOMER,
 
     /** An operator's refund reconcile, per order. */
@@ -52,6 +60,6 @@ enum class ProviderCallLimit {
     /** Items handled by the automatic jobs (webhook events, reconciliation), all tasks together. */
     AUTOMATIC,
 
-    /** Every lookup (GET) sent to the provider, all tasks together. */
+    /** Every lookup (GET) sent to the provider, all tasks together, counted in ten-second windows. */
     PROVIDER_LOOKUP
 }

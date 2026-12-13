@@ -35,6 +35,10 @@ import org.springframework.test.web.client.response.MockRestResponseCreators.wit
 import org.springframework.test.web.client.response.MockRestResponseCreators.withSuccess
 import org.springframework.web.client.RestClient
 import java.net.SocketTimeoutException
+import java.time.Duration
+import java.time.ZoneOffset
+import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
 
 /**
  * The HTTP contract of the PAY.JP client against recorded response shapes from test
@@ -348,6 +352,35 @@ class PayjpPaymentFlowProviderTest {
         assertThat(provider.getEvent(EVENT_ID)).isEqualTo(ProviderEventLookupResult.Unavailable)
         server.verify()
     }
+
+    @Test
+    fun `a 429 reports PAY JP's Retry-After, in seconds or as a date, and a minute without one`() {
+        val waits = mutableListOf<Duration>()
+        val limitedBuilder = RestClient.builder().baseUrl(BASE_URL)
+        val limitedServer = MockRestServiceServer.bindTo(limitedBuilder).build()
+        val limited = PayjpPaymentFlowProvider(limitedBuilder.build(), liveMode = false) { waits += it }
+        val inTwoMinutes = DateTimeFormatter.RFC_1123_DATE_TIME.format(ZonedDateTime.now(ZoneOffset.UTC).plusSeconds(120))
+        limitedServer.expect(requestTo("$BASE_URL/v2/payment_flows/$FLOW_ID"))
+            .andRespond(rateLimited().header("Retry-After", "7"))
+        limitedServer.expect(requestTo("$BASE_URL/v2/payment_flows"))
+            .andExpect(method(HttpMethod.POST))
+            .andRespond(rateLimited().header("Retry-After", inTwoMinutes))
+        limitedServer.expect(requestTo("$BASE_URL/v2/events/$EVENT_ID")).andRespond(rateLimited())
+
+        assertThat(limited.get(FLOW_ID)).isEqualTo(PaymentFlowLookupResult.Unavailable)
+        // Not processed or processed, the same key settles it: a re-send replays a processed request.
+        assertThat(limited.create(REQUEST)).isEqualTo(PaymentFlowCreateResult.Unknown(sameKeyResendable = true))
+        assertThat(limited.getEvent(EVENT_ID)).isEqualTo(ProviderEventLookupResult.Unavailable)
+
+        assertThat(waits).hasSize(3)
+        assertThat(waits[0]).isEqualTo(Duration.ofSeconds(7))
+        assertThat(waits[1]).isBetween(Duration.ofSeconds(100), Duration.ofSeconds(121))
+        assertThat(waits[2]).isEqualTo(Duration.ofMinutes(1))
+        limitedServer.verify()
+    }
+
+    private fun rateLimited() =
+        withStatus(HttpStatus.TOO_MANY_REQUESTS).contentType(MediaType.APPLICATION_JSON).body(errorJson(429, "rate_limit_exceeded"))
 
     /** The shape of GET /v2/events/{id} (EventResponse): the resource sits in data. */
     private fun eventJson(data: String) = """

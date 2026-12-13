@@ -27,10 +27,15 @@ import java.time.Duration
  *
  * Both are bounded: a batch size per run, one item at a time, a shared limit on the
  * items all API tasks handle per minute ([ProviderCallLimit.AUTOMATIC]), and every
- * item claimed in the database first, with a growing delay and a maximum number of
- * tries. A restart resumes from the database and never starts a burst beyond one
- * batch. They only look up: no create, cancel or refund request, no new key, and no
- * outcome or stock change from time alone.
+ * item claimed in the database first, with a maximum number of tries that holds
+ * across restarts. A restart resumes from the database and never starts a burst
+ * beyond one batch. They only look up: no create, cancel or refund request, no new
+ * key, and no outcome or stock change from time alone.
+ *
+ * An inbox event is held by its claim for [PayjpProperties.Jobs.claimLease] and
+ * finished only by the claim that is still its latest, so a worker that was overtaken
+ * never overwrites a newer result. A reconciliation check writes nothing of its own:
+ * the outcome goes through the same conditional writes as a customer's call.
  */
 @Service
 @ConditionalOnProperty(prefix = "app.payment", name = ["provider"], havingValue = "payjp")
@@ -48,10 +53,11 @@ class ReconciliationJobs(
 
     /** Processes up to one batch of due inbox events; returns how many were worked on. */
     fun processInbox(): Int {
+        failAbandoned()
         var handled = 0
-        for (event in inbox.findDue(jobs.inboxBatchSize)) {
+        for (event in inbox.findDue(jobs.inboxBatchSize, jobs.inboxMaxAttempts)) {
             if (!admitted()) break
-            if (!inbox.claim(event, backoff(event.attempts, jobs.inboxRetryBase, jobs.inboxRetryMax))) continue
+            if (!inbox.claim(event, jobs.claimLease, jobs.inboxMaxAttempts)) continue
             handled++
             val processed = try {
                 processor.process(event)
@@ -60,7 +66,7 @@ class ReconciliationJobs(
                 log.error("PAY.JP event {} failed to process ({})", event.eventId, error.javaClass.simpleName)
                 Processed(WebhookEventStatus.PENDING, error.javaClass.simpleName.take(CODE_LENGTH))
             }
-            settle(event, processed)
+            settle(event, event.attempts + 1, processed)
         }
         return handled
     }
@@ -76,6 +82,26 @@ class ReconciliationJobs(
         return payments + refundCount
     }
 
+    /**
+     * Events whose last allowed attempt was claimed but never finished (the worker
+     * died after its claim): FAILED, once their lease has ended. Nothing about the
+     * payment or refund changes; their own reconciliation and the operator's
+     * reconcile still apply.
+     */
+    private fun failAbandoned() {
+        for (event in inbox.findExhausted(jobs.inboxBatchSize, jobs.inboxMaxAttempts)) {
+            if (inbox.finish(event.id, event.attempts, WebhookEventStatus.FAILED, ABANDONED)) {
+                log.error(
+                    "PAY.JP event {} ({}, resource {}) used its {} attempts without finishing; left for an operator",
+                    event.eventId,
+                    event.eventType,
+                    event.resourceId,
+                    event.attempts
+                )
+            }
+        }
+    }
+
     private fun run(
         items: List<ReconcileItem>,
         label: String,
@@ -87,39 +113,59 @@ class ReconciliationJobs(
             if (!admitted()) break
             if (!claim(item, backoff(item.checks, jobs.reconcileRetryBase, jobs.reconcileRetryMax))) continue
             handled++
+            val number = item.checks + 1
+            val last = number >= jobs.reconcileMaxChecks
+            if (last) {
+                // Before the check: if this process dies during it, the log still says
+                // that automation is done with this attempt.
+                log.warn("Last automatic check of {} {} (order {})", label, item.id, item.orderId)
+            }
             val outcome = try {
                 check(item.id)
             } catch (error: RuntimeException) {
-                log.error("Reconciliation of {} {} failed ({})", label, item.id, error.javaClass.simpleName)
+                log.error("Reconciliation of {} {} (order {}) failed ({})", label, item.id, item.orderId, error.javaClass.simpleName)
                 ReconcileOutcome.UNDECIDED
             }
             val unresolved = outcome == ReconcileOutcome.UNDECIDED || outcome == ReconcileOutcome.OPEN
-            if (unresolved && item.checks + 1 >= jobs.reconcileMaxChecks) {
+            if (unresolved && last) {
                 log.error(
-                    "{} {} is still {} after {} automatic checks; no more checks, left for the customer or an operator",
+                    "{} {} (order {}) is still {} after {} automatic checks; left for the customer or an operator",
                     label.replaceFirstChar { it.uppercase() },
                     item.id,
+                    item.orderId,
                     outcome,
-                    item.checks + 1
+                    number
                 )
             } else {
-                log.info("Reconciliation of {} {}: {} (check {})", label, item.id, outcome, item.checks + 1)
+                log.info("Reconciliation of {} {} (order {}): {} (check {})", label, item.id, item.orderId, outcome, number)
             }
         }
         return handled
     }
 
-    private fun settle(event: WebhookEvent, processed: Processed) {
-        if (processed.status != WebhookEventStatus.PENDING) {
-            inbox.finish(event.id, processed.status, processed.code)
-            return
+    private fun settle(event: WebhookEvent, claimedAttempt: Int, processed: Processed) {
+        val applied = when {
+            processed.status != WebhookEventStatus.PENDING ->
+                inbox.finish(event.id, claimedAttempt, processed.status, processed.code)
+            claimedAttempt >= jobs.inboxMaxAttempts -> {
+                val code = processed.code ?: UNDECIDED
+                inbox.finish(event.id, claimedAttempt, WebhookEventStatus.FAILED, code).also { failed ->
+                    if (failed) {
+                        log.error("PAY.JP event {} gave up after {} attempts ({}); left for an operator", event.eventId, claimedAttempt, code)
+                    }
+                }
+            }
+            else -> inbox.recordRetry(
+                event.id,
+                claimedAttempt,
+                processed.code ?: UNDECIDED,
+                backoff(claimedAttempt - 1, jobs.inboxRetryBase, jobs.inboxRetryMax)
+            )
         }
-        val code = processed.code ?: "undecided"
-        if (event.attempts + 1 >= jobs.inboxMaxAttempts) {
-            inbox.finish(event.id, WebhookEventStatus.FAILED, code)
-            log.error("PAY.JP event {} gave up after {} attempts ({}); left for an operator", event.eventId, event.attempts + 1, code)
-        } else {
-            inbox.recordRetry(event.id, code)
+        if (!applied) {
+            // Its lease ended and another worker claimed the event: that worker's
+            // result stands. What this one did went through the same idempotent writes.
+            log.info("PAY.JP event {}: attempt {} was superseded by a later claim; its result is not recorded", event.eventId, claimedAttempt)
         }
     }
 
@@ -128,6 +174,8 @@ class ReconciliationJobs(
     private companion object {
         const val ALL_TASKS = "all"
         const val CODE_LENGTH = 64
+        const val UNDECIDED = "undecided"
+        const val ABANDONED = "attempts_exhausted"
 
         /** base, 2 x base, 4 x base, ... up to max. */
         fun backoff(done: Int, base: Duration, max: Duration): Duration {

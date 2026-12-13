@@ -34,7 +34,11 @@ data class PayjpProperties(
             "connectTimeout=$connectTimeout, readTimeout=$readTimeout, " +
             "webhookToken=${if (webhookToken.isBlank()) "unset" else "set"}, limits=$limits, jobs=$jobs)"
 
-    /** Calls per one-minute window ([ProviderCallLimit]). */
+    /**
+     * Calls per minute ([ProviderCallLimit]). Each counts in one-minute windows, except
+     * the shared lookup budget: it counts a sixth of its value per ten seconds, so that
+     * a window boundary lets through at most a third of a minute's budget at once.
+     */
     data class Limits(
         val customerPerMinute: Int = 20,
         val operatorOrderPerMinute: Int = 6,
@@ -69,8 +73,15 @@ data class PayjpProperties(
         /** An attempt younger than this may still be in the customer's hands. */
         val reconcileMinAge: Duration = Duration.ofMinutes(2),
         val reconcileMaxChecks: Int = 12,
-        val reconcileRetryBase: Duration = Duration.ofMinutes(2),
-        val reconcileRetryMax: Duration = Duration.ofHours(6)
+        /** At least [claimLease]: a reconciliation claim holds its attempt until the next check. */
+        val reconcileRetryBase: Duration = Duration.ofMinutes(3),
+        val reconcileRetryMax: Duration = Duration.ofHours(6),
+        /**
+         * How long a claimed inbox event is held for its worker. Longer than one item can
+         * take (checked against the HTTP timeouts), so a live worker is never overtaken;
+         * a worker that died leaves the event to the next one once it ends.
+         */
+        val claimLease: Duration = Duration.ofMinutes(3)
     )
 
     /**
@@ -146,6 +157,12 @@ data class PayjpProperties(
             check(inboxRetryMax >= inboxRetryBase && reconcileRetryMax >= reconcileRetryBase) {
                 "app.payment.payjp.jobs: a retry maximum must not be below its base"
             }
+            check(claimLease >= connectTimeout.plus(readTimeout).multipliedBy(MAX_CALLS_PER_ITEM.toLong())) {
+                "app.payment.payjp.jobs.claim-lease must cover $MAX_CALLS_PER_ITEM provider calls at the HTTP timeouts"
+            }
+            check(reconcileRetryBase >= claimLease) {
+                "app.payment.payjp.jobs.reconcile-retry-base must not be below the claim lease"
+            }
         }
     }
 
@@ -161,5 +178,11 @@ data class PayjpProperties(
         private const val MAX_PER_MINUTE = 6_000
         private const val MAX_BATCH = 50
         private const val MAX_TRIES = 50
+
+        /**
+         * The most provider calls one job item makes: an event, a flow, three pages of
+         * the flow list, and one more lookup of the decided resource.
+         */
+        const val MAX_CALLS_PER_ITEM = 6
     }
 }

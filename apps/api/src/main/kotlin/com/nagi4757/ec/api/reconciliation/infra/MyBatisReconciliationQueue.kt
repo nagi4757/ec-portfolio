@@ -11,10 +11,10 @@ class MyBatisReconciliationQueue(
     private val mapper: ReconciliationMapper
 ) : ReconciliationQueue {
     override fun duePayments(limit: Int, minAge: Duration, maxChecks: Int): List<ReconcileItem> =
-        mapper.selectDuePaymentAttempts(limit, minAge.seconds, maxChecks).map { ReconcileItem(it.id, it.checks) }
+        mapper.selectDuePaymentAttempts(limit, minAge.seconds, maxChecks).map { ReconcileItem(it.id, it.orderId, it.checks) }
 
     override fun dueRefunds(limit: Int, minAge: Duration, maxChecks: Int): List<ReconcileItem> =
-        mapper.selectDueRefundAttempts(limit, minAge.seconds, maxChecks).map { ReconcileItem(it.id, it.checks) }
+        mapper.selectDueRefundAttempts(limit, minAge.seconds, maxChecks).map { ReconcileItem(it.id, it.orderId, it.checks) }
 
     override fun claimPayment(item: ReconcileItem, nextCheckDelay: Duration): Boolean =
         mapper.updatePaymentAttemptReconcileClaim(item.id, item.checks, nextCheckDelay.seconds) == 1

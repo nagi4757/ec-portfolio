@@ -28,19 +28,22 @@ class MyBatisWebhookEventRepository(
     override fun findByEventId(eventId: String): WebhookEvent? =
         mapper.selectWebhookEventByEventId(eventId)?.toDomain()
 
-    override fun findDue(limit: Int): List<WebhookEvent> = mapper.selectDueWebhookEvents(limit).map { it.toDomain() }
+    override fun findDue(limit: Int, maxAttempts: Int): List<WebhookEvent> =
+        mapper.selectDueWebhookEvents(limit, maxAttempts).map { it.toDomain() }
 
-    override fun claim(event: WebhookEvent, retryDelay: Duration): Boolean =
-        mapper.updateWebhookEventClaim(event.id, event.attempts, retryDelay.seconds) == 1
+    override fun findExhausted(limit: Int, maxAttempts: Int): List<WebhookEvent> =
+        mapper.selectExhaustedWebhookEvents(limit, maxAttempts).map { it.toDomain() }
 
-    override fun finish(id: Long, status: WebhookEventStatus, code: String?) {
+    override fun claim(event: WebhookEvent, lease: Duration, maxAttempts: Int): Boolean =
+        mapper.updateWebhookEventClaim(event.id, event.attempts, maxAttempts, lease.seconds) == 1
+
+    override fun finish(id: Long, claimedAttempt: Int, status: WebhookEventStatus, code: String?): Boolean {
         require(status != WebhookEventStatus.PENDING) { "A finished event is not PENDING" }
-        mapper.updateWebhookEventFinished(id, status.name, code)
+        return mapper.updateWebhookEventFinished(id, claimedAttempt, status.name, code) == 1
     }
 
-    override fun recordRetry(id: Long, code: String) {
-        mapper.updateWebhookEventRetry(id, code)
-    }
+    override fun recordRetry(id: Long, claimedAttempt: Int, code: String, delay: Duration): Boolean =
+        mapper.updateWebhookEventRetry(id, claimedAttempt, code, delay.seconds) == 1
 
     private fun WebhookEventRecord.toDomain() = WebhookEvent(
         id = id,

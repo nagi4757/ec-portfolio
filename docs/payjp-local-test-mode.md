@@ -166,21 +166,55 @@ Step 4 (ADR-004 B5 and B7). Nothing here is needed for a local payment.
 - The automatic jobs run locally too, 60 seconds after startup: the inbox every
   30 seconds and the reconciliation every 60 seconds. They only look up (flow,
   flow list, refund, refund list, event); they never create, cancel or refund.
-  Each open PAY.JP attempt in the local database older than 2 minutes is checked
-  at most 12 times, 2, 4, 8 ... minutes apart, up to 6 hours. To keep a measured
-  run's calls exact, set `APP_PAYMENT_PAYJP_JOBS_ENABLED=false`.
+  To keep a measured run's calls exact, set
+  `APP_PAYMENT_PAYJP_JOBS_ENABLED=false`.
+- An inbox event is tried at most 8 times. Each try first claims the event in
+  the database for 3 minutes (`jobs.claim-lease`, longer than six calls at the
+  HTTP timeouts). A worker that dies leaves the event to the next try once the
+  claim ends; a worker that was overtaken records nothing, because only the
+  latest claim may finish the event. After the 8th try, or when the 8th claim
+  ended without a finish, the event is `FAILED` (`attempts_exhausted` for the
+  latter). The limit holds across restarts: it is checked in the query and in
+  the claim.
+- Each open PAY.JP attempt older than 2 minutes is checked at most 12 times,
+  3, 6, 12 ... minutes apart, up to 6 hours. A check claimed but lost to a
+  crash, or answered "unavailable" because the shared lookup budget was used
+  up, still counts. A refusal by the per-minute job limit happens before the
+  claim and counts nothing.
 - Call limits are counted in the `redis` service started above. A customer may
   send 20 requests a minute to the PAY.JP paths (checkout, status, resume,
   cancel, refund retry); more get 429, which the store shows as "unknown, check
   later". If the service is down, every limited request gets 429: the limits
-  fail closed.
+  fail closed. When PAY.JP answers 429, every limited call on every API task is
+  refused for its `Retry-After` (1 second to 10 minutes; a minute if absent).
+
+### When automation gives up
+
+Nothing changes from time alone: an event or attempt that automation gave up on
+leaves the order, payment, refund and stock as they are. The API logs an ERROR
+with the event or attempt and its order. Then:
+
+1. Payment still `PAYMENT_PENDING`: `POST
+   /api/admin/orders/{orderId}/payment/reconcile` (admin). It looks up the
+   flow, as the customer's status check does, and records the outcome. It never
+   creates or cancels a flow and never returns a client secret. 6 calls a
+   minute per order, shared with the refund reconcile.
+2. Refund left `PENDING_CONFIRMATION`: `POST
+   /api/admin/orders/{orderId}/refund/reconcile` (admin), as before.
+3. Answer 202, or 429: check again later. Answer 404: the order has no PAY.JP
+   payment.
+4. A `FAILED` inbox event needs no action of its own: it only prompted a
+   lookup that steps 1 and 2 repeat. To list them:
+   `SELECT event_id, event_type, resource_id, attempts, last_error FROM
+   payjp_webhook_events WHERE status = 'FAILED'`.
 
 ## Real-API E2E (run 2026-12-13)
 
 Run these only when approved, against test mode only. Use the official test cards:
-https://docs.pay.jp/v2/guide/developers/testcards
+<https://docs.pay.jp/v2/guide/developers/testcards>
 
 Stop the session at once if any of these happen:
+
 - an answer shows `livemode: true`;
 - startup or any check refuses a key;
 - the API logs a verification mismatch.
@@ -203,6 +237,7 @@ anything. Browser calls to PAY.JP were not measured.
 | E6 | Reload on the payment page, then pay | 3 (create, get, get) | 3 | PASS: same order and flow after the reload |
 
 Also checked, with no PAY.JP call:
+
 - **Order ownership.** Another customer's `resume`, `payment-status` and `cancel` for a
   paid order all answered 404 `ORDER_NOT_FOUND`.
 - **Open payment.** While an order waits for payment, the checkout page shows it and
@@ -217,6 +252,7 @@ Also checked, with no PAY.JP call:
   while a payment was open, and nothing after it settled.
 
 What the run showed:
+
 - Before the card-only fix, the payment form offered PayPay, and the flows listed
   `["card", "paypay", "apple_pay"]`. A test-mode flow created afterwards with
   `["card"]` listed only `card`.
@@ -229,6 +265,7 @@ What the run showed:
 
 The following are covered by integration tests with a stubbed PAY.JP, not by the real
 API:
+
 - a confirm racing a cancel;
 - a lost answer after payment;
 - a lost answer to a create or refund, and its re-send rules (a re-send refused with

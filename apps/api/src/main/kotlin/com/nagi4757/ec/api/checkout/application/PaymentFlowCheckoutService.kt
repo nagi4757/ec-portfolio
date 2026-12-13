@@ -172,6 +172,25 @@ class PaymentFlowCheckoutService(
         return adopt(orderOf(attempt), attempt, flow, handOut = false, allowCancel = false).toOutcome()
     }
 
+    /**
+     * An operator's check of an order's PAY.JP payment: the automatic reconciliation's
+     * lookup, on request. It is how an attempt is recovered after its automatic checks
+     * ran out, or when an operator wants it checked now. Counted against the order's
+     * operator limit; it never creates, cancels or hands out anything, and it leaves the
+     * automatic check count as it is.
+     */
+    fun reconcileForOperator(orderId: Long): PaymentFlowCheckout {
+        if (!limiter.tryAcquire(ProviderCallLimit.OPERATOR_ORDER, orderId.toString())) {
+            throw TooManyRequestsException()
+        }
+        val order = orderRepository.findById(orderId)
+            ?: throw ResourceNotFoundException(ApiErrorCode.ORDER_NOT_FOUND)
+        val attempt = paymentAttemptRepository.findByOrderId(orderId)
+            ?.takeIf { it.provider == PaymentProvider.PAYJP }
+            ?: throw ResourceNotFoundException(ApiErrorCode.ORDER_NOT_FOUND)
+        return lookUp(order, attempt, allowCancel = false)
+    }
+
     private fun lookUp(order: Order, attempt: PaymentAttempt, allowCancel: Boolean): PaymentFlowCheckout {
         if (attempt.status.isTerminal()) {
             return PaymentFlowCheckout.Settled(settlement.finalizeAndReport(order, attempt.status))

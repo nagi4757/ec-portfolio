@@ -157,7 +157,10 @@ class PayjpConfigTest {
             "app.payment.payjp.jobs.reconcile-batch-size=51",
             "app.payment.payjp.jobs.reconcile-max-checks=0",
             "app.payment.payjp.jobs.inbox-interval=0s",
-            "app.payment.payjp.jobs.reconcile-retry-max=1s"
+            "app.payment.payjp.jobs.reconcile-retry-max=1s",
+            // Shorter than six calls at the HTTP timeouts: a live worker could be overtaken.
+            "app.payment.payjp.jobs.claim-lease=30s",
+            "app.payment.payjp.jobs.reconcile-retry-base=2m"
         ).forEach { setting ->
             runner.withProfiles("integration-test")
                 .withPropertyValues("app.payment.provider=payjp", "app.payment.payjp.secret-key=$TEST_KEY", setting)

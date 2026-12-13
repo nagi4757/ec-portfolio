@@ -27,6 +27,9 @@ import org.slf4j.LoggerFactory
 import org.springframework.http.MediaType
 import org.springframework.web.client.RestClient
 import org.springframework.web.client.RestClientException
+import java.time.Duration
+import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
 
 /**
  * PAY.JP API v2 payment flows over HTTP. PAY.JP has no Java or Kotlin SDK.
@@ -50,7 +53,9 @@ import org.springframework.web.client.RestClientException
  */
 class PayjpPaymentFlowProvider(
     private val restClient: RestClient,
-    override val liveMode: Boolean
+    override val liveMode: Boolean,
+    /** Told how long PAY.JP asked us to wait after a 429 (`Retry-After`). */
+    private val onRateLimited: (Duration) -> Unit = {}
 ) : PaymentFlowProvider {
     private val log = LoggerFactory.getLogger(javaClass)
     private val json = jacksonObjectMapper().configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false)
@@ -213,6 +218,7 @@ class PayjpPaymentFlowProvider(
                 } else {
                     val code = errorCode(body)
                     log.warn("PAY.JP {} answered {} ({})", label, status, code)
+                    if (status == TOO_MANY_REQUESTS) onRateLimited(retryAfter(response.headers.getFirst(RETRY_AFTER)))
                     Answer.Failed(status, code)
                 }
             } ?: Answer.NoResponse
@@ -222,6 +228,18 @@ class PayjpPaymentFlowProvider(
             log.warn("PAY.JP {} got no answer ({})", label, error.javaClass.simpleName)
             Answer.NoResponse
         }
+
+    /**
+     * The guide asks to wait for `Retry-After` and does not say whether it is seconds
+     * or a date, so both are read. Without a readable value, a minute.
+     */
+    private fun retryAfter(value: String?): Duration {
+        val text = value?.trim().orEmpty()
+        text.toLongOrNull()?.let { return Duration.ofSeconds(it.coerceAtLeast(0)) }
+        return runCatching {
+            Duration.between(java.time.Instant.now(), ZonedDateTime.parse(text, DateTimeFormatter.RFC_1123_DATE_TIME).toInstant())
+        }.getOrNull()?.takeUnless { it.isNegative } ?: DEFAULT_RETRY_AFTER
+    }
 
     private fun errorCode(body: ByteArray): String? =
         runCatching { json.readValue<PayjpErrorBody>(body).code }.getOrNull()
@@ -361,6 +379,9 @@ class PayjpPaymentFlowProvider(
         const val METADATA_REFUND_ATTEMPT_ID = "refund_attempt_id"
         const val PAGE_LIMIT = 100
         val RESENDABLE_STATUSES = setOf(429, 502, 503, 504)
+        const val TOO_MANY_REQUESTS = 429
+        const val RETRY_AFTER = "Retry-After"
+        val DEFAULT_RETRY_AFTER: Duration = Duration.ofMinutes(1)
         val CREDENTIAL_STATUSES = setOf(401, 403)
         val PAYMENT_METHOD_TYPES = listOf("card")
         val REFUND_STATUSES = mapOf(
