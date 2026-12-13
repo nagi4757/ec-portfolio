@@ -138,7 +138,70 @@ status=0
 with_script 'ORIGIN_VERIFY_RETAIN_INSTALLED_TOKEN=yes; resolve_token_retention' >/dev/null 2>&1 || status=$?
 ((status != 0)) || fail "Any value but true or false must be refused."
 
-# --- 5. static contract ------------------------------------------------------
+# --- 5. per-viewer limits in the rendered configuration (#121) --------------
+
+mkdir -p "$work_directory/render"
+ORIGIN_SERVER_NAME=origin.example.test ORIGIN_CERT_FILE=/etc/test/cert.pem ORIGIN_KEY_FILE=/etc/test/key.pem \
+    with_script "runtime_directory='$work_directory/render'; origin_verify_token='$NEW_TOKEN'; retained_origin_verify_token=''; write_staged_configuration"
+main_config="$(cat "$work_directory/render/nginx.conf")"
+server_config="$(cat "$work_directory/render/origin-server.conf")"
+
+for directive in \
+    'map $http_x_forwarded_for $ec_portfolio_viewer {' \
+    'limit_req_zone $ec_portfolio_viewer zone=ec_portfolio_api:10m rate=10r/s;' \
+    'limit_req_zone $ec_portfolio_viewer zone=ec_portfolio_auth:1m rate=10r/m;' \
+    'limit_conn_zone $ec_portfolio_viewer zone=ec_portfolio_conn:10m;' \
+    'limit_req_status 429;' 'limit_conn_status 429;' 'limit_req_log_level warn;' 'limit_conn_log_level warn;'; do
+    assert_contains "$main_config" "$directive" "The http block must define the per-viewer limits."
+done
+for directive in 'limit_conn ec_portfolio_conn 20;' 'error_page 429 = @ec_portfolio_rate_limited;' \
+    'location = /api/public/auth/login {' 'location = /api/public/auth/signup {' \
+    'limit_req zone=ec_portfolio_api burst=40 nodelay;' 'add_header Retry-After 10 always;'; do
+    assert_contains "$server_config" "$directive" "The server must apply the per-viewer limits."
+done
+[[ "$(grep -c 'limit_req zone=ec_portfolio_auth burst=5 nodelay;' <<<"$server_config")" == 2 ]] ||
+    fail "Both password endpoints must take the auth limit."
+[[ "$(grep -c 'proxy_pass http://127.0.0.1:8080;' <<<"$server_config")" == 3 ]] ||
+    fail "Each of the three locations must proxy to the API."
+[[ "$(grep -c 'proxy_set_header X-Origin-Verify "";' <<<"$server_config")" == 1 ]] ||
+    fail "The origin token must still be removed before the API, once, for every location."
+# The token check runs in the server rewrite phase, before any location and its limits.
+token_line="$(grep -n 'if ($ec_portfolio_origin_verified = 0) {' <<<"$server_config" | cut -d: -f1)"
+first_location="$(grep -n 'location ' <<<"$server_config" | head -n 1 | cut -d: -f1)"
+[[ -n "$token_line" && -n "$first_location" ]] && ((token_line < first_location)) ||
+    fail "The origin token check must stay at server level, before the locations."
+
+# The 429 body is the API error shape and stays valid JSON once Nginx fills its two variables.
+body="$(sed -n "s/^ *return 429 '\(.*\)';$/\1/p" <<<"$server_config")"
+[[ -n "$body" ]] || fail "The rate limit location must return a 429 body."
+filled="${body//\$time_iso8601/2026-12-13T00:00:00+09:00}"
+filled="${filled//\$request_id/0123456789abcdef0123456789abcdef}"
+[[ "$filled" != *'$'* ]] || fail "The 429 body may use only \$time_iso8601 and \$request_id: $body"
+python3 -I -c 'import json, sys; d = json.loads(sys.argv[1]); assert d["status"] == 429 and d["code"] == "TOO_MANY_REQUESTS" and d["path"] == "" and d["fieldErrors"] == [], d' "$filled" ||
+    fail "The 429 body must be the API error shape: $body"
+
+# The key is the last X-Forwarded-For entry when it is an address, and empty otherwise.
+pattern="$(sed -n 's/^ *"~\(.*\)" \$viewer;$/\1/p' <<<"$main_config")"
+[[ -n "$pattern" ]] || fail "The viewer map must hold one regular expression."
+python3 -I - "$pattern" <<'PY' || fail "The viewer key must be the last X-Forwarded-For entry."
+import re, sys
+pattern = re.compile(sys.argv[1].replace("(?<viewer>", "(?P<viewer>").replace("\\t", "\t"))
+cases = {
+    "203.0.113.5": "203.0.113.5",
+    "198.51.100.7, 203.0.113.5": "203.0.113.5",
+    "spoofed, 198.51.100.7,203.0.113.5": "203.0.113.5",
+    "garbage, 2001:db8::1": "2001:db8::1",
+    "203.0.113.5 ": "203.0.113.5",
+    "": None,
+    "203.0.113.5, not-an-address": None,
+}
+for header, expected in cases.items():
+    match = pattern.search(header)
+    actual = match.group("viewer") if match else None
+    assert actual == expected, (header, actual, expected)
+PY
+
+# --- 6. static contract ------------------------------------------------------
 
 script_contents="$(cat "$CONFIGURE_SCRIPT")"
 assert_contains "$script_contents" "ORIGIN_VERIFY_RETAIN_INSTALLED_TOKEN,AWS_REGION" \

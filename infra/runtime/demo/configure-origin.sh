@@ -367,6 +367,23 @@ write_staged_configuration() {
         '    log_format origin escape=json '\''{"time":"$time_iso8601","remote_addr":"$remote_addr","method":"$request_method","uri":"$uri","status":$status,"bytes":$body_bytes_sent,"request_time":$request_time}'\'';' \
         '    access_log /var/log/nginx/access.log origin;' \
         '' \
+        '    # Per-viewer limits (#121). Only CloudFront reaches this server (the security group allows its' \
+        '    # origin-facing prefix list) and a request without the origin token is refused in the server rewrite' \
+        '    # phase, before these limits run. CloudFront appends the address it saw as the last X-Forwarded-For' \
+        '    # entry, so that entry is the key. A request without the header (the host'"'"'s own checks) has an' \
+        '    # empty key and is not counted.' \
+        '    map $http_x_forwarded_for $ec_portfolio_viewer {' \
+        '        default "";' \
+        '        "~(?:^|,)[ \t]*(?<viewer>[0-9A-Fa-f.:]+)[ \t]*$" $viewer;' \
+        '    }' \
+        '    limit_req_zone $ec_portfolio_viewer zone=ec_portfolio_api:10m rate=10r/s;' \
+        '    limit_req_zone $ec_portfolio_viewer zone=ec_portfolio_auth:1m rate=10r/m;' \
+        '    limit_conn_zone $ec_portfolio_viewer zone=ec_portfolio_conn:10m;' \
+        '    limit_req_status 429;' \
+        '    limit_conn_status 429;' \
+        '    limit_req_log_level warn;' \
+        '    limit_conn_log_level warn;' \
+        '' \
         '    include /etc/nginx/ec-portfolio-demo/origin-secret.conf;' \
         '    include /etc/nginx/ec-portfolio-demo/origin-server.conf;' \
         '}' >"$runtime_directory/nginx.conf"
@@ -390,15 +407,38 @@ write_staged_configuration() {
             '        return 403;' \
             '    }' \
             '' \
-            '    location / {' \
+            '    proxy_http_version 1.1;' \
+            '    proxy_set_header Host $host;' \
+            '    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;' \
+            '    proxy_set_header X-Forwarded-Proto $scheme;' \
+            '    proxy_set_header X-Origin-Verify "";' \
+            '    proxy_connect_timeout 5s;' \
+            '    proxy_read_timeout 60s;' \
+            '' \
+            '    limit_conn ec_portfolio_conn 20;' \
+            '    error_page 429 = @ec_portfolio_rate_limited;' \
+            '' \
+            '    # Password sign-in and sign-up: a stricter limit against online guessing (#146).' \
+            '    location = /api/public/auth/login {' \
+            '        limit_req zone=ec_portfolio_auth burst=5 nodelay;' \
             '        proxy_pass http://127.0.0.1:8080;' \
-            '        proxy_http_version 1.1;' \
-            '        proxy_set_header Host $host;' \
-            '        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;' \
-            '        proxy_set_header X-Forwarded-Proto $scheme;' \
-            '        proxy_set_header X-Origin-Verify "";' \
-            '        proxy_connect_timeout 5s;' \
-            '        proxy_read_timeout 60s;' \
+            '    }' \
+            '' \
+            '    location = /api/public/auth/signup {' \
+            '        limit_req zone=ec_portfolio_auth burst=5 nodelay;' \
+            '        proxy_pass http://127.0.0.1:8080;' \
+            '    }' \
+            '' \
+            '    location / {' \
+            '        limit_req zone=ec_portfolio_api burst=40 nodelay;' \
+            '        proxy_pass http://127.0.0.1:8080;' \
+            '    }' \
+            '' \
+            '    # The API error shape, without the path: a reflected path could break the JSON.' \
+            '    location @ec_portfolio_rate_limited {' \
+            '        default_type application/json;' \
+            '        add_header Retry-After 10 always;' \
+            '        return 429 '"'"'{"timestamp":"$time_iso8601","status":429,"code":"TOO_MANY_REQUESTS","message":"Too many requests. Try again later.","path":"","correlationId":"$request_id","fieldErrors":[]}'"'"';' \
             '    }' \
             '}'
     } >"$runtime_directory/origin-server.conf"

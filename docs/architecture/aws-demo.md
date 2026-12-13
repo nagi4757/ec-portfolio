@@ -108,7 +108,12 @@ The Demo does not use paid AWS WAF or Shield Advanced. The minimum contract:
 - The API distribution uses the AWS-managed `CachingDisabled` policy, so no API response enters a shared cache. The frontend distributions cache only with the bounded TTLs [below](#s3-static-hosting).
 - Nginx accepts TLS 1.2 and 1.3 only, hides its version (`server_tokens off`), keeps the default 1 MiB request body limit, uses `proxy_connect_timeout 5s` and `proxy_read_timeout 60s`, and removes `X-Origin-Verify` before it proxies to the API.
 
-Not implemented yet: the per-viewer connection and request rate limits in Nginx that the original design listed, and identity-aware rate limiting for sensitive endpoints such as login. Without WAF and these limits, the defense against bots, cache busting and sophisticated L7 abuse is limited; that risk is accepted for the Demo.
+Per-viewer limits in Nginx (#121), in `configure-origin.sh`. They reach the hosts with the next reviewed runtime bundle apply; until then the hosts run without them.
+
+- **Trust boundary.** Only CloudFront reaches the origin (the security group allows its origin-facing prefix list), and a request without the origin token gets 403 in the server rewrite phase, before any limit runs. CloudFront appends the address it saw as the last `X-Forwarded-For` entry, so that entry is the key; a viewer can add entries before it but cannot replace it. A request without the header, such as the host's own smoke checks, has an empty key and is not counted.
+- **Limits.** Every API path: 10 requests per second per viewer with a burst of 40, and 20 requests in progress per viewer. Password sign-in and sign-up (`/api/public/auth/login`, `/api/public/auth/signup`): 10 per minute with a burst of 5. A refused request gets `429` with the API error shape (`TOO_MANY_REQUESTS`, no path) and `Retry-After: 10`; each refusal is logged at `warn` in the Nginx error log.
+- **Checkout, payment and webhooks** take the general limit. Checkout is authenticated and idempotent, and a payment provider retries a refused webhook, so they get no separate rule. Cognito's managed login is served by Cognito, not by this origin.
+- **Limits of this control.** It counts per address, so viewers behind one address (carrier NAT) share it, and an attacker with many addresses is not stopped. It is not an account lockout. Without WAF, the defense against bots, cache busting and sophisticated L7 abuse is limited; that risk is accepted for the Demo.
 
 Sources: [AWS Shield Standard](https://aws.amazon.com/shield/features/), [CloudFront caching](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/ConfiguringCaching.html)
 
