@@ -310,7 +310,7 @@ docs              アーキテクチャ設計、ADR、構成図
 
 - 実決済 provider adapter の導入。現在は mock gateway であり、同一 idempotency key の replay 保証または provider の status lookup のいずれかを導入前に確認する必要があります
 - Valkey の永続化方針の見直し。現在の sidecar は永続化しないため、host の置き換えと夜間停止でカートの内容は失われます（Demo として許容している制約）
-- EIP が関連付いていない時間の短縮（今後の改善として保留）
+- EIP が関連付いていない時間の短縮（#124）: 中断警告か terminate hook が記録され、API の task が止まり、On-Demand host がこの起動で ready になっているときだけ、promote-od の 60 秒の安定化の待機を省くコードを用意しています（未適用。apply 用の plan gate の mode は今後）
 
 ### 既知の課題
 

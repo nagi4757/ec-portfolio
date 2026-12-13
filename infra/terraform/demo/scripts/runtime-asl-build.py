@@ -79,7 +79,9 @@ PREPARE_WINDOW = "($mode.scope.S='rehearsal' or ($number($fromMillis($millis(),'
 # no instance (StableSnapshot), so AssociateAddress (AllowReassociation) failed on that interface, with this exact Cause:
 #   The networkInterface ID 'eni-…' does not exist (Service: Ec2, Status Code: 400, Request ID: <uuid>) (SDK Attempt Count: 1)
 # Only that message, for the interface the address names in the latest snapshot, held by no instance or by a Spot host that
-# is going away, and for no interface of the target or the On-Demand host, goes back to the existing bounded retry
+# is going away (shutting down or terminated; or, after a skipped WaitStable (#124), a Spot of the group whose interruption
+# notice or terminate hook is recorded, which the snapshot may still show running), and for no interface of the target or the
+# On-Demand host, goes back to the existing bounded retry
 # (AssociateFailure: attempts < 8, StableSnapshot, AssociationNeeded, FenceAssociate). Every other Cause, an access error or an
 # invalid request among them, fails as before. Retrying is not widened to any other EC2 error.
 STALE_HOLDER_ENI_CAUSE = r"/^The networkInterface ID 'eni-[0-9a-f]{8,17}' does not exist \(Service: Ec2, Status Code: 400, Request ID: [0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\)( \(SDK Attempt Count: [0-9]+\))?$/"
@@ -88,7 +90,11 @@ STALE_HOLDER_ENI = ("($eni := $substringBefore($substringAfter($associateCause, 
                     " and $count($addresses) = 1 and $addresses[0].NetworkInterfaceId = $eni and $eni != '${od_eni_id}'"
                     " and $not($eni in $instances[InstanceId=$target].NetworkInterfaces.NetworkInterfaceId)"
                     " and $holder != $target and $holder != '${od_instance_id}'"
-                    " and ($holder = '' or $instances[InstanceId=$holder][0].State.Name in ['shutting-down','terminated']))")
+                    " and (($holder = '' or $instances[InstanceId=$holder][0].State.Name in ['shutting-down','terminated'])"
+                    # #124: after a skipped WaitStable the snapshot may still show the doomed Spot running when it ends. The
+                    # P3-c1 clause above is kept as it was reviewed; this one is added beside it.
+                    " or ($stableSkip = 'confirmed' and $holder in $group.Instances.InstanceId and $instances[InstanceId=$holder][0].InstanceLifecycle = 'spot'"
+                    " and ($exists($holderRecord.interruptionAt.N) or $exists($holderRecord.terminatingAt.N)))))")
 # 2026-12-09 13:30. After that failure the mode was degraded, the address held by no instance, and the On-Demand host running
 # with a proof of this start; Reconcile stopped it (BootstrapStop) and the next prepare spent another start. An adoption takes
 # such a host back into failover-prep without starting it, at most once a day and only while the day has this much time left.
@@ -96,14 +102,41 @@ ADOPT_REASON = 'unheld-od-adopt'
 ADOPTS_PER_DAY = 1
 ADOPT_DEADLINE_MARGIN_MS = 1200000
 # The lease hand-off with an origin-guard child (P3-a6). The parent releases its lease, the child takes it at Bootstrap and keeps
-# it through WaitStable (60 s) and, when it moves the address, WaitAddress (10 s); the parent sees the holder before the child
-# releases. Each re-acquire below then waits for that child only: (re-acquire, the state that started the child).
+# it through WaitStable (60 s, unless STABLE_SKIP skips it) and, when it moves the address, WaitAddress (10 s); the parent sees
+# the holder before the child releases. Each re-acquire below then waits for that child only: (re-acquire, the state that started the child).
 LEASE_HANDOFF = {
  'day-open':[('ReacquireSmoke','PromoteSpot')],
  'od-standby':[('ReacquireEarly','EarlyParking'),('ReacquireE2e','PromoteOd'),('ReacquireFailback','RequestFailback'),('ReacquireRestore','RestoreRequest')],
  'day-close':[('ReacquireClose','ParkEip'),('ReacquireFinal','ParkEip')],
 }
 LEASE_HANDOFF_WAITS = 6
+# #124: WaitStable is skipped only where it cannot change the outcome. Its one use is StablePromotionPolicy's recovered branch,
+# which keeps a Spot holder that is healthy again, and that branch needs a holder record with neither interruptionAt nor
+# terminatingAt; neither is ever removed. 2026-12-10 12:05: the API task drained at 12:05:36, the promote-od child waited
+# 12:07:09-12:08:10 with interruptionAt already on the holder, the Spot ended inside the wait, and Associate first met its
+# deleted interface (P0 retry, 12:08:29). Only a promote-od child of a prepare, on all of these, skips the 60 s:
+#  - mode failover-prep, the target the On-Demand host, running, on its own interface, the one address of the allocation;
+#  - the holder a running Spot of the group (lifecycle spot, the Spot profile), whose record has interruptionAt or
+#    terminatingAt, at or before now and less than STABLE_SKIP_SIGNAL_MS ago (rebalanceAt alone is not enough);
+#  - the API service desired, running and pending all 0: the On-Demand host is not in the cluster, so no API task runs
+#    anywhere (a late count only keeps the wait);
+#  - ready#OD for this image and task definition, unexpired, and recorded at or after today's odStartedAt.
+# It is judged on the snapshot before the lease (StableSkipChoice) and again on the first one under it (StableSkipConfirm,
+# once per run); if either fails, the run waits the 60 s as before. Everything after the wait is unchanged: the full re-read,
+# StablePromotionPolicy, StableTarget, FenceAssociate (lease, mode, arming, maintenance, ready#), the P0 retry, WaitAddress.
+STABLE_SKIP_SIGNAL_MS = 600000
+STABLE_SKIP = ("$request.intent='promote-od' and $mode.state.S='failover-prep' and $target='${od_instance_id}'"
+  " and $instances[InstanceId='${od_instance_id}'][0].State.Name='running' and $count($instances[InstanceId='${od_instance_id}'][0].NetworkInterfaces)=1"
+  " and $instances[InstanceId='${od_instance_id}'][0].NetworkInterfaces[0].NetworkInterfaceId='${od_eni_id}'"
+  " and $count($addresses)=1 and $addresses[0].AllocationId='${eip_allocation_id}'"
+  " and $holder!='' and $holder!='${od_instance_id}' and $holder in $group.Instances.InstanceId"
+  " and $instances[InstanceId=$holder][0].State.Name='running' and $instances[InstanceId=$holder][0].InstanceLifecycle='spot'"
+  " and $instances[InstanceId=$holder][0].IamInstanceProfile.Arn='${spot_instance_profile_arn}'"
+  " and ($signalAt:=$max([$exists($holderRecord.interruptionAt.N) ? $number($holderRecord.interruptionAt.N) : 0, $exists($holderRecord.terminatingAt.N) ? $number($holderRecord.terminatingAt.N) : 0]);"
+  f" $signalAt>0 and $signalAt<=$millis() and $millis()-$signalAt<{STABLE_SKIP_SIGNAL_MS})"
+  " and $service.DesiredCount=0 and $service.RunningCount=0 and $service.PendingCount=0"
+  " and $ready.instanceId.S='${od_instance_id}' and $ready.sha.S=$liveSha and $ready.taskDefinition.S=$tdArn and $number($ready.validUntil.N)>$millis()"
+  " and $exists($ready.readyAt.N) and $exists($tickDay.odStartedAt.N) and $number($ready.readyAt.N)>=$number($tickDay.odStartedAt.N)")
 LEASE_HANDOFF_WAIT_SECONDS = 20
 # A refused transaction. Every other error, an access error included, keeps the re-acquire's own failure path.
 LEASE_HANDOFF_ERRORS = ['DynamoDb.TransactionCanceledException']
@@ -351,6 +384,14 @@ def harden(b):
   b.read('ReadHolderRecord','dynamodb','getItem',{'TableName':TABLE,'Key':{'pk':S(E("'instance#' & $holder"))},'ConsistentRead':True},'StablePromotionPolicy',{'holderRecord':E('$exists($states.result.Item) ? $states.result.Item : {}')})
   recovered="$request.intent='promote-od' and $holder in $group.Instances[LifecycleState='InService' and HealthStatus='Healthy'].InstanceId and $instances[InstanceId=$holder][0].State.Name='running' and $holderReady.instanceId.S=$holder and $holderReady.sha.S=$liveSha and $holderReady.taskDefinition.S=$tdArn and $number($holderReady.validUntil.N)>$millis() and $instances[InstanceId=$holder][0].InstanceLifecycle='spot' and $instances[InstanceId=$holder][0].IamInstanceProfile.Arn='${spot_instance_profile_arn}' and $exists($holderRecord.firstInServiceAt.N) and $millis()-$number($holderRecord.firstInServiceAt.N)>=60000 and $not($exists($holderRecord.interruptionAt)) and $not($exists($holderRecord.terminatingAt)) and ($not($exists($holderRecord.rebalanceAt.N)) or $number($holderRecord.rebalanceAt.N)<$millis()-1800000)"
   b.choice('StablePromotionPolicy',[(recovered,'AbortOdMode'),(s['PromotionPolicy']['Choices'][0]['Condition'][3:-3],'StableTarget')],'Failure')
+  # #124 (STABLE_SKIP): skip the wait on the snapshot before the lease, then confirm on the first snapshot under it.
+  s['Dispatch']['Default']='StableSkipChoice'
+  b.choice('StableSkipChoice',[(STABLE_SKIP,'SkipStable')],'WaitStable')
+  b.add('SkipStable',{'Type':'Pass','Assign':{'stableSkip':'pending'},'Next':'ReReadTarget'})
+  s['ReadHolderRecord']['Next']='StableSkipConfirm'
+  b.choice('StableSkipConfirm',[("$stableSkip!='pending'",'StablePromotionPolicy'),(STABLE_SKIP,'StableSkipConfirmed')],'StableSkipRevoked')
+  b.add('StableSkipConfirmed',{'Type':'Pass','Assign':{'stableSkip':'confirmed'},'Next':'StablePromotionPolicy'})
+  b.add('StableSkipRevoked',{'Type':'Pass','Assign':{'stableSkip':'revoked'},'Next':'WaitStable'})
   b.modewrite('AbortOdMode','spot-active','StopPreparedOd',['failover-prep'])
   b.child('StopPreparedOd','${od_standby_arn}',{'action':'stop','reason':'spot-recovered'},'Release',['spot-active'])
   # Promotion counts cannot be overwritten from a stale read or a failed prior writer.
@@ -692,7 +733,7 @@ def harden(b):
  if b.name in ['origin-guard','od-standby']:adopt_unheld_od(b)
  if b.name=='day-close':close_ownership(b)
  # Failure ownership. The variables exist from Init, so every failure path can read them.
- if b.name=='origin-guard':s['Init']['Assign']['dispatch']=''
+ if b.name=='origin-guard':s['Init']['Assign']['dispatch']='';s['Init']['Assign']['stableSkip']=''
  if b.name=='od-standby':
   s['Init']['Assign']['ownsMode']=False
   for n in ['FailoverMode','FailbackMode','AdoptMode']:s[n].setdefault('Assign',{})['ownsMode']=True

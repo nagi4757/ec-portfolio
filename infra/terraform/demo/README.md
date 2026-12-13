@@ -1317,7 +1317,7 @@ Applied on top of the converged P3-a5 state. One defect, found by the rehearsal 
 | `od-standby` | `PromoteOd` → … → `ReacquireE2e`; also `EarlyParking`, `RequestFailback` and `RestoreRequest` | the same |
 | `day-close` | `ParkEip` → … → `ReacquireClose`, later `ReacquireFinal` | the same, then `Failure`; mode stays `day-close`, RDS can stay available |
 
-The child takes the lease at `Bootstrap` and keeps it through `WaitStable` (60 s) and, when it moves the address, `WaitAddress` (10 s). The parent decides on the holder alone. When the address is already on the target, as on a rehearsal close after a failover, the parent re-acquires while the child is still in `WaitStable`, whatever the latencies.
+The child takes the lease at `Bootstrap` and keeps it through `WaitStable` (60 s; a promote-od child skips it only on the conditions of [#124](#phase-6c-5c-the-conditional-skip-of-waitstable-124-code-only)) and, when it moves the address, `WaitAddress` (10 s). The parent decides on the holder alone. When the address is already on the target, as on a rehearsal close after a failover, the parent re-acquires while the child is still in `WaitStable`, whatever the latencies.
 
 ### The wait
 
@@ -1950,6 +1950,77 @@ The saved plan step also sends the two final rendered definitions of the plan (f
 ### Rollback
 
 A revert and an apply of the two definitions. The previous definitions do not read the new attributes; an item they leave behind is ignored.
+
+## Phase 6C-5c: the conditional skip of `WaitStable` (#124, code only)
+
+**Not applied.** No gate mode accepts the plan yet (`test_no_mode_accepts_the_next_change`): p3c1 to p3c3 refuse it, and a
+mode of its own comes with the apply, in an order decided with #141 (#176), which changes `origin_guard` too.
+
+The promote-od child of a prepare waits 60 s (`WaitStable`) after taking the lease. The wait changes one decision only:
+`StablePromotionPolicy`'s recovered branch, which keeps a Spot holder that is healthy again (`AbortOdMode`,
+`spot-recovered`). That branch needs a holder record with neither `interruptionAt` nor `terminatingAt`, and neither is ever
+removed, so with either recorded the wait cannot change the outcome; it only keeps the API down longer.
+
+On 2026-12-10 12:05 (#124): the API task stopped at 12:05:36, the child started at 12:07:06.3 with `interruptionAt` on the
+holder and the service at 0/0/0, and waited 12:07:09–12:08:10. The Spot ended inside the wait (12:07:37–52), so the first
+`Associate` met its deleted interface (12:08:11.8) and the P0 retry moved the address at 12:08:29.5.
+
+### The change (`runtime-asl-build.py`, `STABLE_SKIP`)
+
+`Dispatch` → `StableSkipChoice` → `SkipStable` → `ReReadTarget` (no wait) when all of these hold on the snapshot before the
+lease; otherwise `WaitStable` (60 s) as before:
+
+| Condition | Why |
+| --- | --- |
+| `promote-od`, mode `failover-prep`, target the On-Demand host, running, on `od_eni_id`, one address of the allocation | only the child of a prepare; failback, restore-od, park-od and promote-spot keep the wait |
+| the holder is a running Spot of the group (lifecycle `spot`, the Spot profile) | the address moves straight from the running Spot with `AllowReassociation`, before its interface is deleted |
+| its record has `interruptionAt` or `terminatingAt`, at or before now and less than 10 minutes old | the recovered branch can no longer be taken; `rebalanceAt` alone, a transient health failure or no signal keep the wait |
+| the API service has desired, running and pending all 0 | no API task anywhere (the On-Demand host is not in the cluster); a count that lags only keeps the wait |
+| `ready#` of the On-Demand host for this image and task definition, unexpired, `readyAt` at or after today's `odStartedAt` | a proof of this start, not an older one |
+
+The decision is confirmed once on the first snapshot under the lease (`StableSkipConfirm`, between `ReadHolderRecord` and
+`StablePromotionPolicy`): if any condition no longer holds (a task started, the Spot ended, the address moved), the run goes
+to `StableSkipRevoked` → `WaitStable` and continues as before. A P0 retry after a confirmed skip does not re-judge it.
+
+Everything after the wait is unchanged: the full re-read, `StablePromotionPolicy`, `StableTarget`, `AssociationNeeded`,
+`FenceAssociate` (lease, mode, arming, maintenance, `ready#`), `WaitAddress` and the parent's re-acquire. The child holds
+the lease about 60 s less; the parent's re-acquire waits (6 × 20 s) and `ReadOdPromotion` polling are upper bounds, and
+the parent still sees the holder before the child releases (`WaitAddress`).
+
+One addition to the P0 classification (`ClassifyAssociateError`): after a confirmed skip, the snapshot may still show the
+doomed Spot running when it ends just before `Associate`. Its deleted interface is then retried as in P0 when the holder is
+a Spot of the group with `interruptionAt` or `terminatingAt` recorded. The P3-c1 clause is kept verbatim beside it; without
+a skip, a running holder is still refused as before.
+
+### Expected effect (estimate, not measured)
+
+On the 12-10 times, the address would have moved at about 12:07:12 instead of 12:08:30: the replay goes from 85 s (60 s
+wait, 15 s retry wait, 10 s `WaitAddress`) to 10 s, and the API outage from about 174 s to about 96 s. The real effect is
+measured at the next interruption after the apply, as #124 records each one.
+
+### Tests
+
+- `runtime-asl.test.mjs` (`#124 …`, 25 cases): the 12-10 replay on the same evidence before and after (85 s → 10 s, one
+  `Associate` from a running Spot, no retry); each condition alone keeps the wait (13 cases); a terminate hook skips like
+  the notice; a transient health failure keeps the wait and a Spot healthy again within it is kept; revoked under the lease
+  (a task starts, the Spot ends, the address moves); the Spot ending between the confirmed snapshot and `Associate` is
+  retried, the same race without a skip is refused, and an access error after a skip still fails; failback and restore-od
+  keep the wait; the od-standby parent still waits for a child that skipped.
+- `runtime-asl.mutation.mjs`: 15 mutants of the skip (each clause, the confirmation, its once-only rule, the retry clause
+  and its tie to the skip), all killed; 1193/1193 in total.
+- `cold-standby-plan-test.py`: the anchors move past this change (`without_stable_skip`, `STABLE_SKIP_REVIEWED`), and no
+  existing mode accepts its plan.
+
+### Not verified
+
+- The skip on a real interruption (only the 12-10 history is replayed).
+- How fast the ECS service counts reflect a drained task at other times (one observation, 12-10).
+- `terminatingAt` recorded by something other than an interruption (an ASG scale-in): the skip needs mode `failover-prep`,
+  which only a prepare sets.
+
+### Rollback
+
+Revert the change and apply the previous definition: the wait is back for every run. Nothing is stored by the skip.
 
 ## Cognito user pool (code only)
 

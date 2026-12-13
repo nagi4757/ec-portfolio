@@ -310,7 +310,7 @@ docs              아키텍처 설계, ADR, 구성도
 
 - 실제 결제 provider adapter 도입. 현재는 mock gateway이며, 같은 idempotency key의 replay 보장이나 provider status lookup 중 하나를 도입 전에 확인해야 합니다
 - Valkey 영속화 방침 재검토. 현재 sidecar는 영속화하지 않으므로 host 교체와 야간 정지 시 장바구니 내용이 사라집니다(Demo로서 허용한 제약)
-- EIP가 연결되지 않은 시간의 단축(향후 개선 과제로 보류)
+- EIP가 연결되지 않은 시간의 단축(#124): 중단 경고나 terminate hook이 기록되고 API task가 멈췄으며 On-Demand host가 이번 기동으로 ready가 된 경우에만, promote-od의 60초 안정화 대기를 생략하는 코드를 준비했습니다(미적용. apply용 plan gate mode는 추후)
 
 ### 알려진 문제
 

@@ -3750,6 +3750,35 @@ def without_launch_breaker(address, definition):
     return json.dumps(document)
 
 
+# The next change (#124): the conditional skip of origin_guard's WaitStable for a promote-od child, on origin_guard alone.
+# The definition P3-c3 left is the reviewed source without it, undone here by its own states and edits (written out, not
+# read from the gate) and anchored to LAUNCH_BREAKER_REVIEWED. No gate mode applies it yet: its plan is refused by every mode.
+STABLE_SKIP_REVIEWED = {GUARD: "4545f6837898430aee8e6feb8beb6c7fb06430775487e2c86a32ca4e578643fb"}
+STABLE_SKIP_STATES = ("StableSkipChoice", "SkipStable", "StableSkipConfirm", "StableSkipConfirmed", "StableSkipRevoked")
+STABLE_SKIP_HOLDER_BEFORE = "($holder = '' or $instances[InstanceId=$holder][0].State.Name in ['shutting-down','terminated'])"
+STABLE_SKIP_HOLDER_AFTER = ("(($holder = '' or $instances[InstanceId=$holder][0].State.Name in ['shutting-down','terminated'])"
+                            " or ($stableSkip = 'confirmed' and $holder in $group.Instances.InstanceId and $instances[InstanceId=$holder][0].InstanceLifecycle = 'spot'"
+                            " and ($exists($holderRecord.interruptionAt.N) or $exists($holderRecord.terminatingAt.N))))")
+
+
+def without_stable_skip(address, definition):
+    """The definition P3-c3 left: the reviewed source without the #124 states, edges, variable and retry clause (origin_guard only)."""
+    document = json.loads(definition)
+    if address == GUARD:
+        states = document["States"]
+        for name in STABLE_SKIP_STATES:
+            del states[name]
+        assert states["Dispatch"]["Default"] == "StableSkipChoice", states["Dispatch"]
+        states["Dispatch"]["Default"] = "WaitStable"
+        assert states["ReadHolderRecord"]["Next"] == "StableSkipConfirm", states["ReadHolderRecord"]
+        states["ReadHolderRecord"]["Next"] = "StablePromotionPolicy"
+        assert states["Init"]["Assign"].pop("stableSkip") == ""
+        choice = states["ClassifyAssociateError"]["Choices"][0]
+        assert choice["Condition"].count(STABLE_SKIP_HOLDER_AFTER) == 1, choice
+        choice["Condition"] = choice["Condition"].replace(STABLE_SKIP_HOLDER_AFTER, STABLE_SKIP_HOLDER_BEFORE)
+    return json.dumps(document)
+
+
 def p3c1_stored(address, edit=None, source=None):
     """What the P3-c state holds before P3-c1: the reviewed source (or `source`) without the adoption states and branches,
     without the Ec2.Ec2Exception catch, and with the orphan quiet time from the start alone; then any further edit."""
@@ -3871,7 +3900,7 @@ class P3c1Tests(CutoverCase):
 
     def test_the_transition_is_from_main_to_the_reviewed_source(self):
         for address in (GUARD, STANDBY):
-            applied = without_superseded(address, without_launch_breaker(address, RENDERED_LIVE["resources"][address]["definition"]))
+            applied = without_superseded(address, without_launch_breaker(address, without_stable_skip(address, RENDERED_LIVE["resources"][address]["definition"])))
             self.assertEqual(canonical_digest(p3c1_stored(address, source=applied)), P3C1_MAIN[address], address)
             self.assertEqual(canonical_digest(applied), P3C1_REVIEWED[address], address)
             # The gate undoes exactly this change.
@@ -3879,11 +3908,15 @@ class P3c1Tests(CutoverCase):
 
     def test_the_next_change_moves_its_own_anchors(self):
         """#152 changes od_standby alone, from the definition P3-c1 applied by exactly its states and catch; #154 then
-        changes both, from the definitions P3-c2 left by exactly its states and edits."""
+        changes both, from the definitions P3-c2 left by exactly its states and edits; #124 then changes origin_guard
+        alone, from the definition P3-c3 left by exactly its states and edits."""
         live = RENDERED_LIVE["resources"]
-        self.assertEqual(canonical_digest(live[GUARD]["definition"]), LAUNCH_BREAKER_REVIEWED[GUARD])
-        self.assertEqual(canonical_digest(live[STANDBY]["definition"]), LAUNCH_BREAKER_REVIEWED[STANDBY])
-        p3c2_left = {address: without_launch_breaker(address, live[address]["definition"]) for address in (GUARD, STANDBY)}
+        self.assertEqual(canonical_digest(live[GUARD]["definition"]), STABLE_SKIP_REVIEWED[GUARD])
+        p3c3_left = {address: without_stable_skip(address, live[address]["definition"]) for address in (GUARD, STANDBY)}
+        self.assertEqual(p3c3_left[STANDBY], json.dumps(json.loads(live[STANDBY]["definition"])))
+        self.assertEqual(canonical_digest(p3c3_left[GUARD]), LAUNCH_BREAKER_REVIEWED[GUARD])
+        self.assertEqual(canonical_digest(p3c3_left[STANDBY]), LAUNCH_BREAKER_REVIEWED[STANDBY])
+        p3c2_left = {address: without_launch_breaker(address, p3c3_left[address]) for address in (GUARD, STANDBY)}
         self.assertEqual(canonical_digest(p3c2_left[GUARD]), P3C1_REVIEWED[GUARD])
         self.assertEqual(canonical_digest(p3c2_left[STANDBY]), SUPERSEDED_REVIEWED[STANDBY])
         self.assertEqual(canonical_digest(without_superseded(STANDBY, p3c2_left[STANDBY])), P3C1_REVIEWED[STANDBY])
@@ -4454,6 +4487,22 @@ def cooldown_path(states):
     return next(choice for choice in states["PathChoice"]["Choices"] if choice["Condition"] == "{% $path='cooldown' %}")
 
 
+def stable_skip_plan():
+    """#124 on the state P3-c3 left: origin_guard alone updates, from the definition P3-c3 left to the reviewed source, in
+    place and definition only; od_standby and everything else no-op. The image parameters and the running task definition
+    are those of p3c1_plan."""
+    plan = p3c1_plan()
+    standby = {**after(plan, STANDBY), "definition": RENDERED_LIVE["resources"][STANDBY]["definition"]}
+    bind_refreshed(plan, STANDBY, standby)
+    resource(plan, STANDBY)["change"].update(actions=["no-op"], after_unknown={})
+    live = RENDERED_LIVE["resources"][GUARD]["definition"]
+    values = {**after(plan, GUARD), "definition": without_stable_skip(GUARD, live)}
+    bind_refreshed(plan, GUARD, values)
+    resource(plan, GUARD)["change"].update(actions=["update"], after={**values, "definition": live}, after_unknown={})
+    p3a3_sync(plan)
+    return plan
+
+
 class P3c3Tests(CutoverCase):
     """validate_p3c3 on the exact 0 / 2 / 0 plan over the state P3-c2 left (#154)."""
 
@@ -4471,6 +4520,16 @@ class P3c3Tests(CutoverCase):
         except G.Rejected as error:
             self.fail("the exact plan was refused: %s" % error)
 
+
+    def test_no_mode_accepts_the_next_change(self):
+        """The plan of #124 on the P3-c3 state (origin_guard only) is no transition any mode was reviewed for: p3c1, p3c2
+        and p3c3 all refuse it, so it cannot be applied before a mode of its own is reviewed."""
+        plan = stable_skip_plan()
+        self.assertEqual(canonical_digest(resource(plan, GUARD)["change"]["before"]["definition"]), LAUNCH_BREAKER_REVIEWED[GUARD])
+        self.assertEqual(canonical_digest(resource(plan, GUARD)["change"]["after"]["definition"]), STABLE_SKIP_REVIEWED[GUARD])
+        for validate in (G.validate_p3c1, G.validate_p3c2, G.validate_p3c3):
+            with self.assertRaises(G.Rejected, msg=validate.__name__):
+                validate(copy.deepcopy(plan), RENDERED_LIVE, GRANTS, P3C1_READ_BACK)
     def test_exact_plan_passes_with_and_without_allowed_drift(self):
         plan = p3c3_plan()
         result = self.passes(plan)
@@ -4493,8 +4552,9 @@ class P3c3Tests(CutoverCase):
         plan = p3c3_plan()
         for address, main in ((GUARD, P3C1_REVIEWED[GUARD]), (STANDBY, SUPERSEDED_REVIEWED[STANDBY])):
             change = resource(plan, address)["change"]
-            self.assertEqual(canonical_digest(change["before"]["definition"]), main, address)
-            self.assertEqual(canonical_digest(change["after"]["definition"]), LAUNCH_BREAKER_REVIEWED[address], address)
+            # The source also carries #124 (origin_guard), the next transition, which no mode applies yet.
+            self.assertEqual(canonical_digest(without_stable_skip(address, change["before"]["definition"])), main, address)
+            self.assertEqual(canonical_digest(without_stable_skip(address, change["after"]["definition"])), LAUNCH_BREAKER_REVIEWED[address], address)
             live = RENDERED_LIVE["resources"][address]["definition"]
             self.assertEqual(G.p3c3_previous(address, json.loads(live)), json.loads(without_launch_breaker(address, live)), address)
         # Written out, not read from the gate.

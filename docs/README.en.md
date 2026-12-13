@@ -310,7 +310,7 @@ Deployment and operations: [infra/runtime/demo/README.md](../infra/runtime/demo/
 
 - A real payment provider adapter. The gateway is a mock today; before adding a provider, either its replay guarantee for the same idempotency key or a status lookup must be confirmed
 - Revisit Valkey persistence. The sidecar does not persist, so a host replacement or the night stop loses the carts (an accepted Demo limitation)
-- Shortening the time the Elastic IP has no association (deferred as a future improvement)
+- Shortening the time the Elastic IP has no association (#124): code that skips promote-od's 60 s stability wait only when an interruption notice or terminate hook is recorded, the API task has stopped, and the On-Demand host is ready from this start (not applied; the plan gate mode for the apply comes later)
 
 ### Known issues
 
