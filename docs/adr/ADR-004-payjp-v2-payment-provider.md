@@ -2,8 +2,8 @@
 
 <!-- markdownlint-disable MD013 MD060 -->
 
-- Status: Proposed. The direction (option 3, a two-step checkout decided by a server-side status lookup) was approved on 2026-12-12, and test mode confirmed what it relies on (below). Steps 1 to 3 of the delivery plan are stacked Draft PRs (#165, #166, #167), and a local test-mode E2E of them (E1 to E7) passed on 2026-12-13. The provider stays off by default and starts only in a local test setup (Configuration). Nothing is merged or deployed, no live-mode call is made, and no SSM parameter, IAM or Terraform change is made. The mock gateway stays the only provider outside a developer machine.
-- Date: 2026-12-12 (revised the same day: the official OpenAPI specification, the safety contract B1 to B6; revised 2026-12-13: resume, local activation, card only, re-sends refused for the credentials, the local E2E)
+- Status: Proposed. The direction (option 3, a two-step checkout decided by a server-side status lookup) was approved on 2026-12-12, and test mode confirmed what it relies on (below). Steps 1 to 4 of the delivery plan are stacked Draft PRs (#165, #166, #167, #168), and a local test-mode E2E of steps 1 to 3 (E1 to E7) passed on 2026-12-13. Step 4 (B5, B7) is verified against a stub only; no real webhook was received. The provider stays off by default and starts only in a local test setup (Configuration). Nothing is merged or deployed, no live-mode call is made, and no SSM parameter, IAM or Terraform change is made. The mock gateway stays the only provider outside a developer machine.
+- Date: 2026-12-12 (revised the same day: the official OpenAPI specification, the safety contract B1 to B6; revised 2026-12-13: resume, local activation, card only, re-sends refused for the credentials, the local E2E, then B5 as implemented and B7, the call limits)
 - Decision owners: Architect / Backend / Frontend
 - Related: #163; README "計画"; `PaymentGateway`, `CheckoutCoordinator` (T1 to T4), `RefundCoordinator` (R1 to R3)
 
@@ -20,7 +20,7 @@ Checkout and refunds already run against a provider interface, with a determinis
 ## Sources (read 2026-12-12)
 
 - The official OpenAPI specification: <https://docs.pay.jp/v2/openapi.json> (OpenAPI 3.1.0, `info.version` 2.0.0, sha256 `863d3d4f2c9a7a2063291c993cf6411f770158d6cfa7aa8f9d2215309d7e28f5`). It is what <https://docs.pay.jp/v2/api> renders.
-- The v2 guide pages cited in the table.
+- The v2 guide pages cited in the table, and the webhook guide <https://docs.pay.jp/v2/guide/developers/event-webhook> (read 2026-12-13 for B5).
 - A statement found in neither is marked "not stated". That does not mean the feature is missing: it is listed as an open question for test mode.
 
 ## What the specification and the guide say
@@ -152,21 +152,116 @@ A browser callback or a webhook payload alone never marks a payment successful.
 - `already_refunded` / `refund_exceeds_payment` carry no refund id and are not success: the state becomes `BLOCKED`, the list lookup above runs, and an operator decides what it cannot.
 - The existing operator reconcile path stays and runs the same lookups. No operator path sets a payment or refund outcome without provider evidence: the admin order status change refuses `PAYMENT_PENDING` and `REFUND_PENDING`.
 
-### B5. Webhook — `POST /api/webhooks/payjp`
+### B5. Webhook, durable inbox and automatic reconciliation — `POST /api/webhooks/payjp` (#168)
 
-- Compare `X-Payjp-Webhook-Token` in constant time; 401 otherwise.
-- Parse only `id`, `type`, `livemode`, `data.object`, `data.id`. **The raw payload is never stored or logged**: `data` is the resource, and a Payment Flow event carries its `client_secret` (seen in test mode). The same holds for flow lists.
-- `livemode` must equal the configured mode; otherwise the event is recorded as ignored.
-- Durable inbox in the existing database: `event_id` unique, `type`, `object`, `resource_id`, `livemode`, `received_at`, `processed_at`, `attempts`, `last_error`. Insert (an existing `event_id` is a no-op), commit, **then** answer 2xx.
-- Processing runs after the commit: B3 for a flow, B4's lookup for a refund. De-duplication is on insert only, so an event whose processing failed stays unprocessed and is retried, never dropped as a duplicate.
-- Processing is claimed per row (a claim time in the row) so two API tasks during a Spot failover do not both work on it.
-- Recovery without webhooks: a bounded reconciliation pass over open PAY.JP attempts older than a few minutes (B3 by id), and `GET /v2/events?object=payment_flow` from the last processed event. Both use the existing backend and database; no new AWS service.
+A webhook only prompts a lookup. Payments and refunds are decided by the provider's answers to GET requests, through B3's and B4's checks and transactions. Recovery never depends on a webhook arriving.
+
+Receipt (`PayjpWebhookController`, `PayjpWebhookReceiver`):
+
+- The endpoint exists only with `app.payment.provider=payjp`; with the mock the path has no handler (404). Security lets only `POST` on this path through without a JWT.
+- `X-Payjp-Webhook-Token` is checked before the body is read. The SHA-256 digests of both sides are compared with `MessageDigest.isEqual`, so neither the content nor the length of the token shows in the timing. A missing or wrong token, or no configured token, answers 401.
+  - The PAY.JP guide describes one static token per account, with no signature and no rotation. The token is therefore a shared secret, kept in SSM (B6).
+  - The documented source IPs are not used as the check: CloudFront is the origin's only client.
+- The body is limited to 64 KiB, by `Content-Length` and by a bounded read; a larger body answers 413.
+- Only `id`, `type`, `livemode` and `data.id` are read; an id or type outside `[A-Za-z0-9_]` / `[a-z0-9_.]` answers 400. **The payload is never stored or logged**: `data` is the resource, and a Payment Flow event carries its `client_secret` (seen in test mode).
+- Types that can change something: `payment_flow.created`, `payment_flow.succeeded`, `payment_flow.canceled`, `refund.created`, `refund.updated` and `refund.failed`. Other types, and a `livemode` other than the configured mode, are stored as `IGNORED` and never looked up.
+- The event is committed to `payjp_webhook_events` (unique `event_id`), **then** 2xx is answered, with `Cache-Control: no-store`.
+  - A failed commit answers 500, and PAY.JP sends the event again (every 3 minutes, at most 3 times, per its guide).
+  - An event id already stored answers 200 and is stored once, so an answer lost after the commit costs nothing.
+- Stored per event:
+  - the id, type and mode;
+  - `data.id`, as an untrusted hint;
+  - the status (`PENDING`, `DONE`, `IGNORED`, `FAILED`), the attempt count and the next attempt time;
+  - a short reason code, never a message;
+  - the received and processed times.
+
+Processing (`PayjpEventProcessor`, the inbox worker):
+
+- The delivery is never evidence. Two cases need no call:
+  - the hinted resource is held by a settled attempt (its order is only finalised, which needs no provider);
+  - a `created` event names a flow an attempt already holds.
+- Otherwise PAY.JP's own copy is read (`GET /v2/events/{id}`). An unknown id is `IGNORED` (`event_not_found`); a copy with another mode, type, object or resource than the delivery is `IGNORED` (`event_mismatch`, `livemode`). The resource id is taken from the copy.
+- A flow:
+  - The attempt holding it is decided by B3's lookup and checks; T2 and T3 are unchanged.
+  - A flow no attempt holds is looked up and tied to an open attempt by the create key in its metadata, because the attempt id alone repeats across databases. It is stored through the fence a create answer goes through, never handed out, and never cancelled: a closed unpaid flow is left alone.
+- A refund:
+  - It is tied to the attempt holding its id, or else through the refund's metadata: the attempt id and the request key.
+  - Then B4's lookups alone run: the refund by its id, or ours on the flow when a request was sent. **Nothing is sent, not even with the stored key.**
+- Anything else, such as an unknown order or another database or test run, is `IGNORED` (`not_ours`).
+- An undecided event stays `PENDING` and is retried 30 s × 2ⁿ apart, up to 1 h. After 8 attempts it is `FAILED`, left for an operator, with an ERROR log.
+
+Automatic reconciliation (`ReconciliationJobs.reconcileOpenAttempts`) runs whether or not any webhook arrived. Its candidates are PAY.JP attempts older than 2 minutes, with fewer than 12 checks, whose next check is due:
+
+- open payment attempts (`PENDING`, `TIMEOUT`) holding a flow, or whose create was sent: `PAYMENT_PENDING`, an unknown create outcome, a flow id never stored;
+- settled payment attempts whose order is still `PAYMENT_PENDING` (T3 failed after T2);
+- unsettled refund attempts (`PENDING`, `UNKNOWN`) holding a refund id, or whose request was sent: `REFUND_PENDING`, `REFUND_UNKNOWN`;
+- settled refund attempts, the newest of their order, whose order is still `REFUND_PENDING` (R3 failed after R2).
+
+Rules for every check:
+
+- GET only: a flow, the flow list for a lost create (`allowCancel=false`), a refund, or the refund list.
+- No create, cancel or refund request, and no new idempotency key.
+- Nothing is failed, and no stock is returned, because of elapsed time. A terminal attempt is only finalised, never reopened.
+- An attempt never sent has nothing to find and is left to the customer's cancel or a person's request.
+- After 12 checks (2 min × 2ⁿ apart, up to 6 h; about 1.5 days of runtime), the attempt is left for the customer or an operator, with an ERROR log.
+
+Claims and recovery:
+
+- Every event and every check is claimed in the database before any work. A conditional `UPDATE` counts the attempt and moves the next time ahead, on the database clock, only if the count read is still current.
+  - Of two API tasks during a Spot failover, one claims.
+  - A process that dies mid-work leaves the item to be retried after its delay.
+  - Nothing loops.
+- PAY.JP stops after 3 retries (about 9 minutes). A payment made during the nightly or weekend stop, or in a failover gap, is found by the reconciliation pass after the next start.
+- The jobs run on Spring's single scheduler thread with a fixed delay: the inbox every 30 s, the reconciliation every 60 s, the first run 60 s after startup. `app.payment.payjp.jobs.enabled` switches them (on by default, off in tests).
 
 ### B6. Secrets
 
 - `client_secret`: not stored, not logged, not put in a URL by us (`include_client_secret=false`), returned with `Cache-Control: no-store`, never sent back to our API. If a redirect still carries it, the return page removes the query with `history.replaceState` before rendering and sets `Referrer-Policy: no-referrer`. Today the Demo CloudFront has no access logging and the Store has no analytics; enabling either later must exclude this route's query.
 - Secret key and webhook token: SSM SecureString referenced by the ECS task definition's `secrets` (the pattern already used for `APP_AUTH_JWT_SECRET` and `DB_PASSWORD`), names proposed `/ec-portfolio/demo/payjp/secret-key` and `/ec-portfolio/demo/payjp/webhook-token`. The adapter refuses to start if the key prefix does not match the configured mode (`sk_test_` for test). Creating them and the execution role grant need their own approval.
 - Only the public key (`pk_`) is in the frontend build. Tests, logs, issues and PRs never contain a key, a token or a `client_secret`.
+
+### B7. Provider call limits (#168)
+
+Fixed one-minute windows in Valkey: `INCR`, and `PEXPIRE` on the first count, in one Lua script, with the window in the key.
+
+| Limit | Counted per | Default | Paths |
+|---|---|---|---|
+| Customer | user | 20 a minute | checkout start, payment-status, resume, cancel, a customer's refund retry and reconcile |
+| Operator | order | 6 a minute | the admin refund reconcile |
+| Flow scan | attempt | 1 a minute | the flow list scan for a lost create (3 pages at most) |
+| Automatic | all API tasks | 15 items a minute | the inbox worker and the reconciliation |
+| Provider lookups | all API tasks | 120 GET a minute | every PAY.JP GET: flow, flow list, refund, refund list, event |
+
+- The count lives in Valkey, so neither a restart nor a second task resets it.
+- Any Valkey failure refuses the call (fail closed). A customer then gets 429 `TOO_MANY_REQUESTS`, which the store shows as its "unknown, check later" view; the jobs stop for that run.
+- Requests that move money (create, cancel, refund) never count against the lookup budget: they are sent after their send claim. A new refund request is not limited, because R1 opens one per order.
+- One run handles at most 5 events, 5 payment attempts and 5 refund attempts, one at a time.
+
+Expected PAY.JP calls (estimates, not measured under load):
+
+| Case | Calls |
+|---|---|
+| A card payment | create 1, payment-status GET 1, resume GET 0 or 1 |
+| Its webhook | none when the browser settled the payment first; otherwise event GET + flow GET = 2 |
+| An admin refund | flow GET + refund POST = 2; its refund webhooks usually none |
+| An abandoned flow | at most 12 GETs, 2, 4, 8 ... minutes apart, up to 6 h |
+| A lost create | up to 3 list pages per check, at most one scan per attempt a minute |
+| The jobs at most | 15 items a minute × up to 4 calls ≈ 60 GET a minute, within the 120 GET budget for all GETs |
+
+PAY.JP's own rate limits were not checked in this step; they are checked before Demo activation.
+
+### Demo activation: AWS follow-ups (not done; each needs its own approval)
+
+- CloudFront: a behavior for `/api/webhooks/payjp` to the API origin, with:
+  - `CachingDisabled`, and `POST` among the allowed methods;
+  - an origin request policy that forwards `X-Payjp-Webhook-Token`;
+  - the existing origin-verify header, so the API stays reachable only through CloudFront.
+- The store's CSP: `https://js.pay.jp` for scripts and frames, and `https://api.pay.jp` for connections. The exact directives are confirmed against the payments.js documentation first.
+- SSM SecureString `/ec-portfolio/demo/payjp/secret-key` and `/ec-portfolio/demo/payjp/webhook-token`, referenced by the task definition's `secrets`. The execution role is granted exactly these names (B6).
+- The webhook URL in the PAY.JP dashboard (test mode), and the webhook token copied from it into SSM.
+- `PayjpProperties.checked` still refuses the `demo` profile. Lifting that is a code change with its own review.
+- The night and weekend stop and the Spot / On-Demand failover stay as they are. The reconciliation pass recovers what PAY.JP's retries miss, so webhook receipt is not needed for recovery. The estimated EIP gap of a failover (about 1.5 minutes) is within PAY.JP's retry window.
+- Optional: a CloudWatch Logs metric filter on the ERROR lines for `FAILED` events and exhausted checks.
 
 ### Configuration
 
@@ -182,7 +277,7 @@ A browser callback or a webhook payload alone never marks a payment successful.
 
 ### Database
 
-One migration per step: V16 for the attempt columns (#165), V17 for the refund attempt columns (#166), and a later one for the webhook inbox. Cognito's open PRs take V14 and V15, and Flyway refuses an out-of-order version, so the numbers are confirmed when each is merged.
+One migration per step: V16 for the attempt columns (#165), V17 for the refund attempt columns (#166), and V18 for the webhook inbox and the reconciliation columns (`reconcile_checks`, `reconcile_next_at`) (#168). Cognito's open PRs take V14 and V15, and Flyway refuses an out-of-order version, so the numbers are confirmed when each is merged.
 
 ## Open questions and their state
 
@@ -213,7 +308,7 @@ Observed test-mode behaviour is recorded apart from what the documentation guara
 1. Backend: the REST client, B2 step 1, B3 step 2, B1 mapping (mock path unchanged) — Draft PR #165
 2. Backend: B4 full refunds, and lookup-based recovery of unknown creates and refunds — Draft PR #166
 3. Frontend: payments.js, 3-D Secure return, duplicate-click guard, pending and reload recovery (resume), local test-mode activation — Draft PR #167; local E2E E1 to E7 passed 2026-12-13
-4. Webhook inbox and processing, and the periodic reconciliation pass (B5)
+4. Webhook inbox and processing, the automatic reconciliation pass (B5), and the provider call limits (B7) — Draft PR #168
 
 ## Consequences
 
