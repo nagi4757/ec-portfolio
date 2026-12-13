@@ -1005,6 +1005,12 @@ export async function adoptRun(m,{tickDoc=readDoc('origin-guard'),childDoc=readD
  const hook=m.o.midHook;m.o.midHook=async(state,x)=>{if(hook)await hook(state,x);if(promote&&state==='ReadOdPromotion'&&!x.promoted){x.promoted=true;if(!keepStale)delete x.o.staleEni;x.promotion=await guardPromote(x)}};
  const child=await replay(childDoc,m,JSON.parse(request.args.Input),3000,'adopt-child');m.o.midHook=hook;return {tick,child,from};
 }
+// #141: degraded after a failed adoption with the day's starts spent and the On-Demand host stopped, the address unheld, and a
+// new healthy Spot of the group with a valid attestation that has not moved the address to itself.
+export const unheldSpotSpentStarts=async()=>{const m=unheldOd({day:{starts:{N:'3'}}});m.o.failures={Associate:Array.from({length:8},()=>staleEniError(SPOT_ENI))};
+  await adoptRun(m,{keepStale:true});m.now+=1800000;await adoptRun(m);m.o.odState='stopped';delete m.o.failures;m.now+=1800000;
+  m.o.spots=[SPOT];m.o.desired=1;delete m.o.staleEni;m.o.spotState='running';
+  m.store.set('ready#'+SPOT,{pk:{S:'ready#'+SPOT},instanceId:{S:SPOT},sha:{S:vars.expected_image_sha},taskDefinition:{S:TD},readyAt:{N:String(m.now-1000)},validUntil:{N:String(m.now+600000)}});return m};
 async function eipRetryAdoptTests(test){
  const od=OD,dayKey='day#2026-10-21',guard=readDoc('origin-guard'),standby=readDoc('od-standby');
  const calls=(m,state)=>m.calls.filter(x=>x.state===state).length,seen=(m,state)=>m.trace.filter(x=>x===state).length;
@@ -1120,23 +1126,76 @@ async function eipRetryAdoptTests(test){
   const {child,from}=await adoptRun(m,{keepStale:true});assert.equal(child.status,'FAIL');assert.ok(calls(m,'Associate')>1,'the promotion retried');assert.equal(mode(m),'degraded');assert.equal(day(m).adopts.N,'1');assert.equal(day(m).starts.N,'3');assert.equal(ops(m,'startInstances',from),0);
   m.now+=1800000;const next=await adoptRun(m);assert.equal(next.child,undefined);assert.ok(odStopRequested(m,next.from));
   m.o.odState='stopped';const prep=await replay(standby,m,{trigger:'manual',scheduledTime:'manual-after-promotion-stop',action:'prepare'},1500);assert.equal(prep.status,'FAIL');assert.equal(ops(m,'startInstances'),0);assert.equal(day(m).starts.N,'3')});
- // #141: after that stop the origin can come back to Spot the same day only through a new Spot host. A healthy, attested Spot
- // of the group that has moved the address to itself (ec-portfolio-spot-eip-promotion.service, once after InService) is
- // recovered by the next tick (RecoverObserved), with no start; one that has not moved it is not promoted by the guard: the
- // tick asks for a prepare, which the spent starts refuse, so the address stays unheld. Both held here, as found.
- const spentAfterFailedAdoption=async()=>{const m=unheldOd({day:{starts:{N:'3'}}});m.o.failures={Associate:Array.from({length:8},()=>staleEniError(SPOT_ENI))};
-  await adoptRun(m,{keepStale:true});m.now+=1800000;await adoptRun(m);m.o.odState='stopped';delete m.o.failures;m.now+=1800000;
-  m.o.spots=[SPOT];m.o.desired=1;delete m.o.staleEni;m.o.spotState='running';
-  m.store.set('ready#'+SPOT,{pk:{S:'ready#'+SPOT},instanceId:{S:SPOT},sha:{S:vars.expected_image_sha},taskDefinition:{S:TD},readyAt:{N:String(m.now-1000)},validUntil:{N:String(m.now+600000)}});return m};
+ // #141: after that stop the address is unheld and the day's starts are spent. A new healthy, attested Spot of the group that
+ // has moved the address to itself (ec-portfolio-spot-eip-promotion.service, once after InService) is recovered by the next
+ // tick (RecoverObserved). One that has not moved it is promoted by the tick in place of the prepare the starts refuse
+ // (promote_unheld_spot): the same PromotionPolicy, lease, stable snapshot and fence, and no start.
+ const spentAfterFailedAdoption=unheldSpotSpentStarts;
  await test('#141 starts spent after a failed adoption: a new healthy Spot that took the address is recovered to spot-active by the next tick, with no start',async()=>{const m=await spentAfterFailedAdoption();m.o.holder=SPOT;
   const from=m.writes.length,t=await replay(guard,m,{trigger:'manual',scheduledTime:'manual-141-spot-holder',intent:'reconcile'},2000,'t141-holder');
   assert.equal(t.status,'PASS',m.trace.slice(-8).join(','));assert.ok(m.trace.includes('RecoverObserved'));assert.equal(mode(m),'spot-active');assert.equal(m.store.get('promotion').holder.S,SPOT);
   assert.equal(ops(m,'startInstances',from),0);assert.equal(day(m).starts.N,'3');assert.ok(!m.store.has('lock#runtime'))});
- await test('#141 starts spent after a failed adoption: a new healthy Spot that has not taken the address is not promoted by the guard; the tick asks only for a prepare, which is refused',async()=>{const m=await spentAfterFailedAdoption();
-  const from=m.writes.length,t=await replay(guard,m,{trigger:'manual',scheduledTime:'manual-141-unheld',intent:'reconcile'},1500,'t141-unheld');assert.equal(t.status,'PASS');
-  const children=m.writes.slice(from).filter(x=>x.operation==='startExecution').map(x=>JSON.parse(x.args.Input));
-  assert.deepEqual(children.map(x=>x.action),['prepare']);assert.ok(!children.some(x=>x.intent==='promote-spot'));assert.ok(!m.trace.includes('RecoverObserved'));assert.equal(mode(m),'degraded');
-  const prep=await replay(standby,m,children[0],1500);assert.equal(prep.status,'FAIL');assert.equal(ops(m,'startInstances',from),0);assert.equal(day(m).starts.N,'3');assert.equal(m.o.holder,'')});
+ // The trace is shared by every run on the fixture, so these read only the run under test.
+ const tr=m=>m.trace.slice(m.t141??0);
+ const tick141=(m,label,input={})=>(m.t141=m.trace.length,replay(guard,m,{trigger:'manual',scheduledTime:'manual-141-'+label,intent:'reconcile',...input},2000,'t141-'+label));
+ const children141=(m,from)=>m.writes.slice(from).filter(x=>x.operation==='startExecution').map(x=>JSON.parse(x.args.Input));
+ const associatesSince=(m,c0)=>m.calls.slice(c0).filter(x=>x.state==='Associate').length;
+ const promotedUnheld=(m,t,from,c0,associates=1)=>{assert.equal(t.status,'PASS',tr(m).slice(-8).join(','));assert.ok(tr(m).includes('RecoverUnheld'));assert.ok(!tr(m).includes('RecoverObserved'));
+  assert.equal(associatesSince(m,c0),associates);assert.equal(m.o.holder,SPOT);assert.equal(mode(m),'spot-active');assert.equal(m.store.get('promotion').holder.S,SPOT);
+  assert.deepEqual(children141(m,from),[],'no prepare and no other child');assert.equal(ops(m,'startInstances',from),0);assert.equal(day(m).starts.N,'3');assert.ok(!m.store.has('lock#runtime'))};
+ const preparedInstead=(m,t,from,c0)=>{assert.equal(t.status,'PASS',tr(m).slice(-8).join(','));assert.ok(!tr(m).includes('RecoverUnheld'));assert.equal(associatesSince(m,c0),0);assert.equal(m.o.holder,'');
+  assert.deepEqual(children141(m,from).map(x=>x.action),['prepare'],'the prepare it asked for before');assert.equal(m.store.get('promotion')?.holder?.S===SPOT&&m.store.get('promotion').at.N>=String(m.now),false)};
+ await test('#141 A: a new healthy, attested Spot that has not taken the address is promoted by the next tick, with the starts spent and no start',async()=>{const m=await spentAfterFailedAdoption();
+  const from=m.writes.length,c0=m.calls.length,t=await tick141(m,'unheld');promotedUnheld(m,t,from,c0);assert.ok(tr(m).includes('UnheldSpotPolicy'));
+  const associate=m.calls.slice(c0).find(x=>x.state==='Associate');assert.equal(associate.args.InstanceId,SPOT)});
+ await test('#141 A: in spot-active an unheld address goes to the healthy, attested Spot instead of a prepare',async()=>{const m=await spentAfterFailedAdoption();m.store.get('mode').state.S='spot-active';day(m).starts.N='3';
+  const from=m.writes.length,c0=m.calls.length,t=await tick141(m,'spot-active');promotedUnheld(m,t,from,c0)});
+ const refused=[
+  ['no attestation',m=>m.store.delete('ready#'+SPOT)],
+  ['an expired attestation',m=>{m.store.get('ready#'+SPOT).validUntil.N=String(m.now-1)}],
+  ['an attestation of another image',m=>{m.store.get('ready#'+SPOT).sha.S='0'.repeat(40)}],
+  ['an attestation of another task definition',m=>{m.store.get('ready#'+SPOT).taskDefinition.S=TD.replace(':42',':41')}],
+  ['an attestation of another instance',m=>{m.store.get('ready#'+SPOT).instanceId.S='i-0000000000000000b'}],
+  ['an interruption notice recorded',m=>m.store.set('instance#'+SPOT,{pk:{S:'instance#'+SPOT},interruptionAt:{N:String(m.now-60000)}})],
+  ['a terminating record',m=>m.store.set('instance#'+SPOT,{pk:{S:'instance#'+SPOT},terminatingAt:{N:String(m.now-60000)}})],
+  ['a rebalance recommendation in the last 30 minutes',m=>m.store.set('instance#'+SPOT,{pk:{S:'instance#'+SPOT},rebalanceAt:{N:String(m.now-1799000)}})],
+  ['a launch less than 60 s ago',m=>{m.o.spotLaunchAt=m.now-59000}],
+  ['two promotions in the last 30 minutes',m=>m.store.set('promotion',{pk:{S:'promotion'},holder:{S:OD},target:{S:OD},at:{N:String(m.now-60000)},day:{S:'2026-10-21'},dayMoves:{N:'2'},times:{L:[{N:String(m.now-1700000)},{N:String(m.now-60000)}]}})],
+  ['six promotions today',m=>m.store.set('promotion',{pk:{S:'promotion'},holder:{S:OD},target:{S:OD},at:{N:String(m.now-3600000)},day:{S:'2026-10-21'},dayMoves:{N:'6'},times:{L:[]}})],
+  ['two healthy Spots in the group',m=>{m.o.spots=[SPOT,'i-0000000000000000b'];m.o.desired=2}],
+  ['a Spot with another instance profile',m=>{m.o.badSpotProfile=true}],
+  ['a Spot that is not running',m=>{m.o.spotState='stopping'}],
+  ['a Spot still Pending in the group',m=>{m.o.spotNeverReady=true}],
+ ];
+ for(const[label,edit]of refused)await test('#141 A refuses '+label+': the tick asks for the prepare as before and moves nothing',async()=>{const m=await spentAfterFailedAdoption();edit(m);
+  const from=m.writes.length,c0=m.calls.length,t=await tick141(m,label.replace(/[^a-z0-9]+/g,'-'));preparedInstead(m,t,from,c0)});
+ await test('#141 A refuses outside the prepare window (21:40 JST and the weekend): nothing is promoted',async()=>{for(const at of ['2026-10-21T12:40:00.000Z','2026-10-24T03:00:00.000Z']){const m=await spentAfterFailedAdoption();m.now=Date.parse(at);
+   m.store.get('ready#'+SPOT).validUntil.N=String(m.now+600000);m.o.spotLaunchAt=m.now-1800000;const key='day#'+new Date(m.now+32400000).toISOString().slice(0,10);if(key!==dayKey){m.store.set(key,{...day(m),pk:{S:key}})}
+   const c0=m.calls.length,t=await tick141(m,'window-'+at.slice(0,10));assert.ok(!tr(m).includes('RecoverUnheld'),at);assert.equal(associatesSince(m,c0),0,at);assert.equal(m.o.holder,'',at);assert.notEqual(t.status,undefined)}});
+ await test('#141 A refuses the Spot an interruption warning names: that event never promotes it',async()=>{const m=await spentAfterFailedAdoption();
+  m.t141=m.trace.length;const c0=m.calls.length,t=await replay(guard,m,guardSignal(m,'EC2 Spot Instance Interruption Warning',SPOT),2000,'t141-notice');assert.ok(!tr(m).includes('RecoverUnheld'),tr(m).slice(-8).join(','));assert.equal(associatesSince(m,c0),0);assert.equal(m.o.holder,'');assert.notEqual(t.status,undefined)});
+ await test('#141 A under maintenance: the run is not armed and writes nothing',async()=>{const m=await spentAfterFailedAdoption();m.store.set('maintenance',{pk:{S:'maintenance'}});
+  const from=m.writes.length,t=await tick141(m,'maintenance');assert.equal(t.status,'FAIL');assert.ok(!tr(m).includes('UnheldSpot'));assert.equal(m.writes.length,from)});
+ // Races with the Spot host's own promotion and with another holder, after the tick's decision and before its association.
+ await test('#141 A race: the Spot host promotes itself after the decision; the run records it with no second association',async()=>{const m=await spentAfterFailedAdoption();m.o.midHook=async(state,x)=>{if(state==='ReReadTarget')x.o.holder=SPOT};
+  const from=m.writes.length,c0=m.calls.length,t=await tick141(m,'self-before-stable');promotedUnheld(m,t,from,c0,0);assert.ok(tr(m).includes('AssociationNeeded'))});
+ await test('#141 A race: the Spot host promotes itself between the stable read and the association; the association names the same Spot',async()=>{const m=await spentAfterFailedAdoption();m.o.midHook=async(state,x)=>{if(state==='FenceAssociate')x.o.holder=SPOT};
+  const from=m.writes.length,c0=m.calls.length,t=await tick141(m,'self-before-associate');promotedUnheld(m,t,from,c0,1);assert.equal(m.calls.slice(c0).find(x=>x.state==='Associate').args.InstanceId,SPOT)});
+ const OTHER_SPOT='i-0000000000000000b';
+ for(const[label,take]of [['the On-Demand host',x=>{x.o.holder=OD}],['another Spot of the group, launched and promoted by itself',x=>{x.o.spots=[SPOT,OTHER_SPOT];x.o.desired=2;x.o.holder=OTHER_SPOT}]])await test('#141 A race: '+label+' holds the address by the stable read; the run releases with no move and no write',async()=>{const m=await spentAfterFailedAdoption();const holder=label.startsWith('the On')?OD:OTHER_SPOT;m.o.midHook=async(state,x)=>{if(state==='ReReadTarget')take(x)};
+  const from=m.writes.length,c0=m.calls.length,t=await tick141(m,'taken-'+holder);assert.equal(t.status,'PASS',tr(m).slice(-8).join(','));assert.equal(associatesSince(m,c0),0);assert.equal(m.o.holder,holder);assert.equal(mode(m),'degraded');
+  assert.deepEqual(m.writes.slice(from).filter(x=>x.key&&x.key!=='lock#runtime'&&!x.key.startsWith('run#')).map(x=>x.key),[],'only the lease and the run record');assert.ok(!m.store.has('lock#runtime'))});
+ await test('#141 A race: an instance outside the group holds the address by the stable read; the snapshot gate fails closed with no move',async()=>{const m=await spentAfterFailedAdoption();m.o.midHook=async(state,x)=>{if(state==='ReReadTarget')x.o.holder=OTHER_SPOT};
+  const c0=m.calls.length,t=await tick141(m,'taken-outside');assert.equal(t.status,'FAIL');assert.ok(tr(m).includes('StableSnapshotGate'));assert.ok(!tr(m).includes('StableTarget'));assert.equal(associatesSince(m,c0),0);assert.equal(m.o.holder,OTHER_SPOT);assert.equal(mode(m),'degraded');assert.ok(!m.store.has('lock#runtime'))});
+ await test('#141 A race: an interruption notice recorded after the decision; the stable policy refuses, nothing moves and the mode is left as it was',async()=>{for(const state of ['degraded','spot-active']){const m=await spentAfterFailedAdoption();m.store.get('mode').state.S=state;
+   m.o.midHook=async(st,x)=>{if(st==='ReReadTarget')x.store.set('instance#'+SPOT,{pk:{S:'instance#'+SPOT},interruptionAt:{N:String(x.now)}})};
+   const c0=m.calls.length,t=await tick141(m,'notice-'+state);assert.equal(t.status,'FAIL');assert.equal(associatesSince(m,c0),0);assert.equal(m.o.holder,'');assert.equal(mode(m),state);assert.ok(!m.store.has('lock#runtime'))}});
+ await test('#141 A static: the pre-lease policy is PromotionPolicy, just before the prepare it replaces, falling back to it; reads fail to Failure',()=>{const st=guard.States;
+  assert.equal(st.UnheldSpotPolicy.Choices.length,1);assert.equal(st.UnheldSpotPolicy.Choices[0].Condition,st.PromotionPolicy.Choices[0].Condition);assert.equal(st.UnheldSpotPolicy.Choices[0].Next,'RecoverUnheld');assert.equal(st.UnheldSpotPolicy.Default,'BootstrapPrepare');
+  const c=st.Reconcile.Choices,i=c.findIndex(x=>x.Next==='UnheldSpot');assert.equal(c[i+1].Next,'BootstrapPrepare');assert.equal(c.filter(x=>x.Next==='UnheldSpot').length,1);
+  for(const n of ['ReadUnheldReady','ReadUnheldRecord','ReadUnheldPromotion'])assert.deepEqual(st[n].Catch.map(x=>x.Next),['Failure'],n);
+  assert.equal(st.RecoverUnheld.Next,'PromotionPolicy');assert.deepEqual(st.StablePromotionPolicy.Choices.map(x=>x.Next),['AbortOdMode','Release','StableTarget']);assert.match(st.StablePromotionPolicy.Choices[1].Condition,/unheld-spot/);
+  for(const name of ['day-open','ready-check','day-close','od-standby'])assert.ok(!JSON.stringify(readDoc(name)).includes('unheld-spot'),name)});
  await test('P1 a request that no longer qualifies (standby-hold) ends with no lease and no write',async()=>{const m=unheldOd({hold:true});const {tick,child,from}=await adoptRun(m);assert.equal(tick.status,'PASS');assert.equal(child.status,'PASS');assert.equal(m.trace.at(-1),'AdoptDeclined');
   assert.equal(m.writes.slice(from).filter(x=>x.key&&x.key!=='lock#runtime'&&!x.key.startsWith('run#')).length,0,'only the tick\'s own lease and run record');assert.equal(mode(m),'degraded');assert.equal(day(m).adopts,undefined)});
  await test('P1 an adoption request goes nowhere else: in od-active it is declined, never refreshed, failed back or stopped',async()=>{const m=unheldOd();m.store.get('mode').state.S='od-active';m.o.holder=od;delete m.o.staleEni;const r=await replay(standby,m,{trigger:'manual',scheduledTime:'manual-stale-adopt',action:'supervise',reason:'unheld-od-adopt'},1500);

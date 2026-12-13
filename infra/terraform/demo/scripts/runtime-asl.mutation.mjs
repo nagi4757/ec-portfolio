@@ -2,6 +2,7 @@
 // Offline mutations execute real generated JSONata and the strict fixture's atomic DynamoDB condition interpreter.
 import assert from 'node:assert/strict';
 import {launchDocs,noon1210,failuresOnly,churn,graceFixture,superviseNow,launchRun,odActiveAt,jst,LAUNCH_DAY,scaledIn,resumedSpot,racing,racingTick,raceWhile,unobserved} from './runtime-asl.test.mjs';
+import {unheldSpotSpentStarts} from './runtime-asl.test.mjs';
 import {bootingOd,odRunningEvent,proofRequested,failbackChild,failbackInput,odStopRequested,failbackParent,failbackParentInput,readDoc,fixture,transform,evaluate,contract,vars,replay,caughtResponseLossFixture,notReady,readyResult,hostFailure,prepareFixture,prepareInput,sent,afterFirstRead,raceSpot,raceFixture,guardSignal,guardPromote,foreignLease,QUIESCE,orphanFixture,reconcile,awsWrites,crossedClose,failingRun,racingPrepares,closeFixture,closeInput,runClose,closing,lostResponse,handoff,odHeldClose,closeHandoff,handoffDecisions,LEASE_HANDOFF,RDS_START_PENDING,rdsStart,rdsPolls,recoveredPromotion,spotRecovered,readers,readerRun,guardNotice,preparesSent,peerFixture,guardPrepare,lateDuplicate,preparing,withHook,interruptedSpot,odStateEvent,guardHealth,failingRefresh,promoteOdChild,promoteOdInput,staleEniError,accessDeniedError,ec2Cause,SPOT_ENI,unheldOd,unheldOdAt,adoptRun,adoptRequested,failbackReady,supersededRefresh,cancelCause} from './runtime-asl.test.mjs';
 const fixed=Date.parse('2026-10-21T09:00:00.000Z'),SPOT='i-00000000000000002';
 const owner='arn:aws:states:ap-northeast-1:111111111111:execution:MOCK:test',token='MOCK-token',until=fixed+8880000;
@@ -413,6 +414,25 @@ await behavioral('approval-reset-no-write','origin-guard',()=>fixture({mode:md()
  await p0p1('ec2exception-uncaught',replay1209,({guard})=>{guard.States.Associate.Catch.splice(1,1)});
  await p0p1('catch-assign-dropped',replay1209,({guard})=>{delete guard.States.Associate.Catch[1].Assign});
  await p0p1('retry-skips-snapshot',async({guard})=>{const m=promoteOdChild({failures:[staleEniError(SPOT_ENI,{applied:true})]});await promote(guard,m);return calls(m,'Associate')!==1},({guard})=>{guard.States.WaitRetryAssociate.Next='FenceAssociate'});
+ // #141 A: a healthy Spot promoted to an unheld address in place of the prepare. Each mutant must either move the address
+ // where the control does not, or lose the prepare the control still asks for.
+ {
+  const OTHER='i-0000000000000000b';
+  const unheldTick=async(guard,edit)=>{const m=await unheldSpotSpentStarts();edit?.(m);const from=m.writes.length,c0=m.calls.length;await replay(guard,m,{trigger:'manual',scheduledTime:'manual-141-mutation',intent:'reconcile'},2000);return {m,from,c0}};
+  const moved=x=>x.m.calls.slice(x.c0).some(c=>c.state==='Associate');
+  const lostPrepare=x=>!x.m.writes.slice(x.from).some(w=>w.operation==='startExecution'&&JSON.parse(w.args.Input).action==='prepare');
+  const unheldChoice=d=>d.States.Reconcile.Choices.find(c=>c.Next==='UnheldSpot');
+  const healthy="$group.Instances[LifecycleState='InService' and HealthStatus='Healthy']";
+  await p0p1('unheld-two-spots',async({guard})=>moved(await unheldTick(guard,m=>{m.o.spots=[SPOT,OTHER];m.o.desired=2})),({guard})=>swap(unheldChoice(guard),`$count(${healthy})=1 and `,''));
+  await p0p1('unheld-window',async({guard})=>moved(await unheldTick(guard,m=>{m.now=Date.parse('2026-10-21T12:40:00.000Z');m.store.get('ready#'+SPOT).validUntil.N=String(m.now+600000);m.o.spotLaunchAt=m.now-1800000})),({guard})=>swap(unheldChoice(guard),' and '+PREPARE_WINDOW_TEXT,''));
+  await p0p1('unheld-mode',async({guard})=>moved(await unheldTick(guard,m=>{m.store.get('mode').state.S='od-active'})),({guard})=>swap(unheldChoice(guard),"$mode.state.S in ['spot-active','degraded']","true"));
+  await p0p1('unheld-running',async({guard})=>lostPrepare(await unheldTick(guard,m=>{m.o.spotState='stopping'})),({guard})=>swap(unheldChoice(guard),`$instances[InstanceId=${healthy}[0].InstanceId][0].State.Name='running'`,'true'));
+  await p0p1('unheld-profile',async({guard})=>lostPrepare(await unheldTick(guard,m=>{m.o.badSpotProfile=true})),({guard})=>swap(unheldChoice(guard),`$instances[InstanceId=${healthy}[0].InstanceId][0].IamInstanceProfile.Arn='${vars.spot_instance_profile_arn}'`,'true'));
+  await p0p1('unheld-fallback',async({guard})=>lostPrepare(await unheldTick(guard,m=>m.store.delete('ready#'+SPOT))),({guard})=>{guard.States.UnheldSpotPolicy.Default='RecoverUnheld'});
+  await p0p1('unheld-policy-drift',async({guard})=>lostPrepare(await unheldTick(guard,m=>{m.store.get('ready#'+SPOT).validUntil.N=String(m.now-1)})),({guard})=>swap(guard.States.UnheldSpotPolicy,'$number($ready.validUntil.N)>$millis()','true'));
+  await p0p1('unheld-stable-guard',async({guard})=>moved(await unheldTick(guard,m=>{m.o.midHook=async(st,x)=>{if(st==='ReReadTarget')x.o.holder=vars.od_instance_id}})),({guard})=>{const c=guard.States.StablePromotionPolicy.Choices,i=c.findIndex(x=>x.Condition.includes('unheld-spot'));assert.ok(i>0);c.splice(i,1)});
+  await p0p1('unheld-stable-guard-target',async({guard})=>moved(await unheldTick(guard,m=>{m.o.midHook=async(st,x)=>{if(st==='ReReadTarget'){x.o.spots=[SPOT,OTHER];x.o.desired=2;x.o.holder=OTHER}}})),({guard})=>swap(guard.States.StablePromotionPolicy.Choices.find(x=>x.Condition.includes('unheld-spot')),"$not($holder in ['', $target])","$not($holder in ['', $target, '"+OTHER+"'])"));
+ }
 
  // P1: the adoption.
  const adopted=m=>day(m)?.adopts?.N==='1';

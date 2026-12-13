@@ -315,6 +315,7 @@ Deployment and operations: [infra/runtime/demo/README.md](../infra/runtime/demo/
 ### Known issues
 
 - While the On-Demand host serves after a Spot interruption, the Spot launch loop breaker of `od-standby` (`CoolSpot`) also terminates healthy Spot hosts that launched successfully, which delays the return to Spot. It counts successful launches like failures, and its 60-minute cooldown is 90 minutes in practice (seen on 2026-12-09 and 2026-12-10; the service continued on the On-Demand host with no manual step). The fix is in review and not applied to AWS ([#154](https://github.com/nagi4757/ec-portfolio/issues/154)).
+- If the Spot host's one Elastic IP self-promotion after launch fails, `origin-guard` does not promote that Spot even when it is healthy and ready, and the address stays associated with no host until an On-Demand start (prepare). On a day whose three starts are used, the API is absent until a manual promotion or `day-close` at 22:00 (found by replay, not seen in production). The fix is in review and not applied to AWS ([#141](https://github.com/nagi4757/ec-portfolio/issues/141)).
 
 Other open work is tracked in [GitHub Issues](https://github.com/nagi4757/ec-portfolio/issues).
 

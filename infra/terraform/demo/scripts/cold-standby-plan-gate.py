@@ -322,6 +322,7 @@ USAGE = ("usage: cold-standby-plan-gate.sh p3a <saved.tfplan> <plan.json> <appro
          "       cold-standby-plan-gate.sh p3c1 <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>\n"
          "       cold-standby-plan-gate.sh p3c2 <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>\n"
          "       cold-standby-plan-gate.sh p3c3 <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>\n"
+         "       cold-standby-plan-gate.sh p3c4 <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>\n"
          "       cold-standby-plan-gate.sh cognito <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>\n"
          "       cold-standby-plan-gate.sh verify <saved.tfplan> <saved-plan-sha256> <source-commit>")
 
@@ -1520,6 +1521,31 @@ def validate_p3c1(plan, rendered, grants, read_back, ignores=None):
             "desired_image_sha": desired["value"], "desired_version": desired["version"],
             "scope": "saved-plan gate only; apply still requires separate approval"}
 
+# P3-c4 (#141) changes origin_guard alone, on the definition P3-c3 left: with the address held by no instance, the one
+# healthy Spot of the group is promoted in place of the prepare when PromotionPolicy accepts it. It adds these states, one
+# branch of Reconcile just before the prepare (to UnheldSpot) and one branch of StablePromotionPolicy, after the promote-od
+# recovery (to Release), and nothing else.
+P3C4_GUARD = P3C1_GUARD
+P3C4_READS = (("ReadUnheldReady", "{% 'ready#' & $target %}", "ready", "ReadUnheldRecord"),
+              ("ReadUnheldRecord", "{% 'instance#' & $target %}", "instanceRecord", "ReadUnheldPromotion"),
+              ("ReadUnheldPromotion", "promotion", "promotion", "UnheldSpotPolicy"))
+P3C4_ADDED = frozenset(read[0] for read in P3C4_READS) | {"UnheldSpot", "UnheldSpotPolicy", "RecoverUnheld"}
+P3C4_CHANGED = frozenset({"Reconcile", "StablePromotionPolicy"})
+P3C4_HEALTHY = "$group.Instances[LifecycleState='InService' and HealthStatus='Healthy']"
+P3C4_SPOT = "$instances[InstanceId=" + P3C4_HEALTHY + "[0].InstanceId][0]"
+P3C4_PICK = {"Type": "Pass", "Assign": {"target": "{% " + P3C4_HEALTHY + "[0].InstanceId %}"}, "Next": "ReadUnheldReady"}
+P3C4_RECOVER = {"Type": "Pass", "Assign": {"request": "{% $merge([$request, {'intent':'promote-spot','target':$target,'recovery':'unheld-spot'}]) %}",
+                                           "dispatch": "associate"}, "Next": "PromotionPolicy"}
+P3C4_STABLE_GUARD = {"Condition": "{% $request.recovery='unheld-spot' and $not($holder in ['', $target]) %}", "Next": "Release"}
+P3C4_WINDOW = ("($mode.scope.S='rehearsal' or ($number($fromMillis($millis(),'[F1]','+0900'))<=5 and $fromMillis($millis(),'[H01]:[m01]','+0900')>='07:00'"
+               " and $fromMillis($millis(),'[H01]:[m01]','+0900')<'21:40'))")
+
+
+def p3c4_eligible(profile):
+    """The new Reconcile branch, with the Spot instance profile the rendered source names."""
+    return ("{% $mode.state.S in ['spot-active','degraded'] and $holder='' and $count(" + P3C4_HEALTHY + ")=1 and " + P3C4_SPOT + ".State.Name='running'"
+            " and " + P3C4_SPOT + ".InstanceLifecycle='spot' and " + P3C4_SPOT + ".IamInstanceProfile.Arn='" + profile + "' and " + P3C4_WINDOW + " %}")
+
 
 def p3c2_reviewed(states):
     """What the gate reads in the new content itself: five reads with the usual bounded retry that fail closed, a
@@ -1719,6 +1745,75 @@ def validate_p3c3(plan, rendered, grants, read_back, ignores=None):
             "scope": "saved-plan gate only; apply still requires separate approval"}
 
 
+
+def p3c4_reviewed(states):
+    """What the gate reads in the new content itself: the pick of the one healthy Spot, three consistent reads with the
+    usual bounded retry that fail closed, a pre-lease policy that is PromotionPolicy itself and falls back to the prepare,
+    the promote-spot request marked as this recovery, and the two new branches in place."""
+    check(states["UnheldSpot"] == P3C4_PICK, "P3C4 pick")
+    for name, key, variable, nxt in P3C4_READS:
+        state = states[name]
+        check(state == {"Type": "Task", "Resource": "arn:aws:states:::dynamodb:getItem", "Arguments": {"TableName": states["ReadPromotion"]["Arguments"]["TableName"],
+                                                                                                    "Key": {"pk": {"S": key}}, "ConsistentRead": True},
+                        "Next": nxt, "Retry": P3C2_READ_RETRY, "Assign": {variable: "{% $exists($states.result.Item) ? $states.result.Item : {} %}"},
+                        "TimeoutSeconds": 60, "Catch": [{"ErrorEquals": ["States.ALL"], "Next": "Failure"}]}, "P3C4 added read " + name)
+    policy = states["UnheldSpotPolicy"]
+    check(policy == {"Type": "Choice", "Choices": [{"Condition": states["PromotionPolicy"]["Choices"][0]["Condition"], "Next": "RecoverUnheld"}],
+                     "Default": "BootstrapPrepare"}, "P3C4 policy")
+    check(states["RecoverUnheld"] == P3C4_RECOVER, "P3C4 recovery request")
+    reconcile = states["Reconcile"]["Choices"]
+    index = [choice.get("Next") for choice in reconcile].index("UnheldSpot")
+    profile = re.search(r"IamInstanceProfile\.Arn='([^']+)'", states["TargetPrecheck"]["Choices"][0]["Condition"])
+    check(profile is not None and reconcile[index] == {"Condition": p3c4_eligible(profile.group(1)), "Next": "UnheldSpot"}
+          and reconcile[index + 1].get("Next") == "BootstrapPrepare", "P3C4 reconcile branch")
+    stable = states["StablePromotionPolicy"]["Choices"]
+    check(len(stable) == 3 and stable[0].get("Next") == "AbortOdMode" and stable[1] == P3C4_STABLE_GUARD, "P3C4 stable branch")
+
+
+def p3c4_previous(definition):
+    """The definition the reviewed one replaces: without the new states and the two new branches."""
+    document = json.loads(json.dumps(definition))
+    states = document["States"]
+    for name in P3C4_ADDED:
+        del states[name]
+    states["Reconcile"]["Choices"] = [choice for choice in states["Reconcile"]["Choices"] if choice.get("Next") != "UnheldSpot"]
+    states["StablePromotionPolicy"]["Choices"] = [choice for choice in states["StablePromotionPolicy"]["Choices"] if choice != P3C4_STABLE_GUARD]
+    return document
+
+
+def validate_p3c4(plan, rendered, grants, read_back, ignores=None):
+    """0 add / 1 change / 0 destroy on the state P3-c3 left: origin_guard alone updates in place, definition only, from
+    exactly the definition P3-c3 applied to the reviewed source. Every other resource and output no-op, and no drift
+    beyond the allow-list except the desired image parameter written again with the same SHA it was read back with."""
+    changes, managed, prior, prior_managed = cutover_common(plan, rendered, grants, "P3C4", updating={P3C4_GUARD})
+    actions = {address: value.get("change", {}).get("actions") for address, value in managed.items()}
+    changed = {address for address, action in actions.items() if action != ["no-op"]}
+    check(changed == {P3C4_GUARD}, "P3C4 exact updates")
+    check(set(managed) == set(prior_managed), "P3C4 all prior resources represented")
+    for address, resource in prior_managed.items():
+        if address in changed:
+            continue
+        change = managed[address]["change"]
+        check(change.get("before") == change.get("after") == resource.get("values"), "P3C4 existing changed " + address)
+        check(not change.get("after_unknown") and not managed[address].get("previous_address") and not change.get("importing"), "P3C4 existing unknown/moved")
+    p3c_state(prior_managed, rendered, ignores, "P3C4")
+    before, after = p3a3_update(managed, prior, P3C4_GUARD, set())
+    check(p3a2_changed_keys(before, after) == {"definition"}, "P3C4 machine changed fields")
+    old, new = strict_json(before["definition"]), strict_json(after["definition"])
+    check(new == strict_json(rendered["resources"][P3C4_GUARD]["definition"]), "P3C4 machine reviewed definition")
+    old_states, new_states = p3c1_states(old, "before"), p3c1_states(new, "after")
+    check(set(new_states) - set(old_states) == P3C4_ADDED and set(old_states) <= set(new_states), "P3C4 added states")
+    check({name for name in old_states if old_states[name] != new_states[name]} == P3C4_CHANGED, "P3C4 changed states")
+    p3c4_reviewed(new_states)
+    check(p3c4_previous(new) == old, "P3C4 definition changes beyond the reviewed states")
+    cutover_tail(plan, managed, "P3C4")
+    settled = p3c1_desired(plan, prior_managed, read_back)
+    drift_check(settled)
+    desired = prior_managed[P3C1_DESIRED]["values"]
+    return {"result": "PASS", "mode": "p3c4", "creates": 0, "changes": len(changed), "destroys": 0,
+            "desired_image_sha": desired["value"], "desired_version": desired["version"],
+            "scope": "saved-plan gate only; apply still requires separate approval"}
+
 def cognito_planned(owner):
     """Every value the plan knows for each Cognito create; the unknown ones are COGNITO_COMPUTED and COGNITO_REFERENCES.
     The pool: Essentials tier, deletion protection, email as the sign-in name, self sign-up closed, MFA required with
@@ -1894,6 +1989,8 @@ def gate(saved_value, plan_value, approved_account_sha, mode="p3a", read_back=No
         result = validate_p3c2(plan, exporter.export(context), exporter.export_grants(context), read_back)
     elif mode == "p3c3":
         result = validate_p3c3(plan, exporter.export(context), exporter.export_grants(context), read_back)
+    elif mode == "p3c4":
+        result = validate_p3c4(plan, exporter.export(context), exporter.export_grants(context), read_back)
     elif mode == "cognito":
         result = validate_cognito(plan, exporter.export(context), exporter.export_grants(context), read_back, cognito_contract.real_inputs())
     else:
@@ -1916,9 +2013,9 @@ def verify(saved_value, saved_sha, commit):
 
 
 def main(argv):
-    # p3c1, p3c2, p3c3 and cognito alone take a fifth argument: the desired image parameter read back right before the plan.
-    read_back_modes = ("p3c1", "p3c2", "p3c3", "cognito")
-    if len(argv) < 2 or argv[1] not in ("p3a", "p3a2", "p3a3", "p3a4", "p3a5", "p3a6", "p3c0", "p3a7", "p3a8", "p3c", "p3r", "p3c1", "p3c2", "p3c3", "cognito", "verify") \
+    # p3c1 to p3c4 and cognito alone take a fifth argument: the desired image parameter read back right before the plan.
+    read_back_modes = ("p3c1", "p3c2", "p3c3", "p3c4", "cognito")
+    if len(argv) < 2 or argv[1] not in ("p3a", "p3a2", "p3a3", "p3a4", "p3a5", "p3a6", "p3c0", "p3a7", "p3a8", "p3c", "p3r", "p3c1", "p3c2", "p3c3", "p3c4", "cognito", "verify") \
             or len(argv) != (6 if argv[1] in read_back_modes else 5):
         print(USAGE, file=sys.stderr)
         return 2
