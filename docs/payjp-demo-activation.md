@@ -60,8 +60,7 @@ GitHub workflows at main `95ce286` (2026-12-13). No AWS call was made.
   3-D Secure round trip comes back signed out. The return page then gets 401
   and shows "unknown, check later" instead of a sign-in. The payment itself is
   safe (the server settles it), but the page must send the customer to sign in
-  and back to `/checkout/payment/{orderId}`. Tracked in its own Issue (see the
-  PR body).
+  and back to `/checkout/payment/{orderId}`. Tracked in #169.
 
 ## 2. Settings delivery
 
