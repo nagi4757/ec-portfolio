@@ -113,6 +113,23 @@ export function returnUrl(origin: string, orderId: number): string {
     return `${origin}/checkout/payment/${orderId}/return`
 }
 
+/** The payment page of an order: the path only, never a query. */
+export function paymentPath(orderId: number, returned: boolean): string {
+    return returned ? `/checkout/payment/${orderId}/return` : `/checkout/payment/${orderId}`
+}
+
+/**
+ * Where a signed-out customer signs in to come back to the same payment (#169).
+ * Cognito keeps its tokens in memory only, so the full-page return from 3-D Secure
+ * arrives signed out. returnTo carries the order id the caller checked and nothing
+ * else: never the PAY.JP query, a client secret or another site. After the sign-in
+ * the page asks the server again (status on the return, resume otherwise); it never
+ * starts a new checkout.
+ */
+export function signInPath(orderId: number, returned: boolean): string {
+    return `/login?returnTo=${encodeURIComponent(paymentPath(orderId, returned))}`
+}
+
 /** payments.js speaks Japanese and English. */
 export function widgetLocale(language: string): 'ja' | 'en' {
     return language.startsWith('ja') ? 'ja' : 'en'
