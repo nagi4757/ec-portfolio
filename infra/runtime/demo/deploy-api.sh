@@ -10,6 +10,11 @@ readonly VALKEY_CONTAINER="ec-portfolio-demo-valkey"
 readonly VALKEY_IMAGE="valkey/valkey:8.1.9-alpine"
 readonly DB_PASSWORD_PARAMETER="/ec-portfolio/demo/db/master-password"
 readonly JWT_SECRET_PARAMETER="/ec-portfolio/demo/app/auth-jwt-secret"
+# Read only when the caller passes PAYMENT_PROVIDER=payjp (PAY.JP test mode on the
+# Demo, docs/payjp-demo-activation.md); the host role is granted them only then.
+readonly PAYJP_SECRET_KEY_PARAMETER="/ec-portfolio/demo/payjp/secret-key"
+readonly PAYJP_WEBHOOK_TOKEN_PARAMETER="/ec-portfolio/demo/payjp/webhook-token"
+readonly PAYJP_MIN_WEBHOOK_TOKEN_LENGTH=16
 readonly READINESS_URL="http://127.0.0.1:8080/actuator/health/readiness"
 readonly READINESS_ATTEMPTS=36
 readonly READINESS_INTERVAL_SECONDS=5
@@ -31,6 +36,8 @@ runtime_directory=""
 runtime_environment_file=""
 db_password_value=""
 jwt_secret_value=""
+payjp_secret_key_value=""
+payjp_webhook_token_value=""
 ecr_registry=""
 ecr_region=""
 ecr_login_succeeded="false"
@@ -129,6 +136,20 @@ validate_env_file_value() {
     esac
 }
 
+# PAYMENT_PROVIDER is empty or unset (the mock provider, as before) or payjp, with
+# a PAY.JP test public key and the new-checkout switch.
+validate_payment_inputs() {
+    case "${PAYMENT_PROVIDER-}" in
+        "") return 0 ;;
+        payjp) ;;
+        *) fail "PAYMENT_PROVIDER must be empty or payjp." ;;
+    esac
+    [[ "${PAYJP_PUBLIC_KEY-}" =~ ^pk_test_[A-Za-z0-9]+$ ]] ||
+        fail "PAYJP_PUBLIC_KEY must be a PAY.JP test public key."
+    [[ "${PAYJP_NEW_CHECKOUTS_ENABLED-}" =~ ^(true|false)$ ]] ||
+        fail "PAYJP_NEW_CHECKOUTS_ENABLED must be true or false."
+}
+
 validate_inputs() {
     local variable_name
     local db_port_number
@@ -141,6 +162,8 @@ validate_inputs() {
         require_environment "$variable_name"
         validate_env_file_value "$variable_name" "${!variable_name}"
     done
+
+    validate_payment_inputs
 
     [[ "$DB_PORT" =~ ^[0-9]{1,5}$ ]] || fail "DB_PORT must be a numeric TCP port."
     db_port_number=$((10#$DB_PORT))
@@ -300,6 +323,42 @@ load_secrets() {
 
     validate_env_file_value DB_PASSWORD "$db_password_value"
     validate_env_file_value APP_AUTH_JWT_SECRET "$jwt_secret_value"
+
+    load_payjp_secrets
+}
+
+# The two PAY.JP secrets, only for PAYMENT_PROVIDER=payjp. The messages never
+# contain a value: a refused key or token is named, not printed.
+load_payjp_secrets() {
+    payjp_secret_key_value=""
+    payjp_webhook_token_value=""
+    [[ "${PAYMENT_PROVIDER-}" == "payjp" ]] || return 0
+
+    log "Reading the PAY.JP test-mode secrets with the EC2 instance role."
+    payjp_secret_key_value="$(read_secure_parameter "$PAYJP_SECRET_KEY_PARAMETER")" ||
+        fail "Unable to read the PAY.JP secret key parameter."
+    payjp_webhook_token_value="$(read_secure_parameter "$PAYJP_WEBHOOK_TOKEN_PARAMETER")" ||
+        fail "Unable to read the PAY.JP webhook token parameter."
+
+    [[ "$payjp_secret_key_value" =~ ^sk_test_[A-Za-z0-9]+$ ]] ||
+        fail "The PAY.JP secret key parameter does not hold a PAY.JP test secret key."
+    [[ ${#payjp_webhook_token_value} -ge $PAYJP_MIN_WEBHOOK_TOKEN_LENGTH &&
+        "$payjp_webhook_token_value" != sk_* && "$payjp_webhook_token_value" != pk_* &&
+        ! "$payjp_webhook_token_value" =~ [[:space:]] ]] ||
+        fail "The PAY.JP webhook token parameter does not hold a usable webhook token."
+}
+
+# The env file lines of PAY.JP test mode, or nothing for the mock provider.
+payjp_runtime_environment() {
+    [[ "${PAYMENT_PROVIDER-}" == "payjp" ]] || return 0
+    printf '%s\n' \
+        'APP_PAYMENT_PROVIDER=payjp' \
+        'APP_PAYMENT_PAYJP_MODE=test' \
+        'APP_PAYMENT_PAYJP_DEMOTESTENABLED=true' \
+        "APP_PAYMENT_PAYJP_PUBLICKEY=$PAYJP_PUBLIC_KEY" \
+        "APP_PAYMENT_PAYJP_NEWCHECKOUTSENABLED=$PAYJP_NEW_CHECKOUTS_ENABLED" \
+        "APP_PAYMENT_PAYJP_SECRETKEY=$payjp_secret_key_value" \
+        "APP_PAYMENT_PAYJP_WEBHOOKTOKEN=$payjp_webhook_token_value"
 }
 
 write_runtime_environment() {
@@ -319,6 +378,7 @@ write_runtime_environment() {
         "APP_AUTH_JWT_SECRET=$jwt_secret_value" \
         "APP_CORS_ALLOWED_ORIGINS=$APP_CORS_ALLOWED_ORIGINS" \
         'APP_OPENAPI_ENABLED=false' >"$runtime_environment_file"
+    payjp_runtime_environment >>"$runtime_environment_file"
 }
 
 readiness_response_is_up() {
