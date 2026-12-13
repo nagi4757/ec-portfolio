@@ -185,8 +185,13 @@ Step 4 (ADR-004 B5 and B7). Nothing here is needed for a local payment.
   send 20 requests a minute to the PAY.JP paths (checkout, status, resume,
   cancel, refund retry); more get 429, which the store shows as "unknown, check
   later". If the service is down, every limited request gets 429: the limits
-  fail closed. When PAY.JP answers 429, every limited call on every API task is
-  refused for its `Retry-After` (1 second to 10 minutes; a minute if absent).
+  fail closed. When PAY.JP answers 429, every limited call on every API task
+  that shares the service is refused for its `Retry-After` (1 second to 10
+  minutes; a minute if absent). A checkout, resume or cancel is then refused at
+  the door; a new refund records its attempt and sends nothing until a later
+  retry or reconcile. Counts and the pause live only in that service: a restart
+  of it, or another host with its own, starts from zero. The database claims
+  above do not depend on it.
 
 ### When automation gives up
 
@@ -194,11 +199,12 @@ Nothing changes from time alone: an event or attempt that automation gave up on
 leaves the order, payment, refund and stock as they are. The API logs an ERROR
 with the event or attempt and its order. Then:
 
-1. Payment still `PAYMENT_PENDING`: `POST
-   /api/admin/orders/{orderId}/payment/reconcile` (admin). It looks up the
-   flow, as the customer's status check does, and records the outcome. It never
-   creates or cancels a flow and never returns a client secret. 6 calls a
-   minute per order, shared with the refund reconcile.
+1. Payment still `PAYMENT_PENDING`: the admin order page's "決済状態を再確認"
+   button, which calls `POST /api/admin/orders/{orderId}/payment/reconcile`.
+   It looks up the flow, as the customer's status check does, and records the
+   outcome. It never creates or cancels a flow, never returns a client secret,
+   and offers no way to mark a payment paid or failed by hand. 6 calls a minute
+   per order, shared with the refund reconcile.
 2. Refund left `PENDING_CONFIRMATION`: `POST
    /api/admin/orders/{orderId}/refund/reconcile` (admin), as before.
 3. Answer 202, or 429: check again later. Answer 404: the order has no PAY.JP
@@ -207,6 +213,33 @@ with the event or attempt and its order. Then:
    lookup that steps 1 and 2 repeat. To list them:
    `SELECT event_id, event_type, resource_id, attempts, last_error FROM
    payjp_webhook_events WHERE status = 'FAILED'`.
+
+## Draining PAY.JP
+
+To stop new PAY.JP payments without leaving the orders already open, set
+`app.payment.payjp.new-checkouts-enabled=false`
+(`APP_PAYMENT_PAYJP_NEWCHECKOUTSENABLED=false`) and restart the API. The
+provider stays `payjp`.
+
+- A checkout with a new idempotency key gets 503 `NEW_PAYMENTS_SUSPENDED`
+  before anything is reserved; the store says payments are paused and keeps
+  the key. A checkout whose key is already stored continues its own order.
+- Everything for orders already open keeps working: payment status, resume,
+  cancel, customer and operator refunds, both admin reconciles, the webhook and
+  the automatic jobs.
+- The three switches are independent: new checkouts (above), the jobs
+  (`APP_PAYMENT_PAYJP_JOBS_ENABLED`) and the webhook (its token). A drain keeps
+  the jobs and the webhook on.
+- While draining, the reconciliation job logs the number of open PAY.JP
+  payment and refund attempts each time it changes, and
+  `PAY.JP drain: no open payment or refund attempt is left` when it reaches
+  zero.
+
+Switch `app.payment.provider` to `mock` only after that line. Open attempts
+include ones automation gave up on: settle those first, as above. Started with
+the mock while PAY.JP attempts are still open, the API logs an ERROR with their
+counts and changes nothing; switching back to `payjp` resumes them. To undo a
+drain, set the switch back to `true` and restart.
 
 ## Real-API E2E (run 2026-12-13)
 

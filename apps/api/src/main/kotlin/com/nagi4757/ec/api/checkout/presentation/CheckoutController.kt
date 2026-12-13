@@ -79,7 +79,9 @@ class CheckoutController(
         ApiErrorCode.PAYMENT_FAILED,
         ApiErrorCode.PAYMENT_IDEMPOTENCY_CONFLICT,
         // With PAY.JP, the per-customer call limit (ADR-004 B7).
-        ApiErrorCode.TOO_MANY_REQUESTS
+        ApiErrorCode.TOO_MANY_REQUESTS,
+        // With PAY.JP draining, a checkout with a new key.
+        ApiErrorCode.NEW_PAYMENTS_SUSPENDED
     )
     fun checkout(
         @RequestHeader("Idempotency-Key")

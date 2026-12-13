@@ -93,3 +93,9 @@ class UserCreationFailedException : ApplicationException(ApiErrorCode.USER_CREAT
 class TooManyRequestsException : ApplicationException(ApiErrorCode.TOO_MANY_REQUESTS)
 
 class PayloadTooLargeException : ApplicationException(ApiErrorCode.PAYLOAD_TOO_LARGE)
+
+/**
+ * PAY.JP is draining: no new checkout starts. Nothing was reserved; orders already
+ * open keep their payment-status, resume, cancel and refunds.
+ */
+class NewPaymentsSuspendedException : ApplicationException(ApiErrorCode.NEW_PAYMENTS_SUSPENDED)

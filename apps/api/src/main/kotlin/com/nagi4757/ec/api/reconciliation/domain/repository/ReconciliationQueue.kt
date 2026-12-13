@@ -28,4 +28,14 @@ interface ReconciliationQueue {
     fun claimPayment(item: ReconcileItem, nextCheckDelay: Duration): Boolean
 
     fun claimRefund(item: ReconcileItem, nextCheckDelay: Duration): Boolean
+
+    /**
+     * Every PAY.JP payment and refund attempt not finished yet, whatever its age or
+     * check count: what must reach zero before the provider may leave PAY.JP.
+     */
+    fun openAttempts(): OpenPayjpAttempts
+}
+
+data class OpenPayjpAttempts(val payments: Int, val refunds: Int) {
+    val none: Boolean get() = payments == 0 && refunds == 0
 }

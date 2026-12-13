@@ -38,6 +38,34 @@
         WHERE event_id = #{eventId}
     </select>
 
+    <!--
+        Open PAY.JP attempts for the drain (ADR-004): the reconciliation's candidates
+        without its age, check or time limits, and attempts never sent included,
+        because their orders stay open too.
+    -->
+    <select id="countOpenPaymentAttempts" resultType="int">
+        SELECT COUNT(*)
+        FROM payment_attempts a
+        JOIN orders o ON o.id = a.order_id
+        WHERE a.provider = 'payjp'
+          AND (a.status IN ('PENDING', 'TIMEOUT')
+               OR (a.status IN ('SUCCESS', 'DECLINED', 'FAILED') AND o.status = 'PAYMENT_PENDING'))
+    </select>
+
+    <select id="countOpenRefundAttempts" resultType="int">
+        SELECT COUNT(*)
+        FROM refund_attempts r
+        JOIN payment_attempts p ON p.id = r.payment_attempt_id
+        JOIN orders o ON o.id = r.order_id
+        WHERE p.provider = 'payjp'
+          AND (r.status IN ('PENDING', 'UNKNOWN')
+               OR (r.status IN ('REFUNDED', 'FAILED')
+                   AND o.status = 'REFUND_PENDING'
+                   AND NOT EXISTS (
+                       SELECT 1 FROM refund_attempts n WHERE n.order_id = r.order_id AND n.id &gt; r.id
+                   )))
+    </select>
+
     <select id="selectDueWebhookEvents" resultMap="webhookEventResultMap">
         SELECT id, event_id, event_type, resource_id, status, attempts
         FROM payjp_webhook_events

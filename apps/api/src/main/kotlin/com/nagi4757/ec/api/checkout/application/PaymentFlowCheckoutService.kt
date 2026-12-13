@@ -1,6 +1,7 @@
 package com.nagi4757.ec.api.checkout.application
 
 import com.nagi4757.ec.api.common.error.ApiErrorCode
+import com.nagi4757.ec.api.common.error.NewPaymentsSuspendedException
 import com.nagi4757.ec.api.common.error.PaymentIdempotencyConflictException
 import com.nagi4757.ec.api.common.error.ResourceNotFoundException
 import com.nagi4757.ec.api.common.error.TooManyRequestsException
@@ -25,6 +26,7 @@ import com.nagi4757.ec.api.payment.domain.model.PaymentAttemptStatus
 import com.nagi4757.ec.api.payment.domain.model.PaymentProvider
 import com.nagi4757.ec.api.payment.domain.repository.PaymentAttemptRepository
 import com.nagi4757.ec.api.payment.domain.repository.ProviderPaymentIdOutcome
+import com.nagi4757.ec.api.payment.infra.payjp.PayjpProperties
 import org.slf4j.LoggerFactory
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty
 import org.springframework.dao.DuplicateKeyException
@@ -73,13 +75,24 @@ class PaymentFlowCheckoutService(
     private val paymentAttemptRepository: PaymentAttemptRepository,
     private val orderRepository: OrderRepository,
     private val provider: PaymentFlowProvider,
-    private val limiter: ProviderCallLimiter
+    private val limiter: ProviderCallLimiter,
+    private val properties: PayjpProperties
 ) {
     private val log = LoggerFactory.getLogger(javaClass)
 
+    /**
+     * A checkout whose key is new reserves an order; one whose key is stored continues
+     * that attempt. While PAY.JP drains ([PayjpProperties.newCheckoutsEnabled] off), a
+     * new key is refused before anything is reserved, and a stored key continues as
+     * before: its order already exists.
+     */
     fun start(command: CheckoutCommand): PaymentFlowCheckout {
         admitCustomer(command.userId)
-        val attempt = reserveOrAdopt(command)
+        val attempt = paymentAttemptRepository.findByIdempotencyKey(command.idempotencyKey)
+            ?: run {
+                if (!properties.newCheckoutsEnabled) throw NewPaymentsSuspendedException()
+                reserveOrAdopt(command)
+            }
         val order = settlement.ownedOrder(command, attempt)
         if (attempt.provider != PaymentProvider.PAYJP) {
             // The key was opened with another provider. Continuing it here would

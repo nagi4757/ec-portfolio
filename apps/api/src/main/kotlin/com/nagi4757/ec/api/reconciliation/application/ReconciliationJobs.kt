@@ -8,6 +8,7 @@ import com.nagi4757.ec.api.payment.infra.payjp.PayjpProperties
 import com.nagi4757.ec.api.reconciliation.domain.model.ReconcileItem
 import com.nagi4757.ec.api.reconciliation.domain.model.WebhookEvent
 import com.nagi4757.ec.api.reconciliation.domain.model.WebhookEventStatus
+import com.nagi4757.ec.api.reconciliation.domain.repository.OpenPayjpAttempts
 import com.nagi4757.ec.api.reconciliation.domain.repository.ReconciliationQueue
 import com.nagi4757.ec.api.reconciliation.domain.repository.WebhookEventRepository
 import com.nagi4757.ec.api.refund.application.RefundCoordinator
@@ -50,6 +51,10 @@ class ReconciliationJobs(
 ) {
     private val log = LoggerFactory.getLogger(javaClass)
     private val jobs = properties.jobs
+    private val draining = !properties.newCheckoutsEnabled
+
+    /** The open counts last reported while draining; the scheduler has one thread. */
+    private var lastDrainReport: OpenPayjpAttempts? = null
 
     /** Processes up to one batch of due inbox events; returns how many were worked on. */
     fun processInbox(): Int {
@@ -79,7 +84,23 @@ class ReconciliationJobs(
         val refundCount = run(queue.dueRefunds(jobs.reconcileBatchSize, jobs.reconcileMinAge, jobs.reconcileMaxChecks), "refund attempt", queue::claimRefund) {
             refunds.reconcileAutomatically(it)
         }
+        if (draining) reportDrain()
         return payments + refundCount
+    }
+
+    /**
+     * While PAY.JP drains, says how many attempts are still open, each time the count
+     * changes. Zero is the condition for switching the provider to the mock.
+     */
+    private fun reportDrain() {
+        val open = queue.openAttempts()
+        if (open == lastDrainReport) return
+        lastDrainReport = open
+        if (open.none) {
+            log.info("PAY.JP drain: no open payment or refund attempt is left; the provider may be switched to the mock")
+        } else {
+            log.info("PAY.JP drain: {} payment and {} refund attempts are still open", open.payments, open.refunds)
+        }
     }
 
     /**

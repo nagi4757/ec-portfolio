@@ -9,7 +9,9 @@ import java.time.Clock
 import java.time.Duration
 
 /**
- * Fixed windows in Valkey, shared by every API task: one minute per limit, and ten
+ * Fixed windows in Valkey, shared by every API task that uses the same Valkey (on the
+ * Demo, Valkey runs beside the API on each host, so a Spot / On-Demand overlap has one
+ * budget per host and a host switch starts from zero): one minute per limit, and ten
  * seconds for the shared lookup budget, which counts a sixth of its per-minute value
  * per window so that no window boundary lets a whole minute's budget through at once.
  *

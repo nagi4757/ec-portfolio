@@ -26,6 +26,7 @@ import com.nagi4757.ec.api.payment.application.PaymentFlowStatus
 import com.nagi4757.ec.api.payment.application.ProviderCallLimiter
 import com.nagi4757.ec.api.payment.domain.repository.PaymentAttemptRepository
 import com.nagi4757.ec.api.payment.infra.payjp.PayjpPaymentFlowProvider
+import com.nagi4757.ec.api.payment.infra.payjp.PayjpProperties
 import com.nagi4757.ec.api.product.domain.model.Product
 import com.nagi4757.ec.api.product.domain.repository.ProductRepository
 import org.assertj.core.api.Assertions.assertThat
@@ -809,7 +810,8 @@ class PaymentFlowCheckoutIntegrationTest @Autowired constructor(
             paymentAttemptRepository,
             orderRepository,
             PayjpPaymentFlowProvider(builder.build(), liveMode = false),
-            limiter
+            limiter,
+            PayjpProperties()
         )
         return service to server
     }

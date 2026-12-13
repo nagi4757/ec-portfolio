@@ -25,6 +25,13 @@ data class PayjpProperties(
      * Blank: every webhook is refused, and recovery runs on reconciliation alone.
      */
     val webhookToken: String = "",
+    /**
+     * Off drains PAY.JP: a checkout with a new key is refused before anything is
+     * reserved, while orders already open keep every other path (payment-status,
+     * resume, cancel, refunds, the webhook, the jobs, the admin reconciles). Recovery
+     * is switched on its own, by [Jobs.enabled] and the webhook token.
+     */
+    val newCheckoutsEnabled: Boolean = true,
     val limits: Limits = Limits(),
     val jobs: Jobs = Jobs()
 ) {
@@ -32,7 +39,8 @@ data class PayjpProperties(
     override fun toString(): String =
         "PayjpProperties(mode=$mode, localTestEnabled=$localTestEnabled, baseUrl=$baseUrl, " +
             "connectTimeout=$connectTimeout, readTimeout=$readTimeout, " +
-            "webhookToken=${if (webhookToken.isBlank()) "unset" else "set"}, limits=$limits, jobs=$jobs)"
+            "webhookToken=${if (webhookToken.isBlank()) "unset" else "set"}, newCheckoutsEnabled=$newCheckoutsEnabled, " +
+            "limits=$limits, jobs=$jobs)"
 
     /**
      * Calls per minute ([ProviderCallLimit]). Each counts in one-minute windows, except

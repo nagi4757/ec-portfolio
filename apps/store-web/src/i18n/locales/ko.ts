@@ -114,6 +114,7 @@ export const storeKo = {
             failed: '결제를 처리하지 못했습니다. 잠시 후 다시 시도해 주세요. 장바구니는 그대로 유지됩니다.',
             idempotencyConflict: '주문 내용이 변경되었습니다. 내용을 확인한 뒤 다시 결제해 주세요.',
             attemptInProgress: '결제가 완료되지 않은 주문이 있습니다. 주문 내역에서 이어서 확인해 주세요.',
+            paymentsSuspended: '현재 새 결제 접수를 일시 중지하고 있습니다. 잠시 후 다시 시도해 주세요.',
         },
         payjp: {
             title: '결제',
