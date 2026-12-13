@@ -54,7 +54,8 @@ All must hold before step 1 of section 5. Any one missing is a stop.
 | API code | A Demo test-mode switch (below) | Mock stays the default; live mode and `prod` refused |
 | Store build | Two `VITE_*` values for PAY.JP test mode | The build guard against secret and live keys |
 | SSM | 2 SecureString parameters | Existing parameters |
-| ECS task definition | 2 `secrets`, a few `environment` values | Container names, users, host networking |
+| ECS task definition (Spot) | 2 `secrets`, a few `environment` values | Container names, users, host networking |
+| On-Demand standby (host deploy path) | Host role: 2 ARNs; runtime parameters for the non-secret values; the two deploy scripts pass the new variables | The desired / last-known-good image parameters and their owners |
 | Execution role | 2 parameter ARNs added to the existing read policy | No `ssm:*`, no `kms:Decrypt` (`alias/aws/ssm`) |
 | CloudFront (API) | 1 header added to the origin request policy | Behaviors, cache policy, origin-verify header, geo restriction |
 | Origin (nginx) | None | `X-Origin-Verify` check, proxy settings |
@@ -130,10 +131,17 @@ All must hold before step 1 of section 5. Any one missing is a stop.
   key, as the existing ones do.
 - The task role gets nothing: the application never calls SSM; ECS injects the
   values at container start.
-- The host deploy script (`deploy-api-from-ssm.sh`) reads the same application
-  secrets with the host role (`ReadDemoApplicationSecrets`). If that path is
-  still live at activation, it needs the same two parameters and two ARNs.
-  Confirm which paths are live before the plan.
+- The On-Demand standby host does not run the ECS task. It runs the API
+  through the host deploy path: `deploy-api-from-ssm.sh` reads the desired
+  image SHA (`/ec-portfolio/demo/deploy/desired-image-sha`) and the runtime
+  parameters (`/ec-portfolio/demo/runtime/*`, `runtime_parameters.tf`), and
+  `deploy-api.sh` reads the application secrets with the host role
+  (`ReadDemoApplicationSecrets`) and writes them to the container's env file
+  (`write_runtime_environment`, a fixed list of variables). This path is live:
+  it serves the origin after every failover. So the host role needs the same
+  two ARNs, the non-secret settings need runtime parameters, and both scripts
+  need to pass the new variables. `aws_ecs_task_definition.api` alone does not
+  reach the standby.
 - The Access stack's apply role allows `ssm:PutParameter` on named parameters
   only. Creating the two parameters needs those ARNs in the Access policy
   first, as its own change and apply.
@@ -219,8 +227,12 @@ Each numbered step is approved and checked on its own.
    `https://<API custom domain>/api/webhooks/payjp` and copy its token into the
    parameter (step 3's variable).
 5. Demo, plan B: the task definition's `secrets` and `environment` with the
-   switch on. Expected: a new task definition revision and the service update
-   the existing deploy flow already performs. Stop on anything else.
+   switch on, the host role's two ARNs and the standby's runtime parameters.
+   Expected: a new task definition revision and the service update the
+   existing deploy flow already performs, 1 in-place host role policy, and the
+   runtime parameter adds. Stop on anything else. Before this plan is applied,
+   the reviewed deploy scripts are installed on the standby (section 9), so a
+   failover after the apply serves the same setting.
 6. Store build with the two public `VITE_*` values, through the existing
    frontend workflow and its `demo-frontend` approval.
 7. Real-webhook E2E (section 8).
@@ -237,7 +249,9 @@ happen. But orders already open on PAY.JP freeze: a customer who paid during
 So the fallback is in two steps (#170):
 
 1. **Drain.** Set `APP_PAYMENT_PAYJP_NEWCHECKOUTSENABLED=false` in the task
-   definition's `environment` (a reviewed plan: a new revision, nothing else).
+   definition's `environment` and in the standby's runtime parameter (a
+   reviewed plan: a new revision and the parameter, nothing else). A running
+   standby takes the setting only when its container restarts (step 2).
    - A checkout with a new key gets 503 `NEW_PAYMENTS_SUSPENDED` before
      anything is reserved; the store says payments are paused. A checkout whose
      key is stored continues its own order.
@@ -258,15 +272,22 @@ So the fallback is in two steps (#170):
      revision is still running or stopping. Read-only checks with
      `ec-portfolio-plan`: `aws ecs describe-services`, `list-tasks`,
      `describe-tasks`.
-   - **On every host that can serve.** That is the Spot host and, while it
-     runs, the On-Demand standby. A host started later (the od-standby
-     workflow, a new Spot instance) gets the service's current revision, so it
-     is drained too. The revision and its image are set only by Terraform
-     (`aws_ecs_task_definition.api`, `ecs_api_image_sha`), so a rollback through
-     the same configuration keeps the setting. Nothing may register or pin an
-     older revision while draining. If the host deploy path
-     (`deploy-api-from-ssm.sh`) is still live, it must run with the same
-     setting too.
+   - **On every host that can serve.** Two paths deliver the setting:
+     - Spot hosts run the ECS task. A Spot instance started later gets the
+       service's current revision, so it is drained too. The revision and its
+       image are set only by Terraform (`aws_ecs_task_definition.api`,
+       `ecs_api_image_sha`), so a rollback through the same configuration
+       keeps the setting. Nothing may register or pin an older revision while
+       draining.
+     - The On-Demand standby runs the host deploy path, not the task. It reads
+       the drain setting from its runtime parameter when its container starts
+       (`deploy-api-from-ssm.sh`, at boot and at each deployment), so a
+       running standby keeps the old setting until its container is
+       restarted. The standby counts as drained when it is stopped, or when
+       its API container started after the runtime parameter was changed
+       (container start time against the parameter's `LastModifiedDate`). A
+       standby started later by the od-standby workflow reads the parameter at
+       boot and is drained.
    - **Then the counts.** The latest drain line of every serving task is
      `PAY.JP drain: no open payment or refund attempt is left`, logged at least
      one reconcile interval (60 s) after the last task of an older revision
@@ -398,13 +419,18 @@ Demo root (`infra/terraform/demo`):
 | `ecs_application.tf` | `ecs_task_execution_runtime_secrets`: 2 ARNs | 1 in-place |
 | `ecs_application.tf` | `ecs_api_secrets` +2, `ecs_api_environment` +3 or 4 (+1 for the drain, when used) | new task definition revision |
 | `cloudfront.tf` | `aws_cloudfront_origin_request_policy.api`: +1 header | 1 in-place |
-| `iam.tf` | host role: 2 ARNs, only if the host deploy path is live | 1 in-place, conditional |
+| `iam.tf` | host role (`ReadDemoApplicationSecrets`): 2 ARNs | 1 in-place |
+| `runtime_parameters.tf` | the standby's non-secret settings (provider, public key, jobs, drain) | a few adds |
 
 - Access root (`infra/terraform/access`): a statement like `DemoDbParameter`
   (`ssm:PutParameter`, `GetParameter`, `AddTagsToResource`,
   `ListTagsForResource`) for the two names. 1 in-place.
 - Workflows: the store build step's two `VITE_*` variables.
-- Runtime scripts: `deploy-api-from-ssm.sh` only if the host path is live.
+- Runtime scripts: `deploy-api-from-ssm.sh` reads and validates the new runtime
+  parameters; `deploy-api.sh` reads the two secrets with the host role and adds
+  the variables to the env file. No CI job delivers these scripts to the
+  standby; installing them on the host is its own reviewed operation, before
+  the activation plan is applied.
 
 If the plan goes through `cold-standby-plan-gate`, its allowlists need the
 new addresses first; otherwise the plan is reviewed by hand against this
