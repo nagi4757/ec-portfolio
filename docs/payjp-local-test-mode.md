@@ -235,11 +235,20 @@ provider stays `payjp`.
   `PAY.JP drain: no open payment or refund attempt is left` when it reaches
   zero.
 
-Switch `app.payment.provider` to `mock` only after that line. Open attempts
-include ones automation gave up on: settle those first, as above. Started with
-the mock while PAY.JP attempts are still open, the API logs an ERROR with their
-counts and changes nothing; switching back to `payjp` resumes them. To undo a
-drain, set the switch back to `true` and restart.
+Switch `app.payment.provider` to `mock` only after that line, and only when
+every API process that can serve runs with the switch off: each process logs
+for itself, so a zero line while an older process still accepts checkouts
+does not count (the Demo's conditions are in `docs/payjp-demo-activation.md`).
+Open attempts include ones automation gave up on: settle those first, as
+above. Started with the mock while PAY.JP attempts are still open, the API logs
+an ERROR with their counts and changes nothing; switching back to `payjp`
+resumes them. To undo a drain, set the switch back to `true` and restart.
+
+Under the mock, a paid PAY.JP order cannot be refunded: the refund is refused
+with 409 `REFUND_NOT_ELIGIBLE` before the order is touched, and a PAY.JP charge
+never goes to the mock gateway. Such an order is settled, so the drain does
+not count it. Refunding it later needs `payjp` switched back on (new checkouts
+may stay off).
 
 ## Real-API E2E (run 2026-12-13)
 
