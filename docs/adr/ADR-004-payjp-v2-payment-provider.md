@@ -234,20 +234,20 @@ Recovery after automation gives up (operator procedure):
 
 ### B7. Provider call limits (#168)
 
-Fixed windows in Valkey, shared by every API task: `INCR`, and `PEXPIRE` on the first count, in one Lua script, with the window in the key.
+Fixed windows in Valkey, shared by the API tasks that use the same Valkey: `INCR`, and `PEXPIRE` on the first count, in one Lua script, with the window in the key. On the Demo, Valkey is a sidecar in each host's API task and persists nothing (`--save ""`, `--appendonly no`), so every count and the pause are per host (see the scope note below the table).
 
 | Limit | Counted per | Default | Window | Paths |
 |---|---|---|---|---|
 | Customer | user | 20 a minute | 1 min | checkout start, payment-status, resume, cancel, a customer's refund retry and reconcile |
 | Operator | order | 6 a minute | 1 min | the admin refund reconcile and the admin payment reconcile, together |
 | Flow scan | attempt | 1 a minute | 1 min | the flow list scan for a lost create (3 pages at most) |
-| Automatic | all API tasks | 15 items a minute | 1 min | the inbox worker and the reconciliation |
-| Provider lookups | all API tasks | 120 GET a minute | 10 s, 20 per window | every PAY.JP GET: flow, flow list, refund, refund list, event |
+| Automatic | all API tasks on one Valkey | 15 items a minute | 1 min | the inbox worker and the reconciliation |
+| Provider lookups | all API tasks on one Valkey | 120 GET a minute | 10 s, 20 per window | every PAY.JP GET: flow, flow list, refund, refund list, event |
 
-- The count lives in Valkey, so neither an API restart nor a second task resets it.
+- **Scope on the Demo.** The API and Valkey containers are both essential in one task, so a task restart, a Valkey restart and a Spot / On-Demand switch all start the counts and the pause from zero: at most one extra window of calls each time. While a Spot and an On-Demand host both serve (failover, failback), each has its own budget, so up to twice the totals can reach PAY.JP; a 429 then pauses only the host that got it. A budget shared across hosts would need a shared store (ElastiCache or the database), which the Demo's cost target does not justify; PAY.JP's own 429 remains the outer limit. The database claims, leases and attempt limits (B5) do not depend on Valkey, so a reset never lets two workers handle one item.
 - Any Valkey failure refuses the call (fail closed). A customer then gets 429 `TOO_MANY_REQUESTS`, which the store shows as its "unknown, check later" view; the jobs stop for that run. A Valkey restart loses the counters: at most one extra window of calls follows.
 - **Window boundaries.** A fixed window lets up to twice its limit through around a boundary. For the shared lookup budget that would be 240 GET within seconds, so it counts in 10-second windows: at most 40 GET across a boundary. The per-subject limits stay at one minute: a boundary burst there is at most 40 calls of one customer, of which only the money-free lookups reach the shared budget.
-- **PAY.JP's 429.** Any 429 from PAY.JP sets a shared pause in Valkey for its `Retry-After`. The value is read as seconds or as an HTTP date, because the guide does not say which. It is bounded to 1 s – 10 min, a minute when absent or unreadable, and a shorter value never cuts a running pause short. While it runs, every limited call on every task is refused before it changes anything. The webhook receipt is not limited: a delivery is still stored.
+- **PAY.JP's 429.** Any 429 from PAY.JP sets a shared pause in Valkey for its `Retry-After`. The value is read as seconds or as an HTTP date, because the guide does not say which. It is bounded to 1 s – 10 min, a minute when absent or unreadable, and a shorter value never cuts a running pause short. While it runs, every limited call on every task sharing that Valkey is refused: checkout start, payment-status, resume and cancel at the customer's entry, before anything is reserved or sent; a new refund records its attempt (R1) and sends nothing, because its pre-send flow lookup is refused, so a later retry or reconcile sends it with its own key. The webhook receipt is not limited: a delivery is still stored.
   - A 429 on a GET is "unavailable": nothing changes.
   - A 429 on a create, cancel or refund marks the send `RESENDABLE` (B2), and the next step re-sends with the same key while the key is valid. The guide does not say whether a 429 means "not processed"; either way the same key settles it, because a processed request is replayed. A refused re-send keeps the outcome unknown, and the lookups decide.
 - **Money-moving requests.** Create, cancel and refund requests never count against the lookup budget: they are sent after their send claim. They are limited only at the customer's entry (20 a minute each). Many customers paying at once each send one create; a burst large enough to meet PAY.JP's own limit is answered 429, recovered as above, and pauses the jobs. A new refund request is not limited, because R1 opens one per order.
@@ -284,6 +284,8 @@ The design, the expected Terraform change scope and the runbook are in `docs/pay
 - The store's CSP: none exists today. If one is added, the payments.js reference states `script-src https://js.pay.jp` and `frame-src https://js.pay.jp` (`https://applepay.cdn-apple.com` only for Apple Pay, which the card-only flow does not use). It does not state `connect-src`, `img-src`, `style-src` or the 3-D Secure origins, so a CSP starts as Report-Only and is enforced only after the observed origins are reviewed.
 - SSM SecureString `/ec-portfolio/demo/payjp/secret-key` and `/ec-portfolio/demo/payjp/webhook-token`, referenced by the task definition's `secrets`, with the execution role granted exactly these ARNs (B6).
 - `PayjpProperties.checked` still refuses the `demo` profile. A Demo test-mode switch is a code change with its own review; `prod` and live mode stay refused.
+- Falling back to the mock goes through a drain first (`app.payment.payjp.new-checkouts-enabled=false`, #170): new checkouts are refused before anything is reserved, everything for open orders keeps running, and the provider switches to `mock` only after the job logs that no PAY.JP attempt is open.
+- With Cognito on, the full-page 3-D Secure return arrives signed out (tokens in memory); the payment page offers a sign-in that comes back to the same order (#169).
 - The night and weekend stop and the Spot / On-Demand failover stay as they are. The reconciliation pass recovers what PAY.JP's retries miss.
 
 ### Configuration
