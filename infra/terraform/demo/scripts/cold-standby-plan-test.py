@@ -4689,14 +4689,16 @@ TEMPLATE = "aws_launch_template.ecs_spot"
 SPOTMIX_SPOT = [{"market_type": "spot", "spot_options": []}]
 
 
+# The group as the real saved plan of 2026-12-15 02:25 JST (main 629d617, Terraform 1.16.0, AWS provider 6.62.0)
+# planned it, masked: the refreshed launch_template reference unchanged in after (the provider keeps it computed), the
+# new policy with only its version unknown, on_demand_allocation_strategy and launch_template_name null.
+SPOTMIX_REAL = json.loads((HERE / "fixtures/terraform116-provider662-spot-mixed-group.json").read_text())
+
+
 def spot_mixed_policy():
-    """The MixedInstancesPolicy the reviewed source plans, as AWS provider 6.62.0 writes a new nested block: unknown
-    leaves left out, unset optional ones null. Written out here, not taken from the gate."""
-    override = lambda kind: {"instance_type": kind, "weighted_capacity": None, "instance_requirements": [], "launch_template_specification": []}
-    return [{"instances_distribution": [{"on_demand_base_capacity": 0, "on_demand_percentage_above_base_capacity": 0,
-                                         "spot_allocation_strategy": "price-capacity-optimized", "spot_max_price": None}],
-             "launch_template": [{"launch_template_specification": [{"launch_template_id": "lt-MOCK"}],
-                                  "override": [override("t3a.medium"), override("t3.medium")]}]}]
+    """The MixedInstancesPolicy the reviewed source plans, as AWS provider 6.62.0 wrote the new nested block in the
+    real plan: the version left out (unknown), unset optional and computed leaves null, spot_instance_pools 0."""
+    return copy.deepcopy(SPOTMIX_REAL["after"]["mixed_instances_policy"])
 
 
 SPOTMIX_SERVICE = "aws_ecs_service.api"
@@ -4731,9 +4733,8 @@ def spot_mixed_plan():
         noop(plan, address)
     template = {"name": "ec-portfolio-demo-ecs-spot", "latest_version": 5, "default_version": 1, "instance_type": "t3a.medium",
                 "instance_market_options": copy.deepcopy(SPOTMIX_SPOT), "user_data": "IyEvYmluL2Jhc2gK", "block_device_mappings": []}
-    group = {"name": "ec-portfolio-demo-ecs-spot", "arn": after(plan, GROUP)["arn"], "capacity_rebalance": False, "min_size": 0, "desired_capacity": 0,
-             "max_size": 2, "launch_template": [{"id": "lt-MOCK", "name": "ec-portfolio-demo-ecs-spot", "version": "5"}], "mixed_instances_policy": [],
-             "instance_refresh": [], "vpc_zone_identifier": ["subnet-MOCK"], "health_check_type": "EC2", "tag": []}
+    arn = after(plan, GROUP)["arn"]
+    group = {**copy.deepcopy(SPOTMIX_REAL["before"]), "arn": arn}
     bind_refreshed(plan, TEMPLATE, template)
     bind_refreshed(plan, GROUP, group)
     # Made at rest, after day-close: the API service (DAEMON) at 0, the On-Demand host and RDS stopped.
@@ -4741,11 +4742,12 @@ def spot_mixed_plan():
         bind_refreshed(plan, address, {**prior_entry(plan, address)["values"], **values})
     resource(plan, TEMPLATE)["change"].update(actions=["update"], after={**{k: v for k, v in template.items() if k != "latest_version"}, "instance_market_options": []},
                                               after_unknown={"latest_version": True, "block_device_mappings": [], "instance_market_options": []})
-    override = {"instance_requirements": [], "launch_template_specification": []}
-    resource(plan, GROUP)["change"].update(actions=["update"], after={**group, "launch_template": [], "mixed_instances_policy": spot_mixed_policy()}, after_unknown={
-        "launch_template": [], "tag": [], "mixed_instances_policy": [{"instances_distribution": [{"on_demand_allocation_strategy": True, "spot_instance_pools": True}],
-                                                                       "launch_template": [{"launch_template_specification": [{"launch_template_name": True, "version": True}],
-                                                                                            "override": [dict(override), dict(override)]}]}]})
+    resource(plan, GROUP)["change"].update(actions=SPOTMIX_REAL["actions"], after={**copy.deepcopy(SPOTMIX_REAL["after"]), "arn": arn},
+                                           after_unknown=copy.deepcopy(SPOTMIX_REAL["after_unknown"]))
+    # The source the plan was made from: the group's configuration as the real plan recorded it.
+    plan["configuration"]["root_module"]["resources"] = [r for r in plan["configuration"]["root_module"]["resources"] if r["address"] != GROUP] + [
+        {"address": GROUP, "mode": "managed", "type": "aws_autoscaling_group", "name": "ecs_spot", "provider_config_key": "aws",
+         "expressions": copy.deepcopy(SPOTMIX_REAL["expressions"])}]
     plan["output_changes"]["ecs_spot_launch_template_version"] = {"actions": ["update"], "before": 5, "after_unknown": True}
     spotmix_sync(plan)
     return plan
@@ -4763,6 +4765,17 @@ def drop_unknown(plan, *path):
     for step in path[:-1]:
         node = node[step][0]
     del node[path[-1]]
+
+
+def mark_unknown(plan, *path):
+    """Marks one leaf of the group's MixedInstancesPolicy unknown, as a provider may plan it: its after_unknown entry
+    true and the value left out of after."""
+    change = resource(plan, GROUP)["change"]
+    unknown, value = change["after_unknown"]["mixed_instances_policy"][0], change["after"]["mixed_instances_policy"][0]
+    for step in path[:-1]:
+        unknown, value = unknown[step][0], value[step][0]
+    unknown[path[-1]] = True
+    value.pop(path[-1], None)
 
 
 class SpotMixedTests(CutoverCase):
@@ -4853,24 +4866,28 @@ class SpotMixedTests(CutoverCase):
         self.assertEqual(sorted(block for block, _, _ in launch[0][1]), ["launch_template_specification", "override", "override"])
 
     def test_computed_settings_and_empty_values(self):
-        """Each setting left to AWS may be known with its one value; unset optional ones may be null, "" or []."""
+        """Each setting left to AWS may be null (as provider 6.62.0 planned it), unknown, or known with its one value;
+        unset optional ones may be null, "" or []."""
         plan = spot_mixed_plan()
-        for path, value in (((0, "instances_distribution"), ("on_demand_allocation_strategy", "prioritized")), ((0, "instances_distribution"), ("spot_instance_pools", 0))):
-            drop_unknown(plan, "instances_distribution", value[0])
-            self.distribution(plan)[value[0]] = value[1]
-        drop_unknown(plan, "launch_template", "launch_template_specification", "launch_template_name")
+        computed = (("instances_distribution", "on_demand_allocation_strategy"), ("instances_distribution", "spot_instance_pools"),
+                    ("launch_template", "launch_template_specification", "launch_template_name"))
+        self.assertEqual((self.distribution(plan)["on_demand_allocation_strategy"], self.distribution(plan)["spot_instance_pools"],
+                          self.launch(plan)["launch_template_specification"][0]["launch_template_name"]), (None, 0, None))
+        self.passes(plan)
+        self.distribution(plan).update(on_demand_allocation_strategy="prioritized", spot_max_price="")
         self.launch(plan)["launch_template_specification"][0]["launch_template_name"] = "ec-portfolio-demo-ecs-spot"
-        self.distribution(plan)["spot_max_price"] = ""
         for entry in self.launch(plan)["override"]:
             entry.update(weighted_capacity="", instance_requirements=None)
         self.change(plan, TEMPLATE)["after"]["instance_market_options"] = None
-        self.change(plan, GROUP)["after"]["launch_template"] = None
         spotmix_sync(plan)
         self.passes(plan)
-        for path, other in ((("instances_distribution", "on_demand_allocation_strategy"), "lowest-price"), (("instances_distribution", "spot_instance_pools"), 2),
-                            (("launch_template", "launch_template_specification", "launch_template_name"), "ec-portfolio-demo-other")):
+        plan = spot_mixed_plan()
+        for path in computed:
+            mark_unknown(plan, *path)
+        spotmix_sync(plan)
+        self.passes(plan)
+        for path, other in zip(computed, ("lowest-price", 2, "ec-portfolio-demo-other")):
             def known(p, path=path, other=other):
-                drop_unknown(p, *path)
                 node = self.policy(p)
                 for step in path[:-1]:
                     node = node[step][0]
@@ -4930,20 +4947,27 @@ class SpotMixedTests(CutoverCase):
             self.reject(lambda p, k=key, v=value: self.change(p, g)["after"].update({k: v}), "SPOTMIX group changed fields")
         # The update setting a capacity is refused before the field comparison: the group stays at rest.
         self.reject(lambda p: self.change(p, g)["after"].update(desired_capacity=1), "SPOTMIX group desired")
-        self.reject(lambda p: self.change(p, g)["after"].update(launch_template=copy.deepcopy(self.change(p, g)["before"]["launch_template"])), "SPOTMIX group changed fields")
+        # The provider carries the refreshed reference unchanged; a plan that empties, drops or moves it is another update.
+        plan = spot_mixed_plan()
+        self.assertEqual(self.change(plan, g)["after"]["launch_template"], self.change(plan, g)["before"]["launch_template"])
+        self.assertEqual(self.change(plan, g)["after"]["launch_template"], [{"id": "lt-MOCK", "name": "ec-portfolio-demo-ecs-spot", "version": "5"}])
+        for reference in ([], None, [{"id": "lt-MOCK", "name": "ec-portfolio-demo-ecs-spot", "version": "6"}], [{"id": "lt-other", "name": "ec-portfolio-demo-ecs-spot", "version": "5"}],
+                          [{"id": "lt-MOCK", "name": "other", "version": "5"}], [{"id": "lt-MOCK"}]):
+            self.reject(lambda p, r=reference: self.change(p, g)["after"].update(launch_template=copy.deepcopy(r)), "SPOTMIX group changed fields")
+        self.reject(lambda p: self.change(p, g)["after"].pop("launch_template"), "SPOTMIX group changed fields")
         for key, value in (("capacity_rebalance", True), ("max_size", 3), ("min_size", 1), ("instance_refresh", [{"strategy": "Rolling"}])):
             self.reject(lambda p, k=key, v=value: self.bound(p, g, **{k: v}), "SPOTMIX group settings")
+        # Another refreshed reference, carried unchanged into after: not the version 5 of the template the group runs.
         for reference in ([{"id": "lt-MOCK", "name": "ec-portfolio-demo-ecs-spot", "version": "4"}], [{"id": "lt-MOCK", "name": "other", "version": "5"}],
                           [{"id": "", "name": "ec-portfolio-demo-ecs-spot", "version": "5"}], [{"id": "lt-MOCK", "name": "ec-portfolio-demo-ecs-spot", "version": "5", "x": 1}],
-                          [{"id": "lt-MOCK", "name": "ec-portfolio-demo-ecs-spot", "version": "5"}] * 2, ["lt-MOCK"]):
-            self.reject(lambda p, r=reference: self.change(p, g)["before"].update(launch_template=copy.deepcopy(r)) or bind_refreshed_keep(p, g), "SPOTMIX group template reference")
+                          [{"id": "lt-MOCK", "name": "ec-portfolio-demo-ecs-spot", "version": "5"}] * 2, ["lt-MOCK"], []):
+            self.reject(lambda p, r=reference: self.bound(p, g, launch_template=copy.deepcopy(r)), "SPOTMIX group template reference")
         def policy_before(plan):
             policy = spot_mixed_policy()
             policy[0]["launch_template"][0]["override"].pop()
             self.change(plan, g)["before"]["mixed_instances_policy"] = policy
             bind_refreshed_keep(plan, g)
         self.reject(policy_before, "SPOTMIX group template reference")
-        self.reject(lambda p: self.change(p, g)["after"].update(launch_template=[{"id": "lt-MOCK"}]), "SPOTMIX group template reference")
         self.reject(lambda p: self.change(p, g)["before"].update(desired_capacity=1), "SPOTMIX group not bound to refreshed state")
 
     def test_group_unknown(self):
@@ -4954,6 +4978,46 @@ class SpotMixedTests(CutoverCase):
         self.reject(lambda p: self.change(p, GROUP)["after_unknown"].update(min_size=True), "SPOTMIX group unknown")
         self.reject(lambda p: self.change(p, GROUP)["after_unknown"]["mixed_instances_policy"][0]["instances_distribution"][0].update(spot_max_price=True), "SPOTMIX group unknown")
         self.reject(lambda p: self.launch(p)["launch_template_specification"][0].update(version="5"), "SPOTMIX template specification")
+        # The carried reference is known: none of it may be left to the apply.
+        for unknown in ([{"version": True}], [{"id": True}], True):
+            self.reject(lambda p, u=unknown: self.change(p, GROUP)["after_unknown"].update(launch_template=u), "SPOTMIX group unknown")
+
+    def test_configuration(self):
+        """The source the plan was made from: no top-level launch_template or launch configuration, and the policy on
+        the template's id and latest version."""
+        expressions = lambda p: configuration(p, GROUP)["expressions"]
+        specification = lambda p: expressions(p)["mixed_instances_policy"][0]["launch_template"][0]["launch_template_specification"][0]
+        self.assertNotIn("launch_template", SPOTMIX_REAL["expressions"])
+        self.reject(lambda p: expressions(p).update(launch_template=[{"id": {"references": [TEMPLATE + ".id", TEMPLATE]}, "version": {"constant_value": "5"}}]),
+                    "SPOTMIX configuration launch_template")
+        self.reject(lambda p: expressions(p).update(launch_configuration={"constant_value": "ec-portfolio-demo-ecs-spot"}), "SPOTMIX configuration launch_template")
+        self.reject(lambda p: configuration(p, GROUP).pop("expressions"), "SPOTMIX configuration launch_template")
+        self.reject(lambda p: expressions(p).pop("mixed_instances_policy"), "SPOTMIX configuration template specification")
+        self.reject(lambda p: expressions(p)["mixed_instances_policy"].append({}), "SPOTMIX configuration template specification")
+        self.reject(lambda p: specification(p).update(version={"constant_value": "5"}), "SPOTMIX configuration template specification")
+        self.reject(lambda p: specification(p).update(launch_template_id={"references": ["aws_launch_template.other.id", "aws_launch_template.other"]}),
+                    "SPOTMIX configuration template specification")
+        self.reject(lambda p: specification(p).update(launch_template_name={"constant_value": "ec-portfolio-demo-ecs-spot"}), "SPOTMIX configuration template specification")
+
+    def test_after_the_apply_the_gate_refuses(self):
+        """The refresh after the apply, as provider 6.62.0 reads it (resourceGroupRead sets launch_template to nil when
+        AWS returns no top-level LaunchTemplate): the group on the policy, version "6", no top-level reference; the
+        template at version 6 without market options. This step is done there: a second plan on it is refused, whether
+        it plans nothing or still carries this update."""
+        def applied(plan):
+            policy = spot_mixed_policy()
+            policy[0]["instances_distribution"][0]["on_demand_allocation_strategy"] = "prioritized"
+            policy[0]["launch_template"][0]["launch_template_specification"][0].update(launch_template_name="ec-portfolio-demo-ecs-spot", version="6")
+            return {**self.change(plan, GROUP)["before"], "launch_template": [], "mixed_instances_policy": policy}
+        def converged(plan):
+            group = applied(plan)
+            template = {**self.change(plan, TEMPLATE)["before"], "latest_version": 6, "instance_market_options": []}
+            for address, values in ((GROUP, group), (TEMPLATE, template)):
+                bind_refreshed(plan, address, values)
+                noop(plan, address)
+            plan["output_changes"]["ecs_spot_launch_template_version"] = {"actions": ["no-op"], "before": 6, "after": 6, "after_unknown": False}
+        self.reject(converged, "SPOTMIX exact updates")
+        self.reject(lambda p: self.change(p, GROUP).update(before=applied(p)) or bind_refreshed_keep(p, GROUP), "SPOTMIX group")
 
     def test_policy(self):
         self.reject(lambda p: self.change(p, GROUP)["after"]["mixed_instances_policy"].append(copy.deepcopy(self.policy(p))), "SPOTMIX policy shape")

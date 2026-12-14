@@ -263,6 +263,9 @@ P3C3_RESET = {"before": {"UpdateExpression": "SET cooldownUntil=:zero, launchCou
 # #155 Stage 1: the Spot group draws from two instance types in its one subnet. The template stops requesting Spot
 # itself (a group with a MixedInstancesPolicy refuses one that does) and the group's launch_template block becomes a
 # MixedInstancesPolicy on the same template, all Spot. Both update in place on the state P3-c3 left; nothing else.
+# AWS provider 6.62.0 (internal/service/autoscaling/group.go) keeps the group's launch_template Optional + Computed, so
+# the plan carries the refreshed reference unchanged in after and only mixed_instances_policy changes; the update sends
+# LaunchTemplate only when launch_template changes, and the read after it clears launch_template when AWS returns none.
 SPOTMIX_TEMPLATE, SPOTMIX_GROUP, SPOTMIX_OUTPUT = P3A2_TEMPLATE, P3A2_GROUP, P3A2_OUTPUT
 # The template version the group runs today: P3-a2 made it (P3A2_VERSION + 1), and nothing has changed it since.
 SPOTMIX_VERSION = 5
@@ -274,7 +277,8 @@ SPOTMIX_POLICY = "/mixed_instances_policy/0/"
 SPOTMIX_SPEC = SPOTMIX_POLICY + "launch_template/0/launch_template_specification/0/"
 SPOTMIX_DIST = SPOTMIX_POLICY + "instances_distribution/0/"
 # Settings the source leaves to AWS. The version is always unknown in the plan (the template's next version); each of
-# the others is unknown, or the one value AWS gives it for this source.
+# the others is unknown, null (provider 6.62.0 plans the new nested block with them null, as the saved plan of
+# 2026-12-15 showed), or the one value AWS gives it for this source.
 SPOTMIX_UNKNOWN = SPOTMIX_SPEC + "version"
 SPOTMIX_COMPUTED = {SPOTMIX_DIST + "on_demand_allocation_strategy": "prioritized", SPOTMIX_DIST + "spot_instance_pools": 0,
                     SPOTMIX_SPEC + "launch_template_name": SPOTMIX_NAME}
@@ -1772,24 +1776,25 @@ def spotmix_template(managed, prior):
 
 
 def spotmix_group(managed, prior):
-    """The group: its launch_template block becomes the reviewed MixedInstancesPolicy on the same template, nothing else.
-    Every setting the policy has is read: two types in the source order, all Spot, no max price, no weights."""
+    """The group: the reviewed MixedInstancesPolicy on the same template, nothing else. The refreshed launch_template
+    reference (version 5 of the template) stays in after exactly as it was: the provider keeps it computed and does not
+    send it. Every setting the policy has is read: two types in the source order, all Spot, no max price, no weights."""
     resource, change = managed[SPOTMIX_GROUP], managed[SPOTMIX_GROUP]["change"]
     check(change.get("actions") == ["update"] and not change.get("importing") and not resource.get("previous_address"), "SPOTMIX group update in place")
     before, after = change.get("before"), change.get("after")
     check(isinstance(before, dict) and before == prior[SPOTMIX_GROUP].get("values") and isinstance(after, dict), "SPOTMIX group not bound to refreshed state")
     # At rest, and the update keeps it: the runtime owns the capacity, and this plan neither reads nor sets another.
     check(before.get("desired_capacity") == 0 and after.get("desired_capacity") == 0, "SPOTMIX group desired")
-    check(p3a2_changed_keys(before, after) == {"launch_template", "mixed_instances_policy"}, "SPOTMIX group changed fields")
+    check(p3a2_changed_keys(before, after) == {"mixed_instances_policy"}, "SPOTMIX group changed fields")
     check((before.get("min_size"), before.get("max_size"), before.get("capacity_rebalance"), before.get("instance_refresh")) == (0, 2, False, []), "SPOTMIX group settings")
     template = before.get("launch_template")
     check(isinstance(template, list) and len(template) == 1 and isinstance(template[0], dict) and isinstance(template[0].get("id"), str) and template[0]["id"] != ""
           and template[0] == {"id": template[0]["id"], "name": SPOTMIX_NAME, "version": str(SPOTMIX_VERSION)}
-          and before.get("mixed_instances_policy") in SPOTMIX_EMPTY and after.get("launch_template") in SPOTMIX_EMPTY, "SPOTMIX group template reference")
+          and before.get("mixed_instances_policy") in SPOTMIX_EMPTY and after.get("launch_template") == template, "SPOTMIX group template reference")
     unknown = unknown_leaves(change.get("after_unknown"))
     check(SPOTMIX_UNKNOWN in unknown and unknown - {SPOTMIX_UNKNOWN} <= set(SPOTMIX_COMPUTED), "SPOTMIX group unknown")
     for path, value in SPOTMIX_COMPUTED.items():
-        check(path in unknown or spotmix_leaf(after, path) == value, "SPOTMIX group computed " + path)
+        check(path in unknown or spotmix_leaf(after, path) in (None, value), "SPOTMIX group computed " + path)
     policy = after.get("mixed_instances_policy")
     check(isinstance(policy, list) and len(policy) == 1 and isinstance(policy[0], dict) and set(policy[0]) == {"instances_distribution", "launch_template"}, "SPOTMIX policy shape")
     distribution, launch = policy[0]["instances_distribution"], policy[0]["launch_template"]
@@ -1805,6 +1810,22 @@ def spotmix_group(managed, prior):
     overrides = launch[0]["override"]
     check(isinstance(overrides, list) and [entry.get("instance_type") if isinstance(entry, dict) else None for entry in overrides] == SPOTMIX_TYPES, "SPOTMIX instance types")
     check(all(value in SPOTMIX_EMPTY for entry in overrides for key, value in entry.items() if key != "instance_type"), "SPOTMIX override extras")
+
+
+def spotmix_configuration(plan):
+    """The source the plan was made from: the group sets no top-level launch_template (the provider keeps the refreshed
+    one only because it is computed) and no launch configuration, and its one policy names the template by its id and
+    latest version."""
+    configuration = indexed(plan.get("configuration", {}).get("root_module", {}).get("resources", []), "SPOTMIX configuration")
+    expressions = configuration.get(SPOTMIX_GROUP, {}).get("expressions")
+    check(isinstance(expressions, dict) and "launch_template" not in expressions and "launch_configuration" not in expressions,
+          "SPOTMIX configuration launch_template")
+    policy = expressions.get("mixed_instances_policy")
+    launch = policy[0].get("launch_template") if isinstance(policy, list) and len(policy) == 1 and isinstance(policy[0], dict) else None
+    specification = launch[0].get("launch_template_specification") if isinstance(launch, list) and len(launch) == 1 and isinstance(launch[0], dict) else None
+    check(specification == [{"launch_template_id": {"references": [SPOTMIX_TEMPLATE + ".id", SPOTMIX_TEMPLATE]},
+                             "version": {"references": [SPOTMIX_TEMPLATE + ".latest_version", SPOTMIX_TEMPLATE]}}],
+          "SPOTMIX configuration template specification")
 
 
 def spotmix_night(plan, prior_managed):
@@ -1852,6 +1873,7 @@ def validate_spot_mixed(plan, rendered, grants, read_back, ignores=None):
     p3c_state(prior_managed, rendered, ignores, "SPOTMIX")
     spotmix_template(managed, prior)
     spotmix_group(managed, prior)
+    spotmix_configuration(plan)
     planned_check(plan, managed, "SPOTMIX")
     outputs = plan.get("output_changes")
     version = outputs.get(SPOTMIX_OUTPUT) if isinstance(outputs, dict) else None
