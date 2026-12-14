@@ -410,31 +410,49 @@ section 6. Remove the dashboard webhook URL when the trial ends.
 
 ## 9. Expected Terraform change scope
 
+The code for this is in #179 (`payjp.tf`). Its default is `off`, so merging it
+changes nothing on AWS. `payjp_demo_stage` moves `off` -> `parameters` -> `on`,
+and each step is its own approved saved plan and apply
+(`infra/terraform/demo/README.md`, "PAY.JP test mode"). Until a step is
+applied, the Demo runs stage `off` with the mock provider.
+
 Demo root (`infra/terraform/demo`):
 
-| File | Change | Kind |
+| File | Change | From stage |
 | --- | --- | --- |
-| `parameters.tf` | `aws_ssm_parameter.payjp_secret_key`, `aws_ssm_parameter.payjp_webhook_token` | 2 add |
-| `variables.tf` | the two values (`sensitive`, `ephemeral`, used only by `value_wo`) and their versions | none in the plan |
-| `ecs_application.tf` | `ecs_task_execution_runtime_secrets`: 2 ARNs | 1 in-place |
-| `ecs_application.tf` | `ecs_api_secrets` +2, `ecs_api_environment` +3 or 4 (+1 for the drain, when used) | new task definition revision |
-| `cloudfront.tf` | `aws_cloudfront_origin_request_policy.api`: +1 header | 1 in-place |
-| `iam.tf` | host role (`ReadDemoApplicationSecrets`): 2 ARNs | 1 in-place |
-| `runtime_parameters.tf` | the standby's non-secret settings (provider, public key, jobs, drain) | a few adds |
+| `payjp.tf` | `aws_ssm_parameter.payjp_secret_key`, `aws_ssm_parameter.payjp_webhook_token` (SecureString, `alias/aws/ssm`, values write-only) | `parameters` |
+| `payjp.tf` | `aws_ssm_parameter.runtime_payment_provider`, `runtime_payjp_public_key`, `runtime_payjp_new_checkouts_enabled`: the standby's settings | `on` |
+| `variables.tf` | `payjp_demo_stage` (default `off`), `payjp_public_key`, `payjp_new_checkouts_enabled`, the two secrets (`sensitive`, `ephemeral`, used only by `value_wo`) and their versions | none in the plan |
+| `ecs_application.tf` | `ecs_task_execution_runtime_secrets`: the 2 secret ARNs | `parameters` |
+| `cloudfront.tf` | `aws_cloudfront_origin_request_policy.api`: `X-Payjp-Webhook-Token` | `parameters` |
+| `ecs_application.tf` | `ecs_api_environment` +5 (provider, mode, the Demo switch, public key, new-checkout switch) and `ecs_api_secrets` +2: a new task definition revision and the service update | `on` |
+| `iam.tf` | host role: `ec2_runtime_deployment` the 2 secret ARNs, `ec2_deployment_state` the 3 runtime parameter ARNs | `on` |
 
-- Access root (`infra/terraform/access`): a statement like `DemoDbParameter`
-  (`ssm:PutParameter`, `GetParameter`, `AddTagsToResource`,
-  `ListTagsForResource`) for the two names. 1 in-place.
-- Workflows: the store build step's two `VITE_*` variables.
-- Runtime scripts: `deploy-api-from-ssm.sh` reads and validates the new runtime
-  parameters; `deploy-api.sh` reads the two secrets with the host role and adds
-  the variables to the env file. No CI job delivers these scripts to the
-  standby; installing them on the host is its own reviewed operation, before
-  the activation plan is applied.
+Every saved plan of a step must pass `scripts/payjp-plan-gate.py`, which
+judges the step from the prior state and `payjp_demo_stage` and refuses
+`off` -> `on` and `on` -> `off` in one plan:
 
-If the plan goes through `cold-standby-plan-gate`, its allowlists need the
-new addresses first; otherwise the plan is reviewed by hand against this
-table.
+| Step | add / change / destroy |
+| --- | --- |
+| `off` -> `parameters` | 2 / 2 / 0 |
+| `parameters` -> `on` | 4 / 3 / 1 |
+| drain (`payjp_new_checkouts_enabled=false`) and back | 1 / 2 / 1 |
+| `on` -> `parameters` | 1 / 3 / 4 |
+| `parameters` -> `off` | 0 / 2 / 2 |
+
+- Access root (`infra/terraform/access`): the Apply role's grants for the five
+  parameter names, as a customer managed policy because the Apply inline
+  policy has no room left. It takes the last of the 20 managed policy slots
+  the role may have, so it needs its own decision before it is written. Then
+  the Plan role's tag read of the same names. Not part of #179.
+- Workflows: the store build step reads `VITE_PAYJP_DEMO_TEST_ENABLED` and
+  `VITE_PAYJP_PUBLIC_KEY` from the repository variables `PAYJP_DEMO_TEST_ENABLED`
+  and `PAYJP_PUBLIC_KEY`, set only after stage `on`.
+- Runtime scripts: `deploy-api-from-ssm.sh` reads and validates the three
+  runtime parameters; `deploy-api.sh` reads the two secrets with the host role
+  and adds the variables to the env file. No CI job delivers these scripts to
+  the standby; installing them on the host is its own reviewed operation,
+  before stage `on` is applied.
 
 ## 10. Cost
 
