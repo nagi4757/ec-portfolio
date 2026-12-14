@@ -1970,18 +1970,18 @@ The Spot group draws from one capacity pool, `t3a.medium` in ap-northeast-1a. Af
 
 ### Tests
 
-- `scripts/cold-standby-plan-test.py`: 253 tests (236 on main). `SpotMixedTests` checks the `spot-mixed` mode below on synthetic plans, one violation at a time, and reads `compute_spot.tf` to check that the source is the contract the gate holds. The mode's checks are mutated with the others (648 mutants, 585 on main; the 63 new ones are 35 checks of the mode and 28 scope mutants).
+- `scripts/cold-standby-plan-test.py`: 255 tests. `SpotMixedTests` checks the `spot-mixed` mode below, one violation at a time, on the group as the real saved plan of 2026-12-15 planned it (`fixtures/terraform116-provider662-spot-mixed-group.json`, a masked projection of that group only), and reads `compute_spot.tf` to check that the source is the contract the gate holds. The mode's checks are mutated with the others (650 mutants: 37 checks of the mode and 28 scope mutants among them).
 - `terraform fmt` and `terraform validate` (without a backend).
 
 ### Plan delta
 
-Expected, not from a real plan:
+The real saved plan of 2026-12-15 02:25 JST (main 629d617; refused by the gate as first merged, see Not verified, and not applied):
 
 ```
 Plan: 0 to add, 2 to change, 0 to destroy.
 ```
 
-`aws_launch_template.ecs_spot` (a new version, 5 to 6, without `instance_market_options`) and `aws_autoscaling_group.ecs_spot` (`launch_template` to `mixed_instances_policy`), both in place, and the output `ecs_spot_launch_template_version`. No instance is launched or replaced: the group has no instance refresh, and the workflows own its desired capacity.
+`aws_launch_template.ecs_spot` (a new version, 5 to 6, without `instance_market_options`) and `aws_autoscaling_group.ecs_spot` (`mixed_instances_policy` from none to the policy), both in place, and the output `ecs_spot_launch_template_version`. No instance is launched or replaced: the group has no instance refresh, and the workflows own its desired capacity.
 
 ### Plan gate (`spot-mixed`)
 
@@ -1994,7 +1994,7 @@ The mode accepts only the following plan, and the other modes are unchanged:
 
 - exactly two in-place updates, the template and the group;
 - the template: `instance_market_options` from `[{market_type = "spot"}]` to none, and the version from 5 to unknown; nothing else, and only the version unknown;
-- the group: `launch_template` (the same template, version `"5"`) to none, and `mixed_instances_policy` from none to exactly the policy above: the two types in that order, no weight, no per-type template or requirements, 0 / 0 On-Demand, `price-capacity-optimized`, no max price, the same template id. The template version in it is unknown. Three settings AWS fills are each unknown or the one value AWS gives them (`on_demand_allocation_strategy` `prioritized`, `spot_instance_pools` 0, the template name). Unset settings may be null, empty or `[]`. The refreshed group is min 0, max 2, rebalance off, with no instance refresh, and nothing else changes;
+- the group: only `mixed_instances_policy` changes, from none to exactly the policy above. `launch_template` (the same template, version `"5"`) stays in the plan exactly as refreshed: AWS provider 6.62.0 keeps it Optional + Computed and sends `LaunchTemplate` only when it changes, and the source the plan was made from (its `configuration`) sets no top-level `launch_template` and names the template by its id and `latest_version` in the policy. The policy: the two types in that order, no weight, no per-type template or requirements, 0 / 0 On-Demand, `price-capacity-optimized`, no max price, the same template id. The template version in it is unknown. Three settings AWS fills are each unknown, null (as the real plan showed the first and the third) or the one value AWS gives them (`on_demand_allocation_strategy` `prioritized`, `spot_instance_pools` 0, the template name). Unset settings may be null, empty or `[]`. The refreshed group is min 0, max 2, rebalance off, with no instance refresh, and nothing else changes;
 - the template version output updates with the template; every other output no-op;
 - the state P3-c3 left: every definition, document and P3-c0 grant the reviewed source, the P3-c state, and `desired_capacity` owned by the runtime;
 - made at rest, after day-close: the refreshed group 0 / 0 / 2 and kept at 0 by the update, the API service (`DAEMON`) at 0, the On-Demand host and RDS `stopped`;
@@ -2013,7 +2013,7 @@ After the apply the state records the at-rest posture, so a later daytime plan o
 
 ### Not verified
 
-- A real plan. The shape of the new policy in the plan (which settings are unknown, null or empty) is the expected contract, written from the AWS provider 6.62.0 schema and an earlier real create plan of a group, until a real saved plan. A representation the gate did not expect stops the run, and the gate is reviewed separately.
+- The plan representation is now from a real plan: the saved plan of 2026-12-15 02:25 JST was refused by the gate as first merged (`SPOTMIX group changed fields`: it expected `launch_template` to become none, and the three settings AWS fills unknown), the run stopped there, and the gate was corrected to that plan. Not verified yet: the refresh after the apply. The provider reads `launch_template` as none when AWS returns no top-level `LaunchTemplate`, so the state is expected to hold the policy only and the convergence plan `No changes`; the apply run checks both.
 - That AWS accepts the update with the Apply role.
 - A launch of either type, `InstanceLifecycle=spot`, readiness and the move of the origin address, on the first day-open after the apply; which type is launched and any launch failure are observed then.
 - The JVM performance of `t3.medium` against `t3a.medium` (not measured).
