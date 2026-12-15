@@ -80,7 +80,7 @@ Admin の画面はヘッダーのアカウント表示をマスキングして�
 - **ECS on EC2 Spot と Valkey sidecar** — Spot host 上の ECS service で Spring Boot と Valkey を 1 つの task として実行し、ALB・NAT Gateway なしで origin を構成
 - **On-Demand cold standby と自動 failover / failback** — Spot が確保できない・中断される場合は、停止中の On-Demand host を自動で起動し、Elastic IP を付け替えて origin を切り替え。健全な Spot が戻れば Spot へ戻す
 - **Step Functions と DynamoDB による運用自動化** — 起動・監視・切り替え・停止を 5 つの state machine で実装。DynamoDB の lease（token・期限・fencing 付き条件書き込み）で、runtime を変更できる workflow を常に 1 つに限定
-- **build-only CI と Terraform による release** — CI は immutable image の publish まで。API の release は Terraform の image SHA pin で行う。plan gate の mutation test（397 mutant）を 8 shard に分割して並列化し、CI を 260.1 分から 7.9〜9.9 分に短縮（約 96〜97%、実測）
+- **build-only CI と Terraform による release** — CI は immutable image の publish まで。API の release は Terraform の image SHA pin で行う。plan gate の mutation test を 8 shard に分割して並列化し、全 mutant を実行する CI を 260.1 分から 7.9〜9.9 分に短縮（約 96〜97%、2026-12-07 に mutant 397 個で実測）
 
 ## システム構成
 
@@ -201,7 +201,7 @@ EventBridge Scheduler と EventBridge が 5 つの Step Functions workflow を�
 - **frontend / backend の順序** — 各 Environment の直近の成功記録（Backend は Publish job の成功で、稼働中の API への反映ではありません）と比較し、配信対象に差分がある場合だけ承認を求めます。判定に失敗した場合は Publish と配信を開始しません。Frontend だけの変更は Publish を省略でき、両方に変更がある場合は Publish の成功を待ちます。新しい endpoint を必要とする frontend は、対応する `ecs_api_image_sha` の apply 後に `demo-frontend` の承認を行います。
 - **承認ゲート** — API image の publish は `demo-backend`、frontend のデプロイは `demo-frontend` の GitHub Environment で承認を必要とします。
 - **本番と計測で同じ container 定義** — Spot host のサイズを決めるための計測用 ECS stack は、本番と同じ Terraform の local から container 定義を生成します。
-- **CI の高速化** — runtime の plan gate は 397 個の mutant でテスト自体の検出力を確認しています。mutant ごとに fork して並列に実行し、さらに 8 つの shard に分けて並列の job で実行します。全 shard の結果を集計し、397 個がそれぞれ一度ずつ kill されたことを確認します。mutant の数と検証の強さは変えずに、全 mutation を実行する CI を 260.1 分から 7.9〜9.9 分に短縮しました（約 96〜97%、実測）。gate が読まないと確認できた変更では mutation を省略し、アプリケーションだけの変更は約 3 分です（実測）。
+- **CI の高速化** — runtime の plan gate は mutant でテスト自体の検出力を確認しています（mutant は gate の変更とともに増えます）。mutant ごとに fork して並列に実行し、さらに 8 つの shard に分けて並列の job で実行します。全 shard の結果を集計し、すべての mutant がそれぞれ一度ずつ kill されたことを確認します。mutant を減らさず検証の強さを変えずに、全 mutation を実行する CI を 260.1 分から 7.9〜9.9 分に短縮しました（約 96〜97%、2026-12-07 に当時の 397 個で実測）。gate が読まないと確認できた変更では mutation を省略し、アプリケーションだけの変更は約 3 分です（実測）。
 
 | 領域 | 実装 |
 |---|---|
@@ -292,7 +292,7 @@ docs              アーキテクチャ設計、ADR、構成図
 - 計測用 ECS stack の container 定義を本番と共通化（2026-12-08）
 - Store / Admin の日本語・韓国語表示: 2026-12-09 に Demo へ配信し、Store と Admin の各 7 画面で表示言語と異なる文字がないことを実画面で確認（[#117](https://github.com/nagi4757/ec-portfolio/issues/117)）
 - 金額と郵便番号の表示（[#133](https://github.com/nagi4757/ec-portfolio/issues/133)）: 2026-12-09 に Demo へ配信し、Store の商品一覧・詳細、注文履歴・詳細で金額が ja `円` / ko `엔`、注文詳細の郵便番号が ja `〒` / ko `우편번호` で表示されることを実画面で確認。Admin の金額表示はローカルのモック環境でのみ確認
-- plan gate の mutation test の並列化と 8 shard 分割による CI の短縮（260.1 分 → 7.9〜9.9 分、約 96〜97%、実測。mutant 397 個は維持）
+- plan gate の mutation test の並列化と 8 shard 分割による CI の短縮（260.1 分 → 7.9〜9.9 分、約 96〜97%、2026-12-07 に mutant 397 個で実測。mutant は減らしていない）
 
 ### 本番では未確認
 
