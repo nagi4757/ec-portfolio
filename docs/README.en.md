@@ -80,7 +80,7 @@ The account shown in the Admin header is masked. ID 4 is a deactivated test prod
 - **ECS on EC2 Spot with a Valkey sidecar** — one ECS task on a Spot host runs Spring Boot and Valkey; the origin works without an ALB or a NAT Gateway
 - **On-Demand cold standby with automatic failover and failback** — when Spot is unavailable or interrupted, the stopped On-Demand host is started automatically and the Elastic IP moves to it; when a healthy Spot host is back, the origin returns to Spot
 - **Runtime automation with Step Functions and DynamoDB** — five state machines start, watch, switch and stop the runtime. A DynamoDB lease (token, expiry and fenced conditional writes) lets only one workflow change the runtime at a time
-- **Build-only CI and releases through Terraform** — CI stops at publishing an immutable image; an API release pins the image SHA in Terraform. The plan gate's mutation test (397 mutants) runs in parallel across 8 shards, which cut the CI from 260.1 to 7.9–9.9 minutes (about 96–97%, measured)
+- **Build-only CI and releases through Terraform** — CI stops at publishing an immutable image; an API release pins the image SHA in Terraform. The plan gate's mutation test runs in parallel across 8 shards, which cut the full-mutation CI from 260.1 to 7.9–9.9 minutes (about 96–97%, measured on 2026-12-07 with 397 mutants)
 
 ## System architecture
 
@@ -201,7 +201,7 @@ The state list, each workflow's decisions and the detailed operations record are
 - **Frontend after backend** — each environment checks its inputs against its last successful job before requesting approval (for the backend, that is the publish job, not an update of the running API). If the check itself fails, neither Publish nor the frontend deployment starts. A frontend-only release can skip Publish. A combined release requires Publish to succeed first. A frontend that needs a new endpoint is approved in `demo-frontend` only after the matching `ecs_api_image_sha` is applied.
 - **Approval gates** — publishing the API image needs approval in the `demo-backend` GitHub Environment, deploying the frontends in `demo-frontend`.
 - **Same container definitions for production and measurement** — the measurement ECS stack, used to size the Spot hosts, builds its container definitions from the same Terraform locals as production.
-- **Faster CI** — the runtime plan gate proves its own detection power with 397 mutants. Each mutant runs in a forked process in parallel, and the mutants are split into 8 shards that run as parallel jobs; the shard reports are merged to confirm that each of the 397 was killed exactly once. With the same mutants and the same strength, the full-mutation CI went from 260.1 to 7.9–9.9 minutes (about 96–97%, measured). Changes the gate provably does not read skip the mutation; an application-only change takes about 3 minutes (measured).
+- **Faster CI** — the runtime plan gate proves its own detection power with mutants (their number grows as the gate changes). Each mutant runs in a forked process in parallel, and the mutants are split into 8 shards that run as parallel jobs; the shard reports are merged to confirm that every mutant was killed exactly once. Without dropping mutants or weakening the check, the full-mutation CI went from 260.1 to 7.9–9.9 minutes (about 96–97%, measured on 2026-12-07 with the 397 mutants of that time). Changes the gate provably does not read skip the mutation; an application-only change takes about 3 minutes (measured).
 
 | Area | Implementation |
 |---|---|
@@ -292,7 +292,7 @@ Deployment and operations: [infra/runtime/demo/README.md](../infra/runtime/demo/
 - Shared container definitions for the measurement ECS stack and production (2026-12-08)
 - Japanese and Korean Store / Admin UI: deployed to the Demo on 2026-12-09; on the live site, seven Store and seven Admin screens show no text in the other language ([#117](https://github.com/nagi4757/ec-portfolio/issues/117))
 - Amount and postal code display ([#133](https://github.com/nagi4757/ec-portfolio/issues/133)): deployed to the Demo on 2026-12-09; on the live site, amounts in the Store product list and detail and the order history and detail read ja `円` / ko `엔`, and the postal code in the order detail reads ja `〒` / ko `우편번호`. The Admin amounts were checked only against a local mock
-- Faster CI by parallel and sharded plan gate mutation tests (260.1 → 7.9–9.9 minutes, about 96–97%, measured; all 397 mutants kept)
+- Faster CI by parallel and sharded plan gate mutation tests (260.1 → 7.9–9.9 minutes, about 96–97%, measured on 2026-12-07 with 397 mutants; no mutant dropped)
 
 ### Not yet seen in production
 
@@ -305,6 +305,8 @@ Deployment and operations: [infra/runtime/demo/README.md](../infra/runtime/demo/
 ### In progress
 
 - Amazon Cognito authentication: the authentication design moved from Auth0 to Amazon Cognito and work has started. The IAM permissions Terraform needs to create and read a Cognito user pool and the Terraform definition of the Demo Cognito resources (the user pool, the Store and Admin app clients and the rest) are merged to main; neither is applied to AWS and no user pool exists yet. The Demo Cognito definition is moved out of the Demo root for now (`infra/terraform/demo/deferred/`), so that the fix for the Spot interruption recovery defect (#138) can be applied first. The design is in [ADR-002](adr/ADR-002-cognito-authentication.md). The API currently uses its own JWT
+
+- Diversifying the Spot capacity ([#155](https://github.com/nagi4757/ec-portfolio/issues/155) Stage 1): the Spot Auto Scaling group moves, in the same subnet (ap-northeast-1a), to a MixedInstancesPolicy of `t3a.medium` and `t3.medium` (`price-capacity-optimized`, 0% On-Demand), to reduce replacement launches that fail for lack of capacity. The On-Demand cold standby is unchanged. The Terraform change and its plan gate (`spot-mixed`) are ready; not applied to AWS
 
 ### Planned
 

@@ -80,7 +80,7 @@ Admin 화면은 헤더의 계정 표시를 마스킹했습니다. ID 4는 판매
 - **ECS on EC2 Spot과 Valkey sidecar** — Spot host 위의 ECS service에서 Spring Boot와 Valkey를 하나의 task로 실행하고, ALB·NAT Gateway 없이 origin을 구성
 - **On-Demand cold standby와 자동 failover / failback** — Spot을 확보할 수 없거나 중단되면 정지 중인 On-Demand host를 자동으로 기동하고, Elastic IP를 옮겨 origin을 전환. 정상 Spot이 돌아오면 Spot으로 복귀
 - **Step Functions와 DynamoDB에 의한 운영 자동화** — 기동·감시·전환·정지를 5개의 state machine으로 구현. DynamoDB lease(token·기한·fencing 조건부 쓰기)로 runtime을 변경할 수 있는 workflow를 항상 하나로 제한
-- **build-only CI와 Terraform release** — CI는 immutable image publish까지만 수행. API release는 Terraform의 image SHA pin으로 진행. plan gate의 mutation test(397 mutant)를 8 shard로 나눠 병렬화해 CI를 260.1분에서 7.9~9.9분으로 단축(약 96~97%, 실측)
+- **build-only CI와 Terraform release** — CI는 immutable image publish까지만 수행. API release는 Terraform의 image SHA pin으로 진행. plan gate의 mutation test를 8 shard로 나눠 병렬화해 전체 mutant를 실행하는 CI를 260.1분에서 7.9~9.9분으로 단축(약 96~97%, 2026-12-07에 mutant 397개로 실측)
 
 ## 시스템 아키텍처
 
@@ -201,7 +201,7 @@ EventBridge Scheduler와 EventBridge가 5개의 Step Functions workflow를 기�
 - **frontend / backend 순서** — 각 Environment의 마지막 성공 기록(Backend는 Publish job의 성공이며 운영 중인 API 반영을 뜻하지 않습니다)을 기준으로 배포 입력에 차이가 있을 때 승인을 요청합니다. 판정에 실패하면 Publish와 배포를 시작하지 않습니다. Frontend만 바뀌면 Publish를 생략할 수 있고, 둘 다 바뀌면 Publish가 성공해야 Frontend를 배포합니다. 새 endpoint가 필요한 frontend는 해당 `ecs_api_image_sha`를 apply한 뒤에 `demo-frontend`를 승인합니다.
 - **승인 게이트** — API image publish는 `demo-backend`, frontend 배포는 `demo-frontend` GitHub Environment의 승인이 필요합니다.
 - **운영과 계측에 같은 container 정의** — Spot host 크기를 정하기 위한 계측용 ECS stack은 운영과 같은 Terraform local에서 container 정의를 생성합니다.
-- **CI 고속화** — runtime plan gate는 397개 mutant로 테스트 자체의 검출력을 확인합니다. mutant마다 fork해 병렬로 실행하고, 다시 8개 shard로 나눠 병렬 job으로 실행합니다. 모든 shard 결과를 집계해 397개가 각각 한 번씩 kill되었는지 확인합니다. mutant 수와 검증 강도는 그대로 두고, 전체 mutation을 실행하는 CI를 260.1분에서 7.9~9.9분으로 단축했습니다(약 96~97%, 실측). gate가 읽지 않는다고 확인된 변경에서는 mutation을 생략하며, 애플리케이션만의 변경은 약 3분입니다(실측).
+- **CI 고속화** — runtime plan gate는 mutant로 테스트 자체의 검출력을 확인합니다(mutant는 gate 변경과 함께 늘어납니다). mutant마다 fork해 병렬로 실행하고, 다시 8개 shard로 나눠 병렬 job으로 실행합니다. 모든 shard 결과를 집계해 모든 mutant가 각각 한 번씩 kill되었는지 확인합니다. mutant를 줄이지 않고 검증 강도를 그대로 둔 채, 전체 mutation을 실행하는 CI를 260.1분에서 7.9~9.9분으로 단축했습니다(약 96~97%, 2026-12-07에 당시 397개로 실측). gate가 읽지 않는다고 확인된 변경에서는 mutation을 생략하며, 애플리케이션만의 변경은 약 3분입니다(실측).
 
 | 영역 | 구현 |
 |---|---|
@@ -292,7 +292,7 @@ docs              아키텍처 설계, ADR, 구성도
 - 계측용 ECS stack의 container 정의를 운영과 공통화(2026-12-08)
 - Store / Admin 일본어·한국어 표시: 2026-12-09 Demo에 배포하고, Store와 Admin 각 7개 화면에서 표시 언어와 다른 문자가 없음을 실제 화면으로 확인([#117](https://github.com/nagi4757/ec-portfolio/issues/117))
 - 금액과 우편번호 표시([#133](https://github.com/nagi4757/ec-portfolio/issues/133)): 2026-12-09 Demo에 배포하고, Store 상품 목록·상세, 주문 내역·상세에서 금액이 ja `円` / ko `엔`, 주문 상세의 우편번호가 ja `〒` / ko `우편번호`로 표시됨을 실제 화면으로 확인. Admin 금액 표시는 로컬 mock 환경에서만 확인
-- plan gate mutation test 병렬화와 8 shard 분할로 CI 단축(260.1분 → 7.9~9.9분, 약 96~97%, 실측. mutant 397개 유지)
+- plan gate mutation test 병렬화와 8 shard 분할로 CI 단축(260.1분 → 7.9~9.9분, 약 96~97%, 2026-12-07에 mutant 397개로 실측. mutant는 줄이지 않음)
 
 ### 운영 미확인
 
@@ -305,6 +305,8 @@ docs              아키텍처 설계, ADR, 구성도
 ### 진행 중
 
 - Amazon Cognito 인증: 인증 설계 방침을 Auth0에서 Amazon Cognito로 바꾸고 착수했습니다. Terraform이 Cognito user pool을 생성·조회하기 위한 IAM 권한 설계와 Demo의 Cognito 리소스(user pool, Store / Admin App Client 등) Terraform 정의를 main에 Merge했습니다(둘 다 AWS 미적용, user pool 미생성). Demo의 Cognito 리소스 정의는 Spot 중단 시 복구 결함 수정(#138)을 먼저 적용하기 위해 일시적으로 Demo root에서 빼 두었습니다(`infra/terraform/demo/deferred/`). 설계는 [ADR-002](adr/ADR-002-cognito-authentication.md)에 정리했습니다. 현재 인증은 자체 JWT입니다
+
+- Spot 조달 다양화([#155](https://github.com/nagi4757/ec-portfolio/issues/155) Stage 1): Spot Auto Scaling group을 같은 subnet(ap-northeast-1a)에서 `t3a.medium`과 `t3.medium`의 MixedInstancesPolicy(`price-capacity-optimized`, On-Demand 0%)로 바꿔, capacity 부족으로 후속 Spot launch가 실패하는 경우를 줄입니다. On-Demand cold standby는 바꾸지 않습니다. Terraform 변경과 plan gate(`spot-mixed`)를 준비했습니다. AWS에는 미적용입니다
 
 ### 계획
 
