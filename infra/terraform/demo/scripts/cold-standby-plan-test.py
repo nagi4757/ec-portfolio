@@ -8,6 +8,7 @@ import ast
 import base64
 import contextlib
 import copy
+import functools
 import hashlib
 import importlib.util
 import io
@@ -5960,8 +5961,15 @@ def message_code(message):
 
 
 # How one isolated mutant run ended. Any other exit status (an exception
-# outside the suite, a signal) means the run itself broke.
-RUN_PASSED, RUN_KILLED, RUN_ERRORED = 10, 11, 12
+# outside the suite, a signal) means the run itself broke. RUN_KILLED_ALONE is
+# RUN_KILLED reached by the mutant's recorded killer test run alone.
+RUN_PASSED, RUN_KILLED, RUN_ERRORED, RUN_KILLED_ALONE = 10, 11, 12, 13
+KILLED_STATUSES = (RUN_KILLED, RUN_KILLED_ALONE)
+# For each mutant, the test that failed first when every mutant last ran the
+# whole suite (--mutation --record-killers). Only an order: a mutant runs its
+# recorded killer alone first, and the whole suite when that does not kill it.
+KILLERS = HERE / "cold-standby-plan-gate.killers.json"
+KILLERS_FORMAT = 1
 
 
 class FirstFailureResult(unittest.TextTestResult):
@@ -5977,18 +5985,68 @@ class FirstFailureResult(unittest.TextTestResult):
             self.stop()
 
 
-def mutant_run(mutated):
+def test_id(test):
+    """Class.method of a test, or of the test a failing subTest belongs to."""
+    test = getattr(test, "test_case", test)
+    return "%s.%s" % (type(test).__name__, test._testMethodName)
+
+
+def suite_tests():
+    """Every test of suite(), by test_id."""
+    def flat(tests):
+        for test in tests:
+            yield from flat(test) if isinstance(test, unittest.TestSuite) else (test,)
+    return {test_id(test): test for test in flat(suite())}
+
+
+def mutant_run(mutated, only=None, record=None):
+    """The suite against the mutated gate: the whole suite, or with `only` that one test. With `record`,
+    the id of the first failing test is written to that path."""
     global G
     subject = types.ModuleType("p3a_gate_mutant")
     subject.__file__ = str(HERE / "cold-standby-plan-gate.py")
     exec(compile(mutated, "<syntactically-valid-offline-mutant>", "exec"), subject.__dict__)
     G = subject
-    result = unittest.TextTestRunner(stream=io.StringIO(), verbosity=0, resultclass=FirstFailureResult).run(suite())
+    if only is None:
+        tests = suite()
+    else:
+        test = suite_tests()[only]
+        tests = unittest.TestSuite([type(test)(test._testMethodName)])
+    result = unittest.TextTestRunner(stream=io.StringIO(), verbosity=0, resultclass=FirstFailureResult).run(tests)
     # A killed guard must allow an invalid fixture through (an assertion
     # failure). A mere malformed-shape exception is not a meaningful kill.
     if result.failures:
+        if record:
+            Path(record).write_text(test_id(result.failures[0][0]))
         return RUN_KILLED
     return RUN_PASSED if result.wasSuccessful() else RUN_ERRORED
+
+
+def killer_first_run(mutated, killer, record=None):
+    """The recorded killer alone in a fork of this untouched process; only if that is not an assertion
+    failure (it passed, errored or broke), the whole suite here, exactly as mutant_run. With `record`,
+    the killer is written to that path."""
+    sys.stdout.flush()
+    sys.stderr.flush()
+    pid = os.fork()
+    if pid == 0:
+        status = os.EX_SOFTWARE
+        try:
+            status = mutant_run(mutated, only=killer)
+        except BaseException:
+            traceback.print_exc()
+        finally:
+            try:
+                sys.stdout.flush()
+                sys.stderr.flush()
+            finally:
+                os._exit(status)
+    _, wait_status = os.waitpid(pid, 0)
+    if os.waitstatus_to_exitcode(wait_status) == RUN_KILLED:
+        if record:
+            Path(record).write_text(killer)
+        return RUN_KILLED_ALONE
+    return mutant_run(mutated, record=record)
 
 
 def available_cpus():
@@ -6000,23 +6058,24 @@ def available_cpus():
     return os.cpu_count() or 1
 
 
-def isolated_runs(sources, workers):
-    """mutant_run of every source, each in a fresh fork of this process, at most
-    `workers` at a time, so no run sees what another one changed. Returns the
-    exit statuses in order, None for a run that never reported."""
-    statuses = [None] * len(sources)
-    pending = list(enumerate(sources))[::-1]
+def isolated_runs(jobs, workers):
+    """Every job (a call returning a run status), each in a fresh fork of this
+    process, at most `workers` at a time, so no run sees what another one
+    changed. Returns the exit statuses in order, None for a run that never
+    reported."""
+    statuses = [None] * len(jobs)
+    pending = list(enumerate(jobs))[::-1]
     running = {}
     sys.stdout.flush()
     sys.stderr.flush()
     while pending or running:
         while pending and len(running) < workers:
-            index, mutated = pending.pop()
+            index, job = pending.pop()
             pid = os.fork()
             if pid == 0:
                 status = os.EX_SOFTWARE
                 try:
-                    status = mutant_run(mutated)
+                    status = job()
                 except BaseException:
                     traceback.print_exc()
                 finally:
@@ -6097,28 +6156,79 @@ def mutation_runs(source):
     return runs
 
 
-def run_isolated(runs, source):
+def mutant_keys(runs):
+    """A key for each mutant that unrelated gate edits keep: its kind, its code, and which occurrence of
+    that code in the fixed mutant list it is."""
+    seen = {}
+    keys = []
+    for _, kind, code, _ in runs:
+        occurrence = seen[kind, code] = seen.get((kind, code), -1) + 1
+        keys.append("%s %d %s" % (kind, occurrence, code))
+    return keys
+
+
+def recorded_killers():
+    """The recorded killer of each mutant key (see KILLERS); none when there is no record yet."""
+    if not KILLERS.exists():
+        print("No recorded killers: every mutant runs the whole suite")
+        return {}
+    data = json.loads(KILLERS.read_text())
+    killers = data.get("killers") if isinstance(data, dict) else None
+    if not isinstance(killers, dict) or data.get("format") != KILLERS_FORMAT or not all(
+            isinstance(key, str) and isinstance(test, str) for key, test in killers.items()):
+        raise AssertionError("malformed recorded killers: " + KILLERS.name)
+    return killers
+
+
+def usable_killers(killers, source, workers):
+    """The recorded killers that are still tests of the suite and pass alone on the unmodified gate, each
+    in a fresh fork as a mutant's would run. One that fails alone depends on another test: it is not
+    used, and its mutants run the whole suite."""
+    tests = sorted(set(killers) & set(suite_tests()))
+    statuses = isolated_runs([functools.partial(mutant_run, source, only=test) for test in tests], workers)
+    usable = {test for test, status in zip(tests, statuses) if status == RUN_PASSED}
+    if len(usable) != len(tests):
+        print("Recorded killers not used (they do not pass alone on the unmodified gate): " + ", ".join(sorted(set(tests) - usable)))
+    return usable
+
+
+def run_isolated(runs, keys, source, record=None):
     """Each mutant runs in its own fork of this process, as many at a time as
-    this process has CPUs. The unmodified source runs the same way as the
-    control: the runner itself must not fail the suite, or no kill would mean
-    anything. Returns the status of each run and of the control."""
+    this process has CPUs: its recorded killer alone first, and the whole
+    suite when that does not kill it. With `record` (a directory), the test
+    that killed each mutant is written there under its position. The
+    unmodified source runs the whole suite the same way as the control: the
+    runner itself must not fail the suite, or no kill would mean anything.
+    Returns the status of each run and of the control."""
     workers = available_cpus()
+    killers = recorded_killers()
+    usable = usable_killers({killers[key] for key in keys if key in killers}, source, workers)
+    paths = [os.path.join(record, str(index)) if record else None for index in range(len(runs))]
+    jobs = [functools.partial(killer_first_run, mutated, killers[key], record=path) if killers.get(key) in usable
+            else functools.partial(mutant_run, mutated, record=path) for (_, _, _, mutated), key, path in zip(runs, keys, paths)]
     print("Mutation runs: %d mutants and the unmodified control, %d at a time" % (len(runs), workers))
-    *statuses, control = isolated_runs([mutated for _, _, _, mutated in runs] + [source], workers)
+    *statuses, control = isolated_runs(jobs + [functools.partial(mutant_run, source)], workers)
+    print("Killed by the recorded killer alone: %d; by the whole suite: %d" % (statuses.count(RUN_KILLED_ALONE), statuses.count(RUN_KILLED)))
     return statuses, control
 
 
-def mutations():
+def mutations(record=None):
+    """Every mutant and the control; with `record` (a file), the test that killed each mutant (its
+    recorded killer, or the first failing test of the whole suite) is written there as the recorded
+    killers, only when every mutant was killed."""
     source = (HERE / "cold-standby-plan-gate.py").read_text()
     runs = mutation_runs(source)
-    statuses, control = run_isolated(runs, source)
-    unfinished = [code for (_, _, code, _), status in zip(runs, statuses) if status not in (RUN_PASSED, RUN_KILLED, RUN_ERRORED)]
+    keys = mutant_keys(runs)
+    with tempfile.TemporaryDirectory() as directory:
+        statuses, control = run_isolated(runs, keys, source, record=directory if record else None)
+        found = {key: Path(directory, str(index)).read_text() for index, key in enumerate(keys) if Path(directory, str(index)).exists()}
+    unfinished = [code for (_, _, code, _), status in zip(runs, statuses) if status not in (RUN_PASSED, RUN_ERRORED) + KILLED_STATUSES]
     if unfinished:
         raise AssertionError("mutant runs did not finish: " + ", ".join(unfinished))
     if control != RUN_PASSED:
         raise AssertionError("unmodified control failed in the mutant runner")
-    killed = [(kind, code) for (_, kind, code, _), status in zip(runs, statuses) if status == RUN_KILLED]
-    survived = [code for (_, _, code, _), status in zip(runs, statuses) if status != RUN_KILLED]
+    killed = [(kind, code) for (_, kind, code, _), status in zip(runs, statuses) if status in KILLED_STATUSES]
+    survived = [code for (_, _, code, _), status in zip(runs, statuses) if status not in KILLED_STATUSES]
     guards = [code for _, kind, code, _ in runs if kind == "guard"]
     killed_guards = [code for kind, code in killed if kind == "guard"]
     print("Plan gate mutation: %d/%d killed" % (len(killed_guards), len(guards)))
@@ -6129,6 +6239,11 @@ def mutations():
     if survived:
         print("SURVIVED: " + ", ".join(survived))
         return 1
+    if record:
+        if sorted(found) != sorted(keys):
+            raise AssertionError("a killed mutant recorded no killer")
+        Path(record).write_text(json.dumps({"format": KILLERS_FORMAT, "killers": found}, sort_keys=True, indent=1) + "\n")
+        print("Recorded the killers of %d mutants in %s" % (len(found), record))
     return 0
 
 
@@ -6137,12 +6252,14 @@ def mutation_shard(shard, shards, report):
     the shard report the aggregation checks. Fails on anything but a passed control and all killed."""
     source = (HERE / "cold-standby-plan-gate.py").read_text()
     runs = mutation_runs(source)
+    keys = mutant_keys(runs)
     manifest = [{"id": mutant, "kind": kind, "code": code, "revision": kind == "guard" and code in REVISION_CODES,
                  "sha256": SHARDS.sha256_text(mutated)} for mutant, kind, code, mutated in runs]
-    selected = [run for position, run in enumerate(runs) if SHARDS.in_shard(position, shard, shards)]
+    positions = [position for position in range(len(runs)) if SHARDS.in_shard(position, shard, shards)]
+    selected = [runs[position] for position in positions]
     print("Mutation shard %d/%d: %d of the %d mutants" % (shard, shards, len(selected), len(runs)))
-    statuses, control = run_isolated(selected, source)
-    names = {RUN_KILLED: SHARDS.KILLED, RUN_PASSED: SHARDS.SURVIVED, RUN_ERRORED: SHARDS.ERRORED}
+    statuses, control = run_isolated(selected, [keys[position] for position in positions], source)
+    names = {RUN_KILLED: SHARDS.KILLED, RUN_KILLED_ALONE: SHARDS.KILLED, RUN_PASSED: SHARDS.SURVIVED, RUN_ERRORED: SHARDS.ERRORED}
     results = {mutant: names.get(status, SHARDS.UNFINISHED) for (mutant, _, _, _), status in zip(selected, statuses)}
     control_status = SHARDS.CONTROL_PASSED if control == RUN_PASSED else "failed (%r)" % (control,)
     SHARDS.write_report(report, shard, shards, manifest, control_status, results)
@@ -6171,15 +6288,21 @@ if __name__ == "__main__":
     ROLLBACK = rollback_source(CUTOVER)
     PLAN = json.loads(json.dumps(make_plan(RENDERED)))
     REVISION_NEGATIVES = 0
-    result = unittest.TextTestRunner(verbosity=2).run(suite())
-    print("Fixture negative checks:", FIXTURE_CHECKS)
-    print("R1 drift negative checks:", REVISION_NEGATIVES)
-    print("Test cases:", suite().countTestCases())
-    if not result.wasSuccessful():
-        sys.exit(1)
-    if len(sys.argv) == 2 and sys.argv[1] == "--mutation":
+    shard = len(sys.argv) == 6 and sys.argv[1] == "--mutation" and sys.argv[2] == "--shard" and sys.argv[4] == "--report"
+    if not (len(sys.argv) == 1 or shard or sys.argv[1:] == ["--mutation"] or (len(sys.argv) == 4 and sys.argv[1:3] == ["--mutation", "--record-killers"])):
+        raise SystemExit("Only --mutation [--shard I/N --report FILE | --record-killers FILE] is accepted; no gate bypass or AWS execution mode")
+    # A shard does not run the suite first: CI runs it in the offline suite job,
+    # and the shard's control runs the whole suite on the unmodified gate.
+    if not shard:
+        result = unittest.TextTestRunner(verbosity=2).run(suite())
+        print("Fixture negative checks:", FIXTURE_CHECKS)
+        print("R1 drift negative checks:", REVISION_NEGATIVES)
+        print("Test cases:", suite().countTestCases())
+        if not result.wasSuccessful():
+            sys.exit(1)
+    if sys.argv[1:] == ["--mutation"]:
         sys.exit(mutations())
-    if len(sys.argv) == 6 and sys.argv[1] == "--mutation" and sys.argv[2] == "--shard" and sys.argv[4] == "--report":
+    if len(sys.argv) == 4:
+        sys.exit(mutations(record=sys.argv[3]))
+    if shard:
         sys.exit(mutation_shard(*SHARDS.parse_shard(sys.argv[3]), sys.argv[5]))
-    if len(sys.argv) != 1:
-        raise SystemExit("Only --mutation [--shard I/N --report FILE] is accepted; no gate bypass or AWS execution mode")
