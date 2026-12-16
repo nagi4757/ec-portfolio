@@ -1,0 +1,427 @@
+{
+  "MOCK": "REDACTED PROJECTION OF THE REJECTED #155 Stage 1 SAVED PLAN (2026-12-15 02:25 JST, main 629d617): the change and the configuration of aws_autoscaling_group.ecs_spot only, with the template id, subnet id and ARNs replaced. It holds no other value of that plan and is not execution evidence.",
+  "terraform_version": "1.16.0",
+  "provider_version": "6.62.0",
+  "address": "aws_autoscaling_group.ecs_spot",
+  "actions": [
+    "update"
+  ],
+  "before": {
+    "arn": "MOCK",
+    "availability_zone_distribution": [
+      {
+        "capacity_distribution_strategy": "balanced-best-effort"
+      }
+    ],
+    "availability_zones": [
+      "ap-northeast-1a"
+    ],
+    "capacity_rebalance": false,
+    "capacity_reservation_specification": [
+      {
+        "capacity_reservation_preference": "default",
+        "capacity_reservation_target": []
+      }
+    ],
+    "context": "",
+    "default_cooldown": 300,
+    "default_instance_warmup": 0,
+    "desired_capacity": 0,
+    "desired_capacity_type": "",
+    "enabled_metrics": [],
+    "force_delete": false,
+    "force_delete_warm_pool": false,
+    "health_check_grace_period": 300,
+    "health_check_type": "EC2",
+    "id": "ec-portfolio-demo-ecs-spot",
+    "ignore_failed_scaling_activities": false,
+    "initial_lifecycle_hook": [],
+    "instance_lifecycle_policy": [
+      {
+        "retention_triggers": [
+          {
+            "terminate_hook_abandon": "terminate"
+          }
+        ]
+      }
+    ],
+    "instance_maintenance_policy": [],
+    "instance_refresh": [],
+    "launch_configuration": "",
+    "launch_template": [
+      {
+        "id": "lt-MOCK",
+        "name": "ec-portfolio-demo-ecs-spot",
+        "version": "5"
+      }
+    ],
+    "load_balancers": [],
+    "max_instance_lifetime": 0,
+    "max_size": 2,
+    "metrics_granularity": "1Minute",
+    "min_elb_capacity": null,
+    "min_size": 0,
+    "mixed_instances_policy": [],
+    "name": "ec-portfolio-demo-ecs-spot",
+    "name_prefix": "",
+    "placement_group": "",
+    "predicted_capacity": 0,
+    "protect_from_scale_in": false,
+    "region": "ap-northeast-1",
+    "service_linked_role_arn": "MOCK",
+    "suspended_processes": [],
+    "tag": [
+      {
+        "key": "AmazonECSManaged",
+        "propagate_at_launch": true,
+        "value": "true"
+      },
+      {
+        "key": "Environment",
+        "propagate_at_launch": true,
+        "value": "demo"
+      },
+      {
+        "key": "Name",
+        "propagate_at_launch": true,
+        "value": "ec-portfolio-demo-ecs-spot"
+      },
+      {
+        "key": "Owner",
+        "propagate_at_launch": true,
+        "value": "ec-portfolio-infra"
+      },
+      {
+        "key": "Project",
+        "propagate_at_launch": true,
+        "value": "ec-portfolio"
+      }
+    ],
+    "target_group_arns": [],
+    "termination_policies": [],
+    "timeouts": null,
+    "traffic_source": [],
+    "vpc_zone_identifier": [
+      "subnet-MOCK"
+    ],
+    "wait_for_capacity_timeout": "10m",
+    "wait_for_elb_capacity": null,
+    "warm_pool": [],
+    "warm_pool_size": 0
+  },
+  "after": {
+    "arn": "MOCK",
+    "availability_zone_distribution": [
+      {
+        "capacity_distribution_strategy": "balanced-best-effort"
+      }
+    ],
+    "availability_zones": [
+      "ap-northeast-1a"
+    ],
+    "capacity_rebalance": false,
+    "capacity_reservation_specification": [
+      {
+        "capacity_reservation_preference": "default",
+        "capacity_reservation_target": []
+      }
+    ],
+    "context": "",
+    "default_cooldown": 300,
+    "default_instance_warmup": 0,
+    "desired_capacity": 0,
+    "desired_capacity_type": "",
+    "enabled_metrics": [],
+    "force_delete": false,
+    "force_delete_warm_pool": false,
+    "health_check_grace_period": 300,
+    "health_check_type": "EC2",
+    "id": "ec-portfolio-demo-ecs-spot",
+    "ignore_failed_scaling_activities": false,
+    "initial_lifecycle_hook": [],
+    "instance_lifecycle_policy": [
+      {
+        "retention_triggers": [
+          {
+            "terminate_hook_abandon": "terminate"
+          }
+        ]
+      }
+    ],
+    "instance_maintenance_policy": [],
+    "instance_refresh": [],
+    "launch_configuration": "",
+    "launch_template": [
+      {
+        "id": "lt-MOCK",
+        "name": "ec-portfolio-demo-ecs-spot",
+        "version": "5"
+      }
+    ],
+    "load_balancers": [],
+    "max_instance_lifetime": 0,
+    "max_size": 2,
+    "metrics_granularity": "1Minute",
+    "min_elb_capacity": null,
+    "min_size": 0,
+    "mixed_instances_policy": [
+      {
+        "instances_distribution": [
+          {
+            "on_demand_allocation_strategy": null,
+            "on_demand_base_capacity": 0,
+            "on_demand_percentage_above_base_capacity": 0,
+            "spot_allocation_strategy": "price-capacity-optimized",
+            "spot_instance_pools": 0,
+            "spot_max_price": null
+          }
+        ],
+        "launch_template": [
+          {
+            "launch_template_specification": [
+              {
+                "launch_template_id": "lt-MOCK",
+                "launch_template_name": null
+              }
+            ],
+            "override": [
+              {
+                "instance_requirements": [],
+                "instance_type": "t3a.medium",
+                "launch_template_specification": [],
+                "weighted_capacity": null
+              },
+              {
+                "instance_requirements": [],
+                "instance_type": "t3.medium",
+                "launch_template_specification": [],
+                "weighted_capacity": null
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "name": "ec-portfolio-demo-ecs-spot",
+    "name_prefix": "",
+    "placement_group": "",
+    "predicted_capacity": 0,
+    "protect_from_scale_in": false,
+    "region": "ap-northeast-1",
+    "service_linked_role_arn": "MOCK",
+    "suspended_processes": [],
+    "tag": [
+      {
+        "key": "AmazonECSManaged",
+        "propagate_at_launch": true,
+        "value": "true"
+      },
+      {
+        "key": "Environment",
+        "propagate_at_launch": true,
+        "value": "demo"
+      },
+      {
+        "key": "Name",
+        "propagate_at_launch": true,
+        "value": "ec-portfolio-demo-ecs-spot"
+      },
+      {
+        "key": "Owner",
+        "propagate_at_launch": true,
+        "value": "ec-portfolio-infra"
+      },
+      {
+        "key": "Project",
+        "propagate_at_launch": true,
+        "value": "ec-portfolio"
+      }
+    ],
+    "target_group_arns": [],
+    "termination_policies": [],
+    "timeouts": null,
+    "traffic_source": [],
+    "vpc_zone_identifier": [
+      "subnet-MOCK"
+    ],
+    "wait_for_capacity_timeout": "10m",
+    "wait_for_elb_capacity": null,
+    "warm_pool": [],
+    "warm_pool_size": 0
+  },
+  "after_unknown": {
+    "availability_zone_distribution": [
+      {}
+    ],
+    "availability_zones": [
+      false
+    ],
+    "capacity_reservation_specification": [
+      {
+        "capacity_reservation_target": []
+      }
+    ],
+    "enabled_metrics": [],
+    "initial_lifecycle_hook": [],
+    "instance_lifecycle_policy": [
+      {
+        "retention_triggers": [
+          {}
+        ]
+      }
+    ],
+    "instance_maintenance_policy": [],
+    "instance_refresh": [],
+    "launch_template": [
+      {}
+    ],
+    "load_balancers": [],
+    "mixed_instances_policy": [
+      {
+        "instances_distribution": [
+          {}
+        ],
+        "launch_template": [
+          {
+            "launch_template_specification": [
+              {
+                "version": true
+              }
+            ],
+            "override": [
+              {
+                "instance_requirements": [],
+                "launch_template_specification": []
+              },
+              {
+                "instance_requirements": [],
+                "launch_template_specification": []
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "suspended_processes": [],
+    "tag": [
+      {},
+      {},
+      {},
+      {},
+      {}
+    ],
+    "target_group_arns": [],
+    "termination_policies": [],
+    "traffic_source": [],
+    "vpc_zone_identifier": [
+      false
+    ],
+    "warm_pool": []
+  },
+  "expressions": {
+    "capacity_rebalance": {
+      "constant_value": false
+    },
+    "desired_capacity": {
+      "constant_value": 0
+    },
+    "health_check_grace_period": {
+      "constant_value": 300
+    },
+    "health_check_type": {
+      "constant_value": "EC2"
+    },
+    "max_size": {
+      "constant_value": 2
+    },
+    "min_size": {
+      "constant_value": 0
+    },
+    "mixed_instances_policy": [
+      {
+        "instances_distribution": [
+          {
+            "on_demand_base_capacity": {
+              "constant_value": 0
+            },
+            "on_demand_percentage_above_base_capacity": {
+              "constant_value": 0
+            },
+            "spot_allocation_strategy": {
+              "constant_value": "price-capacity-optimized"
+            }
+          }
+        ],
+        "launch_template": [
+          {
+            "launch_template_specification": [
+              {
+                "launch_template_id": {
+                  "references": [
+                    "aws_launch_template.ecs_spot.id",
+                    "aws_launch_template.ecs_spot"
+                  ]
+                },
+                "version": {
+                  "references": [
+                    "aws_launch_template.ecs_spot.latest_version",
+                    "aws_launch_template.ecs_spot"
+                  ]
+                }
+              }
+            ],
+            "override": [
+              {
+                "instance_type": {
+                  "constant_value": "t3a.medium"
+                }
+              },
+              {
+                "instance_type": {
+                  "constant_value": "t3.medium"
+                }
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "name": {
+      "references": [
+        "local.ecs_spot_name"
+      ]
+    },
+    "tag": [
+      {
+        "key": {
+          "constant_value": "AmazonECSManaged"
+        },
+        "propagate_at_launch": {
+          "constant_value": true
+        },
+        "value": {
+          "constant_value": "true"
+        }
+      },
+      {
+        "key": {
+          "constant_value": "Name"
+        },
+        "propagate_at_launch": {
+          "constant_value": true
+        },
+        "value": {
+          "references": [
+            "local.ecs_spot_name"
+          ]
+        }
+      }
+    ],
+    "vpc_zone_identifier": {
+      "references": [
+        "aws_subnet.public_app.id",
+        "aws_subnet.public_app"
+      ]
+    }
+  }
+}
