@@ -310,7 +310,7 @@ docs              アーキテクチャ設計、ADR、構成図
 
 ### 計画
 
-- 実決済 provider adapter の導入。現在は mock gateway であり、同一 idempotency key の replay 保証または provider の status lookup のいずれかを導入前に確認する必要があります
+- 実決済 provider adapter の導入。現在は mock gateway です。PAY.JP API v2 の公式ドキュメントで確認した結果、同一 idempotency key の replay は 24 時間までの保証で、決済はブラウザでの confirm（3D セキュアを含む）で行われるため、既存の charge の差し替えではなく、Payment Flow の status lookup に基づく 2 段階の checkout で実装する方針です（[ADR-004](docs/adr/ADR-004-payjp-v2-payment-provider.md)。方針は承認済みで、前提とする API の挙動は test mode で確認しました。実装は段階ごとの PR で進めており、main には未 Merge で、Demo は mock gateway のままです）
 - Valkey の永続化方針の見直し。現在の sidecar は永続化しないため、host の置き換えと夜間停止でカートの内容は失われます（Demo として許容している制約）
 - EIP が関連付いていない時間の短縮（今後の改善として保留）
 
@@ -327,6 +327,7 @@ docs              アーキテクチャ設計、ADR、構成図
 - [ADR-001](docs/adr/ADR-001-cost-optimized-demo-aws.md) — 当初の単一 EC2 構成で ALB / ECS / NAT Gateway を採用しなかった判断（ECS は後に EC2 Spot 上で採用。英語）
 - [ADR-002](docs/adr/ADR-002-cognito-authentication.md) — Amazon Cognito による認証への移行の設計（内部 ID の維持、管理者権限の 3 条件、トークンの検証と保管、会員登録とアカウント復旧、移行とロールバック。英語）
 - [ADR-003](docs/adr/ADR-003-cognito-account-management.md) — メールアドレス変更とパスワード変更の方式の比較と推奨案（提案中、#145。英語）
+- [ADR-004](docs/adr/ADR-004-payjp-v2-payment-provider.md) — PAY.JP API v2 の冪等性と status lookup の契約の確認、Payment Flow による決済の設計（方針は承認済み、test mode で確認済み。実装は未 Merge で、Demo は mock gateway のまま。英語）
 - [Phase 5F-3c boot smoke](docs/phase5f3c-boot-smoke.md) — 起動時の自動収束を実環境で確認した記録（英語）
 - [Cognito rollout](docs/cognito-rollout.md) — Cognito の PR の Merge 順序と実際の結果、設定の受け渡し、User Pool 作成後の Demo E2E の手順（PR の Merge は 2026-12-16 に完了。AWS への適用、Demo への配布、Demo E2E は未実施。flag を有効にする前の条件を含みます。英語）
 - [Access Terraform](infra/terraform/access/README.md) — Terraform の Plan / Apply 権限と guardrail
