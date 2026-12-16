@@ -201,7 +201,7 @@ EventBridge Scheduler와 EventBridge가 5개의 Step Functions workflow를 기�
 - **frontend / backend 순서** — 각 Environment의 마지막 성공 기록(Backend는 Publish job의 성공이며 운영 중인 API 반영을 뜻하지 않습니다)을 기준으로 배포 입력에 차이가 있을 때 승인을 요청합니다. 판정에 실패하면 Publish와 배포를 시작하지 않습니다. Frontend만 바뀌면 Publish를 생략할 수 있고, 둘 다 바뀌면 Publish가 성공해야 Frontend를 배포합니다. 새 endpoint가 필요한 frontend는 해당 `ecs_api_image_sha`를 apply한 뒤에 `demo-frontend`를 승인합니다.
 - **승인 게이트** — API image publish는 `demo-backend`, frontend 배포는 `demo-frontend` GitHub Environment의 승인이 필요합니다.
 - **운영과 계측에 같은 container 정의** — Spot host 크기를 정하기 위한 계측용 ECS stack은 운영과 같은 Terraform local에서 container 정의를 생성합니다.
-- **CI 고속화** — runtime plan gate는 mutant로 테스트 자체의 검출력을 확인합니다(mutant는 gate 변경과 함께 늘어납니다). mutant마다 fork해 병렬로 실행하고, 다시 8개 shard로 나눠 병렬 job으로 실행합니다. 모든 shard 결과를 집계해 모든 mutant가 각각 한 번씩 kill되었는지 확인합니다. mutant를 줄이지 않고 검증 강도를 그대로 둔 채, 전체 mutation을 실행하는 CI를 260.1분에서 7.9~9.9분으로 단축했습니다(약 96~97%, 2026-12-07에 당시 397개로 실측). gate가 읽지 않는다고 확인된 변경에서는 mutation을 생략하며, 애플리케이션만의 변경은 약 3분입니다(실측).
+- **CI 고속화** — runtime plan gate는 mutant로 테스트 자체의 검출력을 확인합니다(mutant는 gate 변경과 함께 늘어납니다). mutant마다 fork해 병렬로 실행하고, 다시 8개 shard로 나눠 병렬 job으로 실행합니다. 모든 shard 결과를 집계해 모든 mutant가 각각 한 번씩 kill되었는지 확인합니다. mutant를 줄이지 않고 검증 강도를 그대로 둔 채, 전체 mutation을 실행하는 CI를 260.1분에서 7.9~9.9분으로 단축했습니다(약 96~97%, 2026-12-07에 당시 397개로 실측). gate가 읽지 않는다고 확인된 변경에서는 mutation을 생략하며, 애플리케이션만의 변경은 약 3분입니다(실측). 또한 각 mutant를 먼저 기록된 killer test의 단독 실행으로 판정하고, 그것으로 kill되지 않은 mutant만 suite 전체로 판정하도록 바꿨습니다. mutant별 판정은 기존과 같으며, 비교한 두 run에서도 일치했습니다. 전체 mutation을 실행하는 cold standby 경로(첫 cold standby job 시작부터 마지막 job 종료까지)는 36.4분에서 3.1분, 가장 느린 shard는 1974초에서 166초, cold standby job의 runner 사용량은 189.3분에서 17.8분이 되었습니다(2026-12-15, 같은 650개 mutant로 main push run과 PR run을 1회씩 비교한 실측).
 
 | 영역 | 구현 |
 |---|---|

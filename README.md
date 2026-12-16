@@ -201,7 +201,7 @@ EventBridge Scheduler と EventBridge が 5 つの Step Functions workflow を�
 - **frontend / backend の順序** — 各 Environment の直近の成功記録（Backend は Publish job の成功で、稼働中の API への反映ではありません）と比較し、配信対象に差分がある場合だけ承認を求めます。判定に失敗した場合は Publish と配信を開始しません。Frontend だけの変更は Publish を省略でき、両方に変更がある場合は Publish の成功を待ちます。新しい endpoint を必要とする frontend は、対応する `ecs_api_image_sha` の apply 後に `demo-frontend` の承認を行います。
 - **承認ゲート** — API image の publish は `demo-backend`、frontend のデプロイは `demo-frontend` の GitHub Environment で承認を必要とします。
 - **本番と計測で同じ container 定義** — Spot host のサイズを決めるための計測用 ECS stack は、本番と同じ Terraform の local から container 定義を生成します。
-- **CI の高速化** — runtime の plan gate は mutant でテスト自体の検出力を確認しています（mutant は gate の変更とともに増えます）。mutant ごとに fork して並列に実行し、さらに 8 つの shard に分けて並列の job で実行します。全 shard の結果を集計し、すべての mutant がそれぞれ一度ずつ kill されたことを確認します。mutant を減らさず検証の強さを変えずに、全 mutation を実行する CI を 260.1 分から 7.9〜9.9 分に短縮しました（約 96〜97%、2026-12-07 に当時の 397 個で実測）。gate が読まないと確認できた変更では mutation を省略し、アプリケーションだけの変更は約 3 分です（実測）。
+- **CI の高速化** — runtime の plan gate は mutant でテスト自体の検出力を確認しています（mutant は gate の変更とともに増えます）。mutant ごとに fork して並列に実行し、さらに 8 つの shard に分けて並列の job で実行します。全 shard の結果を集計し、すべての mutant がそれぞれ一度ずつ kill されたことを確認します。mutant を減らさず検証の強さを変えずに、全 mutation を実行する CI を 260.1 分から 7.9〜9.9 分に短縮しました（約 96〜97%、2026-12-07 に当時の 397 個で実測）。gate が読まないと確認できた変更では mutation を省略し、アプリケーションだけの変更は約 3 分です（実測）。さらに、各 mutant をまず記録済みの killer test の単独実行で判定し、それで kill されない mutant だけを suite 全体で判定する方式に変えました。mutant ごとの判定は従来と同じで、比較した 2 つの run でも一致しました。全 mutation を実行する cold standby の経路（最初の cold standby job の開始から最後の終了まで）は 36.4 分から 3.1 分、最も遅い shard は 1974 秒から 166 秒、cold standby の job の runner 使用量は 189.3 分から 17.8 分になりました（2026-12-15、同じ 650 個の mutant で main の push run と PR の run を 1 回ずつ比較した実測）。
 
 | 領域 | 実装 |
 |---|---|
