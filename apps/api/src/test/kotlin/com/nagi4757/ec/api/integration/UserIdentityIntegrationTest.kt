@@ -293,6 +293,7 @@ class UserIdentityIntegrationTest @Autowired constructor(
             registry.add("app.auth.cognito.enabled") { "true" }
             registry.add("app.auth.cognito.issuer") { ISSUER }
             registry.add("app.auth.cognito.jwk-set-uri") { tokens.jwkSetUri }
+            registry.add("app.auth.cognito.managed-login-url") { CognitoTestTokens.MANAGED_LOGIN_URL }
             registry.add("app.auth.cognito.store-client-id") { STORE_CLIENT_ID }
             registry.add("app.auth.cognito.admin-client-id") { ADMIN_CLIENT_ID }
         }

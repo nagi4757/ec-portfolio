@@ -22,7 +22,7 @@ Password storage, sign-up, email verification, password reset and MFA are all ou
 - **No automatic linking by email.** A matching email address never links an existing account. During the transition, an administrator links an existing user to a Cognito user only after both sides prove ownership: a valid legacy sign-in and a valid Cognito sign-in of the same person.
 - A Cognito user without a link gets `401` with `IDENTITY_NOT_LINKED`, except on the registration endpoint. Registration creates a `USER` only, and requires a verified email address. Cognito access tokens carry neither `email` nor `email_verified`, so the API reads both from the Cognito UserInfo endpoint with the caller's access token (the token has the `openid` and `email` scopes) and never from the access token; see "Sign-up, account recovery and account settings".
 - The principal's email address and role come from the `users` row on every request, never from the token. What a request may do is decided by the effective role (`ADMIN` only under the three conditions below, `USER` otherwise), and `GET /api/user/auth/me` reports that role: the stored role, lowered to what the sign-in grants. A Store token of an administrator therefore shows `USER`, so the Admin app hides its pages for it. The reported role is for display only; the API checks the role on every request. (For legacy tokens the rule changes nothing unless the stored role changed after sign-in: a promotion then shows the token's role until the next sign-in.)
-- `users.password_hash` is `NOT NULL` today. A Cognito-only user has no local password, so the column becomes nullable only after legacy sign-in explicitly rejects a missing hash. Until then, registration through Cognito is not opened.
+- A Cognito-only user has no local password. `users.password_hash` is nullable from V15, and the legacy sign-in refuses a user without a hash as it refuses a wrong password (`INVALID_CREDENTIALS`). Existing BCrypt hashes are kept; no dummy value is stored.
 
 ### Administrator access
 
@@ -118,15 +118,37 @@ Cognito does this work wherever it can: the API and the database never hold a Co
 | Forgotten password (パスワードをお忘れの方), new password and its confirmation, sign-in again | Managed login (forgot password) | A code goes to the verified address. No password is ever sent by email. The answer is the same whether or not the account exists. TOTP is expected to stay registered through a reset (checked on the Demo). |
 | Forgotten login ID (ログインIDをお忘れの方) | A Store guidance page | The login ID is the email address, so there is no separate ID to send. The page tells the user to try the addresses they use and to look for the registration or order emails. It never looks up an account or reveals whether an address is registered. |
 | Registered address no longer known or reachable | Support procedure, by an administrator | The requester proves ownership with facts only the owner holds (an order number together with its details) through a separate channel. The administrator never tells an unverified requester the registered address. A change of the address is an administrator action with approval, recorded and notified to the old address when it still works. No automation. |
-| Email change (メールアドレス変更) | Store account page, Cognito user API | `UpdateUserAttributes` sends a code to the new address, and `VerifyUserAttribute` confirms it. Until then the old address stays the sign-in name. The Store then asks the API to refresh `users.email` (below). `issuer`, `sub` and `users.id` do not change, so orders and ownership are untouched. |
-| Password change (パスワード変更) | Store account page, Cognito user API | `ChangePassword` needs the current password. |
+| Email change (メールアドレス変更) | Store account page, Cognito user API (needs the scope below; off until #145 is decided) | `UpdateUserAttributes` sends a code to the new address, and `VerifyUserAttribute` confirms it. Until then the old address stays the sign-in name. The Store then asks the API to refresh `users.email` (below). `issuer`, `sub` and `users.id` do not change, so orders and ownership are untouched. |
+| Password change (パスワード変更) | Store account page, Cognito user API (needs the scope below; off until #145 is decided) | `ChangePassword` needs the current password. Until then, the managed login reset. |
 | Sign-out (ログアウト) | Store | As in "Sessions and sign-in lifetime": revoke, clear memory, logout endpoint. |
 
-- **Account page scope.** `UpdateUserAttributes`, `VerifyUserAttribute` and `ChangePassword` accept only an access token with the `aws.cognito.signin.user.admin` scope. The Store client therefore needs that scope added to its OAuth scopes: a separate, approved Terraform change. The Admin client does not get it. The API still requires `openid`, so a token from the SDK path (`aws.cognito.signin.user.admin` only) stays rejected. A stolen Store token could start an email change. Finishing it needs a code sent to the new address, and signing in afterwards still needs the TOTP device. Memory-only tokens and their short lifetime limit the exposure.
-- **Registration and email refresh (API, follow-up).** These are two endpoints for an authenticated Cognito user. Both read `email` and `email_verified` from UserInfo and refuse anything that is not verified.
-  - Registration creates a `USER` and links `(issuer, sub)` in one transaction. Its prerequisite is `users.password_hash` becoming nullable, after legacy sign-in rejects a missing hash (above).
-  - If the address already belongs to a `users` row, registration refuses with a conflict and points to the administrator-controlled linking. It never links. The answer tells only the verified owner of that address that an account exists.
-  - Refresh updates `users.email` of the linked user only.
+- **Account page scope (not added; open decision).** `UpdateUserAttributes`, `VerifyUserAttribute` and `ChangePassword` accept only an access token with the `aws.cognito.signin.user.admin` scope. The scope cannot be narrowed to them.
+  - *What it opens.* It opens every operation Cognito authorizes with the user's own access token:
+    - `GetUser`, `UpdateUserAttributes`, `DeleteUserAttributes`;
+    - `GetUserAttributeVerificationCode`, `VerifyUserAttribute`;
+    - `ChangePassword`, `DeleteUser`;
+    - `SetUserMFAPreference`, `SetUserSettings`;
+    - `AssociateSoftwareToken`, `VerifySoftwareToken`;
+    - the device and WebAuthn credential operations;
+    - `GlobalSignOut`.
+
+    The app client's write attributes (`email`) limit only which attributes can change.
+  - *Account takeover.* With the scope, a stolen Store access token alone could take over the account:
+    1. Replace the TOTP authenticator: `AssociateSoftwareToken`, then `VerifySoftwareToken`, which removes the old one.
+    2. Move the sign-in address to one the attacker reads: `UpdateUserAttributes`, then `VerifyUserAttribute` with the code sent there.
+    3. Reset the password through managed login and sign in.
+
+    An earlier version of this section assumed that the TOTP device still guarded the account after a stolen-token email change. That is not the case.
+  - *Deleting the user.* `DeleteUser` would remove the Cognito user. The member and its link would remain without a sign-in (orders stay keyed on `users.id`). A new sign-up with the same address then answers `409` until an administrator links it.
+  - *Decision.* The scope is not added, and the Store's email and password change stay off (`VITE_COGNITO_ACCOUNT_SETTINGS_ENABLED`). This holds until an approved design closes these paths; the options are tracked in #145. Meanwhile:
+    - a forgotten or changed password goes through the managed login reset;
+    - an address change goes through the administrator support procedure above.
+  - The Admin client never gets the scope. The API still requires `openid`, so a token from the SDK path (`aws.cognito.signin.user.admin` only) stays rejected.
+- **Registration and email refresh (API).** Two endpoints, open only to a verified Store-client Cognito token: `POST /api/user/auth/registration` (also for an unlinked identity, the only endpoint it reaches) and `POST /api/user/auth/email-sync` (linked users only). Both call the pool's UserInfo endpoint (`<managed login>/oauth2/userInfo`, fixed by configuration) with the caller's token, before any transaction. They require the answer's `sub` to equal the token's and `email_verified` to be true, and take the address from that answer only; the request body carries a name and nothing else.
+  - Registration creates a `USER` without a password and links `(issuer, sub)` in one transaction (201). A repeated or concurrent request for the same identity returns the member already registered (200), so a retry after a lost response is safe.
+  - If the address already belongs to a `users` row, registration answers `409 EMAIL_ALREADY_EXISTS` and points to the administrator-controlled linking. It never links. The answer tells only the verified owner of that address that an account exists.
+  - Refresh locks the user and updates `users.email` of the caller's own linked user. `issuer`, `sub`, `users.id` and the orders stay. An address of another user answers `409` and changes nothing.
+  - UserInfo errors: a token Cognito no longer accepts is `401`; an error, a timeout (3 seconds) or an unexpected answer is `503 IDENTITY_PROVIDER_UNAVAILABLE`. Nothing is retried.
 - **Rate limits and existence.** Cognito limits the code and reset requests per user and answers `LimitExceededException`. The pool-wide budget is tighter: `COGNITO_DEFAULT` sends at most 50 messages a day per AWS account, a quota that cannot be raised and resets at 09:00 UTC. Sign-up, resend, reset and email change all draw on it, so anyone can exhaust it. Before self sign-up opens, decide on Amazon SES (`DEVELOPER`, a verified sender on the project's domain) and on bot protection for the managed login domain (AWS WAF). Both need new resources and IAM permissions, approved separately; this change adds none.
 - **Languages.** Managed login shows Japanese or Korean when the Store passes `lang=ja` or `lang=ko` (it keeps the choice in a cookie). Its texts cannot be edited. The pool has one verification message template, so the email subject and body are written in both Japanese and Korean. A custom message trigger (Lambda) could choose one language, but it would not receive the user's language choice and would need its own approval. The Store's own pages (guidance, account page, completion and error messages) use the Store's i18n in Japanese and Korean.
 - **The Admin client and sign-up.** Self sign-up is a pool setting, so once it is open the Admin client's managed login offers sign-up too. Two things are kept apart:
@@ -146,7 +168,8 @@ Cognito does this work wherever it can: the API and the database never hold a Co
 | Sign-up, verification code, resend, wrong and expired code, duplicate address | — (Cognito) | Managed login, sign-up opened for the check only |
 | Unconfirmed account blocked | — | Sign-in refused before confirmation |
 | Password reset for an unknown address, reset, old password refused, new one accepted, TOTP kept | — | Managed login |
-| Email change with verification, `users.email` refreshed, orders and `users.id` unchanged | Registration / refresh endpoint tests (follow-up) | Store account page |
+| Registration: verified address from UserInfo, one member per identity under concurrency, no link to an existing address, rollback, no password | Mock UserInfo, MariaDB (Testcontainers) | Store callback after sign-up |
+| Email change with verification, `users.email` refreshed, orders and `users.id` unchanged | Mock UserInfo, MariaDB | Store account page |
 | No privilege from sign-up, also through the Admin client | Unit tests (effective role) | Sign-up through both clients |
 | Japanese and Korean pages and messages | Store i18n tests (follow-up) | `lang=ja` / `lang=ko`, the bilingual template |
 
@@ -167,6 +190,7 @@ Both sign-in paths run side by side behind feature flags that are off by default
 
 - **Legacy `ADMIN` during the transition.** A legacy administrator token does not meet the new MFA requirement. Once the Admin frontend signs in through Cognito (P2), legacy `ADMIN` access is disabled first, ahead of the rest of P4, so the old path cannot bypass the new policy.
 - **Rollback limits.** Existing users keep their password and can always return to legacy sign-in until P5. A user who registered through Cognito has no local password: if Cognito sign-in is turned off, that user cannot sign in until it is turned on again. Their orders and data stay keyed on `users.id` either way.
+- **`password_hash` stays nullable.** Flyway `V15__allow_users_without_password.sql` makes `users.password_hash` nullable, and Flyway migrations are not rolled back. Once a Cognito-only member exists, the column cannot return to `NOT NULL` without first deciding what happens to those rows; reverting the application does not undo V15, and the legacy sign-in keeps refusing a user without a hash.
 
 ## Consequences
 

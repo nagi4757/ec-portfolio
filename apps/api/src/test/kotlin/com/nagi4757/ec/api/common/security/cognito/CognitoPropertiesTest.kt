@@ -8,6 +8,7 @@ import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.Test
 import org.mockito.Mockito.mock
 import org.springframework.boot.test.context.runner.ApplicationContextRunner
+import org.springframework.web.client.RestClient
 import org.junit.jupiter.api.assertDoesNotThrow
 import org.junit.jupiter.api.assertThrows
 import kotlin.test.assertEquals
@@ -16,9 +17,11 @@ class CognitoPropertiesTest {
     private val contextRunner = ApplicationContextRunner()
         .withUserConfiguration(CognitoSecurityConfig::class.java)
         .withBean(UserIdentityService::class.java, { mock(UserIdentityService::class.java) })
+        .withBean(RestClient.Builder::class.java, { RestClient.builder() })
         .withPropertyValues(
             "app.auth.cognito.enabled=true",
             "app.auth.cognito.issuer=$ISSUER",
+            "app.auth.cognito.managed-login-url=${CognitoTestTokens.MANAGED_LOGIN_URL}",
             "app.auth.cognito.store-client-id=$STORE_CLIENT_ID",
             "app.auth.cognito.admin-client-id=$ADMIN_CLIENT_ID",
             "app.auth.cognito.jwk-set-uri=http://127.0.0.1:8099/jwks.json"
@@ -27,6 +30,7 @@ class CognitoPropertiesTest {
     private val valid = CognitoProperties(
         enabled = true,
         issuer = ISSUER,
+        managedLoginUrl = CognitoTestTokens.MANAGED_LOGIN_URL,
         storeClientId = STORE_CLIENT_ID,
         adminClientId = ADMIN_CLIENT_ID
     )
@@ -35,6 +39,39 @@ class CognitoPropertiesTest {
     fun `a complete configuration is valid and reads the pool's own JWKS`() {
         assertDoesNotThrow { valid.validate(deployed = false) }
         assertEquals("$ISSUER/.well-known/jwks.json", valid.resolvedJwkSetUri)
+        assertEquals("${CognitoTestTokens.MANAGED_LOGIN_URL}/oauth2/userInfo", valid.resolvedUserInfoUri)
+    }
+
+    @Test
+    fun `UserInfo is called only on the pool's managed login domain in the issuer's region`() {
+        listOf(
+            "",
+            "http://ec-portfolio-demo.auth.ap-northeast-1.amazoncognito.com",
+            "https://ec-portfolio-demo.auth.us-east-1.amazoncognito.com",
+            "https://ec-portfolio-demo.auth.ap-northeast-1.amazoncognito.com/",
+            "https://ec-portfolio-demo.auth.ap-northeast-1.amazoncognito.com.evil.example",
+            "https://login.example.com",
+            "https://-bad.auth.ap-northeast-1.amazoncognito.com"
+        ).forEach { url ->
+            assertThrows<IllegalStateException>(url) { valid.copy(managedLoginUrl = url).validate(deployed = false) }
+        }
+    }
+
+    @Test
+    fun `a test UserInfo override follows the JWKS override rules`() {
+        val override = valid.copy(managedLoginUrl = "", userInfoUri = "http://127.0.0.1:8099/oauth2/userInfo")
+
+        assertDoesNotThrow { override.validate(deployed = false) }
+        assertEquals("http://127.0.0.1:8099/oauth2/userInfo", override.resolvedUserInfoUri)
+        assertThrows<IllegalStateException> { override.validate(deployed = true) }
+        assertThrows<IllegalStateException> { override.copy(userInfoUri = "https://userinfo.example/oauth2/userInfo").validate(deployed = false) }
+    }
+
+    @Test
+    fun `the pool ID must belong to the issuer's region`() {
+        assertThrows<IllegalStateException> {
+            valid.copy(issuer = "https://cognito-idp.ap-northeast-1.amazonaws.com/us-east-1_TestPool1").validate(deployed = false)
+        }
     }
 
     @Test

@@ -52,8 +52,11 @@ class AuthService(
     fun login(cmd: LoginCommand): AuthResult {
         val user = userRepository.findByEmail(cmd.email)
             ?: throw InvalidCredentialsException()
+        // A Cognito-only member has no password here: refused like a wrong one.
+        val passwordHash = user.passwordHash
+            ?: throw InvalidCredentialsException()
 
-        if (!passwordEncoder.matches(cmd.password, user.passwordHash)) {
+        if (!passwordEncoder.matches(cmd.password, passwordHash)) {
             throw InvalidCredentialsException()
         }
 

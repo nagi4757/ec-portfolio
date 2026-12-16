@@ -2,6 +2,7 @@ package com.nagi4757.ec.api.common.security
 
 import com.nagi4757.ec.api.common.error.ApiErrorCode
 import com.nagi4757.ec.api.common.security.cognito.CognitoAuthenticator
+import com.nagi4757.ec.api.common.security.cognito.VerifiedCognitoToken
 import jakarta.servlet.FilterChain
 import jakarta.servlet.http.HttpServletRequest
 import jakarta.servlet.http.HttpServletResponse
@@ -19,6 +20,10 @@ import org.springframework.web.filter.OncePerRequestFilter
  * enabled); every other token goes only to the legacy HS256 path. A rejected
  * token leaves the request unauthenticated, so protected endpoints answer 401
  * and public ones still work.
+ *
+ * A valid Cognito token is also kept on the request as a [VerifiedCognitoToken],
+ * linked or not. Only the Cognito account endpoints read it (SecurityConfig);
+ * an unlinked identity is never authenticated.
  */
 @Component
 class JwtAuthenticationFilter(
@@ -58,8 +63,12 @@ class JwtAuthenticationFilter(
         request: HttpServletRequest
     ): JwtUserClaims? =
         when (val result = authenticator.authenticate(token)) {
-            is CognitoAuthenticator.Result.Authenticated -> result.principal
-            CognitoAuthenticator.Result.NotLinked -> {
+            is CognitoAuthenticator.Result.Authenticated -> {
+                VerifiedCognitoToken.record(request, result.token)
+                result.principal
+            }
+            is CognitoAuthenticator.Result.NotLinked -> {
+                VerifiedCognitoToken.record(request, result.token)
                 AuthenticationFailure.record(request, ApiErrorCode.IDENTITY_NOT_LINKED)
                 null
             }
