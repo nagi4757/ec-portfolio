@@ -24,11 +24,15 @@ import org.springframework.web.filter.OncePerRequestFilter
  * A valid Cognito token is also kept on the request as a [VerifiedCognitoToken],
  * linked or not. Only the Cognito account endpoints read it (SecurityConfig);
  * an unlinked identity is never authenticated.
+ *
+ * A legacy `ADMIN` token authenticates nothing once legacy ADMIN is off
+ * ([LegacyAdminAccess]), whenever it was issued.
  */
 @Component
 class JwtAuthenticationFilter(
     private val jwtTokenProvider: JwtTokenProvider,
-    private val cognitoAuthenticator: CognitoAuthenticator?
+    private val cognitoAuthenticator: CognitoAuthenticator?,
+    private val legacyAdminAccess: LegacyAdminAccess
 ) : OncePerRequestFilter() {
     override fun doFilterInternal(
         request: HttpServletRequest,
@@ -45,7 +49,7 @@ class JwtAuthenticationFilter(
             val claims = if (cognitoAuthenticator?.isCognitoToken(token) == true) {
                 authenticateCognito(cognitoAuthenticator, token, request)
             } else {
-                jwtTokenProvider.parseAccessToken(token)
+                jwtTokenProvider.parseAccessToken(token)?.takeIf { legacyAdminAccess.allows(it.role) }
             }
             if (claims != null) {
                 val authority = SimpleGrantedAuthority("ROLE_${claims.role}")
