@@ -100,9 +100,9 @@ The SDK path gives a token with `aws.cognito.signin.user.admin` to anyone holdin
 - **Tokens are kept in memory only, never in `localStorage` or `sessionStorage`.** A reload signs in again through the managed login session.
 - The managed login session is a browser cookie valid for one hour. A refresh does not renew it, so a reload more than an hour after the last managed login sign-in shows the sign-in page again. (The same Cognito page also says these cookies do not expire on a global sign-out, so sign-out goes through the logout endpoint; see below.)
 - With rotation, each new refresh token keeps the expiry of the first one. A sign-in therefore lasts at most the refresh lifetime (8 hours for Store, 1 hour for Admin), however often the tokens are refreshed.
-- Rotation has no grace period: a refresh token is invalid as soon as it is used. Concurrent refreshes (two tabs or two requests), a lost response and a retried request can each leave a client without a valid refresh token. The frontends refresh one request at a time and fall back to a new sign-in; these cases are tested when the frontends are built, before the grace period is reconsidered.
+- Rotation has no grace period: a refresh token is invalid as soon as it is used. Concurrent refreshes (two tabs or two requests), a lost response and a retried request can each leave a client without a valid refresh token. The frontends refresh one request at a time and fall back to a new sign-in. Offline tests against a stand-in token endpoint cover concurrent requests (one refresh), a refused refresh and a lost answer (no retry, the session ends); the real token endpoint is checked on the Demo before the grace period is reconsidered.
 - The PKCE verifier, `state` and `nonce` live only for one redirect: they are kept in `sessionStorage`, bound to that `state`, and removed when the callback completes or fails.
-- The frontends use a standard OIDC library (`oidc-client-ts` is the first candidate), after a dependency and license review.
+- The frontends use `oidc-client-ts` 3.5.0 (Apache-2.0; its one dependency, `jwt-decode`, is MIT) through its low-level `OidcClient`, shared by both apps in `packages/auth` (`@ec/auth`): no user store, no silent renew timer and no iframe. The managed login endpoints are fixed by configuration, not discovered.
 - Sign-out revokes the refresh token, clears the tokens in memory and ends the managed login session through the logout endpoint. That this ends the session as expected is verified on the Demo before release.
 
 ### Sign-up
@@ -167,6 +167,8 @@ Cognito does this work wherever it can: the API and the database never hold a Co
 | Identity mapping: unlinked user, duplicate link, concurrent link, case-sensitive `sub`, no link by email | Unit tests, MariaDB (Testcontainers) | Linking procedure (P3) |
 | `ADMIN` only with the DB role, the group and the Admin client; Store token on the admin API; another user's order | Unit tests, MariaDB | Real tokens, group membership set by hand |
 | Legacy HS256 and the flag off | Unit tests | Flag off on the Demo first |
+| Legacy answers (#146): one `401` and one BCrypt verification for an unknown address, a member without a password and a wrong password; closed sign-up answers `403` for every address | Unit tests, MariaDB (Testcontainers) | Sign-up closed on the Demo with P2 |
+| Legacy `ADMIN` off: sign-in refused, issued `ADMIN` tokens refused, `USER` unchanged, start-up refused without Cognito or with a value that is not a boolean; Cognito `ADMIN` needs the role, the group and the Admin client | Unit tests, MariaDB (Testcontainers) | Turned off on the Demo after the Admin Cognito sign-in is checked |
 | Sign-up, verification code, resend, wrong and expired code, duplicate address | — (Cognito) | Managed login, sign-up opened for the check only |
 | Unconfirmed account blocked | — | Sign-in refused before confirmation |
 | Password reset for an unknown address, reset, old password refused, new one accepted, TOTP kept | — | Managed login |
@@ -191,6 +193,14 @@ Both sign-in paths run side by side behind feature flags that are off by default
 | P5 | after an observation period, the legacy code is removed (separate change) | revert of that change |
 
 - **Legacy `ADMIN` during the transition.** A legacy administrator token does not meet the new MFA requirement. Once the Admin frontend signs in through Cognito (P2), legacy `ADMIN` access is disabled first, ahead of the rest of P4, so the old path cannot bypass the new policy.
+  - The switch is `app.auth.legacy.admin-enabled` (`APP_AUTH_LEGACY_ADMIN_ENABLED`), on by default.
+  - Off, the legacy sign-in refuses a user whose role is `ADMIN` after the password check, with the same `401 INVALID_CREDENTIALS` as a wrong password. A legacy token whose `role` claim is `ADMIN` authenticates nothing, whenever it was issued: every protected endpoint answers `401`. Legacy `USER` sign-in and tokens do not change.
+  - Off needs `app.auth.cognito.enabled=true`; with both off no administrator could sign in, so the API refuses to start. A value Spring cannot read as a boolean also stops the start-up.
+  - The order is: the Admin frontend's Cognito sign-in is checked on the Demo, then legacy `ADMIN` is turned off, then the Admin frontend flag is turned on for everyone.
+- **What the legacy endpoints tell an unauthenticated caller (#146).**
+  - Sign-in: an unknown address, a member without a password (Cognito only), a wrong password and a refused administrator (legacy `ADMIN` off) get the same `401 INVALID_CREDENTIALS`. Each runs exactly one BCrypt verification at the encoder's cost: an address without a usable hash is checked against a random hash made by the same encoder at start-up. The time is equalized by doing the same work, not by waiting. Only the database lookup still differs, which is small next to BCrypt; it is not measured.
+  - Sign-up: open, it answers `409 EMAIL_ALREADY_EXISTS` for a registered address, because it signs the new member in at once and cannot answer the same without a confirmation step. `app.auth.legacy.signup-enabled` (`APP_AUTH_LEGACY_SIGNUP_ENABLED`, on by default) closes it once new members sign up through Cognito (P2): every address then gets the same `403 SIGN_UP_CLOSED`, before any lookup.
+  - There is no limit on the number of attempts; that is tracked with the rate limit in #121.
 - **Rollback limits.** Existing users keep their password and can always return to legacy sign-in until P5. A user who registered through Cognito has no local password: if Cognito sign-in is turned off, that user cannot sign in until it is turned on again. Their orders and data stay keyed on `users.id` either way.
 - **`password_hash` stays nullable.** Flyway `V15__allow_users_without_password.sql` makes `users.password_hash` nullable, and Flyway migrations are not rolled back. Once a Cognito-only member exists, the column cannot return to `NOT NULL` without first deciding what happens to those rows; reverting the application does not undo V15, and the legacy sign-in keeps refusing a user without a hash.
 

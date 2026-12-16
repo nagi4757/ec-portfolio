@@ -58,6 +58,9 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Test auth package
+        run: npm test --workspace=@ec/auth
+
       - name: Lint store web
         run: npm run lint --workspace=store-web
 

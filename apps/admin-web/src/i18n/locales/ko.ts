@@ -5,6 +5,18 @@ export const adminKo = {
             categories: '카테고리',
             orders: '주문',
         },
+        cognito: {
+            signIn: {
+                description: '관리자 계정으로 로그인합니다. 인증 화면에서 이메일 주소, 비밀번호, 인증 앱 코드를 입력해 주세요.',
+                button: '로그인 화면으로 이동',
+            },
+            signInAgain: '다른 계정으로 로그인',
+            errors: {
+                startFailed: '로그인 화면을 열지 못했습니다. 잠시 후 다시 시도해 주세요.',
+                callbackFailed: '로그인을 완료하지 못했습니다. 다시 로그인해 주세요.',
+                sessionExpired: '로그인이 만료되었습니다. 다시 로그인해 주세요.',
+            },
+        },
         auth: {
             title: '관리자 로그인',
             email: '이메일',
