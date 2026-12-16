@@ -27,6 +27,31 @@ interface PaymentFlowProvider {
      * may be racing the cancel, so the caller decides from a lookup made afterwards.
      */
     fun cancel(paymentFlowId: String, idempotencyKey: String): PaymentFlowCancelResult
+
+    /**
+     * One page of flows, newest first (at most 100). The provider offers no filter on
+     * metadata or time, so a flow whose create answer was lost is found by paging
+     * and matching the create key the flow carries in its metadata.
+     */
+    fun listFlows(startingAfter: String?): PaymentFlowPageResult
+
+    /**
+     * Refunds a flow. The caller must have recorded
+     * [CreateProviderRefundRequest.idempotencyKey] on the refund attempt before calling.
+     */
+    fun createRefund(request: CreateProviderRefundRequest): ProviderRefundCreateResult
+
+    /** The provider's current view of a refund. */
+    fun getRefund(refundId: String): ProviderRefundLookupResult
+
+    /** The refunds of one flow (one page of at most 100). */
+    fun listRefunds(paymentFlowId: String): ProviderRefundListResult
+}
+
+sealed interface PaymentFlowPageResult {
+    data class Found(val flows: List<PaymentFlowSnapshot>, val hasMore: Boolean) : PaymentFlowPageResult
+
+    data object Unavailable : PaymentFlowPageResult
 }
 
 data class CreatePaymentFlowRequest(

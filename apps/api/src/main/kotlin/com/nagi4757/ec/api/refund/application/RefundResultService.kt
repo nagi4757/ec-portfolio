@@ -38,4 +38,13 @@ class RefundResultService(
             externalRefundId = result.externalRefundId
         )
     }
+
+    /**
+     * FAILED from evidence about the original refund itself, which may also end an
+     * UNKNOWN attempt. Only [PaymentFlowRefundService] calls this, and only when the
+     * provider's refund object or its refusal of the original key says so.
+     */
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    fun recordProviderFailure(refundAttemptId: Long, externalRefundId: String?): AppliedRefundResult =
+        refundAttemptRepository.applyProviderFailure(refundAttemptId, externalRefundId)
 }

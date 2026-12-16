@@ -9,6 +9,7 @@ import com.nagi4757.ec.api.payment.application.PaymentGateway
 import com.nagi4757.ec.api.payment.application.RefundPaymentRequest
 import com.nagi4757.ec.api.payment.domain.model.PaymentAttempt
 import com.nagi4757.ec.api.payment.domain.model.PaymentAttemptStatus
+import com.nagi4757.ec.api.payment.domain.model.PaymentProvider
 import com.nagi4757.ec.api.payment.domain.repository.PaymentAttemptRepository
 import com.nagi4757.ec.api.refund.domain.model.RefundAttempt
 import com.nagi4757.ec.api.refund.domain.model.RefundAttemptStatus
@@ -44,15 +45,16 @@ import org.springframework.stereotype.Service
  * makes it a guessable handle on someone's refund, and attaching a fresh key to an
  * existing attempt breaks the very contract the key exists to uphold.
  *
- * ## Known design note: unresolved refunds and a real provider
+ * ## Which provider returns the money
  *
- * An UNKNOWN refund is re-driven with the same idempotency key, which the mock
- * gateway answers by replaying its stored result. A real provider may behave
- * differently: it might treat the repeated call as a fresh refund, or expose the
- * outcome only through a status lookup rather than through the refund endpoint.
- * Before a PAY.JP adapter is written, its idempotency and status-query contracts
- * must be checked and this resume path revisited; until then the durable UNKNOWN
- * attempt is what an operator reconciles from.
+ * The provider the charge was made with, as stored on it ([RefundRouting]). A mock
+ * charge goes to the [PaymentGateway] as before: an UNKNOWN refund is re-driven with
+ * the same idempotency key, which the mock answers by replaying its stored result.
+ * A PAY.JP charge goes to [PaymentFlowRefundService], which resolves an unknown
+ * refund by looking it up (by id, or on its flow by our metadata) and re-sends only
+ * when the provider's answer allows it (ADR-004 B4). Without PAY.JP configured, a
+ * PAY.JP refund is never sent anywhere: R1 refuses a new one, and an existing one
+ * stays as it is.
  */
 @Service
 class RefundCoordinator(
@@ -63,7 +65,8 @@ class RefundCoordinator(
     private val refundAttemptRepository: RefundAttemptRepository,
     private val paymentAttemptRepository: PaymentAttemptRepository,
     private val orderRepository: OrderRepository,
-    private val paymentGateway: PaymentGateway
+    private val paymentGateway: PaymentGateway,
+    private val refundRouting: RefundRouting
 ) {
     private val log = LoggerFactory.getLogger(javaClass)
 
@@ -164,6 +167,15 @@ class RefundCoordinator(
 
     private fun drive(attempt: RefundAttempt): RefundResult {
         val charge = resolveCharge(attempt)
+        if (charge.provider == PaymentProvider.PAYJP) {
+            val refunds = refundRouting.paymentFlowRefunds()
+            if (refunds == null) {
+                // Never the mock gateway: it would report a refund nobody made.
+                log.error("Refund attempt {} reverses a PAY.JP charge, but PAY.JP is not configured; nothing sent", attempt.id)
+                return finalizeAndReport(attempt)
+            }
+            return finalizeAndReport(refunds.drive(attempt, charge))
+        }
 
         val result = paymentGateway.refund(
             RefundPaymentRequest(

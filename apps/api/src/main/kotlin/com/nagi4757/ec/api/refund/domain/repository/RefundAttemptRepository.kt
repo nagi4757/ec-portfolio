@@ -16,6 +16,8 @@ interface RefundAttemptRepository {
 
     fun findByIdempotencyKey(idempotencyKey: String): RefundAttempt?
 
+    fun findById(id: Long): RefundAttempt?
+
     /**
      * The order's unsettled refund, if any.
      *
@@ -50,7 +52,34 @@ interface RefundAttemptRepository {
         status: RefundAttemptStatus,
         externalRefundId: String?
     ): AppliedRefundResult
+
+    /**
+     * Records FAILED on a PENDING or UNKNOWN attempt from evidence about the original
+     * refund itself (see [RefundAttemptStatus.canTransitionTo]). Never for a gateway
+     * answer, which may describe a retry.
+     */
+    fun applyProviderFailure(id: Long, externalRefundId: String?): AppliedRefundResult
+
+    /**
+     * Claims the provider-side refund request before it is sent, as
+     * [com.nagi4757.ec.api.payment.domain.repository.PaymentAttemptRepository.claimProviderRequest]
+     * does for a payment flow: one caller at a time, only from never sent or
+     * RESENDABLE, only while no refund id is recorded and the first send is under
+     * 23 hours old. The key and first send time are written once.
+     */
+    fun claimProviderRequest(id: Long, requestKey: String): RefundRequestClaim
+
+    /** The claimed send ended with an answer that allows the same key again. */
+    fun markProviderRequestResendable(id: Long)
+
+    /** The answer must not be replayed: no refund request is sent for this attempt again. */
+    fun blockProviderRequest(id: Long)
 }
+
+data class RefundRequestClaim(
+    val attempt: RefundAttempt,
+    val granted: Boolean
+)
 
 data class AppliedRefundResult(
     val attempt: RefundAttempt,
