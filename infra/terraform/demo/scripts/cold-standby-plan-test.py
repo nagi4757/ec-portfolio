@@ -8,6 +8,7 @@ import ast
 import base64
 import contextlib
 import copy
+import functools
 import hashlib
 import importlib.util
 import io
@@ -81,8 +82,8 @@ def make_plan(rendered):
     # omit it from planned_values and resource_changes entirely.
     plan["prior_state"]["values"]["root_module"]["resources"].append({"address": "data.aws_caller_identity.current", "mode": "data", "values": {"account_id": "000000000000"}})
     plan["configuration"]["root_module"]["resources"].append({"address": "data.aws_caller_identity.current", "mode": "data", "provider_config_key": "aws"})
-    plan["configuration"]["provider_config"] = {"aws": {"full_name": "registry.terraform.io/hashicorp/aws", "expressions": {
-        "region": {"references": ["local.aws_region"]}, "default_tags": [{"tags": {"references": ["local.common_tags"]}}]}}}
+    plan["configuration"]["root_module"]["resources"] += copy.deepcopy(ACM_CONFIGURATION)
+    plan["configuration"]["provider_config"] = copy.deepcopy(PROVIDER_CONFIG)
     plan["timestamp"] = "2026-10-21T00:00:01Z"
     return plan
 
@@ -98,6 +99,19 @@ def after(plan, address):
 def synchronize(plan):
     data = [r for r in plan["planned_values"]["root_module"]["resources"] if r.get("mode") == "data"]
     plan["planned_values"]["root_module"]["resources"] = [{"address": r["address"], "mode": r["mode"], "type": r["type"], "values": r["change"].get("after")} for r in plan["resource_changes"]] + data
+
+
+# The provider configurations and the us-east-1 ACM resource blocks (#107) as
+# the 2026-12-10 saved plan of main 7b1db8b has them, written out here rather
+# than taken from the gate.
+PROVIDER_CONFIG = {
+    "aws": {"name": "aws", "full_name": "registry.terraform.io/hashicorp/aws", "version_constraint": "~> 6.62.0", "expressions": {
+        "default_tags": [{"tags": {"references": ["local.common_tags"]}}], "region": {"references": ["local.aws_region"]}}},
+    "aws.us_east_1": {"name": "aws", "full_name": "registry.terraform.io/hashicorp/aws", "alias": "us_east_1", "version_constraint": "~> 6.62.0", "expressions": {
+        "default_tags": [{"tags": {"references": ["local.common_tags"]}}], "region": {"constant_value": "us-east-1"}}}}
+ACM_BLOCKS = ("aws_acm_certificate.custom_domain", "aws_acm_certificate_validation.custom_domain")
+ACM_CONFIGURATION = [{"address": address, "mode": "managed", "type": address.split(".")[0], "name": "custom_domain", "provider_config_key": "aws.us_east_1",
+                      "for_each_expression": {"references": ["local.custom_domain_hostnames"]}} for address in ACM_BLOCKS]
 
 
 def configuration(plan, address):
@@ -426,6 +440,152 @@ class FixtureTests(unittest.TestCase):
         with self.assertRaises(G.Rejected):
             G.context_from_plan(PLAN, hashlib.sha256(b"111111111111").hexdigest())
         self.reject(lambda p: p["planned_values"]["root_module"]["resources"].append({"address": "data.aws_caller_identity.current", "mode": "data", "values": {"account_id": "111111111111"}}), "PG0", context=True)
+
+
+def without_us_east_1(plan):
+    """The provider layout before #107: no alias and no ACM resource block."""
+    del plan["configuration"]["provider_config"]["aws.us_east_1"]
+    plan["configuration"]["root_module"]["resources"] = [r for r in plan["configuration"]["root_module"]["resources"] if r["address"] not in ACM_BLOCKS]
+
+
+class ProviderConfigTests(unittest.TestCase):
+    """PG0: the default AWS provider and the us-east-1 alias of #107, accepted only
+    in the reviewed shape and only for the two ACM resource blocks."""
+
+    def accepted(self, mutate=lambda plan: None):
+        plan = copy.deepcopy(PLAN)
+        mutate(plan)
+        self.assertEqual(G.context_from_plan(plan, ACCOUNT_SHA), G.exporter.fixture_context())
+        return plan
+
+    def rejected(self, mutate, code, approved=ACCOUNT_SHA):
+        global FIXTURE_CHECKS
+        FIXTURE_CHECKS += 1
+        plan = copy.deepcopy(PLAN)
+        mutate(plan)
+        with self.assertRaises(G.Rejected) as caught:
+            G.context_from_plan(plan, approved)
+        self.assertEqual(str(caught.exception), code)
+
+    @staticmethod
+    def alias(update=None, drop=(), expressions=None, drop_expressions=()):
+        def mutate(plan):
+            config = plan["configuration"]["provider_config"]["aws.us_east_1"]
+            config.update(update or {})
+            for key in drop:
+                config.pop(key)
+            if expressions or drop_expressions:
+                config["expressions"].update(expressions or {})
+                for key in drop_expressions:
+                    config["expressions"].pop(key)
+        return mutate
+
+    @staticmethod
+    def default(update=None, expressions=None, drop_expressions=()):
+        def mutate(plan):
+            config = plan["configuration"]["provider_config"]["aws"]
+            config.update(update or {})
+            config["expressions"].update(expressions or {})
+            for key in drop_expressions:
+                config["expressions"].pop(key)
+        return mutate
+
+    @staticmethod
+    def bind(address, key):
+        return lambda plan: configuration(plan, address).update(provider_config_key=key)
+
+    def test_default_provider_and_exact_us_east_1_alias_accepted(self):
+        plan = self.accepted()
+        self.assertEqual(plan["configuration"]["provider_config"], PROVIDER_CONFIG)
+        self.assertEqual({r["address"] for r in plan["configuration"]["root_module"]["resources"] if r["provider_config_key"] == "aws.us_east_1"}, set(ACM_BLOCKS))
+        self.assertEqual(G.validate(copy.deepcopy(PLAN), RENDERED)["result"], "PASS")
+
+    def test_configuration_without_the_alias_still_accepted(self):
+        plan = self.accepted(without_us_east_1)
+        self.assertFalse([key for key in plan["configuration"]["provider_config"] if key.startswith("aws.")])
+        self.assertEqual(G.validate(plan, RENDERED)["result"], "PASS")
+
+    def test_unknown_alias_rejected(self):
+        for key in ("aws.other", "aws.us_west_2", "aws.us_east_1_copy", "aws.US_EAST_1", "aws.us-east-1"):
+            def add(plan, key=key):
+                plan["configuration"]["provider_config"][key] = copy.deepcopy(PROVIDER_CONFIG["aws.us_east_1"])
+            self.rejected(add, "PG0 provider credential override")
+            self.rejected(lambda plan, add=add: (without_us_east_1(plan), add(plan)), "PG0 provider credential override")
+
+    def test_alias_metadata_mismatch_rejected(self):
+        for mutate in (self.alias({"alias": "us_west_2"}), self.alias({"alias": "US_EAST_1"}), self.alias({"name": "awscc"}),
+                       self.alias({"module_address": "module.edge"}), self.alias(drop=("alias",)), self.alias(drop=("name",)),
+                       self.alias({"version_constraint": "~> 6.0"}), self.alias(drop=("version_constraint",)), self.alias(drop=("expressions",))):
+            self.rejected(mutate, "PG0 us-east-1 provider config")
+        for value in ({}, "aws", None, ["us_east_1"]):
+            self.rejected(lambda plan, value=value: plan["configuration"]["provider_config"].update({"aws.us_east_1": value}), "PG0 us-east-1 provider config")
+
+    def test_other_provider_full_name_rejected(self):
+        for name in ("registry.terraform.io/hashicorp/awscc", "registry.example.com/hashicorp/aws", "hashicorp/aws"):
+            self.rejected(self.alias({"full_name": name}), "PG0 us-east-1 provider config")
+            self.rejected(self.default({"full_name": name}), "PG0 provider credential override")
+
+    def test_other_region_rejected(self):
+        for region in ("us-west-2", "ap-northeast-1", "US-EAST-1", "us-east-1 "):
+            self.rejected(self.alias(expressions={"region": {"constant_value": region}}), "PG0 us-east-1 provider config")
+        self.rejected(self.default(expressions={"region": {"constant_value": "us-east-1"}}), "PG0 provider credential override")
+
+    def test_region_expression_tampered_rejected(self):
+        for region in ({"references": ["local.aws_region"]}, {"references": ["var.region"]},
+                       {"constant_value": "us-east-1", "references": ["local.aws_region"]}, {"constant_value": ["us-east-1"]}):
+            self.rejected(self.alias(expressions={"region": region}), "PG0 us-east-1 provider config")
+        self.rejected(self.alias(drop_expressions=("region",)), "PG0 us-east-1 provider config")
+        self.rejected(self.default(expressions={"region": {"references": ["var.region"]}}), "PG0 provider credential override")
+        self.rejected(self.default(drop_expressions=("region",)), "PG0 provider credential override")
+
+    def test_default_tags_tampered_rejected(self):
+        for tags in ([{"tags": {"references": ["local.other_tags"]}}], [{"tags": {"constant_value": {}}}], [],
+                     [{"tags": {"references": ["local.common_tags"]}}, {"tags": {"references": ["local.common_tags"]}}]):
+            self.rejected(self.alias(expressions={"default_tags": tags}), "PG0 us-east-1 provider config")
+        self.rejected(self.alias(drop_expressions=("default_tags",)), "PG0 us-east-1 provider config")
+        self.rejected(self.default(drop_expressions=("default_tags",)), "PG0 provider credential override")
+
+    def test_credential_override_rejected(self):
+        for name in ("profile", "access_key", "secret_key", "token", "shared_credentials_files", "shared_config_files"):
+            self.rejected(self.alias(expressions={name: {"constant_value": "MOCK"}}), "PG0 us-east-1 provider config")
+            self.rejected(self.default(expressions={name: {"constant_value": "MOCK"}}), "PG0 provider credential override")
+
+    def test_assume_role_rejected(self):
+        for name in ("assume_role", "assume_role_with_web_identity"):
+            block = [{"role_arn": {"constant_value": "arn:aws:iam::000000000000:role/MOCK"}}]
+            self.rejected(self.alias(expressions={name: block}), "PG0 us-east-1 provider config")
+            self.rejected(self.default(expressions={name: block}), "PG0 provider credential override")
+
+    def test_endpoint_override_rejected(self):
+        for name, value in (("endpoints", [{"acm": {"constant_value": "https://acm.example.com"}}]), ("sts_region", {"constant_value": "us-west-2"}),
+                            ("use_fips_endpoint", {"constant_value": True}), ("http_proxy", {"constant_value": "http://proxy.example.com"})):
+            self.rejected(self.alias(expressions={name: value}), "PG0 us-east-1 provider config")
+            self.rejected(self.default(expressions={name: value}), "PG0 provider credential override")
+
+    def test_other_resource_on_the_alias_rejected(self):
+        self.rejected(self.bind("aws_sfn_state_machine.runtime", "aws.us_east_1"), "PG0 us-east-1 provider scope")
+        self.rejected(lambda plan: plan["configuration"]["root_module"]["resources"].append(
+            {"address": "aws_cloudfront_distribution.api", "mode": "managed", "provider_config_key": "aws.us_east_1"}), "PG0 us-east-1 provider scope")
+        self.rejected(lambda plan: plan["configuration"]["root_module"]["resources"].append(
+            {"address": "aws_route53_record.custom_domain_validation", "mode": "managed", "provider_config_key": "aws.us_east_1",
+             "for_each_expression": {"references": ["local.custom_domain_hostnames"]}}), "PG0 us-east-1 provider scope")
+        # Without the alias no resource may name it.
+        self.rejected(lambda plan: (without_us_east_1(plan), self.bind("aws_sfn_state_machine.runtime", "aws.us_east_1")(plan)), "PG0 us-east-1 provider scope")
+
+    def test_acm_provider_binding_changed_rejected(self):
+        for address in ACM_BLOCKS:
+            self.rejected(self.bind(address, "aws"), "PG0 us-east-1 provider scope")
+            self.rejected(self.bind(address, "aws.other_region"), "PG0 us-east-1 provider scope")
+            self.rejected(lambda plan, address=address: plan["configuration"]["root_module"]["resources"].remove(configuration(plan, address)), "PG0 us-east-1 provider scope")
+            # Without the alias an ACM block on the default provider would be in the Demo region.
+            self.rejected(lambda plan, address=address: (without_us_east_1(plan), plan["configuration"]["root_module"]["resources"].append(
+                {**ACM_CONFIGURATION[ACM_BLOCKS.index(address)], "provider_config_key": "aws"})), "PG0 us-east-1 provider scope")
+
+    def test_caller_identity_and_account_digest_still_bound(self):
+        self.rejected(self.bind("data.aws_caller_identity.current", "aws.us_east_1"), "PG0 caller provider binding")
+        self.rejected(lambda plan: None, "PG0 unapproved account", approved=hashlib.sha256(b"111111111111").hexdigest())
+        self.rejected(lambda plan: next(r for r in plan["prior_state"]["values"]["root_module"]["resources"]
+                                        if r["address"] == "data.aws_caller_identity.current")["values"].update(account_id="111111111111"), "PG0 refreshed caller account mismatch")
 
 
 class RevisionTests(unittest.TestCase):
@@ -1043,7 +1203,7 @@ class EntryTests(unittest.TestCase):
 
     def call(self, *argv, demo=None):
         """Every mode before the cutover is judged against the source it was planned from, where the new schedules
-        and rules are DISABLED; p3c and p3c1 against today's. demo= runs the gate on another source tree instead."""
+        and rules are DISABLED; p3c, p3c1, p3c2, p3c3 and cognito against today's. demo= runs the gate on another source tree instead."""
         stdout, stderr = io.StringIO(), io.StringIO()
         live_export = G.exporter.export
         with contextlib.ExitStack() as stack:
@@ -1052,7 +1212,7 @@ class EntryTests(unittest.TestCase):
             stack.enter_context(mock.patch.object(sys, "stderr", stderr))
             if demo is not None:
                 stack.enter_context(mock.patch.object(G.exporter, "DEMO", demo))
-            elif argv[:1] not in (("p3c",), ("p3c1",)):
+            elif argv[:1] not in (("p3c",), ("p3c1",), ("p3c2",), ("p3c3",), ("cognito",)):
                 stack.enter_context(mock.patch.object(G.exporter, "export", side_effect=lambda *a, **k: inert(live_export(*a, **k))))
             code = G.main(["cold-standby-plan-gate.py", *argv])
         return code, stdout.getvalue(), stderr.getvalue()
@@ -2627,6 +2787,7 @@ class P3a7MirrorTests(unittest.TestCase):
 def suite():
     return unittest.TestSuite([unittest.defaultTestLoader.loadTestsFromTestCase(FixtureTests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(RevisionTests),
+                               unittest.defaultTestLoader.loadTestsFromTestCase(ProviderConfigTests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(P3a2Tests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(P3a2FirstRefreshTests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(P3a3Tests),
@@ -2640,7 +2801,12 @@ def suite():
                                unittest.defaultTestLoader.loadTestsFromTestCase(P3cTests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(P3rTests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(P3c1Tests),
+                               unittest.defaultTestLoader.loadTestsFromTestCase(P3c2Tests),
+                               unittest.defaultTestLoader.loadTestsFromTestCase(P3c3Tests),
+                               unittest.defaultTestLoader.loadTestsFromTestCase(SpotMixedTests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(CutoverDriftTests),
+                               unittest.defaultTestLoader.loadTestsFromTestCase(CognitoTests),
+                               unittest.defaultTestLoader.loadTestsFromTestCase(RuntimePostureTests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(EntryTests)])
 
 
@@ -3522,16 +3688,75 @@ P3C1_MAIN = {GUARD: "2d7e6b23f2bc40a0ee7736eb3fb906bebdd81e8970ccbea36e511b2b933
              STANDBY: "48d7c12ca82f41021fcbecf0eaae66299a81cfb0402c37e9e663f4d0f80a9793"}
 P3C1_REVIEWED = {GUARD: "37f5defe247fba995d8abb04edbb5c9b3834a5488c322704c1786da2a94341f6",
                  STANDBY: "af4751888a5dc31fcc593d31e531593d8f637fc482d6559c7ac95055557fa15e"}
+# The next change, to od_standby alone (#152): the refresh-superseded states and the RecordHealthFailure cancellation catch,
+# on the definition P3-c1 applied. The P3-c1 transition is judged on the source without them. p3c1 refuses its plan
+# (test_p3c1_refuses_the_next_change); p3c2 is the mode of its own (P3c2Tests).
+SUPERSEDED_STATES = ("ClassifyRefreshConflict", "ReadSupersedeMode", "ReadSupersedeMaintenance", "ReadSupersedeRecord", "ReadSupersedeAddress",
+                     "ReadSupersedeLease", "SupersededChoice", "ReleaseRefreshSuperseded", "RefreshSuperseded")
+SUPERSEDED_REVIEWED = {STANDBY: "f62eac3d1416d0254f52a4e10e5d2e0313151b615e3c9af2fedd3e88596ac0ac"}
 
 
 def canonical_digest(definition):
     return hashlib.sha256(json.dumps(json.loads(definition), sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def p3c1_stored(address, edit=None):
-    """What the P3-c state holds before P3-c1: the reviewed source without the adoption states and branches, without
-    the Ec2.Ec2Exception catch, and with the orphan quiet time from the start alone; then any further edit."""
-    document = json.loads(RENDERED_LIVE["resources"][address]["definition"])
+def without_superseded(address, definition):
+    """The definition P3-c1 applied: the reviewed source without the #152 states and catch (od_standby only)."""
+    document = json.loads(definition)
+    if address == STANDBY:
+        states = document["States"]
+        for name in SUPERSEDED_STATES:
+            del states[name]
+        catch = states["RecordHealthFailure"]["Catch"]
+        assert [entry["Next"] for entry in catch] == ["ClassifyRefreshConflict", "Failure"], catch
+        states["RecordHealthFailure"]["Catch"] = catch[1:]
+    return json.dumps(document)
+
+
+# The next change (#154): the Spot launch loop breaker on origin_guard and od_standby. The definitions P3-c2 left are the
+# reviewed source without it, undone here by its own edits (not read from the gate) and anchored to main's render:
+# P3C1_REVIEWED for origin_guard and SUPERSEDED_REVIEWED for od_standby. p3c3 is the mode of its own (P3c3Tests).
+LAUNCH_BREAKER_REVIEWED = {GUARD: "fa65e62e59bf2f8ab38e27d025c81a1d8129adf8e93c512d83f664143a6a5f03",
+                           STANDBY: "3f81c4e5e915cd8061f4bce75bd233df486aa293a379cd516d2b841dcee07296"}
+LAUNCH_BREAKER_BEFORE = {
+    "RecordLaunchDay": {"UpdateExpression": "SET launchWindowStart=:window, launchCount=:count, abandonCount=:abandon, #ttl=:ttl", "ExpressionAttributeValues": {":window": {"N": "{% $string($exists($launchDay.launchWindowStart.N) and $number($launchDay.launchWindowStart.N)>$millis()-3600000 ? $number($launchDay.launchWindowStart.N) : $millis()) %}"}, ":count": {"N": "{% $string(($exists($launchDay.launchWindowStart.N) and $number($launchDay.launchWindowStart.N)>$millis()-3600000 ? $number($launchDay.launchCount.N) : 0)+1) %}"}, ":abandon": {"N": "{% $string(($exists($launchDay.launchWindowStart.N) and $number($launchDay.launchWindowStart.N)>$millis()-3600000 and $exists($launchDay.abandonCount.N) ? $number($launchDay.abandonCount.N) : 0)+($event.\"detail-type\"='EC2 Instance Launch Unsuccessful' and $contains($lowercase(($exists($event.detail.StatusMessage) ? $string($event.detail.StatusMessage) : '') & ' ' & ($exists($event.detail.Cause) ? $string($event.detail.Cause) : '')),'abandon') ? 1 : 0)) %}"}, ":ttl": {"N": "{% $string($floor($millis()/1000)+172800) %}"}}},
+    "ResumePath": "{% $mode.state.S='od-active' and $exists($day.cooldownUntil.N) and $number($day.cooldownUntil.N)>0 and $number($day.cooldownUntil.N)<=$millis() and $fromMillis($millis(),'[H01]:[m01]','+0900')<'21:00' %}",
+    "CooldownPath": "{% $mode.state.S='od-active' and $number($day.launchWindowStart.N)>$millis()-3600000 and ($number($day.launchCount.N)>=3 or $number($day.abandonCount.N)>=2) %}",
+    "RecordCooldown": {":until": {"N": "{% $string($millis()+3600000) %}"}},
+    "ResetCooldown": {"UpdateExpression": "SET cooldownUntil=:zero, launchCount=:zero, abandonCount=:zero, launchWindowStart=:now", "ExpressionAttributeValues": {":zero": {"N": "0"}, ":now": {"N": "{% $string($millis()) %}"}}}}
+
+
+def without_launch_breaker(address, definition):
+    """The definition P3-c2 left: the reviewed source without the #154 state and edits."""
+    document = json.loads(definition)
+    states = document["States"]
+
+    def day(name):
+        updates = [item["Update"] for item in states[name]["Arguments"]["TransactItems"] if item.get("Update", {}).get("Key") == {"pk": {"S": "{% $dayKey %}"}}]
+        assert len(updates) == 1, name
+        return updates[0]
+    if address == GUARD:
+        del states["LaunchTally"]
+        states["ReadLaunchDay"]["Next"] = "RecordLaunchDay"
+        day("RecordLaunchDay").update(LAUNCH_BREAKER_BEFORE["RecordLaunchDay"])
+    elif address == STANDBY:
+        for name in ("ReadCandidateRecord", "ReadCooldownDay", "ReadCooldownHold", "ReadCooldownMode", "ReadCooldownRecord", "CooldownRecheck", "ReleaseCooldownSuperseded", "CooldownSuperseded"):
+            del states[name]
+        states["ReadHold"]["Next"] = "ActionChoice"
+        next(choice for choice in states["PathChoice"]["Choices"] if choice["Condition"] == "{% $path='cooldown' %}")["Next"] = "ReadCooldownGroup"
+        states["ReadCooldownInstances"]["Next"] = "CooldownReIpGate"
+        for choice in states["Supervision"]["Choices"]:
+            if choice["Next"] in ("ResumePath", "CooldownPath"):
+                choice["Condition"] = LAUNCH_BREAKER_BEFORE[choice["Next"]]
+        day("RecordCooldown")["ExpressionAttributeValues"] = LAUNCH_BREAKER_BEFORE["RecordCooldown"]
+        day("ResetCooldown").update(LAUNCH_BREAKER_BEFORE["ResetCooldown"])
+    return json.dumps(document)
+
+
+def p3c1_stored(address, edit=None, source=None):
+    """What the P3-c state holds before P3-c1: the reviewed source (or `source`) without the adoption states and branches,
+    without the Ec2.Ec2Exception catch, and with the orphan quiet time from the start alone; then any further edit."""
+    document = json.loads(RENDERED_LIVE["resources"][address]["definition"] if source is None else source)
     states = document["States"]
     if address == GUARD:
         for name in ("ClassifyAssociateError", "ReadAdoptReady", "AdoptChoice", "BootstrapAdopt", "FenceRequestAdopt", "RequestAdopt"):
@@ -3649,10 +3874,37 @@ class P3c1Tests(CutoverCase):
 
     def test_the_transition_is_from_main_to_the_reviewed_source(self):
         for address in (GUARD, STANDBY):
-            self.assertEqual(canonical_digest(p3c1_stored(address)), P3C1_MAIN[address], address)
-            self.assertEqual(canonical_digest(RENDERED_LIVE["resources"][address]["definition"]), P3C1_REVIEWED[address], address)
+            applied = without_superseded(address, without_launch_breaker(address, RENDERED_LIVE["resources"][address]["definition"]))
+            self.assertEqual(canonical_digest(p3c1_stored(address, source=applied)), P3C1_MAIN[address], address)
+            self.assertEqual(canonical_digest(applied), P3C1_REVIEWED[address], address)
             # The gate undoes exactly this change.
-            self.assertEqual(G.p3c1_previous(address, json.loads(RENDERED_LIVE["resources"][address]["definition"])), json.loads(p3c1_stored(address)))
+            self.assertEqual(G.p3c1_previous(address, json.loads(applied)), json.loads(p3c1_stored(address, source=applied)))
+
+    def test_the_next_change_moves_its_own_anchors(self):
+        """#152 changes od_standby alone, from the definition P3-c1 applied by exactly its states and catch; #154 then
+        changes both, from the definitions P3-c2 left by exactly its states and edits."""
+        live = RENDERED_LIVE["resources"]
+        self.assertEqual(canonical_digest(live[GUARD]["definition"]), LAUNCH_BREAKER_REVIEWED[GUARD])
+        self.assertEqual(canonical_digest(live[STANDBY]["definition"]), LAUNCH_BREAKER_REVIEWED[STANDBY])
+        p3c2_left = {address: without_launch_breaker(address, live[address]["definition"]) for address in (GUARD, STANDBY)}
+        self.assertEqual(canonical_digest(p3c2_left[GUARD]), P3C1_REVIEWED[GUARD])
+        self.assertEqual(canonical_digest(p3c2_left[STANDBY]), SUPERSEDED_REVIEWED[STANDBY])
+        self.assertEqual(canonical_digest(without_superseded(STANDBY, p3c2_left[STANDBY])), P3C1_REVIEWED[STANDBY])
+
+    def test_p3c1_refuses_the_next_change(self):
+        """The plan of #152 on the P3-c1 state: origin_guard no-op, od_standby from the definition P3-c1 applied to the
+        reviewed source. It is not P3-c1's transition, so the gate refuses it."""
+        plan = p3c1_plan()
+        for address in (GUARD, STANDBY):
+            live = RENDERED_LIVE["resources"][address]["definition"]
+            values = {**after(plan, address), "definition": without_superseded(address, live)}
+            bind_refreshed(plan, address, values)
+            if address == STANDBY:
+                resource(plan, address)["change"].update(actions=["update"], after={**values, "definition": live}, after_unknown={})
+            else:
+                resource(plan, address)["change"].update(actions=["no-op"])
+        p3a3_sync(plan)
+        self.judge(lambda: G.validate_p3c1(plan, RENDERED_LIVE, GRANTS, P3C1_READ_BACK), "P3C1 exact updates")
         # Written out, not read from the gate.
         self.assertEqual(G.P3C1_RETRIED, ["Ec2.InvalidNetworkInterfaceID.NotFoundException", "Ec2.RequestLimitExceededException", "Ec2.ThrottlingException"])
         self.assertEqual((G.P3C1_GUARD, G.P3C1_STANDBY), (GUARD, STANDBY))
@@ -3946,6 +4198,1019 @@ class P3c1Tests(CutoverCase):
         self.assertIn("cold-standby-plan-gate.sh p3c1 <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>", G.USAGE)
 
 
+def p3c2_plan(rendered=None, stored=None):
+    """#152 on the state P3-c1 left: od_standby alone updates, from the definition P3-c1 applied (or `stored`) to the
+    reviewed source (or `rendered`), in place and definition only; origin_guard and everything else no-op. The image
+    parameters and the running task definition are those of p3c1_plan."""
+    plan = p3c1_plan()
+    guard = {**after(plan, GUARD), "definition": RENDERED_LIVE["resources"][GUARD]["definition"]}
+    bind_refreshed(plan, GUARD, guard)
+    resource(plan, GUARD)["change"].update(actions=["no-op"], after_unknown={})
+    live = RENDERED_LIVE["resources"][STANDBY]["definition"]
+    values = {**after(plan, STANDBY), "definition": without_superseded(STANDBY, live) if stored is None else stored}
+    bind_refreshed(plan, STANDBY, values)
+    resource(plan, STANDBY)["change"].update(actions=["update"], after={**values, "definition": (rendered or RENDERED_LIVE)["resources"][STANDBY]["definition"]}, after_unknown={})
+    p3a3_sync(plan)
+    return plan
+
+
+def p3c2_stored(edit):
+    """The definition P3-c1 applied, then an edit of its states."""
+    document = json.loads(without_superseded(STANDBY, RENDERED_LIVE["resources"][STANDBY]["definition"]))
+    edit(document["States"])
+    return json.dumps(document)
+
+
+class P3c2Tests(CutoverCase):
+    """validate_p3c2 on the exact 0 / 1 / 0 plan over the state P3-c1 left (#152)."""
+
+    def reject(self, mutate, prefix, rendered=None, stored=None, ignores=None, sync=True, read_back=P3C1_READ_BACK):
+        plan = p3c2_plan(rendered, stored)
+        mutate(plan)
+        if sync:
+            p3a3_sync(plan)
+        self.judge(lambda: G.validate_p3c2(plan, rendered or RENDERED_LIVE, GRANTS, read_back, ignores), prefix)
+
+    def passes(self, plan, read_back=P3C1_READ_BACK):
+        """A positive case: a refusal fails the test, so a mutant that refuses the exact plan is killed too."""
+        try:
+            return G.validate_p3c2(plan, RENDERED_LIVE, GRANTS, read_back)
+        except G.Rejected as error:
+            self.fail("the exact plan was refused: %s" % error)
+
+    def test_exact_plan_passes_with_and_without_allowed_drift(self):
+        plan = p3c2_plan()
+        result = self.passes(plan)
+        self.assertEqual({k: result[k] for k in ("result", "mode", "creates", "changes", "destroys", "desired_image_sha", "desired_version")},
+                         {"result": "PASS", "mode": "p3c2", "creates": 0, "changes": 1, "destroys": 0, "desired_image_sha": P3C1_SHA, "desired_version": 31})
+        actions = [r["change"]["actions"] for r in plan["resource_changes"]]
+        self.assertEqual((actions.count(["update"]), sum(a not in (["update"], ["no-op"]) for a in actions)), (1, 0))
+        plan["resource_drift"] = [backstop_drift(plan), desired_drift(plan)]
+        self.passes(plan)
+        # The origin moved by the runtime: only the allow-listed EIP fields.
+        plan = p3c2_plan()
+        refreshed = {**after(plan, "aws_eip.ec2_origin"), "instance": "i-0fedcba9876543210", "network_interface": "eni-0fedcba9876543210", "public_ipv4_pool": "amazon"}
+        bind_refreshed(plan, "aws_eip.ec2_origin", refreshed)
+        plan["resource_drift"] = [{"address": "aws_eip.ec2_origin", "mode": "managed", "type": "aws_eip", "change": {
+            "actions": ["update"], "before": {**refreshed, "instance": "i-0123456789abcdef0", "network_interface": "eni-0123456789abcdef0"}, "after": copy.deepcopy(refreshed), "after_unknown": {}}}]
+        self.passes(plan)
+
+    def test_the_transition_is_from_p3c1_to_the_reviewed_source(self):
+        """Before: the definition P3-c1 applied. After: the reviewed one. The gate undoes exactly this change."""
+        change = resource(p3c2_plan(), STANDBY)["change"]
+        # Judged on the source without #154, which leaves the #152 transition as it was.
+        self.assertEqual(canonical_digest(without_launch_breaker(STANDBY, change["before"]["definition"])), P3C1_REVIEWED[STANDBY])
+        self.assertEqual(canonical_digest(without_launch_breaker(STANDBY, change["after"]["definition"])), SUPERSEDED_REVIEWED[STANDBY])
+        live = RENDERED_LIVE["resources"][STANDBY]["definition"]
+        self.assertEqual(G.p3c2_previous(json.loads(live)), json.loads(without_superseded(STANDBY, live)))
+        # Written out, not read from the gate.
+        self.assertEqual((G.P3C2_STANDBY, G.P3C2_ADDED, G.P3C2_RECORD), (STANDBY, frozenset(SUPERSEDED_STATES), "RecordHealthFailure"))
+        self.assertEqual(G.P3C2_READ_RETRY, [{"ErrorEquals": ["States.TaskFailed"], "IntervalSeconds": 2, "MaxAttempts": 2, "BackoffRate": 2}])
+        self.assertEqual(sorted(set(G.P3C2_READS.values())), ["arn:aws:states:::aws-sdk:ec2:describeAddresses", "arn:aws:states:::dynamodb:getItem"])
+
+    def test_every_mode_stays_exact(self):
+        self.judge(lambda: G.validate_p3c2(p3c_converged(), RENDERED_LIVE, GRANTS, P3C1_READ_BACK), "P3C2 exact updates")
+        self.judge(lambda: G.validate_p3c2(p3c1_plan(), RENDERED_LIVE, GRANTS, P3C1_READ_BACK), "P3C2 machine definition " + GUARD)
+        self.judge(lambda: G.validate_p3c1(p3c2_plan(), RENDERED_LIVE, GRANTS, P3C1_READ_BACK), "P3C1 exact updates")
+        self.judge(lambda: G.validate_p3c(p3c2_plan(), RENDERED_LIVE, GRANTS, CUTOVER), "P3C machine definition " + STANDBY)
+        self.judge(lambda: G.validate_p3a8(p3c2_plan(), RENDERED, GRANTS), "P3A8 exact updates")
+
+    def test_anything_else_changing_rejects(self):
+        for other in (GUARD, OPEN, CLOSE, "aws_iam_role_policy.runtime_orchestrator", "aws_iam_role_policy.scheduler_runtime_control", BACKSTOP, GROUP,
+                      'aws_scheduler_schedule.runtime["ec2_start"]', "aws_instance.demo", "aws_eip.ec2_origin", "aws_db_instance.demo",
+                      "aws_ecs_service.api", DESIRED, LAST_GOOD):
+            self.reject(lambda p, a=other: self.change(p, a).update(actions=["update"]), "P3C2 exact updates")
+        self.reject(lambda p: self.change(p, "aws_instance.demo").update(actions=["delete"], after=None), "P3C2 exact updates")
+        self.reject(lambda p: self.change(p, "aws_db_instance.demo").update(actions=["delete", "create"]), "P3C2 exact updates")
+        self.reject(lambda p: self.change(p, STANDBY).update(actions=["no-op"]), "P3C2 exact updates")
+        self.reject(lambda p: p["resource_changes"].append({"address": "aws_x.new", "mode": "managed", "type": "aws_x", "change": {"actions": ["create"], "before": None, "after": {}, "after_unknown": {}}}),
+                    "P3C2 exact updates")
+        self.reject(lambda p: p["resource_changes"].remove(resource(p, "aws_instance.demo")), "P3C2 all prior resources represented")
+        self.reject(lambda p: p["resource_changes"].append({"address": "aws_x.unknown", "mode": "managed", "type": "aws_x", "change": {"actions": ["no-op"], "before": {}, "after": {}, "after_unknown": {}}}),
+                    "P3C2 all prior resources represented")
+        self.reject(lambda p: self.change(p, OPEN)["after"].update(definition="{}"), "P3C2 existing changed " + OPEN)
+        self.reject(lambda p: self.change(p, "aws_instance.demo").update(before={"MOCK": "other"}, after={"MOCK": "other"}), "P3C2 existing changed")
+        self.reject(lambda p: self.change(p, OPEN).update(after_unknown={"definition": True}), "P3C2 existing unknown/moved")
+        self.reject(lambda p: resource(p, "aws_instance.demo").update(previous_address="aws_instance.old"), "P3C2 existing unknown/moved")
+        self.reject(lambda p: self.change(p, "aws_instance.demo").update(importing={"id": "i-0123456789abcdef0"}), "P3C2 existing unknown/moved")
+        self.reject(lambda p: self.change(p, STANDBY).update(actions=["delete", "create"]), "P3A3 update action " + STANDBY)
+
+    def test_the_state_p3c1_left_is_required(self):
+        for address, today in LEGACY_TODAY.items():
+            self.reject(lambda p, a=address, t=today: bind_refreshed(p, a, {**after(p, a), "state": t[0], "schedule_expression": t[1]}), "P3C2 legacy schedule " + address)
+        for address in G.P3C_NEW:
+            self.reject(lambda p, a=address: bind_refreshed(p, a, {**after(p, a), "state": "DISABLED"}), "P3C2 schedule/rule not ENABLED " + address)
+        def no_backstop(plan):
+            plan["resource_changes"].remove(resource(plan, BACKSTOP))
+            plan["prior_state"]["values"]["root_module"]["resources"].remove(prior_entry(plan, BACKSTOP))
+        self.reject(no_backstop, "P3C2 backstop missing")
+        self.reject(lambda p: None, "P3C2 group desired owner", ignores=["[desired_capacity]", "[min_size]"])
+        for address in (OPEN, GUARD, CLOSE):
+            definition = json.loads(RENDERED_LIVE["resources"][address]["definition"])
+            definition["Comment"] = "another revision"
+            self.reject(lambda p, a=address, d=json.dumps(definition): bind_definition(p, a, d), "P3C2 machine definition " + address)
+
+    def test_machine_update_shape(self):
+        self.reject(lambda p: self.change(p, STANDBY)["after"].update(name="another"), "P3C2 machine changed fields")
+        self.reject(lambda p: self.change(p, STANDBY).update(after_unknown={"definition": True}), "P3A3 update unknown " + STANDBY)
+        self.reject(lambda p: resource(p, STANDBY).update(previous_address='aws_sfn_state_machine.runtime["old"]'), "P3A3 update import/move " + STANDBY)
+        self.reject(lambda p: self.change(p, STANDBY).update(before={**self.change(p, STANDBY)["before"], "name": "stale"}), "P3A3 update not bound to refreshed state " + STANDBY)
+        unreviewed = json.loads(RENDERED_LIVE["resources"][STANDBY]["definition"])
+        unreviewed["States"]["RefreshSuperseded"]["Output"] = {"outcome": "done"}
+        self.reject(lambda p: self.change(p, STANDBY)["after"].update(definition=json.dumps(unreviewed)), "P3C2 machine reviewed definition")
+
+    def test_the_stored_definition_is_the_one_p3c1_applied(self):
+        def keep_end(states):
+            states["RefreshSuperseded"] = {"Type": "Succeed", "Output": {"outcome": "refresh-superseded"}}
+        self.reject(lambda p: None, "P3C2 added states", stored=p3c2_stored(keep_end))
+        def extra(states):
+            states["Retired"] = {"Type": "Succeed"}
+        self.reject(lambda p: None, "P3C2 added states", stored=p3c2_stored(extra))
+        def other_timeout(states):
+            states["Release"]["TimeoutSeconds"] = 99
+        self.reject(lambda p: None, "P3C2 changed states", stored=p3c2_stored(other_timeout))
+        def record_retry(states):
+            states["RecordHealthFailure"]["Retry"] = []
+        self.reject(lambda p: None, "P3C2 definition changes beyond the reviewed states", stored=p3c2_stored(record_retry))
+        # The state before P3-c1 is not this transition's start.
+        before_p3c1 = p3c1_stored(STANDBY, source=without_superseded(STANDBY, RENDERED_LIVE["resources"][STANDBY]["definition"]))
+        self.reject(lambda p: None, "P3C2 added states", stored=before_p3c1)
+        # Already applied: nothing to change.
+        self.reject(lambda p: None, "P3C2 machine changed fields", stored=RENDERED_LIVE["resources"][STANDBY]["definition"])
+
+    def test_the_new_content_is_the_reviewed_one(self):
+        """A source that differs from the reviewed one in the new states alone: the plan is made to match it, so only the
+        gate's reading of the new content can refuse."""
+        def edited(edit):
+            return p3c1_source(STANDBY, edit)
+        cases = {
+            "a read retried more": (lambda s: s["ReadSupersedeAddress"]["Retry"][0].update(MaxAttempts=5), "P3C2 added read ReadSupersedeAddress"),
+            "a read failing open": (lambda s: s["ReadSupersedeLease"].update(Catch=[{"ErrorEquals": ["States.ALL"], "Next": "SupersededChoice"}]), "P3C2 added read ReadSupersedeLease"),
+            "a read of another API": (lambda s: s["ReadSupersedeMode"].update(Resource="arn:aws:states:::aws-sdk:dynamodb:scan"), "P3C2 added read ReadSupersedeMode"),
+            "a write among the reads": (lambda s: s["ReadSupersedeRecord"].update(Resource="arn:aws:states:::dynamodb:updateItem"), "P3C2 added read ReadSupersedeRecord"),
+            "the classifier failing open": (lambda s: s["ClassifyRefreshConflict"].update(Default="ReadSupersedeMode"), "P3C2 added choice ClassifyRefreshConflict"),
+            "the classifier with a second branch": (lambda s: s["ClassifyRefreshConflict"]["Choices"].append({"Condition": "{% true %}", "Next": "ReadSupersedeMode"}), "P3C2 added choice ClassifyRefreshConflict"),
+            "the classifier taking any reasons": (lambda s: s["ClassifyRefreshConflict"]["Choices"][0].update(Condition=s["ClassifyRefreshConflict"]["Choices"][0]["Condition"].replace("None, ConditionalCheckFailed, None, None", ".*")), "P3C2 refresh classifier"),
+            "the choice failing open": (lambda s: s["SupersededChoice"].update(Default="ReleaseRefreshSuperseded"), "P3C2 added choice SupersededChoice"),
+            "the choice with a second branch": (lambda s: s["SupersededChoice"]["Choices"].append({"Condition": "{% true %}", "Next": "RefreshSuperseded"}), "P3C2 added choice SupersededChoice"),
+            "a release without the lease fence": (lambda s: s["ReleaseRefreshSuperseded"]["Arguments"]["TransactItems"].pop(), "P3C2 fenced release"),
+            "a release that ends elsewhere": (lambda s: s["ReleaseRefreshSuperseded"].update(Next="Done"), "P3C2 fenced release"),
+            "another outcome": (lambda s: s["RefreshSuperseded"].update(Output={"outcome": "succeeded"}), "P3C2 superseded end"),
+            "an end that is not a success": (lambda s: s["RefreshSuperseded"].update(Type="Pass", Next="Done"), "P3C2 superseded end"),
+            "the new catch takes everything": (lambda s: s["RecordHealthFailure"]["Catch"][0].update(ErrorEquals=["States.ALL"]), "P3C2 record catch"),
+            "the new catch keeps more": (lambda s: s["RecordHealthFailure"]["Catch"][0]["Assign"].update(extra="{% 1 %}"), "P3C2 record catch"),
+            "the catch-all first": (lambda s: s["RecordHealthFailure"]["Catch"].reverse(), "P3C2 record catch"),
+        }
+        for label, (edit, prefix) in cases.items():
+            with self.subTest(label):
+                source = edited(edit)
+                self.reject(lambda p: None, prefix, rendered=source)
+
+    def test_planned_values_outputs_and_drift(self):
+        def planned_missing(plan):
+            plan["planned_values"]["root_module"]["resources"] = [r for r in plan["planned_values"]["root_module"]["resources"] if r["address"] != "aws_instance.demo"]
+        self.reject(planned_missing, "P3C2 planned resource coverage", sync=False)
+        def planned_other(plan):
+            next(r for r in plan["planned_values"]["root_module"]["resources"] if r["address"] == STANDBY)["values"] = {**after(plan, STANDBY), "definition": "{}"}
+        self.reject(planned_other, "P3C2 planned value inconsistency", sync=False)
+        def output_changed(plan):
+            plan["output_changes"]["aws_region"] = {"actions": ["update"], "before": "ap-northeast-1", "after": "us-east-1", "after_unknown": False}
+        self.reject(output_changed, "P3C2 output changed")
+        def output_snapshot(plan):
+            plan["planned_values"].setdefault("outputs", {})["extra"] = {"sensitive": False, "value": "x"}
+        self.reject(output_snapshot, "P3C2 output snapshot changed", sync=False)
+        self.reject(lambda p: p["resource_drift"].append(other_drift(p, LAST_GOOD)), "PG4 unexpected drift")
+        self.reject(lambda p: p3a7_mirrors(p, (P3A7_ROLE,)), "PG4 unexpected drift")
+        self.reject(lambda p: p["resource_drift"].append(desired_drift(p, after={"value": "0" * 40})), "P3C1 desired drift")
+        self.reject(lambda p: p["resource_drift"].append(desired_drift(p)), "P3C1 desired read-back", read_back=P3C1_SHA + "@30")
+        self.reject(lambda p: bind_refreshed(p, LAST_GOOD, {**after(p, LAST_GOOD), "value": "0" * 40}), "P3C1 desired image")
+
+    def test_entry_point_and_mode_separation(self):
+        entry = EntryTests("test_p3a3_mode_runs_its_own_validation")
+        entry.setUp()
+        with tempfile.TemporaryDirectory() as temporary:
+            plan = p3c2_plan()
+            entry.show_plan = plan
+            saved, path = entry.files(temporary, plan)
+            code, out, err = entry.call("p3c2", str(saved), str(path), ACCOUNT_SHA, P3C1_READ_BACK)
+            self.assertEqual(code, 0, err)
+            self.assertEqual({k: json.loads(out)[k] for k in ("mode", "creates", "changes", "destroys", "desired_image_sha", "desired_version")},
+                             {"mode": "p3c2", "creates": 0, "changes": 1, "destroys": 0, "desired_image_sha": P3C1_SHA, "desired_version": 31})
+            code, out, err = entry.call("p3c2", str(saved), str(path), ACCOUNT_SHA, P3C1_SHA + "@30")
+            self.assertEqual(code, 1)
+            self.assertIn("REJECT P3C1 desired read-back", err)
+            self.assertEqual(entry.call("p3c2", str(saved), str(path), ACCOUNT_SHA)[0], 2)
+            for other, refusal in (("p3c1", "REJECT P3C1 exact updates"), ("cognito", "REJECT COGNITO machine definition " + STANDBY)):
+                code, out, err = entry.call(other, str(saved), str(path), ACCOUNT_SHA, P3C1_READ_BACK)
+                self.assertEqual(code, 1, other)
+                self.assertIn(refusal, err)
+            code, out, err = entry.call("p3c", str(saved), str(path), ACCOUNT_SHA)
+            self.assertEqual(code, 1)
+            self.assertIn("REJECT P3C machine definition", err)
+        with tempfile.TemporaryDirectory() as temporary:
+            plan = p3c1_plan()
+            entry.show_plan = plan
+            saved, path = entry.files(temporary, plan)
+            code, out, err = entry.call("p3c2", str(saved), str(path), ACCOUNT_SHA, P3C1_READ_BACK)
+            self.assertEqual(code, 1)
+            self.assertIn("REJECT P3C2 machine definition " + GUARD, err)
+        with tempfile.TemporaryDirectory() as temporary:
+            plan = cognito_plan()
+            entry.show_plan = plan
+            saved, path = entry.files(temporary, plan)
+            code, out, err = entry.call("p3c2", str(saved), str(path), ACCOUNT_SHA, P3C1_READ_BACK)
+            self.assertEqual(code, 1)
+            self.assertIn("REJECT P3C2 exact updates", err)
+        self.assertIn("cold-standby-plan-gate.sh p3c2 <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>", G.USAGE)
+
+
+def p3c3_plan(rendered=None, stored=None):
+    """#154 on the state P3-c2 left: origin_guard and od_standby update, from the definitions P3-c2 left (or `stored`,
+    by address) to the reviewed source (or `rendered`), in place and definition only; everything else no-op. The image
+    parameters and the running task definition are those of p3c1_plan."""
+    plan = p3c1_plan()
+    for address in (GUARD, STANDBY):
+        live = RENDERED_LIVE["resources"][address]["definition"]
+        values = {**after(plan, address), "definition": (stored or {}).get(address, without_launch_breaker(address, live))}
+        bind_refreshed(plan, address, values)
+        resource(plan, address)["change"].update(actions=["update"], after={**values, "definition": (rendered or RENDERED_LIVE)["resources"][address]["definition"]}, after_unknown={})
+    p3a3_sync(plan)
+    return plan
+
+
+def p3c3_stored(address, edit):
+    """The definition P3-c2 left, then an edit of its states."""
+    document = json.loads(without_launch_breaker(address, RENDERED_LIVE["resources"][address]["definition"]))
+    edit(document["States"])
+    return {address: json.dumps(document)}
+
+
+def day_update(states, name):
+    return next(item["Update"] for item in states[name]["Arguments"]["TransactItems"] if item.get("Update", {}).get("Key") == {"pk": {"S": "{% $dayKey %}"}})
+
+
+def branch(states, target):
+    return next(choice for choice in states["Supervision"]["Choices"] if choice["Next"] == target)
+
+
+def cooldown_path(states):
+    return next(choice for choice in states["PathChoice"]["Choices"] if choice["Condition"] == "{% $path='cooldown' %}")
+
+
+class P3c3Tests(CutoverCase):
+    """validate_p3c3 on the exact 0 / 2 / 0 plan over the state P3-c2 left (#154)."""
+
+    def reject(self, mutate, prefix, rendered=None, stored=None, ignores=None, sync=True, read_back=P3C1_READ_BACK):
+        plan = p3c3_plan(rendered, stored)
+        mutate(plan)
+        if sync:
+            p3a3_sync(plan)
+        self.judge(lambda: G.validate_p3c3(plan, rendered or RENDERED_LIVE, GRANTS, read_back, ignores), prefix)
+
+    def passes(self, plan, read_back=P3C1_READ_BACK):
+        """A positive case: a refusal fails the test, so a mutant that refuses the exact plan is killed too."""
+        try:
+            return G.validate_p3c3(plan, RENDERED_LIVE, GRANTS, read_back)
+        except G.Rejected as error:
+            self.fail("the exact plan was refused: %s" % error)
+
+    def test_exact_plan_passes_with_and_without_allowed_drift(self):
+        plan = p3c3_plan()
+        result = self.passes(plan)
+        self.assertEqual({k: result[k] for k in ("result", "mode", "creates", "changes", "destroys", "desired_image_sha", "desired_version")},
+                         {"result": "PASS", "mode": "p3c3", "creates": 0, "changes": 2, "destroys": 0, "desired_image_sha": P3C1_SHA, "desired_version": 31})
+        actions = [r["change"]["actions"] for r in plan["resource_changes"]]
+        self.assertEqual((actions.count(["update"]), sum(a not in (["update"], ["no-op"]) for a in actions)), (2, 0))
+        plan["resource_drift"] = [backstop_drift(plan), desired_drift(plan)]
+        self.passes(plan)
+        # The origin moved by the runtime: only the allow-listed EIP fields.
+        plan = p3c3_plan()
+        refreshed = {**after(plan, "aws_eip.ec2_origin"), "instance": "i-0fedcba9876543210", "network_interface": "eni-0fedcba9876543210", "public_ipv4_pool": "amazon"}
+        bind_refreshed(plan, "aws_eip.ec2_origin", refreshed)
+        plan["resource_drift"] = [{"address": "aws_eip.ec2_origin", "mode": "managed", "type": "aws_eip", "change": {
+            "actions": ["update"], "before": {**refreshed, "instance": "i-0123456789abcdef0", "network_interface": "eni-0123456789abcdef0"}, "after": copy.deepcopy(refreshed), "after_unknown": {}}}]
+        self.passes(plan)
+
+    def test_the_transition_is_from_p3c2_to_the_reviewed_source(self):
+        """Before: the definitions P3-c2 left (main's render). After: the reviewed ones. The gate undoes exactly this change."""
+        plan = p3c3_plan()
+        for address, main in ((GUARD, P3C1_REVIEWED[GUARD]), (STANDBY, SUPERSEDED_REVIEWED[STANDBY])):
+            change = resource(plan, address)["change"]
+            self.assertEqual(canonical_digest(change["before"]["definition"]), main, address)
+            self.assertEqual(canonical_digest(change["after"]["definition"]), LAUNCH_BREAKER_REVIEWED[address], address)
+            live = RENDERED_LIVE["resources"][address]["definition"]
+            self.assertEqual(G.p3c3_previous(address, json.loads(live)), json.loads(without_launch_breaker(address, live)), address)
+        # Written out, not read from the gate.
+        self.assertEqual((G.P3C3_GUARD, G.P3C3_STANDBY), (GUARD, STANDBY))
+        self.assertEqual(G.P3C3_ADDED, {GUARD: frozenset({"LaunchTally"}), STANDBY: frozenset({"ReadCandidateRecord", "ReadCooldownDay", "ReadCooldownHold", "ReadCooldownMode",
+                                                                                           "ReadCooldownRecord", "CooldownRecheck", "ReleaseCooldownSuperseded", "CooldownSuperseded"})})
+        self.assertEqual(G.P3C3_CHANGED, {GUARD: frozenset({"ReadLaunchDay", "RecordLaunchDay"}),
+                                          STANDBY: frozenset({"ReadHold", "Supervision", "RecordCooldown", "ResetCooldown", "PathChoice", "ReadCooldownInstances"})})
+
+    def test_every_mode_stays_exact(self):
+        self.judge(lambda: G.validate_p3c3(p3c_converged(), RENDERED_LIVE, GRANTS, P3C1_READ_BACK), "P3C3 exact updates")
+        self.judge(lambda: G.validate_p3c3(p3c2_plan(), RENDERED_LIVE, GRANTS, P3C1_READ_BACK), "P3C3 exact updates")
+        self.judge(lambda: G.validate_p3c3(p3c1_plan(), RENDERED_LIVE, GRANTS, P3C1_READ_BACK), "P3C3 added states ")
+        self.judge(lambda: G.validate_p3c2(p3c3_plan(), RENDERED_LIVE, GRANTS, P3C1_READ_BACK), "P3C2 machine definition " + GUARD)
+        self.judge(lambda: G.validate_p3c1(p3c3_plan(), RENDERED_LIVE, GRANTS, P3C1_READ_BACK), "P3C1 added states ")
+        self.judge(lambda: G.validate_p3c(p3c3_plan(), RENDERED_LIVE, GRANTS, CUTOVER), "P3C machine definition ")
+
+    def test_anything_else_changing_rejects(self):
+        for other in (OPEN, CLOSE, 'aws_sfn_state_machine.runtime["ready_check"]', "aws_iam_role_policy.runtime_orchestrator", "aws_iam_role_policy.scheduler_runtime_control",
+                      BACKSTOP, GROUP, 'aws_scheduler_schedule.runtime["ec2_start"]', "aws_instance.demo", "aws_eip.ec2_origin", "aws_db_instance.demo",
+                      "aws_ecs_service.api", DESIRED, LAST_GOOD):
+            self.reject(lambda p, a=other: self.change(p, a).update(actions=["update"]), "P3C3 exact updates")
+        self.reject(lambda p: self.change(p, "aws_instance.demo").update(actions=["delete"], after=None), "P3C3 exact updates")
+        self.reject(lambda p: self.change(p, "aws_db_instance.demo").update(actions=["delete", "create"]), "P3C3 exact updates")
+        for address in (GUARD, STANDBY):
+            self.reject(lambda p, a=address: self.change(p, a).update(actions=["no-op"]), "P3C3 exact updates")
+            self.reject(lambda p, a=address: self.change(p, a).update(actions=["delete", "create"]), "P3A3 update action " + address)
+        self.reject(lambda p: p["resource_changes"].append({"address": "aws_x.new", "mode": "managed", "type": "aws_x", "change": {"actions": ["create"], "before": None, "after": {}, "after_unknown": {}}}),
+                    "P3C3 exact updates")
+        self.reject(lambda p: p["resource_changes"].remove(resource(p, "aws_instance.demo")), "P3C3 all prior resources represented")
+        self.reject(lambda p: p["resource_changes"].append({"address": "aws_x.unknown", "mode": "managed", "type": "aws_x", "change": {"actions": ["no-op"], "before": {}, "after": {}, "after_unknown": {}}}),
+                    "P3C3 all prior resources represented")
+        self.reject(lambda p: self.change(p, OPEN)["after"].update(definition="{}"), "P3C3 existing changed " + OPEN)
+        self.reject(lambda p: self.change(p, "aws_instance.demo").update(before={"MOCK": "other"}, after={"MOCK": "other"}), "P3C3 existing changed")
+        self.reject(lambda p: self.change(p, OPEN).update(after_unknown={"definition": True}), "P3C3 existing unknown/moved")
+        self.reject(lambda p: resource(p, "aws_instance.demo").update(previous_address="aws_instance.old"), "P3C3 existing unknown/moved")
+        self.reject(lambda p: self.change(p, "aws_instance.demo").update(importing={"id": "i-0123456789abcdef0"}), "P3C3 existing unknown/moved")
+
+    def test_the_state_p3c2_left_is_required(self):
+        for address, today in LEGACY_TODAY.items():
+            self.reject(lambda p, a=address, t=today: bind_refreshed(p, a, {**after(p, a), "state": t[0], "schedule_expression": t[1]}), "P3C3 legacy schedule " + address)
+        for address in G.P3C_NEW:
+            self.reject(lambda p, a=address: bind_refreshed(p, a, {**after(p, a), "state": "DISABLED"}), "P3C3 schedule/rule not ENABLED " + address)
+        def no_backstop(plan):
+            plan["resource_changes"].remove(resource(plan, BACKSTOP))
+            plan["prior_state"]["values"]["root_module"]["resources"].remove(prior_entry(plan, BACKSTOP))
+        self.reject(no_backstop, "P3C3 backstop missing")
+        self.reject(lambda p: None, "P3C3 group desired owner", ignores=["[desired_capacity]", "[min_size]"])
+        for address in (OPEN, CLOSE):
+            definition = json.loads(RENDERED_LIVE["resources"][address]["definition"])
+            definition["Comment"] = "another revision"
+            self.reject(lambda p, a=address, d=json.dumps(definition): bind_definition(p, a, d), "P3C3 machine definition " + address)
+
+    def test_machine_update_shape(self):
+        for address in (GUARD, STANDBY):
+            self.reject(lambda p, a=address: self.change(p, a)["after"].update(name="another"), "P3C3 machine changed fields " + address)
+            self.reject(lambda p, a=address: self.change(p, a).update(after_unknown={"definition": True}), "P3A3 update unknown " + address)
+            self.reject(lambda p, a=address: resource(p, a).update(previous_address='aws_sfn_state_machine.runtime["old"]'), "P3A3 update import/move " + address)
+            self.reject(lambda p, a=address: self.change(p, a).update(before={**self.change(p, a)["before"], "name": "stale"}), "P3A3 update not bound to refreshed state " + address)
+        for address, state in ((GUARD, "LaunchTally"), (STANDBY, "ReadCandidateRecord"), (STANDBY, "CooldownRecheck")):
+            unreviewed = json.loads(RENDERED_LIVE["resources"][address]["definition"])
+            unreviewed["States"][state]["Comment"] = "unreviewed"
+            self.reject(lambda p, a=address, d=json.dumps(unreviewed): self.change(p, a)["after"].update(definition=d), "P3C3 machine reviewed definition " + address)
+
+    def test_the_stored_definitions_are_the_ones_p3c2_left(self):
+        def tally_kept(states):
+            states["LaunchTally"] = {"Type": "Pass", "Next": "RecordLaunchDay"}
+        self.reject(lambda p: None, "P3C3 added states " + GUARD, stored=p3c3_stored(GUARD, tally_kept))
+        def extra(states):
+            states["Retired"] = {"Type": "Succeed"}
+        for address in (GUARD, STANDBY):
+            self.reject(lambda p: None, "P3C3 added states " + address, stored=p3c3_stored(address, extra))
+        def other_timeout(states):
+            states["Release"]["TimeoutSeconds"] = 99
+        for address in (GUARD, STANDBY):
+            self.reject(lambda p: None, "P3C3 changed states " + address, stored=p3c3_stored(address, other_timeout))
+        # A reviewed state that also differs elsewhere than its reviewed piece.
+        def launch_retry(states):
+            states["RecordLaunchDay"]["Retry"] = []
+        self.reject(lambda p: None, "P3C3 definition changes beyond the reviewed states " + GUARD, stored=p3c3_stored(GUARD, launch_retry))
+        def cooldown_retry(states):
+            states["RecordCooldown"]["Retry"] = []
+        self.reject(lambda p: None, "P3C3 definition changes beyond the reviewed states " + STANDBY, stored=p3c3_stored(STANDBY, cooldown_retry))
+        def other_branch(states):
+            branch(states, "SelectFailback")["Condition"] = "{% false %}"
+        self.reject(lambda p: None, "P3C3 definition changes beyond the reviewed states " + STANDBY, stored=p3c3_stored(STANDBY, other_branch))
+        # The od_standby P3-c1 applied (before #152) is not this transition's start.
+        before_p3c2 = without_superseded(STANDBY, without_launch_breaker(STANDBY, RENDERED_LIVE["resources"][STANDBY]["definition"]))
+        self.reject(lambda p: None, "P3C3 added states " + STANDBY, stored={STANDBY: before_p3c2})
+        # Already applied: nothing to change.
+        for address in (GUARD, STANDBY):
+            self.reject(lambda p, a=address: None, "P3C3 machine changed fields " + address, stored={address: RENDERED_LIVE["resources"][address]["definition"]})
+
+    def test_the_new_content_is_the_reviewed_one(self):
+        """A source that differs from the reviewed one in the reviewed states alone: the plan is made to match it, so only
+        the gate's reading of the new content can refuse."""
+        profile = "'" + vars_profile() + "'"
+        cases = {
+            "the tally assigning another value": (GUARD, lambda s: s["LaunchTally"]["Assign"].update(launchTally="{% {} %}"), "P3C3 launch tally"),
+            "the tally going elsewhere": (GUARD, lambda s: s["LaunchTally"].update(Next="Release"), "P3C3 launch tally"),
+            "the day read going elsewhere": (GUARD, lambda s: s["ReadLaunchDay"].update(Next="Release"), "P3C3 launch day read"),
+            "the day record writing more": (GUARD, lambda s: day_update(s, "RecordLaunchDay").update(UpdateExpression=day_update(s, "RecordLaunchDay")["UpdateExpression"] + ", cooldownUntil=:count"), "P3C3 launch day record"),
+            "the day record counting every launch as a failure": (GUARD, lambda s: day_update(s, "RecordLaunchDay")["ExpressionAttributeValues"].update({":failures": {"N": "{% $string($launchTally.count) %}"}}), "P3C3 launch day record"),
+            "two day updates": (GUARD, lambda s: s["RecordLaunchDay"]["Arguments"]["TransactItems"].append({"Update": copy.deepcopy(day_update(s, "RecordLaunchDay"))}), "P3C3 day update"),
+            "the hold read going elsewhere": (STANDBY, lambda s: s["ReadHold"].update(Next="Release"), "P3C3 hold read"),
+            "the candidate read failing open": (STANDBY, lambda s: s["ReadCandidateRecord"].update(Catch=[{"ErrorEquals": ["States.ALL"], "Next": "ActionChoice"}]), "P3C3 candidate read"),
+            "the candidate read retried more": (STANDBY, lambda s: s["ReadCandidateRecord"]["Retry"][0].update(MaxAttempts=5), "P3C3 candidate read"),
+            "a write as the candidate read": (STANDBY, lambda s: s["ReadCandidateRecord"].update(Resource="arn:aws:states:::dynamodb:updateItem"), "P3C3 candidate read"),
+            "the candidate read of another item": (STANDBY, lambda s: s["ReadCandidateRecord"]["Arguments"]["Key"]["pk"].update(S="{% 'instance#' & $holder %}"), "P3C3 candidate read"),
+            "a resume that ignores the daily caps": (STANDBY, lambda s: branch(s, "ResumePath").update(Condition=LAUNCH_BREAKER_BEFORE["ResumePath"]), "P3C3 resume condition"),
+            "a cooldown without the grace": (STANDBY, lambda s: branch(s, "CooldownPath").update(Condition=branch(s, "CooldownPath")["Condition"].replace("<3000000", "<0")), "P3C3 cooldown condition"),
+            "a cooldown naming another profile": (STANDBY, lambda s: branch(s, "CooldownPath").update(Condition=branch(s, "CooldownPath")["Condition"].replace(profile, "'arn:aws:iam::111111111111:instance-profile/foreign'")), "P3C3 cooldown condition"),
+            "two resume branches": (STANDBY, lambda s: s["Supervision"]["Choices"].insert(0, copy.deepcopy(branch(s, "ResumePath"))), "P3C3 supervision branch ResumePath"),
+            "the cooldown end corrected by a minute": (STANDBY, lambda s: day_update(s, "RecordCooldown").update(ExpressionAttributeValues={":until": {"N": "{% $string($millis()+3540000) %}"}}), "P3C3 cooldown end"),
+            "the cooldown end on the day read before the lease": (STANDBY, lambda s: day_update(s, "RecordCooldown")["ExpressionAttributeValues"][":until"].update(N=day_update(s, "RecordCooldown")["ExpressionAttributeValues"][":until"]["N"].replace("$coolDay.", "$day.")), "P3C3 cooldown end"),
+            "a grace for a Spot without a record that never ends": (STANDBY, lambda s: branch(s, "CooldownPath").update(Condition=branch(s, "CooldownPath")["Condition"].replace("$toMillis($i.LaunchTime)", "$millis()")), "P3C3 cooldown condition"),
+            "the cooldown path skipping the day read": (STANDBY, lambda s: cooldown_path(s).update(Next="ReadCooldownHold"), "P3C3 lease reads order"),
+            "the instance read skipping the candidate read": (STANDBY, lambda s: s["ReadCooldownInstances"].update(Next="CooldownRecheck"), "P3C3 lease reads order"),
+            "two cooldown paths": (STANDBY, lambda s: s["PathChoice"]["Choices"].insert(0, copy.deepcopy(cooldown_path(s))), "P3C3 cooldown path"),
+            "a lease read of another item": (STANDBY, lambda s: s["ReadCooldownDay"]["Arguments"]["Key"]["pk"].update(S="mode"), "P3C3 lease read ReadCooldownDay"),
+            "a lease read that is not consistent": (STANDBY, lambda s: s["ReadCooldownMode"]["Arguments"].update(ConsistentRead=False), "P3C3 lease read ReadCooldownMode"),
+            "the hold read under the lease assigning another value": (STANDBY, lambda s: s["ReadCooldownHold"]["Assign"].update(coolHold="{% false %}"), "P3C3 lease read ReadCooldownHold"),
+            "the candidate read under the lease failing open": (STANDBY, lambda s: s["ReadCooldownRecord"].update(Catch=[{"ErrorEquals": ["States.ALL"], "Next": "CooldownRecheck"}]), "P3C3 lease read ReadCooldownRecord"),
+            "the candidate read under the lease of the group read before it": (STANDBY, lambda s: s["ReadCooldownRecord"]["Arguments"]["Key"]["pk"].update(S=s["ReadCandidateRecord"]["Arguments"]["Key"]["pk"]["S"]), "P3C3 lease read ReadCooldownRecord"),
+            "a recheck on the reads before the lease": (STANDBY, lambda s: s["CooldownRecheck"]["Choices"][0].update(Condition=branch(s, "CooldownPath")["Condition"]), "P3C3 cooldown recheck"),
+            "a recheck that always goes on": (STANDBY, lambda s: s["CooldownRecheck"]["Choices"][0].update(Condition="{% true %}"), "P3C3 cooldown recheck"),
+            "a superseded cooldown that fails the run": (STANDBY, lambda s: s["CooldownRecheck"].update(Default="Failure"), "P3C3 cooldown recheck"),
+            "a superseded cooldown that keeps the lease": (STANDBY, lambda s: s.update(ReleaseCooldownSuperseded={"Type": "Pass", "Next": "CooldownSuperseded"}), "P3C3 cooldown superseded"),
+            "a superseded cooldown reporting another outcome": (STANDBY, lambda s: s["CooldownSuperseded"].update(Output={"outcome": "failed"}), "P3C3 cooldown superseded"),
+            "a reset that keeps the failures": (STANDBY, lambda s: day_update(s, "ResetCooldown").update(UpdateExpression=day_update(s, "ResetCooldown")["UpdateExpression"].replace("launchFailures=:zero, ", "")), "P3C3 cooldown reset"),
+        }
+        for label, (address, edit, prefix) in cases.items():
+            with self.subTest(label):
+                self.reject(lambda p: None, prefix, rendered=p3c1_source(address, edit))
+        # The profile the cooldown names is the one FailbackIdentity names, and only one.
+        def two_profiles(states):
+            identity = states["FailbackIdentity"]["Choices"][0]
+            identity["Condition"] = identity["Condition"].replace("$candidate.InstanceId=$target", "$candidate.InstanceId=$target and ($candidate.IamInstanceProfile.Arn='arn:aws:iam::111111111111:instance-profile/foreign' or true)")
+        source = p3c1_source(STANDBY, two_profiles)
+        self.reject(lambda p: None, "P3C3 spot instance profile", rendered=source, stored={STANDBY: without_launch_breaker(STANDBY, source["resources"][STANDBY]["definition"])})
+
+    def test_planned_values_outputs_and_drift(self):
+        def planned_missing(plan):
+            plan["planned_values"]["root_module"]["resources"] = [r for r in plan["planned_values"]["root_module"]["resources"] if r["address"] != "aws_instance.demo"]
+        self.reject(planned_missing, "P3C3 planned resource coverage", sync=False)
+        def planned_other(plan):
+            next(r for r in plan["planned_values"]["root_module"]["resources"] if r["address"] == GUARD)["values"] = {**after(plan, GUARD), "definition": "{}"}
+        self.reject(planned_other, "P3C3 planned value inconsistency", sync=False)
+        def output_changed(plan):
+            plan["output_changes"]["aws_region"] = {"actions": ["update"], "before": "ap-northeast-1", "after": "us-east-1", "after_unknown": False}
+        self.reject(output_changed, "P3C3 output changed")
+        def output_snapshot(plan):
+            plan["planned_values"].setdefault("outputs", {})["extra"] = {"sensitive": False, "value": "x"}
+        self.reject(output_snapshot, "P3C3 output snapshot changed", sync=False)
+        self.reject(lambda p: p["resource_drift"].append(other_drift(p, LAST_GOOD)), "PG4 unexpected drift")
+        self.reject(lambda p: p3a7_mirrors(p, (P3A7_ROLE,)), "PG4 unexpected drift")
+        self.reject(lambda p: p["resource_drift"].append(desired_drift(p, after={"value": "0" * 40})), "P3C1 desired drift")
+        self.reject(lambda p: p["resource_drift"].append(desired_drift(p)), "P3C1 desired read-back", read_back=P3C1_SHA + "@30")
+        self.reject(lambda p: bind_refreshed(p, LAST_GOOD, {**after(p, LAST_GOOD), "value": "0" * 40}), "P3C1 desired image")
+
+    def test_entry_point_and_mode_separation(self):
+        entry = EntryTests("test_p3a3_mode_runs_its_own_validation")
+        entry.setUp()
+        with tempfile.TemporaryDirectory() as temporary:
+            plan = p3c3_plan()
+            entry.show_plan = plan
+            saved, path = entry.files(temporary, plan)
+            code, out, err = entry.call("p3c3", str(saved), str(path), ACCOUNT_SHA, P3C1_READ_BACK)
+            self.assertEqual(code, 0, err)
+            self.assertEqual({k: json.loads(out)[k] for k in ("mode", "creates", "changes", "destroys", "desired_image_sha", "desired_version")},
+                             {"mode": "p3c3", "creates": 0, "changes": 2, "destroys": 0, "desired_image_sha": P3C1_SHA, "desired_version": 31})
+            code, out, err = entry.call("p3c3", str(saved), str(path), ACCOUNT_SHA, P3C1_SHA + "@30")
+            self.assertEqual(code, 1)
+            self.assertIn("REJECT P3C1 desired read-back", err)
+            self.assertEqual(entry.call("p3c3", str(saved), str(path), ACCOUNT_SHA)[0], 2)
+            for other, refusal in (("p3c2", "REJECT P3C2 machine definition " + GUARD), ("p3c1", "REJECT P3C1 added states "), ("cognito", "REJECT COGNITO machine definition ")):
+                code, out, err = entry.call(other, str(saved), str(path), ACCOUNT_SHA, P3C1_READ_BACK)
+                self.assertEqual(code, 1, other)
+                self.assertIn(refusal, err)
+        with tempfile.TemporaryDirectory() as temporary:
+            plan = p3c2_plan()
+            entry.show_plan = plan
+            saved, path = entry.files(temporary, plan)
+            code, out, err = entry.call("p3c3", str(saved), str(path), ACCOUNT_SHA, P3C1_READ_BACK)
+            self.assertEqual(code, 1)
+            self.assertIn("REJECT P3C3 exact updates", err)
+        self.assertIn("cold-standby-plan-gate.sh p3c3 <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>", G.USAGE)
+
+
+TEMPLATE = "aws_launch_template.ecs_spot"
+SPOTMIX_SPOT = [{"market_type": "spot", "spot_options": []}]
+
+
+# The group as the real saved plan of 2026-12-15 02:25 JST (main 629d617, Terraform 1.16.0, AWS provider 6.62.0)
+# planned it, masked: the refreshed launch_template reference unchanged in after (the provider keeps it computed), the
+# new policy with only its version unknown, on_demand_allocation_strategy and launch_template_name null.
+SPOTMIX_REAL = json.loads((HERE / "fixtures/terraform116-provider662-spot-mixed-group.json").read_text())
+
+
+def spot_mixed_policy():
+    """The MixedInstancesPolicy the reviewed source plans, as AWS provider 6.62.0 wrote the new nested block in the
+    real plan: the version left out (unknown), unset optional and computed leaves null, spot_instance_pools 0."""
+    return copy.deepcopy(SPOTMIX_REAL["after"]["mixed_instances_policy"])
+
+
+SPOTMIX_SERVICE = "aws_ecs_service.api"
+SPOTMIX_AT_REST = {SPOTMIX_SERVICE: {"desired_count": 0, "scheduling_strategy": "DAEMON"}, "aws_instance.demo": {"instance_state": "stopped"},
+                   "aws_db_instance.demo": {"status": "stopped"}}
+
+
+def night_drift(plan, address, before=1):
+    """The refresh after day-close against the daytime state P3-c3 left: one capacity the runtime owns, 1 then, now
+    the refreshed value (as the real plan of 2026-12-07 22:38 JST showed both)."""
+    field = {GROUP: "desired_capacity", SPOTMIX_SERVICE: "desired_count"}[address]
+    refreshed = copy.deepcopy(prior_entry(plan, address)["values"])
+    return {"address": address, "mode": "managed", "type": address.split(".")[0], "name": address.split(".")[1], "change": {
+        "actions": ["update"], "before": {**refreshed, field: before}, "after": refreshed, "after_unknown": {}}}
+
+
+def rds_night_drift(plan):
+    """RDS stopped at 22:30 against the state that recorded it available (allowed by the shared list)."""
+    refreshed = copy.deepcopy(prior_entry(plan, "aws_db_instance.demo")["values"])
+    return {"address": "aws_db_instance.demo", "mode": "managed", "type": "aws_db_instance", "name": "demo", "change": {
+        "actions": ["update"], "before": {**refreshed, "status": "available"}, "after": refreshed, "after_unknown": {}}}
+
+
+def spot_mixed_plan():
+    """#155 Stage 1 on the state P3-c3 left (every definition the reviewed source): the Spot template stops requesting
+    Spot itself and the group's launch_template block becomes the MixedInstancesPolicy, both in place; everything else
+    no-op. The template and group are as the 2026-12-11 saved plan of main 95ce286 refreshed them (template version 5,
+    rebalance off, no instance refresh), with MOCK identifiers."""
+    plan = p3c3_plan()
+    for address in (GUARD, STANDBY):
+        bind_refreshed(plan, address, after(plan, address))
+        noop(plan, address)
+    template = {"name": "ec-portfolio-demo-ecs-spot", "latest_version": 5, "default_version": 1, "instance_type": "t3a.medium",
+                "instance_market_options": copy.deepcopy(SPOTMIX_SPOT), "user_data": "IyEvYmluL2Jhc2gK", "block_device_mappings": []}
+    arn = after(plan, GROUP)["arn"]
+    group = {**copy.deepcopy(SPOTMIX_REAL["before"]), "arn": arn}
+    bind_refreshed(plan, TEMPLATE, template)
+    bind_refreshed(plan, GROUP, group)
+    # Made at rest, after day-close: the API service (DAEMON) at 0, the On-Demand host and RDS stopped.
+    for address, values in SPOTMIX_AT_REST.items():
+        bind_refreshed(plan, address, {**prior_entry(plan, address)["values"], **values})
+    resource(plan, TEMPLATE)["change"].update(actions=["update"], after={**{k: v for k, v in template.items() if k != "latest_version"}, "instance_market_options": []},
+                                              after_unknown={"latest_version": True, "block_device_mappings": [], "instance_market_options": []})
+    resource(plan, GROUP)["change"].update(actions=SPOTMIX_REAL["actions"], after={**copy.deepcopy(SPOTMIX_REAL["after"]), "arn": arn},
+                                           after_unknown=copy.deepcopy(SPOTMIX_REAL["after_unknown"]))
+    # The source the plan was made from: the group's configuration as the real plan recorded it.
+    plan["configuration"]["root_module"]["resources"] = [r for r in plan["configuration"]["root_module"]["resources"] if r["address"] != GROUP] + [
+        {"address": GROUP, "mode": "managed", "type": "aws_autoscaling_group", "name": "ecs_spot", "provider_config_key": "aws",
+         "expressions": copy.deepcopy(SPOTMIX_REAL["expressions"])}]
+    plan["output_changes"]["ecs_spot_launch_template_version"] = {"actions": ["update"], "before": 5, "after_unknown": True}
+    spotmix_sync(plan)
+    return plan
+
+
+def spotmix_sync(plan):
+    """The planned values of the resources, and the planned outputs: the prior ones, the template version unknown."""
+    p3a3_sync(plan)
+    plan["planned_values"]["outputs"]["ecs_spot_launch_template_version"] = {"sensitive": False}
+
+
+def drop_unknown(plan, *path):
+    """Marks one leaf of the group's MixedInstancesPolicy known: its after_unknown entry removed."""
+    node = resource(plan, GROUP)["change"]["after_unknown"]["mixed_instances_policy"][0]
+    for step in path[:-1]:
+        node = node[step][0]
+    del node[path[-1]]
+
+
+def mark_unknown(plan, *path):
+    """Marks one leaf of the group's MixedInstancesPolicy unknown, as a provider may plan it: its after_unknown entry
+    true and the value left out of after."""
+    change = resource(plan, GROUP)["change"]
+    unknown, value = change["after_unknown"]["mixed_instances_policy"][0], change["after"]["mixed_instances_policy"][0]
+    for step in path[:-1]:
+        unknown, value = unknown[step][0], value[step][0]
+    unknown[path[-1]] = True
+    value.pop(path[-1], None)
+
+
+class SpotMixedTests(CutoverCase):
+    """validate_spot_mixed on the exact 0 / 2 / 0 plan over the state P3-c3 left (#155 Stage 1)."""
+
+    def reject(self, mutate, prefix, rendered=None, ignores=None, sync=True, read_back=P3C1_READ_BACK):
+        plan = spot_mixed_plan()
+        mutate(plan)
+        if sync:
+            spotmix_sync(plan)
+        self.judge(lambda: G.validate_spot_mixed(plan, rendered or RENDERED_LIVE, GRANTS, read_back, ignores), prefix)
+
+    def passes(self, plan, read_back=P3C1_READ_BACK):
+        """A positive case: a refusal fails the test, so a mutant that refuses the exact plan is killed too."""
+        try:
+            return G.validate_spot_mixed(plan, RENDERED_LIVE, GRANTS, read_back)
+        except G.Rejected as error:
+            self.fail("the exact plan was refused: %s" % error)
+
+    def policy(self, plan):
+        return self.change(plan, GROUP)["after"]["mixed_instances_policy"][0]
+
+    def distribution(self, plan):
+        return self.policy(plan)["instances_distribution"][0]
+
+    def launch(self, plan):
+        return self.policy(plan)["launch_template"][0]
+
+    def bound(self, plan, address, **values):
+        """The refreshed value and the plan both carry the edit (a different state, not a different plan)."""
+        before = {**self.change(plan, address)["before"], **values}
+        planned, unknown, actions = {**self.change(plan, address)["after"], **values}, self.change(plan, address)["after_unknown"], self.change(plan, address)["actions"]
+        bind_refreshed(plan, address, before)
+        self.change(plan, address).update(after=planned, after_unknown=unknown, actions=actions)
+
+    def test_exact_plan_passes_with_and_without_allowed_drift(self):
+        plan = spot_mixed_plan()
+        result = self.passes(plan)
+        self.assertEqual({k: result[k] for k in ("result", "mode", "creates", "changes", "destroys", "instance_types", "spot_allocation_strategy", "desired_image_sha", "desired_version")},
+                         {"result": "PASS", "mode": "spot-mixed", "creates": 0, "changes": 2, "destroys": 0, "instance_types": ["t3a.medium", "t3.medium"],
+                          "spot_allocation_strategy": "price-capacity-optimized", "desired_image_sha": P3C1_SHA, "desired_version": 31})
+        actions = [r["change"]["actions"] for r in plan["resource_changes"]]
+        self.assertEqual((actions.count(["update"]), sum(a not in (["update"], ["no-op"]) for a in actions)), (2, 0))
+        self.assertEqual({r["address"] for r in plan["resource_changes"] if r["change"]["actions"] == ["update"]}, {TEMPLATE, GROUP})
+        plan["resource_drift"] = [backstop_drift(plan), desired_drift(plan)]
+        self.passes(plan)
+        # The origin moved by the runtime (a Spot reclaim, an On-Demand failover): only the allow-listed EIP fields.
+        plan = spot_mixed_plan()
+        refreshed = {**after(plan, "aws_eip.ec2_origin"), "instance": "i-0fedcba9876543210", "network_interface": "eni-0fedcba9876543210", "public_ipv4_pool": "amazon"}
+        bind_refreshed(plan, "aws_eip.ec2_origin", refreshed)
+        plan["resource_drift"] = [{"address": "aws_eip.ec2_origin", "mode": "managed", "type": "aws_eip", "change": {
+            "actions": ["update"], "before": {**refreshed, "instance": "i-0123456789abcdef0", "network_interface": "eni-0123456789abcdef0"}, "after": copy.deepcopy(refreshed), "after_unknown": {}}}]
+        self.passes(plan)
+
+    def test_the_contract_is_written_out(self):
+        self.assertEqual((G.SPOTMIX_TEMPLATE, G.SPOTMIX_GROUP, G.SPOTMIX_OUTPUT, G.SPOTMIX_VERSION, G.SPOTMIX_NAME), (TEMPLATE, GROUP, "ecs_spot_launch_template_version", 5, "ec-portfolio-demo-ecs-spot"))
+        self.assertEqual(G.SPOTMIX_TYPES, ["t3a.medium", "t3.medium"])
+        self.assertEqual(G.SPOTMIX_DISTRIBUTION, {"on_demand_base_capacity": 0, "on_demand_percentage_above_base_capacity": 0, "spot_allocation_strategy": "price-capacity-optimized"})
+        self.assertEqual(G.SPOTMIX_MARKET, SPOTMIX_SPOT)
+        self.assertEqual(G.SPOTMIX_UNKNOWN, "/mixed_instances_policy/0/launch_template/0/launch_template_specification/0/version")
+        self.assertEqual(G.SPOTMIX_COMPUTED, {"/mixed_instances_policy/0/instances_distribution/0/on_demand_allocation_strategy": "prioritized",
+                                              "/mixed_instances_policy/0/instances_distribution/0/spot_instance_pools": 0,
+                                              "/mixed_instances_policy/0/launch_template/0/launch_template_specification/0/launch_template_name": "ec-portfolio-demo-ecs-spot"})
+
+    def test_the_source_is_the_contract(self):
+        """compute_spot.tf as committed: the template requests no Spot itself, and the group's one MixedInstancesPolicy
+        is the gate's contract, with no launch_template block, no instance refresh and rebalance off."""
+        _, blocks = ORIGINAL.exporter.body((ORIGINAL.exporter.DEMO / "compute_spot.tf").read_text())
+        def one(kind, name):
+            found = [contents for block, labels, contents in blocks if block == "resource" and labels == [kind, name]]
+            self.assertEqual(len(found), 1, name)
+            return found[0]
+        nested = lambda contents, name: [inner for block, labels, inner in contents[1] if block == name]
+        template = one("aws_launch_template", "ecs_spot")
+        self.assertEqual((template[0]["instance_type"], nested(template, "instance_market_options")), ('"t3a.medium"', []))
+        group = one("aws_autoscaling_group", "ecs_spot")
+        self.assertEqual((group[0]["capacity_rebalance"], group[0]["vpc_zone_identifier"]), ("false", "[aws_subnet.public_app.id]"))
+        self.assertEqual((nested(group, "launch_template"), nested(group, "instance_refresh"), nested(group, "warm_pool")), ([], [], []))
+        policies = nested(group, "mixed_instances_policy")
+        self.assertEqual(len(policies), 1)
+        self.assertEqual(policies[0][0], {})
+        distribution, launch = nested(policies[0], "instances_distribution"), nested(policies[0], "launch_template")
+        self.assertEqual([d[0] for d in distribution], [{"on_demand_base_capacity": "0", "on_demand_percentage_above_base_capacity": "0", "spot_allocation_strategy": '"price-capacity-optimized"'}])
+        self.assertEqual(len(launch), 1)
+        self.assertEqual([s[0] for s in nested(launch[0], "launch_template_specification")],
+                         [{"launch_template_id": "aws_launch_template.ecs_spot.id", "version": "tostring(aws_launch_template.ecs_spot.latest_version)"}])
+        self.assertEqual([o for o in nested(launch[0], "override")], [({"instance_type": '"t3a.medium"'}, []), ({"instance_type": '"t3.medium"'}, [])])
+        self.assertEqual(sorted(block for block, _, _ in launch[0][1]), ["launch_template_specification", "override", "override"])
+
+    def test_computed_settings_and_empty_values(self):
+        """Each setting left to AWS may be null (as provider 6.62.0 planned it), unknown, or known with its one value;
+        unset optional ones may be null, "" or []."""
+        plan = spot_mixed_plan()
+        computed = (("instances_distribution", "on_demand_allocation_strategy"), ("instances_distribution", "spot_instance_pools"),
+                    ("launch_template", "launch_template_specification", "launch_template_name"))
+        self.assertEqual((self.distribution(plan)["on_demand_allocation_strategy"], self.distribution(plan)["spot_instance_pools"],
+                          self.launch(plan)["launch_template_specification"][0]["launch_template_name"]), (None, 0, None))
+        self.passes(plan)
+        self.distribution(plan).update(on_demand_allocation_strategy="prioritized", spot_max_price="")
+        self.launch(plan)["launch_template_specification"][0]["launch_template_name"] = "ec-portfolio-demo-ecs-spot"
+        for entry in self.launch(plan)["override"]:
+            entry.update(weighted_capacity="", instance_requirements=None)
+        self.change(plan, TEMPLATE)["after"]["instance_market_options"] = None
+        spotmix_sync(plan)
+        self.passes(plan)
+        plan = spot_mixed_plan()
+        for path in computed:
+            mark_unknown(plan, *path)
+        spotmix_sync(plan)
+        self.passes(plan)
+        for path, other in zip(computed, ("lowest-price", 2, "ec-portfolio-demo-other")):
+            def known(p, path=path, other=other):
+                node = self.policy(p)
+                for step in path[:-1]:
+                    node = node[step][0]
+                node[path[-1]] = other
+            self.reject(known, "SPOTMIX group computed /mixed_instances_policy/0/" + "/0/".join(path))
+
+    def test_anything_else_changing_rejects(self):
+        for other in (OPEN, CLOSE, GUARD, STANDBY, 'aws_sfn_state_machine.runtime["ready_check"]', "aws_iam_role_policy.runtime_orchestrator", BACKSTOP,
+                      'aws_scheduler_schedule.runtime["ec2_start"]', "aws_instance.demo", "aws_eip.ec2_origin", "aws_db_instance.demo", "aws_ecs_service.api", DESIRED, LAST_GOOD):
+            self.reject(lambda p, a=other: self.change(p, a).update(actions=["update"]), "SPOTMIX exact updates")
+        for address in (TEMPLATE, GROUP):
+            self.reject(lambda p, a=address: self.change(p, a).update(actions=["no-op"]), "SPOTMIX exact updates")
+        self.reject(lambda p: self.change(p, TEMPLATE).update(actions=["delete", "create"]), "SPOTMIX template update in place")
+        self.reject(lambda p: self.change(p, GROUP).update(actions=["create", "delete"]), "SPOTMIX group update in place")
+        self.reject(lambda p: self.change(p, TEMPLATE).update(importing={"id": "lt-MOCK"}), "SPOTMIX template update in place")
+        self.reject(lambda p: resource(p, GROUP).update(previous_address="aws_autoscaling_group.old"), "SPOTMIX group update in place")
+        self.reject(lambda p: p["resource_changes"].append({"address": "aws_x.new", "mode": "managed", "type": "aws_x", "change": {"actions": ["create"], "before": None, "after": {}, "after_unknown": {}}}),
+                    "SPOTMIX exact updates")
+        self.reject(lambda p: p["resource_changes"].remove(resource(p, "aws_instance.demo")), "SPOTMIX all prior resources represented")
+        self.reject(lambda p: self.change(p, OPEN)["after"].update(definition="{}"), "SPOTMIX existing changed " + OPEN)
+        self.reject(lambda p: self.change(p, OPEN).update(after_unknown={"definition": True}), "SPOTMIX existing unknown/moved")
+        self.reject(lambda p: resource(p, "aws_instance.demo").update(previous_address="aws_instance.old"), "SPOTMIX existing unknown/moved")
+        self.reject(lambda p: self.change(p, "aws_instance.demo").update(importing={"id": "i-0123456789abcdef0"}), "SPOTMIX existing unknown/moved")
+        self.reject(lambda p: self.change(p, "aws_instance.demo").update(before={"MOCK": "other"}, after={"MOCK": "other"}), "SPOTMIX existing changed")
+
+    def test_the_state_p3c3_left_is_required(self):
+        """Every definition the reviewed source (P3-c3 applied), the P3-c state, and the group's desired_capacity left to the runtime."""
+        def p3c3_not_applied(plan):
+            previous = without_launch_breaker(GUARD, RENDERED_LIVE["resources"][GUARD]["definition"])
+            bind_refreshed(plan, GUARD, {**after(plan, GUARD), "definition": previous})
+        self.reject(p3c3_not_applied, "SPOTMIX machine definition " + GUARD)
+        for address, today in list(LEGACY_TODAY.items())[:1]:
+            self.reject(lambda p, a=address, t=today: bind_refreshed(p, a, {**after(p, a), "state": t[0], "schedule_expression": t[1]}), "SPOTMIX legacy schedule " + address)
+        self.reject(lambda p: None, "SPOTMIX group desired owner", ignores=["[desired_capacity]", "[min_size]"])
+
+    def test_template_update(self):
+        t = TEMPLATE
+        self.reject(lambda p: self.change(p, t)["after"].update(instance_type="t3.medium"), "SPOTMIX template changed fields")
+        self.reject(lambda p: self.change(p, t)["after"].update(user_data="other"), "SPOTMIX template changed fields")
+        self.reject(lambda p: self.change(p, t)["after"].update(instance_market_options=copy.deepcopy(SPOTMIX_SPOT)), "SPOTMIX template changed fields")
+        self.reject(lambda p: self.bound(p, t, instance_market_options=[{"market_type": "capacity-block", "spot_options": []}]), "SPOTMIX template changed fields")
+        self.reject(lambda p: self.change(p, t)["before"].update(instance_market_options=[{"market_type": "capacity-block", "spot_options": []}]) or
+                    bind_refreshed_keep(p, t), "SPOTMIX template market")
+        self.reject(lambda p: self.change(p, t)["after"].update(instance_market_options=[{"market_type": "spot", "spot_options": [{"max_price": "0.01"}]}]), "SPOTMIX template market")
+        for version in (4, 6):
+            self.reject(lambda p, v=version: self.change(p, t)["before"].update(latest_version=v) or bind_refreshed_keep(p, t), "SPOTMIX template version")
+        self.reject(lambda p: self.change(p, t)["after"].update(latest_version=6), "SPOTMIX template version")
+        self.reject(lambda p: self.change(p, t).update(after={**self.change(p, t)["after"], "latest_version": 6}, after_unknown={}), "SPOTMIX template unknown")
+        self.reject(lambda p: self.change(p, t)["after_unknown"].update(user_data=True), "SPOTMIX template unknown")
+        self.reject(lambda p: self.change(p, t)["before"].update(latest_version=4), "SPOTMIX template not bound to refreshed state")
+        self.reject(lambda p: self.bound(p, t, name="ec-portfolio-demo-other"), "SPOTMIX template identity")
+
+    def test_group_update(self):
+        g = GROUP
+        for key, value in (("capacity_rebalance", True), ("min_size", 1), ("max_size", 3), ("vpc_zone_identifier", ["subnet-MOCK", "subnet-OTHER"]),
+                           ("instance_refresh", [{"strategy": "Rolling", "preferences": [], "triggers": []}]), ("health_check_type", "ELB")):
+            self.reject(lambda p, k=key, v=value: self.change(p, g)["after"].update({k: v}), "SPOTMIX group changed fields")
+        # The update setting a capacity is refused before the field comparison: the group stays at rest.
+        self.reject(lambda p: self.change(p, g)["after"].update(desired_capacity=1), "SPOTMIX group desired")
+        # The provider carries the refreshed reference unchanged; a plan that empties, drops or moves it is another update.
+        plan = spot_mixed_plan()
+        self.assertEqual(self.change(plan, g)["after"]["launch_template"], self.change(plan, g)["before"]["launch_template"])
+        self.assertEqual(self.change(plan, g)["after"]["launch_template"], [{"id": "lt-MOCK", "name": "ec-portfolio-demo-ecs-spot", "version": "5"}])
+        for reference in ([], None, [{"id": "lt-MOCK", "name": "ec-portfolio-demo-ecs-spot", "version": "6"}], [{"id": "lt-other", "name": "ec-portfolio-demo-ecs-spot", "version": "5"}],
+                          [{"id": "lt-MOCK", "name": "other", "version": "5"}], [{"id": "lt-MOCK"}]):
+            self.reject(lambda p, r=reference: self.change(p, g)["after"].update(launch_template=copy.deepcopy(r)), "SPOTMIX group changed fields")
+        self.reject(lambda p: self.change(p, g)["after"].pop("launch_template"), "SPOTMIX group changed fields")
+        for key, value in (("capacity_rebalance", True), ("max_size", 3), ("min_size", 1), ("instance_refresh", [{"strategy": "Rolling"}])):
+            self.reject(lambda p, k=key, v=value: self.bound(p, g, **{k: v}), "SPOTMIX group settings")
+        # Another refreshed reference, carried unchanged into after: not the version 5 of the template the group runs.
+        for reference in ([{"id": "lt-MOCK", "name": "ec-portfolio-demo-ecs-spot", "version": "4"}], [{"id": "lt-MOCK", "name": "other", "version": "5"}],
+                          [{"id": "", "name": "ec-portfolio-demo-ecs-spot", "version": "5"}], [{"id": "lt-MOCK", "name": "ec-portfolio-demo-ecs-spot", "version": "5", "x": 1}],
+                          [{"id": "lt-MOCK", "name": "ec-portfolio-demo-ecs-spot", "version": "5"}] * 2, ["lt-MOCK"], []):
+            self.reject(lambda p, r=reference: self.bound(p, g, launch_template=copy.deepcopy(r)), "SPOTMIX group template reference")
+        def policy_before(plan):
+            policy = spot_mixed_policy()
+            policy[0]["launch_template"][0]["override"].pop()
+            self.change(plan, g)["before"]["mixed_instances_policy"] = policy
+            bind_refreshed_keep(plan, g)
+        self.reject(policy_before, "SPOTMIX group template reference")
+        self.reject(lambda p: self.change(p, g)["before"].update(desired_capacity=1), "SPOTMIX group not bound to refreshed state")
+
+    def test_group_unknown(self):
+        def known_version(plan):
+            drop_unknown(plan, "launch_template", "launch_template_specification", "version")
+            self.launch(plan)["launch_template_specification"][0]["version"] = "6"
+        self.reject(known_version, "SPOTMIX group unknown")
+        self.reject(lambda p: self.change(p, GROUP)["after_unknown"].update(min_size=True), "SPOTMIX group unknown")
+        self.reject(lambda p: self.change(p, GROUP)["after_unknown"]["mixed_instances_policy"][0]["instances_distribution"][0].update(spot_max_price=True), "SPOTMIX group unknown")
+        self.reject(lambda p: self.launch(p)["launch_template_specification"][0].update(version="5"), "SPOTMIX template specification")
+        # The carried reference is known: none of it may be left to the apply.
+        for unknown in ([{"version": True}], [{"id": True}], True):
+            self.reject(lambda p, u=unknown: self.change(p, GROUP)["after_unknown"].update(launch_template=u), "SPOTMIX group unknown")
+
+    def test_configuration(self):
+        """The source the plan was made from: no top-level launch_template or launch configuration, and the policy on
+        the template's id and latest version."""
+        expressions = lambda p: configuration(p, GROUP)["expressions"]
+        specification = lambda p: expressions(p)["mixed_instances_policy"][0]["launch_template"][0]["launch_template_specification"][0]
+        self.assertNotIn("launch_template", SPOTMIX_REAL["expressions"])
+        self.reject(lambda p: expressions(p).update(launch_template=[{"id": {"references": [TEMPLATE + ".id", TEMPLATE]}, "version": {"constant_value": "5"}}]),
+                    "SPOTMIX configuration launch_template")
+        self.reject(lambda p: expressions(p).update(launch_configuration={"constant_value": "ec-portfolio-demo-ecs-spot"}), "SPOTMIX configuration launch_template")
+        self.reject(lambda p: configuration(p, GROUP).pop("expressions"), "SPOTMIX configuration launch_template")
+        self.reject(lambda p: expressions(p).pop("mixed_instances_policy"), "SPOTMIX configuration template specification")
+        self.reject(lambda p: expressions(p)["mixed_instances_policy"].append({}), "SPOTMIX configuration template specification")
+        self.reject(lambda p: specification(p).update(version={"constant_value": "5"}), "SPOTMIX configuration template specification")
+        self.reject(lambda p: specification(p).update(launch_template_id={"references": ["aws_launch_template.other.id", "aws_launch_template.other"]}),
+                    "SPOTMIX configuration template specification")
+        self.reject(lambda p: specification(p).update(launch_template_name={"constant_value": "ec-portfolio-demo-ecs-spot"}), "SPOTMIX configuration template specification")
+
+    def test_after_the_apply_the_gate_refuses(self):
+        """The refresh after the apply, as provider 6.62.0 reads it (resourceGroupRead sets launch_template to nil when
+        AWS returns no top-level LaunchTemplate): the group on the policy, version "6", no top-level reference; the
+        template at version 6 without market options. This step is done there: a second plan on it is refused, whether
+        it plans nothing or still carries this update."""
+        def applied(plan):
+            policy = spot_mixed_policy()
+            policy[0]["instances_distribution"][0]["on_demand_allocation_strategy"] = "prioritized"
+            policy[0]["launch_template"][0]["launch_template_specification"][0].update(launch_template_name="ec-portfolio-demo-ecs-spot", version="6")
+            return {**self.change(plan, GROUP)["before"], "launch_template": [], "mixed_instances_policy": policy}
+        def converged(plan):
+            group = applied(plan)
+            template = {**self.change(plan, TEMPLATE)["before"], "latest_version": 6, "instance_market_options": []}
+            for address, values in ((GROUP, group), (TEMPLATE, template)):
+                bind_refreshed(plan, address, values)
+                noop(plan, address)
+            plan["output_changes"]["ecs_spot_launch_template_version"] = {"actions": ["no-op"], "before": 6, "after": 6, "after_unknown": False}
+        self.reject(converged, "SPOTMIX exact updates")
+        self.reject(lambda p: self.change(p, GROUP).update(before=applied(p)) or bind_refreshed_keep(p, GROUP), "SPOTMIX group")
+
+    def test_policy(self):
+        self.reject(lambda p: self.change(p, GROUP)["after"]["mixed_instances_policy"].append(copy.deepcopy(self.policy(p))), "SPOTMIX policy shape")
+        self.reject(lambda p: self.policy(p).update(extra=[]), "SPOTMIX policy shape")
+        self.reject(lambda p: self.change(p, GROUP)["after"].update(mixed_instances_policy=[]), "SPOTMIX group changed fields")
+        for key, value in (("on_demand_base_capacity", 1), ("on_demand_percentage_above_base_capacity", 100), ("on_demand_percentage_above_base_capacity", 50),
+                           ("spot_allocation_strategy", "capacity-optimized"), ("spot_allocation_strategy", "lowest-price"), ("spot_allocation_strategy", None)):
+            self.reject(lambda p, k=key, v=value: self.distribution(p).update({k: v}), "SPOTMIX distribution")
+        self.reject(lambda p: self.policy(p)["instances_distribution"].append({}), "SPOTMIX distribution")
+        self.reject(lambda p: self.distribution(p).update(spot_max_price="0.05"), "SPOTMIX distribution extras")
+        self.reject(lambda p: self.distribution(p).update(spot_max_price_percentage_over_lowest_price=10), "SPOTMIX distribution extras")
+        self.reject(lambda p: self.launch(p).update(extra=[]), "SPOTMIX launch shape")
+        self.reject(lambda p: self.policy(p)["launch_template"].append(copy.deepcopy(self.launch(p))), "SPOTMIX launch shape")
+        for specification in ([{"launch_template_id": "lt-other"}], [{"launch_template_id": "lt-MOCK", "launch_template_x": "y"}], [{"launch_template_id": "lt-MOCK"}] * 2, []):
+            self.reject(lambda p, s=specification: self.launch(p).update(launch_template_specification=copy.deepcopy(s)), "SPOTMIX template specification")
+        for types in (["t3a.medium"], ["t3.medium", "t3a.medium"], ["t3a.medium", "t3.medium", "t3.large"], ["t3a.medium", "t3.large"], []):
+            self.reject(lambda p, k=types: self.launch(p).update(override=[{"instance_type": kind, "weighted_capacity": None} for kind in k]), "SPOTMIX instance types")
+        self.reject(lambda p: self.launch(p)["override"][1].update(weighted_capacity="2"), "SPOTMIX override extras")
+        self.reject(lambda p: self.launch(p)["override"][0].update(launch_template_specification=[{"launch_template_id": "lt-other"}]), "SPOTMIX override extras")
+        self.reject(lambda p: self.launch(p)["override"][0].update(instance_requirements=[{"vcpu_count": [{"min": 2}]}]), "SPOTMIX override extras")
+
+    def test_outputs_planned_values_and_drift(self):
+        version = "ecs_spot_launch_template_version"
+        self.reject(lambda p: p["output_changes"].update({version: {"actions": ["no-op"], "before": 5, "after": 5, "after_unknown": False}}), "SPOTMIX version output")
+        self.reject(lambda p: p["output_changes"][version].update(before=4), "SPOTMIX version output")
+        self.reject(lambda p: p["output_changes"][version].update(after=6, after_unknown=False), "SPOTMIX version output")
+        self.reject(lambda p: p["output_changes"].pop(version), "SPOTMIX version output")
+        self.reject(lambda p: p["output_changes"]["ecs_spot_launch_template_id"].update(actions=["update"], after="lt-other"), "SPOTMIX output changed")
+        self.reject(lambda p: p["output_changes"]["ecs_spot_launch_template_id"].update(after_unknown=True), "SPOTMIX output changed")
+        def snapshot(plan):
+            spotmix_sync(plan)
+            plan["planned_values"]["outputs"]["ecs_spot_launch_template_id"] = {"sensitive": False, "value": "lt-other"}
+        self.reject(snapshot, "SPOTMIX output snapshot changed", sync=False)
+        def version_known(plan):
+            spotmix_sync(plan)
+            plan["planned_values"]["outputs"][version] = {"sensitive": False, "value": 6}
+        self.reject(version_known, "SPOTMIX output snapshot changed", sync=False)
+        def planned_missing(plan):
+            plan["planned_values"]["root_module"]["resources"] = [r for r in plan["planned_values"]["root_module"]["resources"] if r["address"] != GROUP]
+        self.reject(planned_missing, "SPOTMIX planned resource coverage", sync=False)
+        def planned_other(plan):
+            next(r for r in plan["planned_values"]["root_module"]["resources"] if r["address"] == GROUP)["values"] = {**after(plan, GROUP), "max_size": 3}
+        self.reject(planned_other, "SPOTMIX planned value inconsistency", sync=False)
+        self.reject(lambda p: p["resource_drift"].append(other_drift(p, LAST_GOOD)), "PG4 unexpected drift")
+        self.reject(lambda p: p3a7_mirrors(p, (P3A7_ROLE,)), "PG4 unexpected drift")
+        self.reject(lambda p: p["resource_drift"].append(desired_drift(p, after={"value": "0" * 40})), "P3C1 desired drift")
+        self.reject(lambda p: p["resource_drift"].append(desired_drift(p)), "P3C1 desired read-back", read_back=P3C1_SHA + "@30")
+
+    def test_the_night_plan_at_rest(self):
+        """Planned after day-close: the state already at rest (no drift), the two night drifts together with the shared
+        ones, and each night drift alone (the state may have recorded the group launching before the service ran)."""
+        self.passes(spot_mixed_plan())
+        plan = spot_mixed_plan()
+        plan["resource_drift"] = [night_drift(plan, GROUP), night_drift(plan, SPOTMIX_SERVICE), rds_night_drift(plan), backstop_drift(plan), desired_drift(plan)]
+        result = self.passes(plan)
+        self.assertEqual((result["changes"], result["desired_version"]), (2, 31))
+        for address in (GROUP, SPOTMIX_SERVICE):
+            plan = spot_mixed_plan()
+            plan["resource_drift"] = [night_drift(plan, address)]
+            self.passes(plan)
+
+    def test_the_night_drift_is_exact(self):
+        def drift(address, before=1, **edits):
+            def mutate(p):
+                item = night_drift(p, address, before)
+                for key, value in edits.items():
+                    if key == "change":
+                        item["change"].update(value)
+                    else:
+                        item[key] = value
+                p["resource_drift"].append(item)
+            return mutate
+        def refreshed(address, **values):
+            return lambda p: bind_refreshed(p, address, {**prior_entry(p, address)["values"], **values})
+        both = lambda *steps: lambda p: [step(p) for step in steps]
+        # Another direction or value.
+        self.reject(both(lambda p: self.bound(p, GROUP, desired_capacity=1), drift(GROUP, before=0)), "SPOTMIX group desired")
+        self.reject(both(refreshed(SPOTMIX_SERVICE, desired_count=1), drift(SPOTMIX_SERVICE, before=0)), "SPOTMIX night drift desired_count")
+        self.reject(drift(GROUP, before=2), "SPOTMIX night drift desired_capacity")
+        self.reject(drift(SPOTMIX_SERVICE, before=2), "SPOTMIX night drift desired_count")
+        self.reject(both(lambda p: self.bound(p, GROUP, desired_capacity=2), drift(GROUP)), "SPOTMIX group desired")
+        self.reject(both(refreshed(SPOTMIX_SERVICE, desired_count=2), drift(SPOTMIX_SERVICE)), "SPOTMIX night drift desired_count")
+        self.reject(drift(GROUP, before=0), "SPOTMIX night drift desired_capacity")
+        # Another field with it, or another resource.
+        def extra(address, key, value):
+            def mutate(p):
+                item = night_drift(p, address)
+                item["change"]["before"][key] = value
+                p["resource_drift"].append(item)
+            return mutate
+        self.reject(extra(GROUP, "max_size", 3), "SPOTMIX night drift desired_capacity")
+        self.reject(extra(SPOTMIX_SERVICE, "task_definition", "ec-portfolio-demo-api:1"), "SPOTMIX night drift desired_count")
+        self.reject(lambda p: p["resource_drift"].append(other_drift(p, LAST_GOOD)), "PG4 unexpected drift")
+        self.reject(both(drift(GROUP), lambda p: p["resource_drift"].append(other_drift(p, LAST_GOOD))), "PG4 unexpected drift")
+        # Not bound to the refreshed state, or not a plain update.
+        def unbound(address):
+            def mutate(p):
+                item = night_drift(p, address)
+                item["change"]["after"]["name"] = "other"
+                item["change"]["before"]["name"] = "other"
+                p["resource_drift"].append(item)
+            return mutate
+        self.reject(unbound(GROUP), "SPOTMIX night drift refreshed binding")
+        self.reject(unbound(SPOTMIX_SERVICE), "SPOTMIX night drift refreshed binding")
+        self.reject(drift(GROUP, change={"actions": ["delete", "create"]}), "SPOTMIX night drift action/unknown")
+        self.reject(drift(GROUP, change={"after_unknown": {"desired_capacity": True}}), "SPOTMIX night drift action/unknown")
+        self.reject(drift(SPOTMIX_SERVICE, change={"importing": {"id": "MOCK"}}), "SPOTMIX night drift action/unknown")
+        self.reject(drift(SPOTMIX_SERVICE, previous_address="aws_ecs_service.old"), "SPOTMIX night drift action/unknown")
+        self.reject(both(drift(GROUP), drift(GROUP)), "SPOTMIX night drift duplicate")
+        self.reject(both(drift(SPOTMIX_SERVICE), drift(SPOTMIX_SERVICE)), "SPOTMIX night drift duplicate")
+        # The update keeps the group at rest, the runtime keeps owning the capacity, and nothing else changes.
+        self.reject(both(drift(GROUP), lambda p: self.change(p, GROUP)["after"].update(desired_capacity=1)), "SPOTMIX group desired")
+        self.reject(drift(GROUP), "SPOTMIX group desired owner", ignores=["[]"])
+        self.reject(both(drift(GROUP), lambda p: self.change(p, GROUP).update(actions=["delete", "create"])), "SPOTMIX group update in place")
+        self.reject(both(drift(GROUP), lambda p: self.change(p, GROUP)["after"].update(max_size=3)), "SPOTMIX group changed fields")
+        self.reject(both(drift(SPOTMIX_SERVICE), lambda p: self.change(p, SPOTMIX_SERVICE)["after"].update(desired_count=1)), "SPOTMIX existing changed")
+
+    def test_the_plan_is_made_at_rest(self):
+        """The daytime posture is refused, drift or not: the group or the service running, the hosts not stopped."""
+        self.reject(lambda p: self.bound(p, GROUP, desired_capacity=1), "SPOTMIX group desired")
+        refreshed = lambda address, **values: lambda p: bind_refreshed(p, address, {**prior_entry(p, address)["values"], **values})
+        self.reject(refreshed(SPOTMIX_SERVICE, desired_count=1), "SPOTMIX at rest service")
+        self.reject(refreshed(SPOTMIX_SERVICE, scheduling_strategy="REPLICA"), "SPOTMIX at rest service")
+        self.reject(refreshed("aws_instance.demo", instance_state="running"), "SPOTMIX at rest hosts")
+        self.reject(refreshed("aws_db_instance.demo", status="available"), "SPOTMIX at rest hosts")
+        self.reject(refreshed("aws_db_instance.demo", status="stopping"), "SPOTMIX at rest hosts")
+
+    def test_no_other_mode_takes_the_night_drift(self):
+        """The shared allow-list has neither capacity, and the other modes refuse the night drift (cognito, p3c3)."""
+        self.assertFalse({GROUP, SPOTMIX_SERVICE} & set(G.DRIFT))
+        for address in (GROUP, SPOTMIX_SERVICE):
+            plan = cognito_plan()
+            plan["resource_drift"] = [night_drift(plan, address)]
+            self.judge(lambda: G.validate_cognito(plan, RENDERED_LIVE, GRANTS, P3C1_READ_BACK, COGNITO_INPUTS), "PG4 unexpected drift")
+            plan = p3c3_plan()
+            plan["resource_drift"] = [night_drift(plan, address)]
+            self.judge(lambda: G.validate_p3c3(plan, RENDERED_LIVE, GRANTS, P3C1_READ_BACK), "PG4 unexpected drift")
+
+    def test_every_mode_stays_exact(self):
+        self.judge(lambda: G.validate_spot_mixed(p3c3_plan(), RENDERED_LIVE, GRANTS, P3C1_READ_BACK), "SPOTMIX machine definition " + GUARD)
+        self.judge(lambda: G.validate_spot_mixed(p3c_converged(), RENDERED_LIVE, GRANTS, P3C1_READ_BACK), "SPOTMIX exact updates")
+        self.judge(lambda: G.validate_p3c3(spot_mixed_plan(), RENDERED_LIVE, GRANTS, P3C1_READ_BACK), "P3C3 exact updates")
+        self.judge(lambda: G.validate_p3c1(spot_mixed_plan(), RENDERED_LIVE, GRANTS, P3C1_READ_BACK), "P3C1 exact updates")
+
+    def test_entry_point_and_mode_separation(self):
+        entry = EntryTests("test_p3a3_mode_runs_its_own_validation")
+        entry.setUp()
+        with tempfile.TemporaryDirectory() as temporary:
+            plan = spot_mixed_plan()
+            entry.show_plan = plan
+            saved, path = entry.files(temporary, plan)
+            code, out, err = entry.call("spot-mixed", str(saved), str(path), ACCOUNT_SHA, P3C1_READ_BACK)
+            self.assertEqual(code, 0, err)
+            self.assertEqual({k: json.loads(out)[k] for k in ("mode", "creates", "changes", "destroys", "instance_types", "desired_image_sha", "desired_version")},
+                             {"mode": "spot-mixed", "creates": 0, "changes": 2, "destroys": 0, "instance_types": ["t3a.medium", "t3.medium"], "desired_image_sha": P3C1_SHA, "desired_version": 31})
+            code, out, err = entry.call("spot-mixed", str(saved), str(path), ACCOUNT_SHA, P3C1_SHA + "@30")
+            self.assertEqual(code, 1)
+            self.assertIn("REJECT P3C1 desired read-back", err)
+            self.assertEqual(entry.call("spot-mixed", str(saved), str(path), ACCOUNT_SHA)[0], 2)
+            for other, refusal in (("p3c3", "REJECT P3C3 exact updates"), ("cognito", "REJECT COGNITO ")):
+                code, out, err = entry.call(other, str(saved), str(path), ACCOUNT_SHA, P3C1_READ_BACK)
+                self.assertEqual(code, 1, other)
+                self.assertIn(refusal, err)
+            code, out, err = entry.call("p3c", str(saved), str(path), ACCOUNT_SHA)
+            self.assertEqual(code, 1)
+            self.assertIn("REJECT P3C ", err)
+        with tempfile.TemporaryDirectory() as temporary:
+            plan = p3c3_plan()
+            entry.show_plan = plan
+            saved, path = entry.files(temporary, plan)
+            code, out, err = entry.call("spot-mixed", str(saved), str(path), ACCOUNT_SHA, P3C1_READ_BACK)
+            self.assertEqual(code, 1)
+            # The plan of the P3-c3 apply: P3-c3 is not applied yet, so this mode refuses it before reading its changes.
+            self.assertIn("REJECT SPOTMIX machine definition " + GUARD, err)
+        self.assertIn("cold-standby-plan-gate.sh spot-mixed <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>", G.USAGE)
+
+
+def bind_refreshed_keep(plan, address):
+    """The refreshed state takes the plan's before value, as if AWS had refreshed it so; the plan itself is kept."""
+    for r in plan["prior_state"]["values"]["root_module"]["resources"]:
+        if r["address"] == address:
+            r["values"] = copy.deepcopy(resource(plan, address)["change"]["before"])
+
+
+def vars_profile():
+    """The Spot instance profile ARN as fixture_context() renders it into the definitions."""
+    found = set(re.findall(r"IamInstanceProfile\.Arn='([^']*)'", json.loads(RENDERED_LIVE["resources"][STANDBY]["definition"])["States"]["FailbackIdentity"]["Choices"][0]["Condition"]))
+    assert len(found) == 1, found
+    return found.pop()
+
+
 class CutoverDriftTests(CutoverCase):
     """After P3-c the backstop's start_time moves every night hour; any later plan accepts exactly that."""
 
@@ -3984,7 +5249,486 @@ class CutoverDriftTests(CutoverCase):
         self.judge(lambda: G.drift_check(self.plan(configured), {}), "PG4 backstop unconfigured time")
 
 
+# The seven Cognito creates and four outputs as AWS provider 6.62.0 plans them for the reviewed cognito.tf: an offline
+# scratch plan of that file and its outputs (fake keys, no backend or state, the network blocked). Written out here,
+# not taken from the gate, so the gate's contract is compared with what the provider plans.
+COGNITO_SHAPE = json.loads((HERE / "fixtures/provider662-cognito-create.json").read_text())
+COGNITO_OWNER = "OFFLINE-OWNER"
+POOL, DOMAIN, ADMIN_GROUP = "aws_cognito_user_pool.demo", "aws_cognito_user_pool_domain.demo", "aws_cognito_user_group.admin"
+STORE_CLIENT, ADMIN_CLIENT = 'aws_cognito_user_pool_client.app["store"]', 'aws_cognito_user_pool_client.app["admin"]'
+STORE_BRANDING, ADMIN_BRANDING = 'aws_cognito_managed_login_branding.app["store"]', 'aws_cognito_managed_login_branding.app["admin"]'
+COGNITO_ADDRESSES = (POOL, DOMAIN, STORE_CLIENT, ADMIN_CLIENT, STORE_BRANDING, ADMIN_BRANDING, ADMIN_GROUP)
+
+
+def cognito_sync(plan):
+    p3a3_sync(plan)
+    plan["planned_values"]["outputs"].update(copy.deepcopy(COGNITO_SHAPE["planned_outputs"]))
+
+
+def cognito_plan():
+    """The Cognito saved plan on the converged runtime state: the seven creates and four outputs of the fixture, every
+    other resource no-op, and the desired and last-known-good image parameters and the running task on one SHA."""
+    plan = p3c_converged()
+    bind_refreshed(plan, DESIRED, ssm_values("/ec-portfolio/demo/deploy/desired-image-sha", P3C1_SHA, 31))
+    bind_refreshed(plan, LAST_GOOD, ssm_values("/ec-portfolio/demo/deploy/last-known-good-image-sha", P3C1_SHA, 12))
+    bind_refreshed(plan, "aws_ssm_parameter.deploy_pending_migration_image_sha", ssm_values("/ec-portfolio/demo/deploy/pending-migration-image-sha", "none", 3))
+    running(plan, [{"name": "api", "image": "000000000000.dkr.ecr.ap-northeast-1.amazonaws.com/ec-portfolio-demo-api:" + P3C1_SHA}, {"name": "valkey", "image": "valkey/valkey:8"}])
+    plan["resource_changes"] += copy.deepcopy(COGNITO_SHAPE["resource_changes"])
+    plan["configuration"]["root_module"]["resources"] += copy.deepcopy(COGNITO_SHAPE["configuration"]["resources"])
+    plan["configuration"]["root_module"]["outputs"] = {**plan["configuration"]["root_module"].get("outputs", {}), **copy.deepcopy(COGNITO_SHAPE["configuration"]["outputs"])}
+    plan["output_changes"] = {**plan.get("output_changes", {}), **copy.deepcopy(COGNITO_SHAPE["output_changes"])}
+    plan["variables"] = {"owner": {"value": COGNITO_OWNER}}
+    cognito_sync(plan)
+    return plan
+
+
+def with_existing_output(plan):
+    """An output that exists already, unchanged by the plan."""
+    value = {"sensitive": False, "type": "string", "value": "https://demo.yoonec.dev"}
+    plan["prior_state"]["values"]["outputs"]["store_url"] = copy.deepcopy(value)
+    plan["output_changes"]["store_url"] = {"actions": ["no-op"], "before": value["value"], "after": value["value"], "after_unknown": False,
+                                           "before_sensitive": False, "after_sensitive": False}
+
+
+class CognitoTests(CutoverCase):
+    """validate_cognito on the exact 7 / 0 / 0 plan over the converged runtime state, and on one violation at a time."""
+
+    def reject(self, mutate, prefix, source=None, ignores=None, sync=True, read_back=P3C1_READ_BACK, base=None):
+        plan = base() if base else cognito_plan()
+        mutate(plan)
+        if sync:
+            cognito_sync(plan)
+        self.judge(lambda: G.validate_cognito(plan, RENDERED_LIVE, GRANTS, read_back, source or COGNITO_INPUTS, ignores), prefix)
+
+    def passes(self, plan):
+        """A valid plan refused is an assertion failure here, so a mutant that refuses too much is killed too."""
+        try:
+            return G.validate_cognito(plan, RENDERED_LIVE, GRANTS, P3C1_READ_BACK, COGNITO_INPUTS)
+        except G.Rejected as error:
+            self.fail("valid plan rejected: %s" % error)
+
+    def edit(self, address, **values):
+        """The plan with these planned values of one create, everything else as the provider plans it."""
+        return lambda plan: self.change(plan, address)["after"].update(copy.deepcopy(values))
+
+    def test_exact_plan_passes(self):
+        plan = cognito_plan()
+        result = self.passes(plan)
+        self.assertEqual({key: result[key] for key in ("result", "mode", "creates", "changes", "destroys", "output_creates", "desired_image_sha", "desired_version")},
+                         {"result": "PASS", "mode": "cognito", "creates": 7, "changes": 0, "destroys": 0, "output_creates": 4,
+                          "desired_image_sha": P3C1_SHA, "desired_version": 31})
+        actions = [r["change"]["actions"] for r in plan["resource_changes"]]
+        self.assertEqual((actions.count(["create"]), sum(a not in (["create"], ["no-op"]) for a in actions)), (7, 0))
+        # The drift the runtime leaves: the night backstop, the desired image written again, the origin moved.
+        plan["resource_drift"] = [backstop_drift(plan)]
+        self.assertEqual(self.passes(plan)["result"], "PASS")
+        plan = cognito_plan()
+        plan["resource_drift"] = [desired_drift(plan)]
+        self.assertEqual(self.passes(plan)["result"], "PASS")
+        plan = cognito_plan()
+        refreshed = {**after(plan, "aws_eip.ec2_origin"), "instance": "i-0fedcba9876543210", "network_interface": "eni-0fedcba9876543210", "public_ipv4_pool": "amazon"}
+        bind_refreshed(plan, "aws_eip.ec2_origin", refreshed)
+        plan["resource_drift"] = [{"address": "aws_eip.ec2_origin", "mode": "managed", "type": "aws_eip", "change": {
+            "actions": ["update"], "before": {**refreshed, "instance": "i-0123456789abcdef0", "network_interface": "eni-0123456789abcdef0"},
+            "after": copy.deepcopy(refreshed), "after_unknown": {}}}]
+        cognito_sync(plan)
+        self.assertEqual(self.passes(plan)["result"], "PASS")
+        # An output that exists already and stays as it is.
+        plan = cognito_plan()
+        with_existing_output(plan)
+        cognito_sync(plan)
+        self.assertEqual(self.passes(plan)["result"], "PASS")
+
+    def test_the_contract_is_what_the_provider_plans_for_the_source(self):
+        source, _, _ = COGNITO_INPUTS
+        self.assertEqual({kind + "." + name for kind, name in ORIGINAL.cognito_contract.resources(source)},
+                         {"aws_cognito_user_pool.demo", "aws_cognito_user_pool_domain.demo", "aws_cognito_user_pool_client.app",
+                          "aws_cognito_managed_login_branding.app", "aws_cognito_user_group.admin"})
+        self.assertEqual(source.count("prevent_destroy = true"), 5)
+        self.assertEqual(sorted(r["address"] for r in COGNITO_SHAPE["resource_changes"]), sorted(COGNITO_ADDRESSES))
+        self.assertEqual(sorted(G.COGNITO_CREATES), sorted(COGNITO_ADDRESSES))
+        self.assertEqual(set(G.COGNITO_CLIENTS), ORIGINAL.cognito_contract.CLIENTS)
+        # Written out, not read from the gate: what the reviews of #120 named.
+        pool = after(cognito_plan(), POOL)
+        self.assertEqual((pool["user_pool_tier"], pool["deletion_protection"], pool["mfa_configuration"], pool["software_token_mfa_configuration"],
+                          pool["admin_create_user_config"][0]["allow_admin_create_user_only"], pool["username_attributes"], pool["lambda_config"],
+                          pool["sign_in_policy"], pool["email_configuration"][0]["email_sending_account"]),
+                         ("ESSENTIALS", "ACTIVE", "ON", [{"enabled": True}], True, ["email"], [], [{"allowed_first_auth_factors": ["PASSWORD"]}], "COGNITO_DEFAULT"))
+        self.assertEqual(pool["tags_all"], {"Project": "ec-portfolio", "Environment": "demo", "Owner": COGNITO_OWNER, "Name": "ec-portfolio-demo-users"})
+        for address, host, tokens in ((STORE_CLIENT, "demo.yoonec.dev", (60, 60, 480)), (ADMIN_CLIENT, "admin.yoonec.dev", (30, 30, 60))):
+            client = after(cognito_plan(), address)
+            self.assertEqual((client["callback_urls"], client["logout_urls"], client["explicit_auth_flows"], client["allowed_oauth_flows"], client["generate_secret"],
+                              (client["access_token_validity"], client["id_token_validity"], client["refresh_token_validity"]), client["refresh_token_rotation"]),
+                             (["https://" + host + "/auth/callback"], ["https://" + host + "/"], ["ALLOW_USER_AUTH"], ["code"], False, tokens,
+                              [{"feature": "ENABLED", "retry_grace_period_seconds": 0}]))
+        # Every unknown is a whole attribute.
+        for entry in COGNITO_SHAPE["resource_changes"]:
+            self.assertTrue(all(leaf.count("/") == 1 for leaf in G.unknown_leaves(entry["change"]["after_unknown"])), entry["address"])
+
+    def test_every_mode_stays_exact(self):
+        def no_creates(plan):
+            plan["resource_changes"] = [r for r in plan["resource_changes"] if r["address"] not in COGNITO_ADDRESSES]
+        self.reject(no_creates, "COGNITO exact creates")
+        self.judge(lambda: G.validate_cognito(p3c1_plan(), RENDERED_LIVE, GRANTS, P3C1_READ_BACK, COGNITO_INPUTS), "COGNITO machine definition " + GUARD)
+        self.judge(lambda: G.validate_p3c1(cognito_plan(), RENDERED_LIVE, GRANTS, P3C1_READ_BACK), "P3C1 exact updates")
+        self.judge(lambda: G.validate_p3c(cognito_plan(), RENDERED_LIVE, GRANTS, CUTOVER), "P3C ")
+        self.judge(lambda: G.validate_p3a8(cognito_plan(), RENDERED, GRANTS), "P3A8 ")
+        self.judge(lambda: G.validate(cognito_plan(), RENDERED), "PG1 exact 25 creates")
+
+    def test_a_create_added_or_missing_rejects(self):
+        for address in COGNITO_ADDRESSES:
+            self.reject(lambda p, a=address: p["resource_changes"].remove(resource(p, a)), "COGNITO exact creates")
+        def third_client(plan):
+            extra = copy.deepcopy(resource(plan, STORE_CLIENT))
+            extra.update(address='aws_cognito_user_pool_client.app["mobile"]', index="mobile")
+            plan["resource_changes"].append(extra)
+        self.reject(third_client, "COGNITO exact creates")
+        def resource_server(plan):
+            plan["resource_changes"].append({"address": "aws_cognito_resource_server.api", "mode": "managed", "type": "aws_cognito_resource_server",
+                                             "change": {"actions": ["create"], "before": None, "after": {}, "after_unknown": {}}})
+        self.reject(resource_server, "COGNITO exact creates")
+        self.reject(lambda p: self.change(p, POOL).update(actions=["no-op"]), "COGNITO exact creates")
+
+    def test_existing_resources_stay_as_they_are(self):
+        for other in (OPEN, GUARD, "aws_iam_role_policy.runtime_orchestrator", "aws_iam_role_policy.scheduler_runtime_control", BACKSTOP, GROUP,
+                      'aws_scheduler_schedule.runtime["ec2_start"]', "aws_instance.demo", "aws_eip.ec2_origin", "aws_db_instance.demo",
+                      "aws_ecs_service.api", DESIRED, LAST_GOOD):
+            self.reject(lambda p, a=other: self.change(p, a).update(actions=["update"]), "COGNITO exact creates")
+        self.reject(lambda p: self.change(p, "aws_instance.demo").update(actions=["delete"], after=None), "COGNITO exact creates")
+        self.reject(lambda p: self.change(p, "aws_db_instance.demo").update(actions=["delete", "create"]), "COGNITO exact creates")
+        self.reject(lambda p: self.change(p, "aws_db_instance.demo").update(actions=["create", "delete"]), "COGNITO exact creates")
+        self.reject(lambda p: self.change(p, OPEN)["after"].update(definition="{}"), "COGNITO existing changed")
+        self.reject(lambda p: self.change(p, "aws_instance.demo").update(before={"MOCK": "other"}, after={"MOCK": "other"}), "COGNITO existing changed")
+        self.reject(lambda p: self.change(p, OPEN).update(after_unknown={"definition": True}), "COGNITO existing unknown/moved")
+        self.reject(lambda p: resource(p, "aws_instance.demo").update(previous_address="aws_instance.old"), "COGNITO existing unknown/moved")
+        self.reject(lambda p: self.change(p, "aws_instance.demo").update(importing={"id": "i-0123456789abcdef0"}), "COGNITO existing unknown/moved")
+        self.reject(lambda p: p["resource_changes"].remove(resource(p, "aws_instance.demo")), "COGNITO all prior resources represented")
+        self.reject(lambda p: p["resource_changes"].append({"address": "aws_x.unknown", "mode": "managed", "type": "aws_x", "change": {"actions": ["no-op"], "before": {}, "after": {}, "after_unknown": {}}}),
+                    "COGNITO all prior resources represented")
+        def pool_in_the_state(plan):
+            values = {"name": "ec-portfolio-demo-old"}
+            plan["prior_state"]["values"]["root_module"]["resources"].append({"address": "aws_cognito_user_pool.old", "mode": "managed", "type": "aws_cognito_user_pool", "values": values})
+            plan["resource_changes"].append({"address": "aws_cognito_user_pool.old", "mode": "managed", "type": "aws_cognito_user_pool",
+                                             "change": {"actions": ["no-op"], "before": values, "after": values, "after_unknown": {}}})
+        self.reject(pool_in_the_state, "COGNITO resource already in the state")
+        def data_source(plan):
+            plan["prior_state"]["values"]["root_module"]["resources"].append({"address": "data.aws_cognito_user_pools.demo", "mode": "data", "type": "aws_cognito_user_pools", "values": {}})
+        self.reject(data_source, "COGNITO resource already in the state")
+        self.reject(lambda p: arming_item(p), "COGNITO arming item in Terraform")
+
+    def test_the_converged_runtime_state_is_required(self):
+        for address, today in LEGACY_TODAY.items():
+            self.reject(lambda p, a=address, t=today: bind_refreshed(p, a, {**after(p, a), "state": t[0], "schedule_expression": t[1]}), "COGNITO legacy schedule " + address)
+        for address in G.P3C_NEW:
+            self.reject(lambda p, a=address: bind_refreshed(p, a, {**after(p, a), "state": "DISABLED"}), "COGNITO schedule/rule not ENABLED " + address)
+        def no_backstop(plan):
+            plan["resource_changes"].remove(resource(plan, BACKSTOP))
+            plan["prior_state"]["values"]["root_module"]["resources"].remove(prior_entry(plan, BACKSTOP))
+        self.reject(no_backstop, "COGNITO backstop missing")
+        self.reject(lambda p: None, "COGNITO group desired owner", ignores=["[desired_capacity]", "[min_size]"])
+        for address in (OPEN, GUARD, STANDBY):
+            definition = json.loads(RENDERED_LIVE["resources"][address]["definition"])
+            definition["Comment"] = "another revision"
+            self.reject(lambda p, a=address, d=json.dumps(definition): bind_definition(p, a, d), "COGNITO machine definition " + address)
+        for address in G.P3C0_POLICIES:
+            def narrower(plan, a=address):
+                document = json.loads(after(plan, a)["policy"])
+                document["Statement"] = document["Statement"][:-1]
+                bind_refreshed(plan, a, {**after(plan, a), "policy": json.dumps(document)})
+            self.reject(narrower, "COGNITO P3-c0 grant not applied " + address)
+
+    def test_a_create_must_be_new(self):
+        for actions in (["delete", "create"], ["create", "delete"], ["update"]):
+            self.reject(lambda p, a=actions: self.change(p, POOL).update(actions=a), "COGNITO create " + POOL)
+        self.reject(lambda p: self.change(p, STORE_CLIENT).update(before={}), "COGNITO create " + STORE_CLIENT)
+        self.reject(lambda p: self.change(p, DOMAIN).update(importing={"id": "ec-portfolio-demo"}), "COGNITO create " + DOMAIN)
+        self.reject(lambda p: resource(p, ADMIN_GROUP).update(previous_address="aws_cognito_user_group.old"), "COGNITO create " + ADMIN_GROUP)
+
+    def test_the_security_contract_is_exact(self):
+        edits = {
+            POOL: [("mfa_configuration", "OPTIONAL"), ("mfa_configuration", "OFF"), ("deletion_protection", "INACTIVE"), ("user_pool_tier", "PLUS"),
+                   ("admin_create_user_config", [{"allow_admin_create_user_only": False, "invite_message_template": []}]),
+                   ("lambda_config", [{"pre_sign_up": "arn:aws:lambda:ap-northeast-1:000000000000:function:x"}]), ("username_attributes", ["phone_number"]),
+                   ("alias_attributes", ["email"]), ("auto_verified_attributes", []), ("software_token_mfa_configuration", [{"enabled": False}]),
+                   ("sign_in_policy", [{"allowed_first_auth_factors": ["EMAIL_OTP", "PASSWORD"]}]), ("user_pool_add_ons", [{"advanced_security_mode": "AUDIT"}]),
+                   ("email_configuration", [{"configuration_set": None, "email_sending_account": "DEVELOPER", "from_email_address": None, "reply_to_email_address": None, "source_arn": "arn:x"}]),
+                   ("password_policy", [{**after(cognito_plan(), POOL)["password_policy"][0], "minimum_length": 8}]),
+                   ("schema", [{"name": "role", "attribute_data_type": "String"}]), ("username_configuration", [{"case_sensitive": True}]),
+                   ("tags", {"Name": "ec-portfolio-demo-users", "Extra": "x"}), ("tags_all", {"Environment": "demo", "Name": "ec-portfolio-demo-users", "Owner": COGNITO_OWNER, "Project": "other"}),
+                   ("name", "ec-portfolio-prod-users"), ("region", "us-east-1")],
+            STORE_CLIENT: [("explicit_auth_flows", ["ALLOW_REFRESH_TOKEN_AUTH", "ALLOW_USER_AUTH"]), ("explicit_auth_flows", ["ALLOW_USER_SRP_AUTH"]), ("generate_secret", True),
+                           ("allowed_oauth_flows", ["code", "implicit"]), ("allowed_oauth_scopes", ["aws.cognito.signin.user.admin", "email", "openid"]),
+                           ("allowed_oauth_flows_user_pool_client", False), ("supported_identity_providers", ["COGNITO", "Google"]), ("enable_token_revocation", False),
+                           ("refresh_token_rotation", [{"feature": "ENABLED", "retry_grace_period_seconds": 60}]), ("refresh_token_rotation", [{"feature": "DISABLED", "retry_grace_period_seconds": 0}]),
+                           ("prevent_user_existence_errors", "LEGACY"), ("read_attributes", ["email", "email_verified", "phone_number"]), ("write_attributes", ["email", "name"]),
+                           ("analytics_configuration", [{"application_id": "x"}])],
+            ADMIN_CLIENT: [("generate_secret", True), ("explicit_auth_flows", ["ALLOW_ADMIN_USER_PASSWORD_AUTH"])],
+            DOMAIN: [("domain", "ec-portfolio-demo-2"), ("managed_login_version", 1), ("certificate_arn", "arn:aws:acm:us-east-1:000000000000:certificate/x")],
+            ADMIN_GROUP: [("name", "admins"), ("role_arn", "arn:aws:iam::000000000000:role/x"), ("precedence", 1)],
+            STORE_BRANDING: [("use_cognito_provided_values", False), ("settings", "{}"), ("asset", [{"category": "PAGE_BACKGROUND"}])],
+        }
+        for address, changes in edits.items():
+            for key, value in changes:
+                with self.subTest(address=address, key=key, value=value):
+                    self.reject(self.edit(address, **{key: value}), "COGNITO planned values " + address)
+        for address, key in ((POOL, "mfa_configuration"), (POOL, "deletion_protection"), (STORE_CLIENT, "callback_urls"), (ADMIN_CLIENT, "explicit_auth_flows"), (DOMAIN, "domain")):
+            with self.subTest(missing=key):
+                self.reject(lambda p, a=address, k=key: self.change(p, a)["after"].pop(k), "COGNITO planned values " + address)
+        self.reject(lambda p: self.change(p, POOL)["after"].update(extra_setting=True), "COGNITO planned values " + POOL)
+
+    def test_urls_and_token_lifetimes_are_exact(self):
+        cases = [(STORE_CLIENT, "callback_urls", ["http://localhost:5173/auth/callback"]), (STORE_CLIENT, "callback_urls", ["https://*.yoonec.dev/auth/callback"]),
+                 (STORE_CLIENT, "callback_urls", ["https://demo.yoonec.dev/auth/callback", "https://evil.example/"]), (STORE_CLIENT, "logout_urls", ["https://admin.yoonec.dev/"]),
+                 (ADMIN_CLIENT, "callback_urls", ["https://demo.yoonec.dev/auth/callback"]), (ADMIN_CLIENT, "logout_urls", ["http://admin.yoonec.dev/"]),
+                 (STORE_CLIENT, "access_token_validity", 1440), (STORE_CLIENT, "refresh_token_validity", 1440), (ADMIN_CLIENT, "id_token_validity", 60),
+                 (ADMIN_CLIENT, "refresh_token_validity", 480), (ADMIN_CLIENT, "access_token_validity", 60),
+                 (STORE_CLIENT, "token_validity_units", [{"access_token": "hours", "id_token": "minutes", "refresh_token": "minutes"}]),
+                 (ADMIN_CLIENT, "name", "ec-portfolio-demo-store")]
+        for address, key, value in cases:
+            with self.subTest(address=address, key=key, value=value):
+                self.reject(self.edit(address, **{key: value}), "COGNITO planned values " + address)
+        self.reject(lambda p: p["variables"]["owner"].update(value="someone-else"), "COGNITO planned values " + POOL)
+        for variables in ({}, {"owner": {}}, {"owner": {"value": ""}}, {"owner": {"value": "  "}}, {"owner": {"value": 1}}):
+            self.reject(lambda p, v=variables: p.update(variables=copy.deepcopy(v)), "COGNITO owner variable")
+
+    def test_the_unknown_values_are_exactly_the_reviewed_ones(self):
+        def unknown(address, key):
+            def mutate(plan):
+                change = self.change(plan, address)
+                change["after"].pop(key, None)
+                change["after_unknown"][key] = True
+            return mutate
+        for address, key in ((POOL, "mfa_configuration"), (POOL, "deletion_protection"), (POOL, "lambda_config"), (POOL, "tags_all"), (STORE_CLIENT, "explicit_auth_flows"),
+                             (STORE_CLIENT, "callback_urls"), (ADMIN_CLIENT, "generate_secret"), (DOMAIN, "managed_login_version"), (ADMIN_GROUP, "role_arn"),
+                             (STORE_BRANDING, "use_cognito_provided_values")):
+            with self.subTest(unknown=key):
+                self.reject(unknown(address, key), "COGNITO unknown " + address)
+        def partial(plan):
+            change = self.change(plan, POOL)
+            change["after"]["password_policy"][0].pop("minimum_length")
+            change["after_unknown"]["password_policy"] = [{"minimum_length": True}]
+        self.reject(partial, "COGNITO unknown " + POOL)
+        def known(address, key, value):
+            def mutate(plan):
+                change = self.change(plan, address)
+                change["after_unknown"].pop(key)
+                change["after"][key] = value
+            return mutate
+        for address, key, value in ((POOL, "arn", "arn:aws:cognito-idp:ap-northeast-1:000000000000:userpool/x"), (POOL, "sms_configuration", []),
+                                    (STORE_CLIENT, "client_secret", "MOCK"), (STORE_CLIENT, "user_pool_id", "ap-northeast-1_MOCK"), (ADMIN_BRANDING, "client_id", "MOCK")):
+            with self.subTest(known=key):
+                self.reject(known(address, key, value), "COGNITO unknown " + address)
+        self.reject(lambda p: self.change(p, POOL)["after"].update(id="ap-northeast-1_MOCK"), "PG2 unknown leaf has concrete value")
+        # An unknown comes from the reviewed reference, and a computed setting is not configured.
+        def expression(base, key, value):
+            return lambda plan: configuration(plan, base)["expressions"].update({key: value})
+        for base, address, key, value in (("aws_cognito_user_pool_domain.demo", DOMAIN, "user_pool_id", {"constant_value": "ap-northeast-1_MOCK"}),
+                                          ("aws_cognito_user_pool_client.app", STORE_CLIENT, "user_pool_id", {"references": ["aws_cognito_user_pool.other.id", "aws_cognito_user_pool.other"]}),
+                                          ("aws_cognito_managed_login_branding.app", STORE_BRANDING, "client_id", {"references": ['aws_cognito_user_pool_client.app["store"].id']}),
+                                          ("aws_cognito_user_group.admin", ADMIN_GROUP, "user_pool_id", {"references": ["aws_cognito_user_pool.demo.id"], "constant_value": "x"})):
+            with self.subTest(reference=base):
+                self.reject(expression(base, key, value), "COGNITO reference " + address + "/" + key)
+        self.reject(lambda p: configuration(p, "aws_cognito_user_group.admin")["expressions"].pop("user_pool_id"), "COGNITO reference " + ADMIN_GROUP + "/user_pool_id")
+        for base, address, key in (("aws_cognito_user_pool_client.app", STORE_CLIENT, "auth_session_validity"), ("aws_cognito_user_pool.demo", POOL, "sms_configuration"),
+                                   ("aws_cognito_user_pool_domain.demo", DOMAIN, "version")):
+            with self.subTest(configured=key):
+                self.reject(expression(base, key, {"constant_value": 3}), "COGNITO computed setting configured " + address)
+
+    def test_the_configuration_is_the_reviewed_one(self):
+        def block(base, **values):
+            return lambda plan: configuration(plan, base).update(copy.deepcopy(values))
+        cases = [("aws_cognito_user_pool.demo", block("aws_cognito_user_pool.demo", provider_config_key="aws.us_east_1")),
+                 ("aws_cognito_user_pool.demo", block("aws_cognito_user_pool.demo", mode="data")),
+                 ("aws_cognito_user_pool.demo", block("aws_cognito_user_pool.demo", count_expression={"constant_value": 1})),
+                 ("aws_cognito_user_group.admin", block("aws_cognito_user_group.admin", for_each_expression={"references": ["local.cognito_app_clients"]})),
+                 ("aws_cognito_user_group.admin", block("aws_cognito_user_group.admin", for_each_expression={"constant_value": {"admin": "admin"}})),
+                 ("aws_cognito_user_pool_client.app", block("aws_cognito_user_pool_client.app", for_each_expression={"references": ["local.custom_domain_hostnames"]})),
+                 ("aws_cognito_managed_login_branding.app", lambda p: configuration(p, "aws_cognito_managed_login_branding.app").pop("for_each_expression")),
+                 ("aws_cognito_user_pool_domain.demo", lambda p: p["configuration"]["root_module"]["resources"].remove(configuration(p, "aws_cognito_user_pool_domain.demo")))]
+        for base, mutate in cases:
+            with self.subTest(base=base):
+                self.reject(mutate, "COGNITO configuration " + base)
+
+    def test_outputs(self):
+        for name, key, value in (("cognito_managed_login_url", "after", "https://evil.auth.ap-northeast-1.amazoncognito.com"), ("cognito_issuer", "after_sensitive", True),
+                                 ("cognito_app_client_ids", "after_unknown", True), ("cognito_user_pool_id", "actions", ["update"]), ("cognito_user_pool_id", "before", "x")):
+            with self.subTest(output=name, key=key):
+                self.reject(lambda p, n=name, k=key, v=value: p["output_changes"][n].update({k: v}), "COGNITO output " + name)
+        def fifth(plan):
+            plan["output_changes"]["cognito_client_secret"] = copy.deepcopy(plan["output_changes"]["cognito_user_pool_id"])
+        self.reject(fifth, "COGNITO output set")
+        self.reject(lambda p: p["output_changes"].pop("cognito_issuer"), "COGNITO output set")
+        def already(plan):
+            plan["prior_state"]["values"]["outputs"]["cognito_issuer"] = {"sensitive": False, "type": "string", "value": "https://old"}
+        self.reject(already, "COGNITO output set")
+        def existing(mutate):
+            def edit(plan):
+                with_existing_output(plan)
+                mutate(plan)
+            return edit
+        self.reject(existing(lambda p: p["output_changes"]["store_url"].update(actions=["update"], after="https://other")), "COGNITO existing output changed store_url")
+        self.reject(existing(lambda p: p["output_changes"]["store_url"].update(after="https://other")), "COGNITO existing output changed store_url")
+        self.reject(existing(lambda p: p["output_changes"]["store_url"].update(after_unknown=True)), "COGNITO existing output changed store_url")
+        def snapshot(mutate):
+            def edit(plan):
+                with_existing_output(plan)
+                cognito_sync(plan)
+                mutate(plan)
+            return edit
+        self.reject(snapshot(lambda p: p["planned_values"]["outputs"]["store_url"].update(value="https://other")), "COGNITO output snapshot", sync=False)
+        self.reject(snapshot(lambda p: p["planned_values"]["outputs"]["cognito_managed_login_url"].pop("type")), "COGNITO output snapshot", sync=False)
+        self.reject(snapshot(lambda p: p["planned_values"]["outputs"].pop("cognito_user_pool_id")), "COGNITO output snapshot", sync=False)
+        for name, expression in (("cognito_issuer", {"references": ["aws_cognito_user_pool.demo.id", "aws_cognito_user_pool.demo"]}),
+                                 ("cognito_user_pool_id", {"constant_value": "ap-northeast-1_MOCK"}),
+                                 ("cognito_app_client_ids", {"references": ["aws_cognito_user_pool_client.app"], "constant_value": {}}),
+                                 ("cognito_managed_login_url", {"references": ["aws_cognito_user_pool_domain.demo.domain", "aws_cognito_user_pool_domain.demo"]})):
+            with self.subTest(reference=name):
+                self.reject(lambda p, n=name, e=expression: p["configuration"]["root_module"]["outputs"][n].update(expression=e), "COGNITO output reference " + name)
+        self.reject(lambda p: p["configuration"]["root_module"]["outputs"].pop("cognito_issuer"), "COGNITO output reference cognito_issuer")
+
+    def test_planned_values_follow_the_creates(self):
+        def planned(mutate):
+            def edit(plan):
+                cognito_sync(plan)
+                mutate(next(r for r in plan["planned_values"]["root_module"]["resources"] if r["address"] == POOL))
+            return edit
+        self.reject(planned(lambda r: r.update(values={**r["values"], "mfa_configuration": "OFF"})), "COGNITO planned value inconsistency", sync=False)
+        self.reject(lambda p: (cognito_sync(p), p["planned_values"]["root_module"]["resources"].remove(
+            next(r for r in p["planned_values"]["root_module"]["resources"] if r["address"] == ADMIN_GROUP))), "COGNITO planned resource coverage", sync=False)
+
+    def test_no_drift_beyond_the_allow_list(self):
+        def drift(address):
+            def mutate(plan):
+                plan["resource_drift"] = [{"address": address, "mode": "managed", "type": address.split(".")[0], "change": {
+                    "actions": ["update"], "before": {"name": "x"}, "after": {"name": "y"}, "after_unknown": {}}}]
+            return mutate
+        self.reject(drift(POOL), "PG4 unexpected drift")
+        self.reject(lambda p: p3a7_mirrors(p, (P3A7_ROLE,)), "PG4 unexpected drift")
+        self.reject(lambda p: p.update(resource_drift=[other_drift(p, LAST_GOOD)]), "PG4 unexpected drift")
+        self.reject(lambda p: p.update(resource_drift=[desired_drift(p, before={"value": "f" * 40})]), "P3C1 desired drift")
+        self.reject(lambda p: None, "P3C1 desired read-back", read_back=P3C1_SHA + "@30")
+        self.reject(lambda p: None, "P3C1 desired read-back format", read_back=P3C1_SHA)
+
+    def test_the_source_keeps_its_contract(self):
+        source, others, tags = COGNITO_INPUTS
+        broken = {
+            "the pool without prevent_destroy": source.replace("prevent_destroy = true", "prevent_destroy = false", 1),
+            "no client precondition": re.sub(r"(?s)\n    precondition \{.*?\n    \}\n", "\n", source, count=1),
+        }
+        for label, text in broken.items():
+            with self.subTest(label):
+                self.assertNotEqual(text, source)
+                self.reject(lambda p: None, "COGNITO source contract", source=(text, others, tags))
+        self.reject(lambda p: None, "COGNITO source contract", source=(source, {**others, "extra.tf": 'resource "aws_cognito_resource_server" "api" {\n}\n'}, tags))
+
+    def test_entry_point_and_mode_separation(self):
+        entry = EntryTests("test_p3a3_mode_runs_its_own_validation")
+        entry.setUp()
+        with tempfile.TemporaryDirectory() as temporary:
+            plan = cognito_plan()
+            entry.show_plan = plan
+            saved, path = entry.files(temporary, plan)
+            code, out, err = entry.call("cognito", str(saved), str(path), ACCOUNT_SHA, P3C1_READ_BACK)
+            self.assertEqual(code, 0, err)
+            self.assertEqual({k: json.loads(out)[k] for k in ("mode", "creates", "changes", "destroys", "output_creates", "desired_image_sha", "desired_version")},
+                             {"mode": "cognito", "creates": 7, "changes": 0, "destroys": 0, "output_creates": 4, "desired_image_sha": P3C1_SHA, "desired_version": 31})
+            code, out, err = entry.call("cognito", str(saved), str(path), ACCOUNT_SHA, P3C1_SHA + "@30")
+            self.assertEqual(code, 1)
+            self.assertIn("REJECT P3C1 desired read-back", err)
+            # The gate reads the source the contract names, not a copy of it.
+            source, others, tags = COGNITO_INPUTS
+            with mock.patch.object(G.cognito_contract, "real_inputs", return_value=(source.replace("prevent_destroy = true", "prevent_destroy = false", 1), others, tags)):
+                code, out, err = entry.call("cognito", str(saved), str(path), ACCOUNT_SHA, P3C1_READ_BACK)
+            self.assertEqual(code, 1)
+            self.assertIn("REJECT COGNITO source contract", err)
+            self.assertEqual(entry.call("cognito", str(saved), str(path), ACCOUNT_SHA)[0], 2)
+            # PG0 holds the mode to the committed source it reviews.
+            entry.status = "?? infra/terraform/demo/cognito.tf\n"
+            self.assertIn("REJECT PG0 uncommitted Demo source", entry.call("cognito", str(saved), str(path), ACCOUNT_SHA, P3C1_READ_BACK)[2])
+            entry.status, entry.commits = "", [entry.COMMIT, "b" * 40]
+            self.assertIn("REJECT PG0 source changed during the gate", entry.call("cognito", str(saved), str(path), ACCOUNT_SHA, P3C1_READ_BACK)[2])
+            entry.commits = [entry.COMMIT]
+            for other, refusal in (("p3c1", "REJECT P3C1 exact updates"), ("p3c", "REJECT P3C "), ("p3a", "REJECT PG1 exact 25 creates")):
+                code, out, err = entry.call(other, *((str(saved), str(path), ACCOUNT_SHA) + ((P3C1_READ_BACK,) if other == "p3c1" else ())))
+                self.assertEqual(code, 1, other)
+                self.assertIn(refusal, err)
+        with tempfile.TemporaryDirectory() as temporary:
+            # A Cognito resource block on the us-east-1 alias fails PG0 before the mode.
+            plan = cognito_plan()
+            configuration(plan, "aws_cognito_user_pool.demo")["provider_config_key"] = "aws.us_east_1"
+            entry.show_plan = plan
+            saved, path = entry.files(temporary, plan)
+            code, out, err = entry.call("cognito", str(saved), str(path), ACCOUNT_SHA, P3C1_READ_BACK)
+            self.assertEqual(code, 1)
+            self.assertIn("REJECT PG0 us-east-1 provider scope", err)
+        with tempfile.TemporaryDirectory() as temporary:
+            plan = p3c1_plan()
+            entry.show_plan = plan
+            saved, path = entry.files(temporary, plan)
+            code, out, err = entry.call("cognito", str(saved), str(path), ACCOUNT_SHA, P3C1_READ_BACK)
+            self.assertEqual(code, 1)
+            self.assertIn("REJECT COGNITO machine definition", err)
+        self.assertIn("cold-standby-plan-gate.sh cognito <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>", G.USAGE)
+
+
 SCOPE_MUTATIONS = [
+    ("posture: the modes judge the plan as shown", 'plan = runtime_posture(shown, posture)', 'plan = shown'),
+    ("posture: the result without the posture", '        result.update(runtime_posture=posture)\n', '        pass\n'),
+    ("posture: day and rest swapped", 'RUNTIME_POSTURES = {"day": (0, 1), "rest": (1, 0)}', 'RUNTIME_POSTURES = {"day": (1, 0), "rest": (0, 1)}'),
+    ("posture: either direction", '(before.get(field), after.get(field)) == RUNTIME_POSTURES[posture]', '(before.get(field), after.get(field)) in RUNTIME_POSTURES.values()'),
+    ("posture: any value toward the posture", '(before.get(field), after.get(field)) == RUNTIME_POSTURES[posture]', 'after.get(field) == RUNTIME_POSTURES[posture][1]'),
+    ("posture: other fields with it", 'check(changed == {field} and (before.get(field)', 'check(field in changed and (before.get(field)'),
+    ("posture: the other address's field", 'for address, field in RUNTIME_OWNED.items():', 'for address, field in zip(RUNTIME_OWNED, ("desired_capacity", "desired_capacity")):'),
+    ("posture: two entries of an address", '        check(len(entries) <= 1, "POSTURE drift duplicate")\n', ''),
+    ("posture: the planned change not bound", ' and\n                  planned.get("actions") == ["no-op"] and planned.get("before") == planned.get("after") == after, "POSTURE drift refreshed no-op binding")',
+     ', "POSTURE drift refreshed no-op binding")'),
+    ("posture: the refreshed state not bound", 'isinstance(after, dict) and prior.get(address, {}).get("values") == after and\n', 'isinstance(after, dict) and\n'),
+    ("posture: the CLI takes any posture", ' or posture not in (None, *RUNTIME_POSTURES):', ':'),
+    ("posture: verify takes a posture", 'argv[1] != "verify" and argv[2] == "--runtime-posture"', 'argv[2] == "--runtime-posture"'),
+    ("p3c2: the mode has no entry", 'elif mode == "p3c2":', 'elif mode == "never":'),
+    ("p3c2: od_standby judged as an unchanged machine", 'grants, "P3C2", updating={P3C2_STANDBY})', 'grants, "P3C2")'),
+    ("p3c2: the drift check skipped", '    drift_check(undrifted)\n', ''),
+    ("p3c2: the mode accepts the mirrors", 'drift_check(undrifted)', 'drift_check(undrifted, P3A7_DRIFT_RULES)'),
+    ("p3c2: the desired drift not taken out", 'undrifted = p3c1_desired(plan, prior_managed, read_back)', 'undrifted = plan'),
+    ("p3c2: the state P3-c left not read", '    p3c_state(prior_managed, rendered, ignores, "P3C2")\n', ''),
+    ("p3c2: the tail not checked", '    cutover_tail(plan, managed, "P3C2")\n', ''),
+    ("p3c2: the new content not read", '    p3c2_reviewed(new_states)\n', ''),
+    ("p3c2: an existing value other than the state", 'check(change.get("before") == change.get("after") == resource.get("values"), "P3C2 existing changed "', 'check(change.get("before") == change.get("after"), "P3C2 existing changed "'),
+    ("p3c2: an existing resource turned unknown", 'check(not change.get("after_unknown") and not managed[address].get("previous_address") and not change.get("importing"), "P3C2 existing',
+     'check(not managed[address].get("previous_address") and not change.get("importing"), "P3C2 existing'),
+    ("p3c2: an existing resource moved", 'and not managed[address].get("previous_address") and not change.get("importing"), "P3C2 existing', 'and not change.get("importing"), "P3C2 existing'),
+    ("p3c2: an existing resource imported", ' and not change.get("importing"), "P3C2 existing unknown/moved"', ', "P3C2 existing unknown/moved"'),
+    ("p3c2: the previous keeps the new catch", '    states[P3C2_RECORD]["Catch"] = states[P3C2_RECORD]["Catch"][1:]\n', ''),
+    ("p3c2: the release compared on its own", 'states[P3C2_RELEASE], states.get("Release")', 'states[P3C2_RELEASE], states[P3C2_RELEASE]'),
+    ("p3c3: the mode has no entry", 'elif mode == "p3c3":', 'elif mode == "never":'),
+    ("p3c3: the machines judged as unchanged ones", 'grants, "P3C3", updating=updating)', 'grants, "P3C3")'),
+    ("p3c3: the drift check skipped", '    drift_check(refreshed)\n', ''),
+    ("p3c3: the mode accepts the mirrors", 'drift_check(refreshed)', 'drift_check(refreshed, P3A7_DRIFT_RULES)'),
+    ("p3c3: the desired drift not taken out", 'refreshed = p3c1_desired(plan, prior_managed, read_back)', 'refreshed = plan'),
+    ("p3c3: the state P3-c left not read", '    p3c_state(prior_managed, rendered, ignores, "P3C3")\n', ''),
+    ("p3c3: the tail not checked", '    cutover_tail(plan, managed, "P3C3")\n', ''),
+    ("p3c3: the new content not read", '        p3c3_reviewed(address, new_states)\n', ''),
+    ("p3c3: the cooldown profile not bound", '.replace(P3C3_PROFILE, p3c3_profile(states))', ''),
+    ("p3c3: an existing value other than the state", 'check(change.get("before") == change.get("after") == resource.get("values"), "P3C3 existing changed "', 'check(change.get("before") == change.get("after"), "P3C3 existing changed "'),
+    ("p3c3: an existing resource turned unknown", 'check(not change.get("after_unknown") and not managed[address].get("previous_address") and not change.get("importing"), "P3C3 existing',
+     'check(not managed[address].get("previous_address") and not change.get("importing"), "P3C3 existing'),
+    ("p3c3: an existing resource moved", 'and not managed[address].get("previous_address") and not change.get("importing"), "P3C3 existing', 'and not change.get("importing"), "P3C3 existing'),
+    ("p3c3: an existing resource imported", ' and not change.get("importing"), "P3C3 existing unknown/moved"', ', "P3C3 existing unknown/moved"'),
+    ("p3c3: the previous keeps the tally", '        del states["LaunchTally"]\n', ''),
+    ("p3c3: the previous keeps the day read edge", '        states["ReadLaunchDay"]["Next"] = "RecordLaunchDay"\n', ''),
+    ("p3c3: the previous keeps the day record", '        p3c3_day_update(states["RecordLaunchDay"]).update(P3C3_LAUNCH_DAY["before"])\n', ''),
+    ("p3c3: the previous keeps the candidate read", '        del states["ReadCandidateRecord"]\n', ''),
+    ("p3c3: the previous keeps the hold read edge", '        states["ReadHold"]["Next"] = "ActionChoice"\n', ''),
+    ("p3c3: the previous keeps the resume", '        p3c3_branch(states, "ResumePath")["Condition"] = P3C3_RESUME["before"]\n', ''),
+    ("p3c3: the previous keeps the cooldown", '        p3c3_branch(states, "CooldownPath")["Condition"] = P3C3_COOLDOWN["before"]\n', ''),
+    ("p3c3: the previous keeps the cooldown end", '        p3c3_day_update(states["RecordCooldown"])["ExpressionAttributeValues"] = P3C3_UNTIL["before"]\n', ''),
+    ("p3c3: the previous keeps the reset", '        p3c3_day_update(states["ResetCooldown"]).update(P3C3_RESET["before"])\n', ''),
+    ("p3c3: the previous keeps the lease reads and the recheck", '        for name in ("ReadCooldownDay", "ReadCooldownHold", "ReadCooldownMode", "ReadCooldownRecord", "CooldownRecheck", "ReleaseCooldownSuperseded", "CooldownSuperseded"):\n            del states[name]\n', ''),
+    ("p3c3: the previous keeps the cooldown path edge", '        p3c3_cooldown_path(states)["Next"] = "ReadCooldownGroup"\n', ''),
+    ("p3c3: the previous keeps the instance read edge", '        states["ReadCooldownInstances"]["Next"] = "CooldownReIpGate"\n', ''),
+    ("p3c3: the recheck on the reads before the lease", '"Condition": p3c3_fresh(cooldown)', '"Condition": cooldown'),
+    ("p3c3: the candidate read under the lease keyed by the group read before it", 'key or p3c3_fresh(P3C3_CANDIDATE_KEY)', 'key or P3C3_CANDIDATE_KEY'),
+    ("p3c3: the superseded release unlike Release", '{**states["Release"], "Next": "CooldownSuperseded"}', '{**states["Release"], "Next": "CooldownSuperseded", "Retry": []}'),
     ("the p3a2 mode ignores the rules", 'drift_check(plan, P3A2_DRIFT_RULES)', 'drift_check(plan)'),
     ("the p3a mode uses the rules", '    drift_check(plan)\n', '    drift_check(plan, P3A2_DRIFT_RULES)\n'),
     ("every NEW resource may drift", 'check(address in first_refresh or (address in DRIFT and address not in NEW)', 'check(address in first_refresh or address in NEW or (address in DRIFT and address not in NEW)'),
@@ -4144,6 +5888,75 @@ SCOPE_MUTATIONS = [
     ("mirror: any statement ids", '                  [statement.get("Sid") for statement in stored["Statement"]] == [*P3C0_POLICIES[policy_address], P3C0_NEW_SID[policy_address]] and\n', ''),
     ("mirror: any previous document", 'strict_json(old) == {**stored, "Statement": stored["Statement"][:-1]}, "PG4 mirror previous value"', 'True, "PG4 mirror previous value"'),
     ("mirror: a document with more keys", 'isinstance(stored, dict) and set(stored) == {"Version", "Statement"} and', 'isinstance(stored, dict) and'),
+    # PG0 provider configurations (#150): each condition the whole-guard mutants cannot tell apart.
+    ("provider: any AWS alias", 'not any(key.startswith("aws.") and key != US_EAST_1_PROVIDER_KEY for key in providers)', 'True'),
+    ("provider: the us-east-1 alias is required", 'check(not aliased or (isinstance(us_east_1, dict) and', 'check((isinstance(us_east_1, dict) and'),
+    ("provider: any us-east-1 alias settings", '{key: value for key, value in us_east_1.items() if key != "version_constraint"} == US_EAST_1_PROVIDER and', 'True and'),
+    ("provider: any us-east-1 version constraint", 'us_east_1.get("version_constraint") == aws.get("version_constraint")), "PG0 us-east-1 provider config"', 'True), "PG0 us-east-1 provider config"'),
+    ("provider: other resources on the alias", 'check(bound == US_EAST_1_RESOURCES, "PG0 us-east-1 provider scope")', 'check(bound <= US_EAST_1_RESOURCES, "PG0 us-east-1 provider scope")'),
+    ("provider: ACM blocks off the alias", 'check(bound == US_EAST_1_RESOURCES, "PG0 us-east-1 provider scope")', 'check(bound >= US_EAST_1_RESOURCES, "PG0 us-east-1 provider scope")'),
+    ("provider: without the alias, a resource names it", 'check(not bound and not US_EAST_1_RESOURCES & set(configuration)', 'check(not US_EAST_1_RESOURCES & set(configuration)'),
+    ("provider: without the alias, ACM on the default provider", 'check(not bound and not US_EAST_1_RESOURCES & set(configuration)', 'check(not bound'),
+    ("spot-mixed: the mode has no entry", 'elif mode == "spot-mixed":', 'elif mode == "never":'),
+    ("spot-mixed: the drift check skipped", '    drift_check(settled)\n', ''),
+    ("spot-mixed: the mode accepts the mirrors", 'drift_check(settled)', 'drift_check(settled, P3A7_DRIFT_RULES)'),
+    ("spot-mixed: the desired drift not taken out", 'settled = p3c1_desired(spotmix_night(plan, prior_managed), prior_managed, read_back)', 'settled = spotmix_night(plan, prior_managed)'),
+    ("spot-mixed: the night drift not taken out", 'p3c1_desired(spotmix_night(plan, prior_managed), ', 'p3c1_desired(plan, '),
+    ("spot-mixed: every drift taken out with the night ones", 'if not any(drift is entry for entry in night)]', 'if False]'),
+    ("spot-mixed: the night rule on any address", 'drift.get("address") in SPOTMIX_NIGHT]', 'drift.get("address") is not None]'),
+    ("spot-mixed: a night drift to any value", ' and (before.get(field), after.get(field)) == (1, 0),', ','),
+    ("spot-mixed: a night drift of more fields", '{key for key in set(before) | set(after) if before.get(key) != after.get(key)} == {field} and ', ''),
+    ("spot-mixed: the group planned off rest", ' and after.get("desired_capacity") == 0, "SPOTMIX group desired"', ', "SPOTMIX group desired"'),
+    ("spot-mixed: the hosts read for one only", '.get("instance_state"), prior_managed["aws_db_instance.demo"].get("values", {}).get("status")) == ("stopped", "stopped")',
+     '.get("instance_state"), "stopped") == ("stopped", "stopped")'),
+    ("spot-mixed: the state P3-c left not read", '    p3c_state(prior_managed, rendered, ignores, "SPOTMIX")\n', ''),
+    ("spot-mixed: the planned values not compared", '    planned_check(plan, managed, "SPOTMIX")\n', ''),
+    ("spot-mixed: the template not read", '    spotmix_template(managed, prior)\n', ''),
+    ("spot-mixed: the group not read", '    spotmix_group(managed, prior)\n', ''),
+    ("spot-mixed: an existing value other than the state", 'check(change.get("before") == change.get("after") == resource.get("values"), "SPOTMIX existing changed "',
+     'check(change.get("before") == change.get("after"), "SPOTMIX existing changed "'),
+    ("spot-mixed: an existing resource turned unknown", 'check(not change.get("after_unknown") and not managed[address].get("previous_address") and not change.get("importing"), "SPOTMIX existing',
+     'check(not managed[address].get("previous_address") and not change.get("importing"), "SPOTMIX existing'),
+    ("spot-mixed: an existing resource moved", 'and not managed[address].get("previous_address") and not change.get("importing"), "SPOTMIX existing', 'and not change.get("importing"), "SPOTMIX existing'),
+    ("spot-mixed: an existing resource imported", ' and not change.get("importing"), "SPOTMIX existing unknown/moved"', ', "SPOTMIX existing unknown/moved"'),
+    ("spot-mixed: the template bound to the plan only", 'check(isinstance(before, dict) and before == prior[SPOTMIX_TEMPLATE].get("values") and', 'check(isinstance(before, dict) and'),
+    ("spot-mixed: the group bound to the plan only", 'check(isinstance(before, dict) and before == prior[SPOTMIX_GROUP].get("values") and', 'check(isinstance(before, dict) and'),
+    ("spot-mixed: any template version before", 'check(before.get("latest_version") == SPOTMIX_VERSION and ', 'check('),
+    ("spot-mixed: the template keeps a market", ' and after.get("instance_market_options") in SPOTMIX_EMPTY, "SPOTMIX template market"', ', "SPOTMIX template market"'),
+    ("spot-mixed: a max price", 'check(distribution[0].get("spot_max_price") in SPOTMIX_EMPTY and ', 'check('),
+    ("spot-mixed: the specification of another template", 'and specification[0].get("launch_template_id") == template[0]["id"] and specification[0].get("version") is None',
+     'and specification[0].get("version") is None'),
+    ("spot-mixed: a known version in the specification", ' and specification[0].get("version") is None\n', '\n'),
+    ("spot-mixed: the version left known", 'check(SPOTMIX_UNKNOWN in unknown and ', 'check('),
+    ("spot-mixed: the group already on a policy", '\n          and before.get("mixed_instances_policy") in SPOTMIX_EMPTY and after.get("launch_template") == template, "SPOTMIX group template reference"',
+     '\n          and after.get("launch_template") == template, "SPOTMIX group template reference"'),
+    ("cognito: the mode has no entry", 'elif mode == "cognito":', 'elif mode == "never":'),
+    ("cognito: the drift check skipped", '    drift_check(p3c1_desired(plan, prior_managed, read_back))\n', '    p3c1_desired(plan, prior_managed, read_back)\n'),
+    ("cognito: the mode accepts the mirrors", 'drift_check(p3c1_desired(plan, prior_managed, read_back))', 'drift_check(p3c1_desired(plan, prior_managed, read_back), P3A7_DRIFT_RULES)'),
+    ("cognito: the desired drift not taken out", 'drift_check(p3c1_desired(plan, prior_managed, read_back))', 'drift_check(plan)'),
+    ("cognito: the state P3-c left not read", '    p3c_state(prior_managed, rendered, ignores, "COGNITO")\n', ''),
+    ("cognito: the planned values not compared", '    planned_check(plan, managed, "COGNITO")\n', ''),
+    ("cognito: a Cognito data source in the state", 'address.startswith(("aws_cognito_", "data.aws_cognito_"))', 'address.startswith("aws_cognito_")'),
+    ("cognito: an existing value other than the state", 'check(change.get("before") == change.get("after") == resource.get("values"), "COGNITO existing changed "', 'check(change.get("before") == change.get("after"), "COGNITO existing changed "'),
+    ("cognito: an existing resource turned unknown", 'check(not change.get("after_unknown") and not managed[address].get("previous_address") and not change.get("importing"), "COGNITO existing',
+     'check(not managed[address].get("previous_address") and not change.get("importing"), "COGNITO existing'),
+    ("cognito: an existing resource moved", 'and not managed[address].get("previous_address") and not change.get("importing"), "COGNITO existing', 'and not change.get("importing"), "COGNITO existing'),
+    ("cognito: an existing resource imported", ' and not change.get("importing"), "COGNITO existing unknown/moved"', ', "COGNITO existing unknown/moved"'),
+    ("cognito: a create from the state", 'check(change.get("actions") == ["create"] and change.get("before") is None and not change.get("importing")', 'check(change.get("actions") == ["create"] and not change.get("importing")'),
+    ("cognito: a create imported", 'and change.get("before") is None and not change.get("importing")\n              and not managed', 'and change.get("before") is None\n              and not managed'),
+    ("cognito: a create moved", '\n              and not managed[address].get("previous_address"), "COGNITO create "', ', "COGNITO create "'),
+    ("cognito: any configuration mode", 'check(block.get("mode") == "managed" and block.get("provider_config_key")', 'check(block.get("provider_config_key")'),
+    ("cognito: any provider", 'block.get("provider_config_key") == "aws" and "count_expression"', '"count_expression"'),
+    ("cognito: a count", ' and "count_expression" not in block\n', '\n'),
+    ("cognito: for_each on a single resource", '\n              and (base in COGNITO_FOR_EACH) == ("for_each_expression" in block)', ''),
+    ("cognito: any for_each", '\n              and exporter.canonical_refs((block.get("for_each_expression") or {}).get("references", [])) == COGNITO_FOR_EACH.get(base, [])', ''),
+    ("cognito: a reference with a constant", 'set(expression) == {"references"} and exporter.canonical_refs(expression["references"]) == references,\n                  "COGNITO reference "',
+     'exporter.canonical_refs(expression.get("references", [])) == references,\n                  "COGNITO reference "'),
+    ("cognito: an output reference with a constant", 'set(expression) == {"references"} and exporter.canonical_refs(expression["references"]) == references,\n              "COGNITO output reference "',
+     'exporter.canonical_refs(expression.get("references", [])) == references,\n              "COGNITO output reference "'),
+    ("cognito: an existing output may change its value", 'check(value.get("actions") == ["no-op"] and value.get("before") == value.get("after") and not value.get("after_unknown"), "COGNITO existing',
+     'check(value.get("actions") == ["no-op"] and not value.get("after_unknown"), "COGNITO existing'),
+    ("cognito: an existing output may turn unknown", ' and not value.get("after_unknown"), "COGNITO existing output changed "', ', "COGNITO existing output changed "'),
 ]
 
 
@@ -4162,8 +5975,248 @@ def message_code(message):
 
 
 # How one isolated mutant run ended. Any other exit status (an exception
-# outside the suite, a signal) means the run itself broke.
-RUN_PASSED, RUN_KILLED, RUN_ERRORED = 10, 11, 12
+# outside the suite, a signal) means the run itself broke. RUN_KILLED_ALONE is
+# RUN_KILLED reached by the mutant's recorded killer test run alone.
+RUN_PASSED, RUN_KILLED, RUN_ERRORED, RUN_KILLED_ALONE = 10, 11, 12, 13
+KILLED_STATUSES = (RUN_KILLED, RUN_KILLED_ALONE)
+# For each mutant, the test that failed first when every mutant last ran the
+# whole suite (--mutation --record-killers). Only an order: a mutant runs its
+# recorded killer alone first, and the whole suite when that does not kill it.
+KILLERS = HERE / "cold-standby-plan-gate.killers.json"
+KILLERS_FORMAT = 1
+
+# The two capacities the runtime owns (#161), refreshed in the posture a plan is made in.
+POSTURE_GROUP, POSTURE_SERVICE = "aws_autoscaling_group.ecs_spot", "aws_ecs_service.api"
+
+
+def posture_refreshed(plan, address, value):
+    """The refreshed value of one runtime-owned capacity, in the state, the planned no-op change and the planned values."""
+    field = G.RUNTIME_OWNED[address]
+    for values in ([r["values"] for r in plan["prior_state"]["values"]["root_module"]["resources"] if r["address"] == address] +
+                   [resource(plan, address)["change"]["before"], resource(plan, address)["change"]["after"]] +
+                   [r["values"] for r in plan["planned_values"]["root_module"]["resources"] if r["address"] == address]):
+        values[field] = value
+
+
+def posture_drift(plan, address, recorded, refreshed):
+    """The refresh of one runtime-owned capacity: the state of the last apply recorded one value, the runtime now has
+    another (as the real plans of 2026-12-07 12:38 and 22:38 JST showed it)."""
+    posture_refreshed(plan, address, refreshed)
+    field = G.RUNTIME_OWNED[address]
+    values = copy.deepcopy(prior_entry(plan, address)["values"])
+    return {"address": address, "mode": "managed", "type": address.split(".")[0], "name": address.split(".")[1], "change": {
+        "actions": ["update"], "before": {**values, field: recorded}, "after": values, "after_unknown": {}}}
+
+
+def posture_modes():
+    """Every mode: its exact plan, as the mode's tests build it, and the mode's own validation."""
+    return {
+        "p3a": (lambda: copy.deepcopy(PLAN), lambda plan: G.validate(plan, RENDERED)),
+        "p3a2": (p3a2_plan, G.validate_p3a2),
+        "p3a3": (p3a3_plan, lambda plan: G.validate_p3a3(plan, RENDERED)),
+        "p3a4": (p3a4_plan, lambda plan: G.validate_p3a4(plan, RENDERED)),
+        "p3a5": (p3a5_plan, lambda plan: G.validate_p3a5(plan, RENDERED)),
+        "p3a6": (p3a6_plan, lambda plan: G.validate_p3a6(plan, RENDERED)),
+        "p3c0": (p3c0_plan, lambda plan: G.validate_p3c0(plan, RENDERED, GRANTS)),
+        "p3a7": (p3a7_plan, lambda plan: G.validate_p3a7(plan, RENDERED, GRANTS)),
+        "p3a8": (p3a8_plan, lambda plan: G.validate_p3a8(plan, RENDERED, GRANTS)),
+        "p3c": (p3c_plan, lambda plan: G.validate_p3c(plan, RENDERED_LIVE, GRANTS, CUTOVER)),
+        "p3r": (p3r_plan, lambda plan: G.validate_p3r(plan, RENDERED, GRANTS, ROLLBACK, [])),
+        "p3c1": (p3c1_plan, lambda plan: G.validate_p3c1(plan, RENDERED_LIVE, GRANTS, P3C1_READ_BACK)),
+        "p3c2": (p3c2_plan, lambda plan: G.validate_p3c2(plan, RENDERED_LIVE, GRANTS, P3C1_READ_BACK)),
+        "p3c3": (p3c3_plan, lambda plan: G.validate_p3c3(plan, RENDERED_LIVE, GRANTS, P3C1_READ_BACK)),
+        "cognito": (cognito_plan, lambda plan: G.validate_cognito(plan, RENDERED_LIVE, GRANTS, P3C1_READ_BACK, COGNITO_INPUTS)),
+    }
+
+
+def outcome(call):
+    try:
+        return call()
+    except G.Rejected as error:
+        return "REJECT " + str(error)
+
+
+class RuntimePostureTests(unittest.TestCase):
+    """--runtime-posture day|rest (#161): the drift of the two capacities the runtime owns toward the posture, and only
+    that, is taken out before the mode judges the plan; without the argument nothing changes."""
+
+    @staticmethod
+    def postured(posture, address=POSTURE_GROUP, values=None):
+        """The cognito plan with one drift of a runtime-owned capacity: toward the posture, or (recorded, refreshed)."""
+        plan = cognito_plan()
+        plan["resource_drift"].append(posture_drift(plan, address, *(values or G.RUNTIME_POSTURES[posture])))
+        return plan
+
+    def reject(self, plan, posture, prefix):
+        with self.assertRaises(G.Rejected) as caught:
+            G.runtime_posture(plan, posture)
+        self.assertTrue(str(caught.exception).startswith(prefix), str(caught.exception))
+
+    def test_the_contract(self):
+        self.assertEqual(G.RUNTIME_OWNED, {POSTURE_GROUP: "desired_capacity", POSTURE_SERVICE: "desired_count"})
+        self.assertEqual(G.RUNTIME_POSTURES, {"day": (0, 1), "rest": (1, 0)})
+        for address in G.RUNTIME_OWNED:
+            self.assertNotIn(address, G.DRIFT)
+            self.assertNotIn(address, ORIGINAL.ADDRESSES["CUTOVER_DRIFT_RULES"])
+
+    def test_every_mode_judges_the_postured_plan_as_the_plan_without_the_drift(self):
+        """In each mode: the plan refreshed in a posture, with no drift, is judged as before (O1). With the drift of an
+        apply in the other posture, the matching posture is judged exactly as O1, no posture refuses as before, and the
+        other posture refuses the drift itself."""
+        for mode, (factory, validate) in posture_modes().items():
+            for posture, other in (("day", "rest"), ("rest", "day")):
+                start, end = G.RUNTIME_POSTURES[posture]
+                for addresses in ((POSTURE_GROUP,), (POSTURE_SERVICE,), (POSTURE_GROUP, POSTURE_SERVICE)):
+                    with self.subTest(mode=mode, posture=posture, addresses=addresses):
+                        refreshed = factory()
+                        for address in addresses:
+                            posture_refreshed(refreshed, address, end)
+                        expected = outcome(lambda: validate(copy.deepcopy(refreshed)))
+                        self.assertEqual(outcome(lambda: validate(G.runtime_posture(copy.deepcopy(refreshed), posture))), expected)
+                        drifted = factory()
+                        for address in addresses:
+                            drifted["resource_drift"].append(posture_drift(drifted, address, start, end))
+                        # A plan that changes the capacity's resource itself (P3-a2 updates the group) is refused: the
+                        # drift is taken out only beside a no-op.
+                        updated = [address for address in addresses if resource(drifted, address)["change"]["actions"] != ["no-op"]]
+                        self.assertEqual(outcome(lambda: validate(G.runtime_posture(copy.deepcopy(drifted), posture))),
+                                         "REJECT POSTURE drift refreshed no-op binding" if updated else expected)
+                        unpostured = outcome(lambda: validate(copy.deepcopy(drifted)))
+                        self.assertTrue(isinstance(unpostured, str) and unpostured.startswith("REJECT"), (mode, unpostured))
+                        if not isinstance(expected, str):
+                            self.assertEqual(unpostured, "REJECT PG4 unexpected drift")
+                        with self.assertRaises(G.Rejected) as caught:
+                            G.runtime_posture(drifted, other)
+                        self.assertEqual(str(caught.exception), "POSTURE drift " + ("refreshed no-op binding" if updated else G.RUNTIME_OWNED[addresses[0]]))
+
+    def test_the_cognito_plan_in_daytime_after_an_at_rest_apply(self):
+        """The case of #161: #155 Stage 1 applied at rest records 0; the daytime cognito plan refreshes 1."""
+        plan = cognito_plan()
+        for address in G.RUNTIME_OWNED:
+            plan["resource_drift"].append(posture_drift(plan, address, 0, 1))
+        validate = posture_modes()["cognito"][1]
+        self.assertEqual(outcome(lambda: validate(copy.deepcopy(plan))), "REJECT PG4 unexpected drift")
+        self.assertEqual(validate(G.runtime_posture(copy.deepcopy(plan), "day"))["mode"], "cognito")
+        self.reject(copy.deepcopy(plan), "rest", "POSTURE drift desired_capacity")
+
+    def test_no_posture_returns_the_plan_itself(self):
+        plan = self.postured("day")
+        self.assertIs(G.runtime_posture(plan, None), plan)
+        plan = cognito_plan()
+        self.assertEqual(G.runtime_posture(copy.deepcopy(plan), "day"), plan)
+
+    def test_only_the_named_direction_and_values(self):
+        # Refused even when there is no drift to take out.
+        for posture in ("night", "", "DAY"):
+            self.reject(cognito_plan(), posture, "POSTURE unknown")
+        self.reject(self.postured("day"), "night", "POSTURE unknown")
+        for posture, values in (("day", (1, 0)), ("rest", (0, 1)), ("day", (0, 2)), ("day", (2, 1)), ("rest", (2, 0)), ("rest", (1, 2)),
+                                ("day", (None, 1)), ("day", ("0", 1)), ("rest", (1, None))):
+            for address in G.RUNTIME_OWNED:
+                self.reject(self.postured(posture, address, values), posture, "POSTURE drift " + G.RUNTIME_OWNED[address])
+
+    def test_only_the_one_field(self):
+        for address, other in ((POSTURE_GROUP, "max_size"), (POSTURE_GROUP, "desired_capacity_type"), (POSTURE_SERVICE, "task_definition"), (POSTURE_SERVICE, "desired_capacity")):
+            plan = self.postured("day", address)
+            plan["resource_drift"][-1]["change"]["before"][other] = "MOCK-other"
+            self.reject(plan, "day", "POSTURE drift " + G.RUNTIME_OWNED[address])
+        # The other address's field is not this address's.
+        plan = cognito_plan()
+        posture_refreshed(plan, POSTURE_SERVICE, 1)
+        values = copy.deepcopy(prior_entry(plan, POSTURE_SERVICE)["values"])
+        plan["resource_drift"].append({"address": POSTURE_SERVICE, "mode": "managed", "type": "aws_ecs_service", "name": "api", "change": {
+            "actions": ["update"], "before": {**values, "desired_capacity": 0}, "after": values, "after_unknown": {}}})
+        self.reject(plan, "day", "POSTURE drift desired_count")
+
+    def test_the_drift_shape(self):
+        for edit in (lambda d: d["change"].update(actions=["delete"]), lambda d: d["change"].update(actions=["update", "create"]),
+                     lambda d: d["change"].update(after_unknown={"desired_capacity": True}), lambda d: d["change"].update(importing={"id": "MOCK"}),
+                     lambda d: d.update(previous_address="aws_autoscaling_group.old")):
+            plan = self.postured("day")
+            edit(plan["resource_drift"][-1])
+            self.reject(plan, "day", "POSTURE drift action/unknown")
+        plan = self.postured("day")
+        plan["resource_drift"].append(copy.deepcopy(plan["resource_drift"][-1]))
+        self.reject(plan, "day", "POSTURE drift duplicate")
+        plan = self.postured("day")
+        plan["resource_drift"] = {POSTURE_GROUP: plan["resource_drift"][-1]}
+        self.reject(plan, "day", "POSTURE drift shape")
+        plan = self.postured("day")
+        plan["prior_state"]["values"]["root_module"]["resources"].append(copy.deepcopy(prior_entry(plan, POSTURE_GROUP)))
+        self.reject(plan, "day", "POSTURE prior")
+
+    def test_the_drift_is_bound_to_the_refreshed_state_and_a_no_op(self):
+        for edit in (lambda p: p["resource_drift"][-1]["change"].update(before=None),
+                     lambda p: p["resource_drift"][-1]["change"].update(after=None),
+                     lambda p: prior_entry(p, POSTURE_GROUP)["values"].update(desired_capacity=0),
+                     lambda p: prior_entry(p, POSTURE_GROUP)["values"].update(max_size=3),
+                     lambda p: resource(p, POSTURE_GROUP)["change"].update(actions=["update"]),
+                     lambda p: resource(p, POSTURE_GROUP)["change"]["after"].update(desired_capacity=0),
+                     lambda p: resource(p, POSTURE_GROUP)["change"]["before"].update(desired_capacity=0),
+                     lambda p: p["resource_changes"].remove(resource(p, POSTURE_GROUP))):
+            plan = self.postured("day")
+            edit(plan)
+            self.reject(plan, "day", "POSTURE drift refreshed no-op binding")
+
+    def test_every_other_drift_is_left_to_the_mode(self):
+        plan = self.postured("day")
+        plan["resource_drift"].append(other_drift(plan, LAST_GOOD))
+        taken = G.runtime_posture(copy.deepcopy(plan), "day")
+        self.assertEqual([d["address"] for d in taken["resource_drift"]], [LAST_GOOD])
+        self.assertEqual(outcome(lambda: posture_modes()["cognito"][1](taken)), "REJECT PG4 unexpected drift")
+        # A malformed entry is not taken out, and the mode refuses it.
+        plan = self.postured("day")
+        plan["resource_drift"].append("MOCK-not-a-drift")
+        self.assertEqual(G.runtime_posture(copy.deepcopy(plan), "day")["resource_drift"], ["MOCK-not-a-drift"])
+
+    def test_the_command_line(self):
+        entry = EntryTests("test_p3a3_mode_runs_its_own_validation")
+        entry.setUp()
+        plan = cognito_plan()
+        for address in G.RUNTIME_OWNED:
+            plan["resource_drift"].append(posture_drift(plan, address, 0, 1))
+        with tempfile.TemporaryDirectory() as temporary:
+            entry.show_plan = plan
+            saved, path = entry.files(temporary, plan)
+            code, out, err = entry.call("cognito", "--runtime-posture", "day", str(saved), str(path), ACCOUNT_SHA, P3C1_READ_BACK)
+            self.assertEqual(code, 0, err)
+            result = json.loads(out)
+            self.assertEqual((result.get("mode"), result.get("runtime_posture"), result.get("plan_json_sha256")), ("cognito", "day", hashlib.sha256(path.read_bytes()).hexdigest()))
+            code, out, err = entry.call("cognito", str(saved), str(path), ACCOUNT_SHA, P3C1_READ_BACK)
+            self.assertEqual((code, out), (1, ""))
+            self.assertIn("REJECT PG4 unexpected drift", err)
+            code, out, err = entry.call("cognito", "--runtime-posture", "rest", str(saved), str(path), ACCOUNT_SHA, P3C1_READ_BACK)
+            self.assertEqual((code, out), (1, ""))
+            self.assertIn("REJECT POSTURE drift desired_capacity", err)
+            for argv in (("cognito", "--runtime-posture", "night", str(saved), str(path), ACCOUNT_SHA, P3C1_READ_BACK),
+                         ("cognito", "--runtime-posture", str(saved), str(path), ACCOUNT_SHA, P3C1_READ_BACK),
+                         ("cognito", str(saved), str(path), ACCOUNT_SHA, P3C1_READ_BACK, "--runtime-posture", "day"),
+                         ("--runtime-posture", "day", "cognito", str(saved), str(path), ACCOUNT_SHA, P3C1_READ_BACK),
+                         ("verify", "--runtime-posture", "day", str(saved), "a" * 64, "b" * 40),
+                         ("cognito", "--runtime-posture", "day", "--runtime-posture", "day", str(saved), str(path), ACCOUNT_SHA, P3C1_READ_BACK)):
+                self.assertEqual(entry.call(*argv)[0], 2, argv)
+        # Without the option the output is exactly as before: no posture key.
+        with tempfile.TemporaryDirectory() as temporary:
+            plan = cognito_plan()
+            entry.show_plan = plan
+            saved, path = entry.files(temporary, plan)
+            code, out, err = entry.call("cognito", str(saved), str(path), ACCOUNT_SHA, P3C1_READ_BACK)
+            self.assertEqual(code, 0, err)
+            self.assertNotIn("runtime_posture", json.loads(out))
+            code, out, err = entry.call("cognito", "--runtime-posture", "rest", str(saved), str(path), ACCOUNT_SHA, P3C1_READ_BACK)
+            self.assertEqual(code, 0, err)
+            self.assertEqual(json.loads(out).get("runtime_posture"), "rest")
+        # A mode without the read-back argument takes it as well.
+        with tempfile.TemporaryDirectory() as temporary:
+            plan = p3c_plan()
+            plan["resource_drift"].append(posture_drift(plan, POSTURE_SERVICE, 1, 0))
+            entry.show_plan = plan
+            saved, path = entry.files(temporary, plan)
+            self.assertIn("REJECT PG4 unexpected drift", entry.call("p3c", str(saved), str(path), ACCOUNT_SHA)[2])
+            code, out, err = entry.call("p3c", "--runtime-posture", "rest", str(saved), str(path), ACCOUNT_SHA)
+            self.assertEqual(code, 0, err)
+            self.assertEqual(json.loads(out).get("runtime_posture"), "rest")
+        self.assertIn("--runtime-posture day|rest", G.USAGE)
 
 
 class FirstFailureResult(unittest.TextTestResult):
@@ -4179,18 +6232,68 @@ class FirstFailureResult(unittest.TextTestResult):
             self.stop()
 
 
-def mutant_run(mutated):
+def test_id(test):
+    """Class.method of a test, or of the test a failing subTest belongs to."""
+    test = getattr(test, "test_case", test)
+    return "%s.%s" % (type(test).__name__, test._testMethodName)
+
+
+def suite_tests():
+    """Every test of suite(), by test_id."""
+    def flat(tests):
+        for test in tests:
+            yield from flat(test) if isinstance(test, unittest.TestSuite) else (test,)
+    return {test_id(test): test for test in flat(suite())}
+
+
+def mutant_run(mutated, only=None, record=None):
+    """The suite against the mutated gate: the whole suite, or with `only` that one test. With `record`,
+    the id of the first failing test is written to that path."""
     global G
     subject = types.ModuleType("p3a_gate_mutant")
     subject.__file__ = str(HERE / "cold-standby-plan-gate.py")
     exec(compile(mutated, "<syntactically-valid-offline-mutant>", "exec"), subject.__dict__)
     G = subject
-    result = unittest.TextTestRunner(stream=io.StringIO(), verbosity=0, resultclass=FirstFailureResult).run(suite())
+    if only is None:
+        tests = suite()
+    else:
+        test = suite_tests()[only]
+        tests = unittest.TestSuite([type(test)(test._testMethodName)])
+    result = unittest.TextTestRunner(stream=io.StringIO(), verbosity=0, resultclass=FirstFailureResult).run(tests)
     # A killed guard must allow an invalid fixture through (an assertion
     # failure). A mere malformed-shape exception is not a meaningful kill.
     if result.failures:
+        if record:
+            Path(record).write_text(test_id(result.failures[0][0]))
         return RUN_KILLED
     return RUN_PASSED if result.wasSuccessful() else RUN_ERRORED
+
+
+def killer_first_run(mutated, killer, record=None):
+    """The recorded killer alone in a fork of this untouched process; only if that is not an assertion
+    failure (it passed, errored or broke), the whole suite here, exactly as mutant_run. With `record`,
+    the killer is written to that path."""
+    sys.stdout.flush()
+    sys.stderr.flush()
+    pid = os.fork()
+    if pid == 0:
+        status = os.EX_SOFTWARE
+        try:
+            status = mutant_run(mutated, only=killer)
+        except BaseException:
+            traceback.print_exc()
+        finally:
+            try:
+                sys.stdout.flush()
+                sys.stderr.flush()
+            finally:
+                os._exit(status)
+    _, wait_status = os.waitpid(pid, 0)
+    if os.waitstatus_to_exitcode(wait_status) == RUN_KILLED:
+        if record:
+            Path(record).write_text(killer)
+        return RUN_KILLED_ALONE
+    return mutant_run(mutated, record=record)
 
 
 def available_cpus():
@@ -4202,23 +6305,24 @@ def available_cpus():
     return os.cpu_count() or 1
 
 
-def isolated_runs(sources, workers):
-    """mutant_run of every source, each in a fresh fork of this process, at most
-    `workers` at a time, so no run sees what another one changed. Returns the
-    exit statuses in order, None for a run that never reported."""
-    statuses = [None] * len(sources)
-    pending = list(enumerate(sources))[::-1]
+def isolated_runs(jobs, workers):
+    """Every job (a call returning a run status), each in a fresh fork of this
+    process, at most `workers` at a time, so no run sees what another one
+    changed. Returns the exit statuses in order, None for a run that never
+    reported."""
+    statuses = [None] * len(jobs)
+    pending = list(enumerate(jobs))[::-1]
     running = {}
     sys.stdout.flush()
     sys.stderr.flush()
     while pending or running:
         while pending and len(running) < workers:
-            index, mutated = pending.pop()
+            index, job = pending.pop()
             pid = os.fork()
             if pid == 0:
                 status = os.EX_SOFTWARE
                 try:
-                    status = mutant_run(mutated)
+                    status = job()
                 except BaseException:
                     traceback.print_exc()
                 finally:
@@ -4250,6 +6354,7 @@ def mutation_runs(source):
     # not mutated when removing them merely causes an earlier Python shape
     # failure. No malformed mutant counts as killed.
     selected = {"PG0 refreshed caller account mismatch", "PG0 caller provider binding", "PG0 provider credential override",
+                "PG0 us-east-1 provider config", "PG0 us-east-1 provider scope",
                 "PG0 plan JSON is not a regular file", "PG0 saved plan is not a regular file", "PG0 terraform show of the saved plan failed",
                 "PG0 plan JSON is not the saved plan", "PG0 Git source state unreadable", "PG0 source commit", "PG0 uncommitted Demo source",
                 "PG0 source changed during the gate", "PG0 saved plan changed since review", "PG0 source commit changed since review",
@@ -4279,7 +6384,7 @@ def mutation_runs(source):
         if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name) or call.func.id != "check" or len(call.args) != 2:
             continue
         code = message_code(call.args[1])
-        if code in selected or code in prefixes or (code or "").startswith(("P3A2 ", "P3A3 ", "P3A6 ", "P3C0 ", "P3A7 ", "P3A8 ", "P3C ", "P3R ", "P3C1 ", "<label> ", "PG4 removed inline")):
+        if code in selected or code in prefixes or (code or "").startswith(("P3A2 ", "P3A3 ", "P3A6 ", "P3C0 ", "P3A7 ", "P3A8 ", "P3C ", "P3R ", "P3C1 ", "P3C2 ", "P3C3 ", "SPOTMIX ", "COGNITO ", "POSTURE ", "<label> ", "PG4 removed inline")):
             chosen.append((call, code))
     lines = source.splitlines(keepends=True)
     runs = []
@@ -4298,28 +6403,79 @@ def mutation_runs(source):
     return runs
 
 
-def run_isolated(runs, source):
+def mutant_keys(runs):
+    """A key for each mutant that unrelated gate edits keep: its kind, its code, and which occurrence of
+    that code in the fixed mutant list it is."""
+    seen = {}
+    keys = []
+    for _, kind, code, _ in runs:
+        occurrence = seen[kind, code] = seen.get((kind, code), -1) + 1
+        keys.append("%s %d %s" % (kind, occurrence, code))
+    return keys
+
+
+def recorded_killers():
+    """The recorded killer of each mutant key (see KILLERS); none when there is no record yet."""
+    if not KILLERS.exists():
+        print("No recorded killers: every mutant runs the whole suite")
+        return {}
+    data = json.loads(KILLERS.read_text())
+    killers = data.get("killers") if isinstance(data, dict) else None
+    if not isinstance(killers, dict) or data.get("format") != KILLERS_FORMAT or not all(
+            isinstance(key, str) and isinstance(test, str) for key, test in killers.items()):
+        raise AssertionError("malformed recorded killers: " + KILLERS.name)
+    return killers
+
+
+def usable_killers(killers, source, workers):
+    """The recorded killers that are still tests of the suite and pass alone on the unmodified gate, each
+    in a fresh fork as a mutant's would run. One that fails alone depends on another test: it is not
+    used, and its mutants run the whole suite."""
+    tests = sorted(set(killers) & set(suite_tests()))
+    statuses = isolated_runs([functools.partial(mutant_run, source, only=test) for test in tests], workers)
+    usable = {test for test, status in zip(tests, statuses) if status == RUN_PASSED}
+    if len(usable) != len(tests):
+        print("Recorded killers not used (they do not pass alone on the unmodified gate): " + ", ".join(sorted(set(tests) - usable)))
+    return usable
+
+
+def run_isolated(runs, keys, source, record=None):
     """Each mutant runs in its own fork of this process, as many at a time as
-    this process has CPUs. The unmodified source runs the same way as the
-    control: the runner itself must not fail the suite, or no kill would mean
-    anything. Returns the status of each run and of the control."""
+    this process has CPUs: its recorded killer alone first, and the whole
+    suite when that does not kill it. With `record` (a directory), the test
+    that killed each mutant is written there under its position. The
+    unmodified source runs the whole suite the same way as the control: the
+    runner itself must not fail the suite, or no kill would mean anything.
+    Returns the status of each run and of the control."""
     workers = available_cpus()
+    killers = recorded_killers()
+    usable = usable_killers({killers[key] for key in keys if key in killers}, source, workers)
+    paths = [os.path.join(record, str(index)) if record else None for index in range(len(runs))]
+    jobs = [functools.partial(killer_first_run, mutated, killers[key], record=path) if killers.get(key) in usable
+            else functools.partial(mutant_run, mutated, record=path) for (_, _, _, mutated), key, path in zip(runs, keys, paths)]
     print("Mutation runs: %d mutants and the unmodified control, %d at a time" % (len(runs), workers))
-    *statuses, control = isolated_runs([mutated for _, _, _, mutated in runs] + [source], workers)
+    *statuses, control = isolated_runs(jobs + [functools.partial(mutant_run, source)], workers)
+    print("Killed by the recorded killer alone: %d; by the whole suite: %d" % (statuses.count(RUN_KILLED_ALONE), statuses.count(RUN_KILLED)))
     return statuses, control
 
 
-def mutations():
+def mutations(record=None):
+    """Every mutant and the control; with `record` (a file), the test that killed each mutant (its
+    recorded killer, or the first failing test of the whole suite) is written there as the recorded
+    killers, only when every mutant was killed."""
     source = (HERE / "cold-standby-plan-gate.py").read_text()
     runs = mutation_runs(source)
-    statuses, control = run_isolated(runs, source)
-    unfinished = [code for (_, _, code, _), status in zip(runs, statuses) if status not in (RUN_PASSED, RUN_KILLED, RUN_ERRORED)]
+    keys = mutant_keys(runs)
+    with tempfile.TemporaryDirectory() as directory:
+        statuses, control = run_isolated(runs, keys, source, record=directory if record else None)
+        found = {key: Path(directory, str(index)).read_text() for index, key in enumerate(keys) if Path(directory, str(index)).exists()}
+    unfinished = [code for (_, _, code, _), status in zip(runs, statuses) if status not in (RUN_PASSED, RUN_ERRORED) + KILLED_STATUSES]
     if unfinished:
         raise AssertionError("mutant runs did not finish: " + ", ".join(unfinished))
     if control != RUN_PASSED:
         raise AssertionError("unmodified control failed in the mutant runner")
-    killed = [(kind, code) for (_, kind, code, _), status in zip(runs, statuses) if status == RUN_KILLED]
-    survived = [code for (_, _, code, _), status in zip(runs, statuses) if status != RUN_KILLED]
+    killed = [(kind, code) for (_, kind, code, _), status in zip(runs, statuses) if status in KILLED_STATUSES]
+    survived = [code for (_, _, code, _), status in zip(runs, statuses) if status not in KILLED_STATUSES]
     guards = [code for _, kind, code, _ in runs if kind == "guard"]
     killed_guards = [code for kind, code in killed if kind == "guard"]
     print("Plan gate mutation: %d/%d killed" % (len(killed_guards), len(guards)))
@@ -4330,6 +6486,11 @@ def mutations():
     if survived:
         print("SURVIVED: " + ", ".join(survived))
         return 1
+    if record:
+        if sorted(found) != sorted(keys):
+            raise AssertionError("a killed mutant recorded no killer")
+        Path(record).write_text(json.dumps({"format": KILLERS_FORMAT, "killers": found}, sort_keys=True, indent=1) + "\n")
+        print("Recorded the killers of %d mutants in %s" % (len(found), record))
     return 0
 
 
@@ -4338,12 +6499,14 @@ def mutation_shard(shard, shards, report):
     the shard report the aggregation checks. Fails on anything but a passed control and all killed."""
     source = (HERE / "cold-standby-plan-gate.py").read_text()
     runs = mutation_runs(source)
+    keys = mutant_keys(runs)
     manifest = [{"id": mutant, "kind": kind, "code": code, "revision": kind == "guard" and code in REVISION_CODES,
                  "sha256": SHARDS.sha256_text(mutated)} for mutant, kind, code, mutated in runs]
-    selected = [run for position, run in enumerate(runs) if SHARDS.in_shard(position, shard, shards)]
+    positions = [position for position in range(len(runs)) if SHARDS.in_shard(position, shard, shards)]
+    selected = [runs[position] for position in positions]
     print("Mutation shard %d/%d: %d of the %d mutants" % (shard, shards, len(selected), len(runs)))
-    statuses, control = run_isolated(selected, source)
-    names = {RUN_KILLED: SHARDS.KILLED, RUN_PASSED: SHARDS.SURVIVED, RUN_ERRORED: SHARDS.ERRORED}
+    statuses, control = run_isolated(selected, [keys[position] for position in positions], source)
+    names = {RUN_KILLED: SHARDS.KILLED, RUN_KILLED_ALONE: SHARDS.KILLED, RUN_PASSED: SHARDS.SURVIVED, RUN_ERRORED: SHARDS.ERRORED}
     results = {mutant: names.get(status, SHARDS.UNFINISHED) for (mutant, _, _, _), status in zip(selected, statuses)}
     control_status = SHARDS.CONTROL_PASSED if control == RUN_PASSED else "failed (%r)" % (control,)
     SHARDS.write_report(report, shard, shards, manifest, control_status, results)
@@ -4368,18 +6531,25 @@ if __name__ == "__main__":
     RENDERED = inert(RENDERED_LIVE)
     GRANTS = ORIGINAL.exporter.export_grants(ORIGINAL.exporter.fixture_context())
     CUTOVER = ORIGINAL.exporter.export_cutover(ORIGINAL.exporter.fixture_context())
+    COGNITO_INPUTS = ORIGINAL.cognito_contract.real_inputs()
     ROLLBACK = rollback_source(CUTOVER)
     PLAN = json.loads(json.dumps(make_plan(RENDERED)))
     REVISION_NEGATIVES = 0
-    result = unittest.TextTestRunner(verbosity=2).run(suite())
-    print("Fixture negative checks:", FIXTURE_CHECKS)
-    print("R1 drift negative checks:", REVISION_NEGATIVES)
-    print("Test cases:", suite().countTestCases())
-    if not result.wasSuccessful():
-        sys.exit(1)
-    if len(sys.argv) == 2 and sys.argv[1] == "--mutation":
+    shard = len(sys.argv) == 6 and sys.argv[1] == "--mutation" and sys.argv[2] == "--shard" and sys.argv[4] == "--report"
+    if not (len(sys.argv) == 1 or shard or sys.argv[1:] == ["--mutation"] or (len(sys.argv) == 4 and sys.argv[1:3] == ["--mutation", "--record-killers"])):
+        raise SystemExit("Only --mutation [--shard I/N --report FILE | --record-killers FILE] is accepted; no gate bypass or AWS execution mode")
+    # A shard does not run the suite first: CI runs it in the offline suite job,
+    # and the shard's control runs the whole suite on the unmodified gate.
+    if not shard:
+        result = unittest.TextTestRunner(verbosity=2).run(suite())
+        print("Fixture negative checks:", FIXTURE_CHECKS)
+        print("R1 drift negative checks:", REVISION_NEGATIVES)
+        print("Test cases:", suite().countTestCases())
+        if not result.wasSuccessful():
+            sys.exit(1)
+    if sys.argv[1:] == ["--mutation"]:
         sys.exit(mutations())
-    if len(sys.argv) == 6 and sys.argv[1] == "--mutation" and sys.argv[2] == "--shard" and sys.argv[4] == "--report":
+    if len(sys.argv) == 4:
+        sys.exit(mutations(record=sys.argv[3]))
+    if shard:
         sys.exit(mutation_shard(*SHARDS.parse_shard(sys.argv[3]), sys.argv[5]))
-    if len(sys.argv) != 1:
-        raise SystemExit("Only --mutation [--shard I/N --report FILE] is accepted; no gate bypass or AWS execution mode")

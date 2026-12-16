@@ -195,6 +195,7 @@ Both sign-in paths run side by side behind feature flags that are off by default
   - Off needs `app.auth.cognito.enabled=true`; with both off no administrator could sign in, so the API refuses to start. A value Spring cannot read as a boolean also stops the start-up.
   - The order is: the Admin frontend's Cognito sign-in is checked on the Demo, then legacy `ADMIN` is turned off, then the Admin frontend flag is turned on for everyone.
 - **Rollback limits.** Existing users keep their password and can always return to legacy sign-in until P5. A user who registered through Cognito has no local password: if Cognito sign-in is turned off, that user cannot sign in until it is turned on again. Their orders and data stay keyed on `users.id` either way.
+- **`password_hash` stays nullable.** Flyway `V15__allow_users_without_password.sql` makes `users.password_hash` nullable, and Flyway migrations are not rolled back. Once a Cognito-only member exists, the column cannot return to `NOT NULL` without first deciding what happens to those rows; reverting the application does not undo V15, and the legacy sign-in keeps refusing a user without a hash.
 
 ## Consequences
 
