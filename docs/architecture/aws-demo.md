@@ -29,7 +29,7 @@ The target architecture for a real production service is a separate document, [P
 | ECS on EC2 Spot with the On-Demand cold standby | Applied |
 | Runtime automation (five workflows) | Applied. Scheduled production runs since 2026-12-07 |
 | Fixes for the five failed executions of 2026-12-08 (PR #115) | Applied at 18:08 JST on 2026-12-08 (0 added, 3 changed, 0 destroyed). The convergence plan at 19:39 reported `No changes` |
-| Amazon Cognito authentication | In progress: the IAM permissions Terraform needs are designed in a draft pull request. No Cognito resource exists; the API still uses its own JWT. The Demo definition is kept outside the root (`infra/terraform/demo/deferred/`) until the #138 runtime fix is applied |
+| Amazon Cognito authentication | In progress: the IAM permissions Terraform needs were applied on 2026-12-10 (the Access root convergence plan reports `No changes`) and allow no `CreateUserPool` outside the create window. The Demo definition is in the root but not applied: no Cognito resource exists, and the API still uses its own JWT |
 
 ## Architecture
 
