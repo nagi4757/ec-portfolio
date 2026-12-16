@@ -1017,7 +1017,9 @@ No state machine is started by hand and no rehearsal runs after this apply. The 
 - `scripts/runtime-asl.test.mjs` and `runtime-asl.mutation.mjs`: the five definitions against fixtures, with mutants of every write fence and the arming gate.
 - `scripts/ssm/ssm_test.py` and `scripts/runtime-iam.test.py`: the SSM documents and the runtime IAM documents.
 - `scripts/cold-standby-plan-gate.test.sh` and `cold-standby-plan-gate.mutation.sh`: the gate on synthetic plans and on mutants of each of its checks.
-  - In CI the mutants run in eight shards (`--shard I/8 --report FILE`, round robin over the fixed mutant list). `scripts/cold-standby-plan-gate.shards.py` accepts the run only with all eight reports from the same commit, each mutant reported once, every control passed and every mutant killed.
+  - In CI the mutants run in eight shards (`--shard I/8 --report FILE`, round robin over the fixed mutant list), side by side with the offline suite job; the mutation scope is a job of its own. Each mutant runs in a fresh fork of an untouched process: its recorded killer test alone first, and the whole suite, in a process that ran no mutant code, when that does not kill it. Each shard also runs the control, the whole suite on the unmodified gate. `scripts/cold-standby-plan-gate.shards.py` accepts the run only with all eight reports from the same commit, each mutant reported once, every control passed and every mutant killed.
+  - The recorded killers (`scripts/cold-standby-plan-gate.killers.json`) are the first failing test of each mutant when every mutant last ran the whole suite; `--mutation --record-killers FILE` writes them only when every mutant is killed. They only order the tests: only an assertion failure kills a mutant, so a killer that passes, errors or crashes leaves the verdict to the whole suite. A recorded killer that is no longer a test of the suite, or that fails alone on the unmodified gate, is not used; a mutant with no record runs the whole suite; a malformed record fails the run. `scripts/cold-standby-plan-gate.mutation.test.py` tests the runner on a synthetic gate and suite.
+  - Measured on 2026-12-15 with the same 650 mutants, one run each (main `666356e` push run 49362998238, PR #191 run 49455535766): the same 650 mutant IDs, none missing or duplicated, every per-mutant verdict identical; slowest shard 1974 → 166 s; cold standby path (first cold standby job start → last end) 36.4 → 3.1 min; runner time of the cold standby jobs 189.3 → 17.8 min.
   - `scripts/cold-standby-plan-gate.scope.sh` skips the mutants for a change whose every path is known not to be read by the gate or its suite. The Demo files it skips are listed one by one, so a new Demo file is unknown. Gate paths, unknown paths, schedules and manual runs run all of them. `scope.test.sh` checks the scope's gate list against what the exporter, the gate and the suite read (`scope.references.py`).
 
 ### Open points
@@ -1773,6 +1775,256 @@ Plan: 0 to add, 2 to change, 0 to destroy.
 
 A revert and an apply of the two definitions. The adoption's `adoptedAt` and `adopts` on the day item are not read by the previous definitions.
 
+## Phase 6C-5c: a holder refresh refused after the holder-loss prepare moved the mode (#152)
+
+On 2026-12-10 at 12:05, the fifth Spot interruption in production, the failover itself ran without a manual step: the P0 retry of P3-c1 associated the address with the On-Demand host. One `od-standby` run, a refresh of the leaving Spot holder, ended `FAILED` and alerted ([#152](https://github.com/nagi4757/ec-portfolio/issues/152)). This change ends that run `SUCCEEDED` when it can prove the race, and keeps every other case on its path to `Failed`. Applied on 2026-12-10 (P3-c2, see Apply).
+
+### What was observed
+
+From the executions' histories (times JST):
+
+| Time | Observed |
+| --- | --- |
+| 12:05:38.955 | `origin-guard` records the interruption notice on the Spot holder (`interruptionAt`) and starts the prepare |
+| 12:05:40.835 | an `od-standby` refresh of the holder reads the mode: `spot-active` |
+| 12:05:41.957 | the prepare moves the mode to `failover-prep`, starts the On-Demand host, and releases its lease for the boot wait at 12:05:44 |
+| 12:05:45.210 | the refresh takes the lease; its smoke on the leaving holder fails at 12:05:55.8. The address is still on the holder |
+| 12:05:55.9–12:05:57.2 | `RecordHealthFailure`, which writes only in `spot-active`, is cancelled three times, then `Failure`, the lease released, `FAILED` |
+
+Each cancellation had the cause `Transaction cancelled, please refer cancellation reasons for specific reasons [None, ConditionalCheckFailed, None, None] (Service: DynamoDb, Status Code: 400, Request ID: …) (SDK Attempt Count: 1)`. DynamoDB names one reason per item, in order: maintenance, mode, lease, instance record. Only the mode was refused.
+
+### The change
+
+`RecordHealthFailure` keeps its transaction, its `spot-active` condition, its retry and its catch-all. A new catch takes `DynamoDb.TransactionCanceledException` after the retries, keeps its error and cause, and passes them to `ClassifyRefreshConflict`. Only the exact observed cause, the mode alone refused, goes on; any other reasons (the lease, maintenance, a conflict, another number of items) and every other error go to `Failure` as before.
+
+Then five consistent reads (mode, maintenance, the target's instance record, the address, the lease) and `SupersededChoice`, which requires all of these:
+
+- the mode enabled, with this run's scope and approval (and arming in a rehearsal), and moved to `failover-prep` or `od-active`. `degraded`, `failback` and every other state are refused;
+- no maintenance;
+- the target's record, of the group, with its interruption notice (`interruptionAt`) or terminate hook (`terminatingAt`) recorded no later than now and under 10 minutes old;
+- the address with the target or the On-Demand host. Unassociated or another instance is refused;
+- the execution not redriven and inside its `writeUntil`;
+- the lease still this run's: owner, token, expiry past the write margin, `writeUntil`, `redriveCount` 0.
+
+The run then releases its own lease (the existing fenced release) and ends `refresh-superseded`. It records no failure: `healthFailures` only asks for a prepare from `spot-active`, and the failover that moved the mode already owns the holder. It writes no mode, calls no EC2, Auto Scaling or SSM API and asks for no prepare. A lease another run holds is never touched.
+
+`HealthFailureChoice` and `holder-leaving` are unchanged, interruption notice only. The new path also takes the terminate hook because `origin-guard` treats both as the holder's loss and starts the same prepare (`prepare-owns-failover` takes both too), and the path requires that the mode has already moved.
+
+The definition calls no new API (`dynamodb:getItem`, `ec2:DescribeAddresses` and `dynamodb:TransactWriteItems` are already used by `od-standby`). `scripts/runtime-iam.test.py` passes with no IAM change. Only `od-standby` changes.
+
+### Tests
+
+- `scripts/runtime-asl.test.mjs`: 580 tests (555 before). The mock's cancelled transaction now names one reason per item in the observed cause format. The new tests are the 12-10 replay, the same race with the promotion done (`od-active`, the address on the On-Demand host), with a terminate hook and with a notice just under 10 minutes old, 20 refusals and a static test. The refusals cover the lease refused, alone or with the mode, maintenance with the mode, a conflict, another reason list, another error, a disarm, another approval, `degraded`, `failback`, no notice, a stale or future notice, another group, a third or no address holder, maintenance or another lease after the refusal, past `writeUntil` and a redrive. In each the run fails, nothing is recorded, no prepare is asked, and the fresh reads are reached only on the mode-alone refusal.
+- `scripts/runtime-asl.mutation.mjs`: 1124/1124 killed (1104 before). 12 were written for this change: any cancellation or any reasons classified, `degraded` accepted, the notice, its age or its time unchecked, another group or any address holder accepted (an unassociated one included), the release skipped, the failure recorded, the retry removed. The other 8 are the generic transaction mutants of the new release. The arming, approval, maintenance, lease, `writeUntil` and redrive checks of `SupersededChoice` are repeated by the fenced release, so removing one alone still ends `Failed`; the replay tests above cover them.
+- `scripts/cold-standby-plan-test.py`: 226 tests (214 on main). The P3-c1 transition is judged on the source without this change, this change's anchors are pinned, `p3c1` refuses its plan, and the `p3c2` mode below is checked on synthetic plans and on mutants of each of its checks (531 mutants, 502 on main).
+
+### Plan delta
+
+Expected, not from a real plan:
+
+```
+Plan: 0 to add, 1 to change, 0 to destroy.
+```
+
+`aws_sfn_state_machine.runtime["od_standby"]`, in place, in `definition` only.
+
+### Plan gate (`p3c2`)
+
+```bash
+scripts/cold-standby-plan-gate.sh p3c2 "$PRIVATE_DIR/p3c2.tfplan" "$PRIVATE_DIR/p3c2.plan.json" <sha256 of the 12-digit account id> <desired image SHA>@<its version>
+scripts/cold-standby-plan-gate.sh verify "$PRIVATE_DIR/p3c2.tfplan" <saved_plan_sha256> <source_commit>
+```
+
+The mode accepts only the following plan, and the other modes are unchanged:
+
+- exactly one in-place update, `aws_sfn_state_machine.runtime["od_standby"]`, in `definition` only;
+- the new definition is the reviewed source;
+- the stored definition is the one P3-c1 applied: the reviewed source without the nine new states and without the new catch of `RecordHealthFailure`. Nothing else may differ;
+- the new content, as the gate itself reads it: the five reads call only `dynamodb:getItem` and `ec2:DescribeAddresses`, with the usual bounded retry, and fail closed; the classifier takes only the reviewed cancellation, and `SupersededChoice` fails anything it does not match; the release is the existing fenced release (`Release`: the same arguments, retry, catch and timeout) followed by `RefreshSuperseded`; `RecordHealthFailure` keeps its catch-all after the new catch;
+- the state P3-c1 left: the other four definitions, the documents and the P3-c0 grants match the reviewed source, with one EIP writer; the legacy schedules at the production values, the new schedules and rules on, the backstop, and `desired_capacity` owned by the runtime;
+- every other resource and output no-op, IAM, Scheduler, the group, ECS, the address and RDS included;
+- no drift beyond the existing allow-list, except the `version` of the desired image parameter, with the rule and the read-back argument of `p3c1`.
+
+The gate compares the definitions with the source rendered at run time, not with fixed digests, because the account and the ARNs differ from the fixture. The tests pin the digests of the fixture rendering instead: the stored definition is P3-c1's (`af475188…`), the new one this change's (`f62eac3d…`).
+
+After the apply, the state holds this definition, and `cognito` and the later modes take it as the reviewed source. No mode pins the previous definition, so none of them needs a change.
+
+### Apply
+
+A credentialed saved plan with the Plan role, `p3c2` above, `verify` right before the apply, then the apply and a convergence plan (`No changes`). Each step needs its own approval. The other modes refuse this plan: `p3c1` (exact updates) and `cognito` (the stored `od_standby` is not the source).
+
+Applied on 2026-12-10: the saved plan from main `bd338ff` passed `p3c2`, the apply at 20:40 JST updated `od_standby` only (0 / 1 / 0), and the convergence plan at 21:40 JST was `No changes`. The state compare after the apply also saw the computed `revision_id` change with the definition, equal to the live `revisionId`; later compares allow exactly that on the updated machines. The new path has not run in production yet ([#152](https://github.com/nagi4757/ec-portfolio/issues/152) stays open).
+
+### Not verified
+
+- In production. It needs another interruption whose holder refresh races the prepare; no interruption is forced.
+- The cause format comes from one execution of 2026-12-10 (its three attempts of this transaction). Any other format fails closed, as before.
+- A race while the address is between hosts (unassociated) still ends `Failed`.
+- The refresh smoke still runs on the leaving holder after the mode moved (`FenceRefreshSpotSmoke` accepts every mode); unchanged here.
+
+### Rollback
+
+A revert and an apply of `od_standby`. No new item or attribute is written.
+
+## Phase 6C-5c P3-c3: the Spot launch loop breaker (#154)
+
+The loop breaker of `od-standby` (`CooldownPath` → `RecordCooldown` → `CoolSpot`) scaled in Spot hosts that had launched and passed their checks, three times on 2026-12-10 and once on 2026-12-09, and resumed later than intended ([#154](https://github.com/nagi4757/ec-portfolio/issues/154)). The service stayed on the On-Demand host each time, with no manual step; the cost was a longer On-Demand day, more Spot launches and a later failback. This change, to `origin-guard` and `od-standby`, keeps the loop breaker for real launch failures and stops it from removing a healthy Spot. Code only: P3-c3 below applies it, with its own approvals.
+
+### What was observed
+
+From the group's activity, the executions' histories and the day item (times JST):
+
+| Day | Observed |
+| --- | --- |
+| 12-09 | 3 launch failures (capacity), a success at 13:24:32; `CoolSpot` at 14:00:13; `ResumeSpot` at 15:30:20, 90 minutes later. The day was at `starts=3`, so no failback could follow, and the resumed Spot ran unused until day-close (22:00) |
+| 12-10 12:30 | 5 failures, then a success at 12:11:10; `launchCount=6` counted all six. `CoolSpot` at 12:30:17. The 13:30 tick evaluated `Supervision` 0.5 s before `cooldownUntil` (13:30:09), so `ResumeSpot` waited for 14:00 |
+| 12-10 15:00 | after the resume, a failure, an InService Spot interrupted at 14:28, and its replacement (`launchCount=3`). `CoolSpot` at 15:00:14 took the replacement, which had no interruption notice; the window would have expired 128 ms later. Resumed at 16:30 |
+| 12-10 17:00 | after the resume, an interruption at 16:38 and 5 failures before the replacement; `CoolSpot` took the replacement again |
+
+Four causes: `launchCount` counted successful launches as failures; `CooldownPath` ran before `SelectFailback` and scaled in a healthy Spot; `cooldownUntil` was written a few seconds after the tick read it, so 60 minutes always became 90; and `ResumePath` ignored the daily caps.
+
+### The change
+
+- **A. Real failures only.** `origin-guard` keeps `launchWindowStart`, `launchCount` and `abandonCount` as before and adds, through a new `LaunchTally` Pass state before the same fenced `RecordLaunchDay`: `launchFailureTimes` (the failures after the latest success, the newest ten), `launchFailures` (their count), `launchFailuresSince` (the latest success or resume), `launchSuccesses` in the window, and `lastLaunchFailureAt` / `lastLaunchEventAt`. Event times are the validated `scheduledTime` (the event's own time), capped at the run's time. A success resets the failures; a failure older than a recorded success is not counted, and a success older than a recorded failure does not reset it, so late events change nothing. A redelivered event is refused by its `run#` item, as before.
+- **The cooldown condition.** `launchFailures>=3`, `abandonCount>=2` (unchanged), or churn: `launchSuccesses>=3` in the window. `launchCount` alone no longer triggers it.
+- **B. A 50-minute readiness grace.** `od-standby` reads the instance record of the one InService and Healthy instance (`ReadCandidateRecord`, read only). The cooldown does not take that instance while all of these hold: it is the only one, `running`, a Spot of the Spot instance profile; its `firstInServiceAt` is under 50 minutes old; no interruption notice or terminate hook, no rebalance in the last 30 minutes; no standby hold; a failback is still possible (`starts<3`, `failbacks<2`, the failback ban passed, before 21:00, `odDeadline` ahead). The grace is not a delay: `SelectFailback` and its 15-minute settle are evaluated as before, so the failback runs at the first tick that allows it. After 50 minutes, or once a failed failback sets `failbackBanUntil`, the cooldown takes the Spot as before, so a Spot that never becomes ready does not wait forever. A Spot that no tick has observed yet (no record, or a record of signals only) is held from its `LaunchTime` instead, which is never later than `firstInServiceAt`: the grace is not extended, and it ends 50 minutes after the launch even if the record is never written. Every other condition is the same, so a missing record alone protects nothing. A read error of the record fails the run; it is never taken for a missing record.
+- **The decision again under the lease (R1/R2).** `Supervision` decides on reads taken before the lease, and the cooldown run may wait up to 120 seconds for it (`BootstrapBusy`), so a launch can complete in between: the Spot turns InService after the reads, or its success is tallied while the run waits. Once the lease is held, the cooldown path reads the day, the standby hold, the mode, the group, its instances and the candidate record again (`ReadCooldownDay` … `ReadCooldownRecord`, consistent reads, failing closed), and `CooldownRecheck` evaluates the same condition on them. When it no longer holds, the run releases its lease and ends `cooldown-superseded` (`CooldownSuperseded`, `SUCCEEDED`) with nothing written. The cooldown end is computed from the day read under the lease. Every run that writes the day item holds the lease, so the day cannot change between that read and `RecordCooldown`; no conditional update is added.
+- **C. No resume without a failback.** `ResumePath` also requires the daily caps and the failback ban to allow a failback. Otherwise the cooldown stays and day-close ends the day.
+- **D3. The cooldown ends 60 minutes after the last real failure** (`lastLaunchFailureAt`; the last launch event for churn), not 60 minutes after it is written; the first tick after that resumes. No fixed correction is subtracted. `ResetCooldown` also clears the failures and successes and moves `launchFailuresSince` to the resume.
+
+Kept as they were: the lease and every fence, maintenance, `writeUntil`, the redrive limit, `CooldownReIpGate` and the real EIP holder (the cooldown runs only in `od-active`), the daily caps, `odDeadline`, `failbackBanUntil`, the P0/P1 handling of P3-c1 and the refresh-superseded path of P3-c2.
+
+**State compatibility.** The new attributes are on the existing day item. A missing one reads as 0: an old item with `launchCount=6` alone does not cool down, an old `abandonCount=2` still does, and the first event on an old item counts from zero. No item is migrated.
+
+The definitions call no new API (`dynamodb:getItem` and `dynamodb:TransactWriteItems` are already used). `scripts/runtime-iam.test.py` passes with no IAM change.
+
+### Tests
+
+- `scripts/runtime-asl.test.mjs`: 660 tests (580 before). The replays of 12-10 12:30, 15:00 and 17:00 keep the Spot and fail back at the 13:30, 15:30 and 17:30 ticks; the 12-09 replay neither cools down nor resumes nor fails back. Also: real failures only (the cooldown, then the resume at 13:30, where the previous definitions resume at 14:00 with the observed drift), a success resetting the failures, a redelivered event, out-of-order events, the window expiry, the newest ten, churn with and without a Spot in its grace, abandons, the grace edges (49:59 / 50:00) and every grace condition unmet, a failed readiness (the ban ends the protection), no resume at `starts=3`, `failbacks=2` or during a ban, the D3 boundary, the reset, old day items, `od-active` only, a foreign lease, and the writes and reads of the new states. For R1/R2: the tick with the Spot InService before it, between the two reads, and during the lease wait (with and without its success tallied); the mode, the address, the standby hold, an interruption notice and a fourth failure changing during the wait; a change after the reads under the lease (the residual below); a record read error before and under the lease; a record that is never written (kept until `LaunchTime` + 50 minutes, not longer); a signal-only record; and that every day writer holds the lease. The event-order and grace checks of the pre-merge review run as tests too: a failure and a success in the same second, an old failure after a success, an old success after failures, late events in a new window (failures, churn and abandons, counted in the window they are processed in, as `launchCount` and `abandonCount` always were), a cooldown end already past, stale failures after the resume, abandons a success does not clear, a lost success around the On-Demand minimum run time, and the limit below.
+- `scripts/runtime-asl.mutation.mjs`: 1178/1178 killed (1124 before). 46 were written for this change: each tally rule, each cooldown trigger, the grace, its length, its record read and each of its conditions, the resume caps, D3, each reset attribute, the grace of an unobserved Spot and its bound, the recheck and each of its reads, the cooldown end on the day read under the lease, the release and the outcome of a superseded cooldown, and both record reads failing closed. The new release transaction adds 8 to the generic lease and arming families. The `odDeadline` condition of the grace is not mutated alone: `BootstrapStop` is evaluated first and stops the On-Demand host once it has passed.
+- `scripts/cold-standby-plan-test.py`: 236 tests (226 on main). The P3-c1 and P3-c2 transitions are judged on the source without this change, this change's anchors are pinned, and the `p3c3` mode below is checked on synthetic plans and on mutants of each of its checks (585 mutants, 531 on main).
+
+### Plan delta
+
+Expected, not from a real plan:
+
+```
+Plan: 0 to add, 2 to change, 0 to destroy.
+```
+
+`aws_sfn_state_machine.runtime["origin_guard"]` and `["od_standby"]`, in place, in `definition` only.
+
+### Plan gate (`p3c3`)
+
+```bash
+scripts/cold-standby-plan-gate.sh p3c3 "$PRIVATE_DIR/p3c3.tfplan" "$PRIVATE_DIR/p3c3.plan.json" <sha256 of the 12-digit account id> <desired image SHA>@<its version>
+scripts/cold-standby-plan-gate.sh verify "$PRIVATE_DIR/p3c3.tfplan" <saved_plan_sha256> <source_commit>
+```
+
+The mode accepts only the following plan, and the other modes are unchanged:
+
+- exactly two in-place updates, `aws_sfn_state_machine.runtime["origin_guard"]` and `["od_standby"]`, each in `definition` only;
+- each new definition is the reviewed source;
+- each stored definition is the one P3-c2 left: the reviewed source without `LaunchTally`, `ReadCandidateRecord` and the states of the decision under the lease (`ReadCooldownDay`, `ReadCooldownHold`, `ReadCooldownMode`, `ReadCooldownRecord`, `CooldownRecheck`, `ReleaseCooldownSuperseded`, `CooldownSuperseded`), with the previous `ReadLaunchDay`, `ReadHold`, `PathChoice` (cooldown) and `ReadCooldownInstances` edges, day update of `RecordLaunchDay`, `ResumePath` and `CooldownPath` conditions, `cooldownUntil` and `ResetCooldown`. Each before and after is written out in the gate; nothing else may differ;
+- the new content, as the gate itself reads it: `LaunchTally` is a Pass that only assigns the tally; `ReadCandidateRecord` and the four control table reads under the lease are consistent `dynamodb:getItem` reads of the control table with the usual bounded retry, and fail closed, in the reviewed order around the group and instance reads; `CooldownRecheck` is the reviewed cooldown condition on the reads under the lease, and otherwise goes to a release identical to `Release` and to `cooldown-superseded`; the day updates and the conditions are the reviewed ones, and the cooldown names the Spot instance profile that `FailbackIdentity` names;
+- the state P3-c2 left: the other three definitions, the documents and the P3-c0 grants match the reviewed source, with one EIP writer; the legacy schedules at the production values, the new schedules and rules on, the backstop, and `desired_capacity` owned by the runtime;
+- every other resource and output no-op, IAM, Scheduler, the group, ECS, the address and RDS included;
+- no drift beyond the existing allow-list, except the `version` of the desired image parameter, with the rule and the read-back argument of `p3c1`.
+
+The tests pin the digests of the fixture rendering: the stored definitions are those of main (`37f5defe…` and `f62eac3d…`), the new ones this change's (`fa65e62e…` and `3f81c4e5…`). The other modes refuse this plan: `p3c2` and `cognito` (a stored definition is not the source) and `p3c1` (the added states).
+
+### Apply
+
+A credentialed saved plan with the Plan role, `p3c3` above, `verify` right before the apply, then the apply and a convergence plan (`No changes`). Each step needs its own approval. After the merge, every other mode that requires the stored definitions to be the source, `cognito` included, refuses a plan from main until P3-c3 is applied. After the apply, the state compare allows a new `revision_id` on the two machines only, equal to the live `revisionId`.
+
+The saved plan step also sends the two final rendered definitions of the plan (from the plan JSON the gate read, each bound to its digest) to `ValidateStateMachineDefinition` with the Plan role: type `STANDARD`, diagnostics down to `WARNING`. It requires `result` `OK` and no diagnostic, and stops on a `FAIL`, an `ERROR` or a `WARNING`, a truncated list, an AccessDenied (not retried), or an API or parse error; a warning is reviewed before any `verify` or apply. The AWS provider already calls this API while it plans a state machine (the Plan grant is in the [access README](../access/README.md)); the step keeps the result, warnings included, as evidence of the saved plan, and the apply checks it for the definitions it pins. The API checks a definition, not an evaluation: it replaces neither the JSONata tests above nor reading the first executions after the apply.
+
+**A partial apply.** The two updates are instances of one `for_each` resource with no dependency between them, so Terraform updates them concurrently, in no guaranteed order; no `depends_on` is added for this. If the apply ends with only one of them updated, the run is a STOP and nothing is applied again automatically. The state and the live definitions are read with the Plan role to find which one changed, and the next step is approved on its own. The new `origin_guard` with the previous `od_standby` writes attributes the previous definition ignores, so the loop breaker is the one of main. The previous `origin_guard` with the new `od_standby` records no failures and no successes, so only `abandonCount>=2` can start a cooldown until `origin_guard` is updated; it is the combination to close first. The `p3c3` gate refuses a plan with one update, so completing either one needs its own reviewed plan check.
+
+### Not verified
+
+- In production. It needs Spot launch failures or churn during an On-Demand day; none is forced.
+- A Spot that turns InService after the reads under the lease, a few hundred milliseconds before `CoolSpot`, is still scaled in: Auto Scaling has no conditional desired capacity. The cooldown is then the one those reads justify, and the next tick after it resumes. Before this change the same window was the whole decision, up to the lease wait.
+- After the grace, a supervise inside a launch window that is still current cools a healthy Spot down before `SelectFailback`. In `od-active` the supervise runs at the 30-minute ticks, the grace starts at the tick that observes the Spot, and the window starts before that, so the first tick after the grace finds the window expired; only a supervise between the ticks (a manual run, or an event that starts one) can meet it. A Spot whose record is never written is held from its `LaunchTime` only, and a tick after that bound can meet a current window: that is the bound working. It is shown by a test and not changed: the grace is not lengthened.
+- The window of `launchCount`, `abandonCount` and `launchSuccesses` is still a fixed 60 minutes from its start.
+- The tally and the conditions are evaluated with the vendored JSONata 2.0.6 in the tests; Step Functions implements JSONata on the same 2.0.6 specification. `$sort`, `$join` and the range index of the tally run in Step Functions for the first time. The saved plan step validates both definitions with `ValidateStateMachineDefinition`; that checks the definition, not an evaluation, so the first executions after the apply are read for `States.QueryEvaluationError`. `launchFailureTimes` is written as an empty string after a reset or a success.
+
+### Rollback
+
+A revert and an apply of the two definitions. The previous definitions do not read the new attributes; an item they leave behind is ignored.
+
+## #155 Stage 1: two Spot instance types in the same subnet (code only)
+
+The Spot group draws from one capacity pool, `t3a.medium` in ap-northeast-1a. After the interruptions of 2026-12-09 and 12-10 the replacement Spot failed to launch for lack of capacity, three times on 12-09 (13:24) and five times on 12-10 (12:08–12:10), with `There is no Spot capacity available that matches your request.` Stage 1 of [#155](https://github.com/nagi4757/ec-portfolio/issues/155) adds a second pool in the same subnet; Stage 2 (another Availability Zone) is not part of it. Code only: not applied.
+
+### The change
+
+- `aws_launch_template.ecs_spot`: `instance_market_options` removed. A group with a MixedInstancesPolicy refuses a launch template that requests Spot itself; the group requests Spot instead. Nothing else in the template changes (AMI, user data, IMDS, CPU credits, instance profile, EBS, network interface, tags). `instance_type` stays `t3a.medium`; the group overrides it.
+- `aws_autoscaling_group.ecs_spot`: the `launch_template` block becomes a `mixed_instances_policy`:
+  - `launch_template_specification`: the same template, `version = latest_version` (a number, never `$Latest`, as before);
+  - `override`: `t3a.medium` and `t3.medium`, no weights;
+  - `instances_distribution`: `on_demand_base_capacity = 0`, `on_demand_percentage_above_base_capacity = 0`, `spot_allocation_strategy = "price-capacity-optimized"`, and no `spot_max_price`, so the Spot price is capped at the On-Demand rate as before.
+- Unchanged: the subnet and Availability Zone, min 0 / max 2, `capacity_rebalance = false`, the health check, the tags, the lifecycle hook, `ignore_changes = [desired_capacity]`, no `instance_refresh`, the On-Demand cold standby (`t3a.medium`), the runtime definitions, IAM and ECS.
+
+`t3.medium` (Intel) and `t3a.medium` (AMD) are both x86_64 with 2 vCPU and 4 GiB and the same ENI and IP limits; the same AMI, user data and DAEMON service run on both. The runtime reads no instance type, launch template or Availability Zone. It reads the group's size, `CapacityRebalance` and InService count, and each instance's `InstanceLifecycle` (`spot` only), instance profile and state. With 0% On-Demand every instance the group launches is Spot.
+
+`price-capacity-optimized` takes the pools with the most spare capacity for the instances requested, then the cheaper of them. In ap-northeast-1a the two pools differed by about 0.001 USD/h from 2026-12-03 to 12-10, `t3.medium` being the cheaper (`describe-spot-price-history`).
+
+### Tests
+
+- `scripts/cold-standby-plan-test.py`: 255 tests. `SpotMixedTests` checks the `spot-mixed` mode below, one violation at a time, on the group as the real saved plan of 2026-12-15 planned it (`fixtures/terraform116-provider662-spot-mixed-group.json`, a masked projection of that group only), and reads `compute_spot.tf` to check that the source is the contract the gate holds. The mode's checks are mutated with the others (650 mutants: 37 checks of the mode and 28 scope mutants among them).
+- `terraform fmt` and `terraform validate` (without a backend).
+
+### Plan delta
+
+The real saved plan of 2026-12-15 02:25 JST (main 629d617; refused by the gate as first merged, see Not verified, and not applied):
+
+```
+Plan: 0 to add, 2 to change, 0 to destroy.
+```
+
+`aws_launch_template.ecs_spot` (a new version, 5 to 6, without `instance_market_options`) and `aws_autoscaling_group.ecs_spot` (`mixed_instances_policy` from none to the policy), both in place, and the output `ecs_spot_launch_template_version`. No instance is launched or replaced: the group has no instance refresh, and the workflows own its desired capacity.
+
+### Plan gate (`spot-mixed`)
+
+```bash
+scripts/cold-standby-plan-gate.sh spot-mixed "$PRIVATE_DIR/spot-mixed.tfplan" "$PRIVATE_DIR/spot-mixed.plan.json" <sha256 of the 12-digit account id> <desired image SHA>@<its version>
+scripts/cold-standby-plan-gate.sh verify "$PRIVATE_DIR/spot-mixed.tfplan" <saved_plan_sha256> <source_commit>
+```
+
+The mode accepts only the following plan, and the other modes are unchanged:
+
+- exactly two in-place updates, the template and the group;
+- the template: `instance_market_options` from `[{market_type = "spot"}]` to none, and the version from 5 to unknown; nothing else, and only the version unknown;
+- the group: only `mixed_instances_policy` changes, from none to exactly the policy above. `launch_template` (the same template, version `"5"`) stays in the plan exactly as refreshed: AWS provider 6.62.0 keeps it Optional + Computed and sends `LaunchTemplate` only when it changes, and the source the plan was made from (its `configuration`) sets no top-level `launch_template` and names the template by its id and `latest_version` in the policy. The policy: the two types in that order, no weight, no per-type template or requirements, 0 / 0 On-Demand, `price-capacity-optimized`, no max price, the same template id. The template version in it is unknown. Three settings AWS fills are each unknown, null (as the real plan showed the first and the third) or the one value AWS gives them (`on_demand_allocation_strategy` `prioritized`, `spot_instance_pools` 0, the template name). Unset settings may be null, empty or `[]`. The refreshed group is min 0, max 2, rebalance off, with no instance refresh, and nothing else changes;
+- the template version output updates with the template; every other output no-op;
+- the state P3-c3 left: every definition, document and P3-c0 grant the reviewed source, the P3-c state, and `desired_capacity` owned by the runtime;
+- made at rest, after day-close: the refreshed group 0 / 0 / 2 and kept at 0 by the update, the API service (`DAEMON`) at 0, the On-Demand host and RDS `stopped`;
+- the runtime's night drift of the two capacities it owns, this mode only: the group's `desired_capacity` and the API service's `desired_count`, each optional, each one entry, an update with no unknown, bound to the refreshed state, and that one field from 1 to 0. The state P3-c3 left recorded the daytime posture (1 and 1), and the real night plan of 2026-12-07 22:38 JST showed both. They are checked first and then taken out; every other drift goes to the shared check unchanged;
+- every other resource no-op, and no drift beyond the existing allow-list, except the `version` of the desired image parameter, with the rule and the read-back argument of `p3c1`.
+
+The shared allow-list is unchanged, and no other mode takes the night drift (`cognito` and `p3c3` refuse it, tested). The other modes refuse this plan, and this mode refuses a plan made before P3-c3 is applied. After the merge, every mode refuses a plan from main until this change is applied, `cognito` included.
+
+### Apply
+
+At rest, after day-close (desired capacity 0, no Spot running): a credentialed saved plan with the Plan role, `spot-mixed`, `verify` right before the apply, the apply and a convergence plan (`No changes`), each with its own approval. The next day-open launches from the new settings. No IAM change is expected: the Apply role already updates this group (`autoscaling:UpdateAutoScalingGroup` on its ARN), creates the template version (tag condition) and has `ec2:RunInstances` with no instance type condition ([access README](../access/README.md)). Auto Scaling checks the launch when the group is updated; that is not verified before the apply.
+
+The gate reads the plan only. The run checks the live runtime right before each step as well, and both must hold: mode `off`, that night's day-close `SUCCEEDED`, the group 0 / 0 / 2 with no instance, no running or pending ECS task, the On-Demand host and RDS stopped, no runtime lock or maintenance, no running workflow. Each step starts in a window clear of the hourly 22:15-06:15 backstop and On-Demand stop actions.
+
+After the apply the state records the at-rest posture, so a later daytime plan of any mode shows the two capacities from 0 to 1 and is refused. Plans that follow are made at rest too, until a design for this is agreed (a separate task).
+
+### Not verified
+
+- The plan representation is now from a real plan: the saved plan of 2026-12-15 02:25 JST was refused by the gate as first merged (`SPOTMIX group changed fields`: it expected `launch_template` to become none, and the three settings AWS fills unknown), the run stopped there, and the gate was corrected to that plan. Not verified yet: the refresh after the apply. The provider reads `launch_template` as none when AWS returns no top-level `LaunchTemplate`, so the state is expected to hold the policy only and the convergence plan `No changes`; the apply run checks both.
+- That AWS accepts the update with the Apply role.
+- A launch of either type, `InstanceLifecycle=spot`, readiness and the move of the origin address, on the first day-open after the apply; which type is launched and any launch failure are observed then.
+- The JVM performance of `t3.medium` against `t3a.medium` (not measured).
+- A capacity shortage of the whole Availability Zone: both pools are in ap-northeast-1a (Stage 2).
+
+### Rollback
+
+A revert and an apply after day-close: the template requests Spot again (a new version) and the group returns to its `launch_template` block, both in place. `spot-mixed` does not accept that plan; the rollback plan needs its own reviewed check.
+
 ## Cognito user pool (code only)
 
 `deferred/cognito.tf` defines the Amazon Cognito user pool that Store and Admin sign-in
@@ -1813,10 +2065,11 @@ restores them before the steps under Apply.
   with the password and TOTP. The API is to reject those tokens by `scope` and
   `client_id` (ADR-002).
 - MFA is required for every user while the first checks run (TOTP only; SMS and
-  email MFA need SNS or SES, which are not granted). `CreateUserPool`,
-  `UpdateUserPool` and `SetUserPoolMfaConfig` are all in the existing grants, so
-  no grant changes. Administrator rights are enabled only after TOTP and a
-  second sign-in with it are confirmed (ADR-002).
+  email MFA need SNS or SES, which are not granted). `CreateUserPool` (in the
+  create document, so only during the create window), `UpdateUserPool` and
+  `SetUserPoolMfaConfig` are all in the reviewed grants, so no grant changes.
+  Administrator rights are enabled only after TOTP and a second sign-in with it
+  are confirmed (ADR-002).
 
 - Grants: only what `ECPortfolioTerraformApplyCognito` and the Plan read allow
   ([Cognito user pool permissions](../access/README.md#cognito-user-pool-permissions)).
@@ -1866,6 +2119,73 @@ the pool exists.
 - That the prefix `ec-portfolio-demo` is free (checked right before the window).
 - Everything the Access root lists as not verified for the grants themselves.
 
+### Plan gate (`cognito`)
+
+```bash
+scripts/cold-standby-plan-gate.sh cognito "$PRIVATE_DIR/cognito.tfplan" "$PRIVATE_DIR/cognito.plan.json" <sha256 of the 12-digit account id> <desired image SHA>@<its version>
+scripts/cold-standby-plan-gate.sh verify "$PRIVATE_DIR/cognito.tfplan" <saved_plan_sha256> <source_commit>
+```
+
+The saved plan of step 4 of the Access root's order goes through this mode
+before its review. The mode accepts only the following plan, and the other
+modes are unchanged:
+
+- the checks every mode makes: PG0 (the saved plan and its JSON, the source
+  commit, the account, the provider configuration with the us-east-1 alias
+  only on the ACM blocks), the runtime definitions, documents and grants
+  against the reviewed source, the fencing, the EIP writer and the arming;
+- the state P3-c1 left, read as `p3c1` reads it: the legacy schedules at the
+  production values, the new schedules and rules on, the backstop,
+  `desired_capacity` owned by the runtime;
+- exactly the seven creates above, each new: not in the state, not imported
+  or moved, from the `aws` provider, with `for_each` only on the clients
+  (`local.cognito_app_clients`) and the brandings (the clients). No Cognito
+  resource or data source is in the state before;
+- the known values of each create equal the reviewed ones as a whole: the
+  Essentials tier, deletion protection `ACTIVE`, email as the sign-in name,
+  MFA `ON` with TOTP only, no self sign-up, the password policy, the clients'
+  code grant, scopes, `ALLOW_USER_AUTH` alone, refresh token rotation, token
+  lifetimes and URLs, the domain prefix and managed login version, the
+  `admin` group, and the `Project` / `Environment` / `Owner` tags (the owner
+  from its variable);
+- the unknown values of each create are exactly the reviewed set: what only
+  AWS assigns (IDs, ARNs, the endpoint, dates, the domain's CloudFront
+  values, the settings the client defaults) and the pool and client IDs the
+  other creates take, whose references the configuration must name. Any
+  other unknown value is refused; no resource is allowed unknown as a whole;
+- every existing resource no-op with the values in the state, every existing
+  output unchanged, and exactly the four outputs above added:
+  `cognito_managed_login_url` known, `cognito_issuer`,
+  `cognito_user_pool_id` and `cognito_app_client_ids` from the pool and the
+  clients;
+- no drift beyond the allow-list, but the `version` of the desired image
+  parameter, with the rule and the read-back argument of `p3c1`.
+
+**The source.** `prevent_destroy` and the precondition are not in the plan
+JSON. The mode runs the checks of `scripts/cognito.test.py` on the source of
+the plan's commit and refuses if any fails. That script also names where
+`cognito.tf` is (in `deferred/` until it returns to the root), so the mode
+does not change when the file moves.
+
+**Where the unknown set comes from.** Not from a real plan.
+`scripts/fixtures/provider662-cognito-create.json` is the Cognito part of an
+offline plan of `cognito.tf` and `outputs.tf` with provider 6.62.0 and
+Terraform 1.16.0: fake credentials, no backend, no state, no network. The
+credentialed plan of step 4 is the first real one. If its unknown set or
+planned values differ, the gate refuses it; that is a STOP, and the set is
+widened only in a reviewed change, never to let a plan through. The values
+AWS assigns are known only after the apply, from the read-back.
+
+`scripts/cold-standby-plan-test.py` (`CognitoTests`) checks the mode on that
+fixture: the exact plan passes, also with the allowed drifts; each of these
+is refused: a create added or missing, an existing resource changed,
+replaced or destroyed, an existing output changed, a change to the security
+settings, the URLs or the token lifetimes, an unexpected unknown value, a
+provider alias outside the ACM blocks, a source that breaks
+`scripts/cognito.test.py`, a drift outside the allow-list, and a P3-c1 plan.
+Each check of the mode and 23 scope mutants are killed (502 mutants, 461
+before).
+
 ### Tests
 
 `scripts/cognito.test.py` (CI: "Test the Cognito user pool configuration")
@@ -1885,6 +2205,26 @@ Until an application uses the pool, nothing depends on it: a revert removes it
 from the code, and the plan then fails on `prevent_destroy` instead of deleting
 it. An unused pool costs nothing. Deleting it needs deletion protection turned
 off and the administrator's own access, with its own approval.
+
+## Plan gate: the runtime posture (#161)
+
+Two capacities belong to the runtime, not to Terraform, which ignores them after the create: the Spot group's `desired_capacity` and the API service's `desired_count` (`DAEMON`). The state keeps the values of the last apply, so a plan made in the other posture refreshes them as drift: 1 → 0 in a plan at rest (after `day-close`) against a daytime apply, as on 2026-12-07 at 22:38 JST, and 0 → 1 in a daytime plan against an apply at rest, as on 2026-12-07 at 12:38 and 2026-12-08 at 09:15 JST. No mode accepts either, so after an apply at rest (#155 Stage 1), every daytime plan is refused with `PG4 unexpected drift` ([#161](https://github.com/nagi4757/ec-portfolio/issues/161)).
+
+Every mode but `verify` takes `--runtime-posture day|rest` right after the mode:
+
+```bash
+scripts/cold-standby-plan-gate.sh cognito --runtime-posture day "$PRIVATE_DIR/cognito.tfplan" "$PRIVATE_DIR/cognito.plan.json" <sha256 of the 12-digit account id> <desired image SHA>@<its version>
+```
+
+Before the mode judges the plan, the gate takes out the drift of those two capacities, and only when each of these holds:
+
+- `day` accepts exactly 0 → 1 and `rest` exactly 1 → 0, of `desired_capacity` on `aws_autoscaling_group.ecs_spot` and of `desired_count` on `aws_ecs_service.api`. Any other value, the other direction, or a second entry for one of them is refused (`POSTURE drift …`).
+- the drift is an update with no unknown, import or move, in that one field alone, bound to the refreshed state, and the planned change of that resource is a no-op. A plan that changes the resource itself is refused.
+- every other drift stays in the plan, and the mode judges it as before; the shared allow-list is unchanged.
+
+Without the option, every mode judges exactly as before, and its output is unchanged. With it, the output records `runtime_posture`. The posture is what the operator states about the moment of the plan; the gate checks only that the drift matches it, not the time of day or the state of the hosts, which each mode checks where it needs them. `spot-mixed` (#155 Stage 1) is made at rest and takes out the night drift of the same two capacities itself, so it judges its plan without the option; with `rest`, the posture refuses the group's drift, because that plan updates the group.
+
+Tests (`scripts/cold-standby-plan-test.py`, 265 tests, 255 on main): in each of the 15 modes other than `spot-mixed`, a plan refreshed in a posture with no drift is judged as before, and the same plan with the drift of an apply in the other posture is judged exactly the same with the matching posture, refused without one (`PG4 unexpected drift` where the plan otherwise passes) and refused with the other one; the Cognito daytime plan after an apply at rest (the case of #161); each refused value, field, shape and binding; the command line. Mutants: each of the 6 `POSTURE` checks, and 12 for the direction, the values, the field, the binding, the order in the gate, the output and the command line: 18/18 killed.
 
 ## Local validation
 

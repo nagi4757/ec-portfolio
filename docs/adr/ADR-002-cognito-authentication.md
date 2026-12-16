@@ -200,6 +200,7 @@ Both sign-in paths run side by side behind feature flags that are off by default
   - Sign-up: open, it answers `409 EMAIL_ALREADY_EXISTS` for a registered address, because it signs the new member in at once and cannot answer the same without a confirmation step. `app.auth.legacy.signup-enabled` (`APP_AUTH_LEGACY_SIGNUP_ENABLED`, on by default) closes it once new members sign up through Cognito (P2): every address then gets the same `403 SIGN_UP_CLOSED`, before any lookup.
   - There is no limit on the number of attempts; that is tracked with the rate limit in #121.
 - **Rollback limits.** Existing users keep their password and can always return to legacy sign-in until P5. A user who registered through Cognito has no local password: if Cognito sign-in is turned off, that user cannot sign in until it is turned on again. Their orders and data stay keyed on `users.id` either way.
+- **`password_hash` stays nullable.** Flyway `V15__allow_users_without_password.sql` makes `users.password_hash` nullable, and Flyway migrations are not rolled back. Once a Cognito-only member exists, the column cannot return to `NOT NULL` without first deciding what happens to those rows; reverting the application does not undo V15, and the legacy sign-in keeps refusing a user without a hash.
 
 ## Consequences
 
