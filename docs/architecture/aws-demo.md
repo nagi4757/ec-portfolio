@@ -510,13 +510,15 @@ Two executions ended `FAILED` and alerted. Recovery completed without a manual s
 
 Measured: the Elastic IP had no association for about 9 minutes (it lost the Spot host between 13:24:06 and 13:24:21 and was associated at 13:33:22). Estimated: the API was absent for about 12 minutes, from the Spot host's drain (assumed at the same point as in the morning) to the association. With three starts used, failback was not selected, and the day ran on the On-Demand host until day-close.
 
-Causes, confirmed from the execution histories: with the AWS SDK integration every EC2 error is named `Ec2.Ec2Exception`, so the catch that should have retried the association did not match. The recovery from `degraded` stopped and restarted an On-Demand host that had already passed its readiness. The fix (a retry limited to the observed error, and adoption of the ready On-Demand host) is described in the [Demo root README](../../infra/terraform/demo/README.md#phase-6c-5c-p3-c1-the-spot-interruption-of-2026-12-09-1321); it is not applied yet.
+Causes, confirmed from the execution histories: with the AWS SDK integration every EC2 error is named `Ec2.Ec2Exception`, so the catch that should have retried the association did not match. The recovery from `degraded` stopped and restarted an On-Demand host that had already passed its readiness. The fix (a retry limited to the observed error, and adoption of the ready On-Demand host) is described in the [Demo root README](../../infra/terraform/demo/README.md#phase-6c-5c-p3-c1-the-spot-interruption-of-2026-12-09-1321); it was applied on 2026-12-10 at 10:45, and the convergence plan at 11:40 reported `No changes`.
 
 ### Verified only offline
 
 - The runtime changes applied on 2026-12-08 (no `FAILED` or SNS alert for non-failure events, the failback lease race, no early recovery of an On-Demand host that a prepare is starting) pass 442 ASL replay tests and 1,018 mutants; their production effect is confirmed in normal operation.
 - The return to the On-Demand host when the Spot end-to-end check fails during a failback, and the stop of the On-Demand host when the parent of a failback ends abnormally, are covered only by ASL replay tests.
 - The #115 fixes, applied on 2026-12-08: only the duplicate prepare and the recovery during a prepare have been seen in production (the 18:08 interruption above); the other paths are confirmed by tests only.
+- The #138 fixes, applied on 2026-12-10: the association retry ran in production in the 12:05 interruption of that day; the reuse of the ready On-Demand host is confirmed by tests only.
+- The #152 fix (a holder refresh refused after the prepare moved the mode ends `refresh-superseded`), applied on 2026-12-10 at 20:40: confirmed by tests only.
 
 ## Future work and design gates
 

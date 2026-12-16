@@ -247,6 +247,22 @@ gh api "repos/{owner}/{repo}/actions/runs/$RUN_ID/pending_deployments" --jq '.[]
 
 対象 SHA、承認待ちの Environment、必須 CI の成功、Publish・配信で AWS 認証以降のステップが未実行であることを確認します。対象 run のキャンセルが承認された場合に限り、その run をキャンセルします。終了後にジョブの conclusion、承認待ち 0 件、後続 run の状態を確認します。後続 run の承認は個別に判断します。
 
+#### 古い承認待ちの自動キャンセル（#119）
+
+承認待ちの job は、承認・却下・キャンセル・30 日の timeout まで concurrency のスロット（`demo-backend-publish` / `demo-frontend-deploy`）を保持し、後続の run の保護された job はその後ろで `pending` になります。main が進んだ後の古い run は、承認しても各 job の最初のステップ（stale な run の拒否）で AWS 認証の前に失敗します。また、release scope の基準は直近の成功記録で、キャンセルした run は基準を進めないため、古い run の差分は新しい run の判定に含まれます。
+
+そこで CI の `Supersede waiting releases` job（`infra/runtime/demo/ci-supersede-waiting-releases.sh`）が、main への push のたびに、その run の保護された job が並ぶ直前（`release-scope`、`backend`、`frontend`、`docker` の完了後。失敗した場合も実行）に、次の条件をすべて満たす古い run だけをキャンセルします。
+
+- この job を実行している run の commit が、現在の remote `main` の HEAD である（自身が stale な run は何もしない）
+- 対象は未完了の main の push run で、その commit はこの run の commit の祖先（同じ commit、祖先でない commit、checkout にない commit は対象外）
+- Environment の承認待ち（`pending_deployments`）があり、そのすべてが既知の Environment（`demo-backend` は Publish、`demo-frontend` は Frontend 配信）の承認待ちである。それ以外の Environment があれば対象外
+- run の job 一覧が完全で（`total_count` と件数が一致）空でなく、承認待ちの Environment ごとに、その保護された job がちょうど 1 つ、`waiting` でステップ未開始の状態で含まれている。保護された job が見つからない、重複している、別の状態である場合は対象外
+- 保護された job（Publish・Frontend 配信）が実行中でなく、ステップを 1 つも開始していない。完了済みの job はキャンセルの影響を受けません
+
+実行中の Publish・配信はキャンセルしません。条件を確認できない run は残します。読み取りに失敗した場合や応答の形が想定と違う場合は、それ以上キャンセルせずに job が失敗します。キャンセルした run と残した run は理由とともに job summary に表示されます。この job は Environment、AWS 認証、release のスロットを使わず、権限は `actions: write` と `contents: read` だけです。
+
+判定の時点: この job は run の開始時ではなく、保護された job が並ぶ直前に 1 回だけ判定します。数分前に push された古い run は、新しい run の開始時にはまだテスト中のことが多く、後から承認待ちになるためです。この時点より前にスロットを取った古い run は承認待ちになっているので対象になります。この時点より後に並んだ古い run は新しい run の job の後ろに並ぶため、新しい run を止めません。その run は次の main push の判定で対象になるか、上の手順で確認し、承認を得てキャンセルします。
+
 ### release scope と runtime 導入の順序（Phase 6C-5c M1）
 
 `main`へのpushは、変更した範囲だけをリリースします。
