@@ -101,3 +101,9 @@ class PayloadTooLargeException : ApplicationException(ApiErrorCode.PAYLOAD_TOO_L
  * identity at that issuer. A link is never replaced silently.
  */
 class IdentityAlreadyLinkedException : ApplicationException(ApiErrorCode.IDENTITY_ALREADY_LINKED)
+
+/**
+ * PAY.JP is draining: no new checkout starts. Nothing was reserved; orders already
+ * open keep their payment-status, resume, cancel and refunds.
+ */
+class NewPaymentsSuspendedException : ApplicationException(ApiErrorCode.NEW_PAYMENTS_SUSPENDED)

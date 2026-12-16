@@ -6,6 +6,7 @@ import com.nagi4757.ec.api.checkout.application.CheckoutCommand
 import com.nagi4757.ec.api.checkout.application.CheckoutOutcome
 import com.nagi4757.ec.api.checkout.application.PaymentFlowCheckout
 import com.nagi4757.ec.api.checkout.application.PaymentFlowCheckoutService
+import com.nagi4757.ec.api.common.error.NewPaymentsSuspendedException
 import com.nagi4757.ec.api.common.error.TooManyRequestsException
 import com.nagi4757.ec.api.order.domain.model.ShippingAddress
 import com.nagi4757.ec.api.payment.application.CreatePaymentFlowRequest
@@ -20,8 +21,11 @@ import com.nagi4757.ec.api.payment.infra.payjp.RedisProviderCallLimiter
 import com.nagi4757.ec.api.product.domain.model.Product
 import com.nagi4757.ec.api.product.domain.repository.ProductRepository
 import com.nagi4757.ec.api.reconciliation.application.PayjpEventProcessor
+import com.nagi4757.ec.api.reconciliation.application.PayjpWebhookReceiver
 import com.nagi4757.ec.api.reconciliation.application.ReconciliationJobs
 import com.nagi4757.ec.api.reconciliation.domain.model.WebhookEventStatus
+import com.nagi4757.ec.api.reconciliation.domain.repository.OpenPayjpAttempts
+import com.nagi4757.ec.api.reconciliation.domain.repository.ReconciliationQueue
 import com.nagi4757.ec.api.reconciliation.domain.repository.WebhookEventRepository
 import com.nagi4757.ec.api.refund.application.RefundCommand
 import com.nagi4757.ec.api.refund.application.RefundCoordinator
@@ -51,6 +55,7 @@ import org.springframework.context.annotation.Primary
 import org.springframework.context.support.GenericApplicationContext
 import org.springframework.core.type.classreading.MetadataReader
 import org.springframework.core.type.classreading.MetadataReaderFactory
+import org.springframework.data.redis.core.RedisCallback
 import org.springframework.data.redis.core.StringRedisTemplate
 import org.springframework.http.MediaType
 import org.springframework.jdbc.core.JdbcTemplate
@@ -104,6 +109,7 @@ class PayjpWebhookReconciliationIntegrationTest @Autowired constructor(
     private val jobs: ReconciliationJobs,
     private val processor: PayjpEventProcessor,
     private val inbox: WebhookEventRepository,
+    private val queue: ReconciliationQueue,
     private val limiter: ProviderCallLimiter,
     private val properties: PayjpProperties,
     private val provider: ScriptedPaymentFlowProvider,
@@ -808,7 +814,142 @@ class PayjpWebhookReconciliationIntegrationTest @Autowired constructor(
         assertThat(stockOf(paid.productId)).isEqualTo(5)
     }
 
+    // --- drain -----------------------------------------------------------------------
+
+    @Test
+    fun `while PAY JP drains, a new checkout is refused before anything is reserved and every open order still pays, cancels, refunds and recovers`(
+        output: CapturedOutput
+    ) {
+        val toPay = awaitingPayment()
+        val toCancel = awaitingPayment(stock = 5, quantity = 2)
+        val toRefund = paidOrder()
+        // A checkout whose create may be sent again with its key: the key is stored.
+        val resendUser = newUser()
+        cartRepository.increment(resendUser, newProduct(stock = 5), 1)
+        provider.nextCreateAnswers += PaymentFlowCreateResult.Unknown(sameKeyResendable = true)
+        val resendCommand = command(resendUser)
+        checkout.start(resendCommand)
+        val newcomer = newUser()
+        val newcomerProduct = newProduct(stock = 5)
+        cartRepository.increment(newcomer, newcomerProduct, 1)
+        val creates = provider.creates.size
+
+        restartedApplication("--app.payment.payjp.new-checkouts-enabled=false").use { drained ->
+            val drainedCheckout = drained.getBean(PaymentFlowCheckoutService::class.java)
+            val drainedJobs = drained.getBean(ReconciliationJobs::class.java)
+
+            assertThrows<NewPaymentsSuspendedException> { drainedCheckout.start(command(newcomer)) }
+            assertThat(jdbcTemplate.queryForObject("SELECT COUNT(*) FROM orders WHERE user_id = ?", Int::class.java, newcomer)).isZero()
+            assertThat(stockOf(newcomerProduct)).isEqualTo(5)
+            assertThat(provider.creates).hasSize(creates)
+
+            // A stored key continues its own order: the create goes again with that key, once.
+            assertThat(drainedCheckout.start(resendCommand)).isInstanceOf(PaymentFlowCheckout.AwaitingPayment::class.java)
+            assertThat(provider.creates).hasSize(creates + 1)
+            assertThat(provider.creates.last().idempotencyKey).isEqualTo(provider.creates[creates - 1].idempotencyKey)
+
+            // A cancelled flow settles as FAILED, as without the drain.
+            val cancelled = drainedCheckout.cancel(toCancel.userId, toCancel.orderId) as PaymentFlowCheckout.Settled
+            assertThat(cancelled.result.outcome).isEqualTo(CheckoutOutcome.FAILED)
+            assertThat(orderStatus(toCancel.orderId)).isEqualTo("CANCELLED")
+            assertThat(stockOf(toCancel.productId)).isEqualTo(5)
+            assertThat(drained.getBean(RefundCoordinator::class.java).refund(refundCommand(toRefund)).outcome)
+                .isEqualTo(RefundOutcome.REFUNDED)
+
+            provider.setStatus(toPay.flowId, PaymentFlowStatus.SUCCEEDED, amountReceived = 1_000)
+            val eventId = publishedEvent("payment_flow.succeeded", toPay.flowId)
+            drained.getBean(PayjpWebhookReceiver::class.java).receive(delivery(eventId, "payment_flow.succeeded", toPay.flowId).toByteArray())
+            assertThat(drainedJobs.processInbox()).isEqualTo(1)
+            assertThat(orderStatus(toPay.orderId)).isEqualTo(PAID_ORDER)
+
+            drainedJobs.reconcileOpenAttempts()
+            assertThat(output).contains("PAY.JP drain: 1 payment and 0 refund attempts are still open")
+            drainedCheckout.cancel(resendUser, orderIdOf(resendCommand))
+            drainedJobs.reconcileOpenAttempts()
+            assertThat(output).contains("PAY.JP drain: no open payment or refund attempt is left")
+        }
+        assertThat(provider.refundCreates).hasSize(1)
+    }
+
+    @Test
+    fun `switching to the mock while PAY JP attempts are open says so at startup and changes nothing`(output: CapturedOutput) {
+        val open = awaitingPayment()
+
+        restartedApplication(provider = "mock").use { }
+
+        assertThat(output).contains("1 PAY.JP payment and 0 refund attempts are open while the provider is the mock")
+        assertThat(attemptRow(open.orderId)["status"]).isEqualTo("PENDING")
+        assertThat(orderStatus(open.orderId)).isEqualTo("PAYMENT_PENDING")
+    }
+
     // --- limits ----------------------------------------------------------------------
+
+    @Test
+    fun `during a PAY JP pause nothing new reaches PAY JP, and afterwards each request continues once with its own key`() {
+        // A create answered 429 earlier: it may go again with the same key.
+        val resendUser = newUser()
+        cartRepository.increment(resendUser, newProduct(stock = 5), 1)
+        provider.nextCreateAnswers += PaymentFlowCreateResult.Unknown(sameKeyResendable = true)
+        val resendCommand = command(resendUser)
+        checkout.start(resendCommand)
+        val resendOrder = orderIdOf(resendCommand)
+        assertThat(attemptRow(resendOrder)["provider_request_state"]).isEqualTo("RESENDABLE")
+        val paid = paidOrder()
+        val newcomer = newUser()
+        val newcomerProduct = newProduct(stock = 5)
+        cartRepository.increment(newcomer, newcomerProduct, 1)
+        val creates = provider.creates.size
+
+        limiter.pause(Duration.ofMinutes(2))
+        // The production provider is wrapped by the lookup budget, which the pause
+        // refuses (LookupBudgetedPaymentFlowProviderTest); this test's provider is not
+        // wrapped, so its lookups are made unavailable for the pause instead.
+        provider.lookupAvailable = false
+
+        // Customers are refused at the door, before anything is reserved or sent.
+        assertThrows<TooManyRequestsException> { checkout.start(command(newcomer)) }
+        assertThrows<TooManyRequestsException> { checkout.resume(resendUser, resendOrder) }
+        // A new refund is not limited at the door, but its flow check cannot run: nothing is sent.
+        assertThat(refunds.refund(refundCommand(paid)).outcome).isEqualTo(RefundOutcome.PENDING_CONFIRMATION)
+        assertThat(provider.creates).hasSize(creates)
+        assertThat(provider.refundCreates).isEmpty()
+        assertThat(jdbcTemplate.queryForObject("SELECT COUNT(*) FROM orders WHERE user_id = ?", Int::class.java, newcomer)).isZero()
+        assertThat(stockOf(newcomerProduct)).isEqualTo(5)
+        assertThat(jdbcTemplate.queryForMap("SELECT status, provider_request_state FROM refund_attempts WHERE order_id = ?", paid.orderId))
+            .containsEntry("status", "PENDING").containsEntry("provider_request_state", null)
+        // What a drain waits for: the unsent create and the unsent refund, whatever their age.
+        assertThat(queue.openAttempts()).isEqualTo(OpenPayjpAttempts(payments = 1, refunds = 1))
+
+        redisTemplate.delete(PAUSE_KEY)
+        provider.lookupAvailable = true
+
+        assertThat(checkout.resume(resendUser, resendOrder)).isInstanceOf(PaymentFlowCheckout.AwaitingPayment::class.java)
+        assertThat(provider.creates).hasSize(creates + 1)
+        assertThat(provider.creates.last().idempotencyKey).isEqualTo(attemptRow(resendOrder)["provider_request_key"])
+        assertThat(refunds.reconcile(RefundReconcileCommand(paid.orderId, null)).outcome).isEqualTo(RefundOutcome.REFUNDED)
+        assertThat(provider.refundCreates).hasSize(1)
+        assertThat(queue.openAttempts()).isEqualTo(OpenPayjpAttempts(payments = 1, refunds = 0))
+    }
+
+    @Test
+    fun `a Valkey restart forgets the counts and the pause, while the database claims still keep each item to one worker`() {
+        val order = awaitingPayment()
+        val eventId = publishedEvent("payment_flow.succeeded", order.flowId)
+        deliver(delivery(eventId, "payment_flow.succeeded", order.flowId))
+        assertThat(inbox.claim(requireNotNull(inbox.findByEventId(eventId)), properties.jobs.claimLease, properties.jobs.inboxMaxAttempts)).isTrue()
+        repeat(properties.limits.automaticPerMinute) { limiter.tryAcquire(ProviderCallLimit.AUTOMATIC, "all") }
+        assertThat(limiter.tryAcquire(ProviderCallLimit.AUTOMATIC, "all")).isFalse()
+        limiter.pause(Duration.ofMinutes(5))
+
+        // Valkey keeps nothing on disk on the Demo: a restart, or a host switch, starts empty.
+        redisTemplate.execute(RedisCallback<Any?> { connection -> connection.serverCommands().flushAll(); null })
+
+        assertThat(limiter.tryAcquire(ProviderCallLimit.AUTOMATIC, "all")).isTrue()
+        // The claim lives in the database: its lease still holds the event.
+        assertThat(jobs.processInbox()).isZero()
+        assertThat(inboxRow(eventId)).containsEntry("status", "PENDING").containsEntry("attempts", 1)
+        assertThat(provider.eventGets).isEmpty()
+    }
 
     @Test
     fun `PAY JP's Retry-After pauses every limited call on every task, and a shorter one never cuts it short`() {
@@ -951,6 +1092,10 @@ class PayjpWebhookReconciliationIntegrationTest @Autowired constructor(
         return order
     }
 
+    private fun orderIdOf(command: CheckoutCommand): Long = requireNotNull(
+        jdbcTemplate.queryForObject("SELECT order_id FROM payment_attempts WHERE idempotency_key = ?", Long::class.java, command.idempotencyKey)
+    )
+
     private fun refundCommand(order: Order) =
         RefundCommand(orderId = order.orderId, userId = order.userId, idempotencyKey = "refund-${UUID.randomUUID()}")
 
@@ -1070,7 +1215,8 @@ class PayjpWebhookReconciliationIntegrationTest @Autowired constructor(
      * The same application started again on the same database, Redis and PAY.JP (the
      * scripted provider is shared), as after a stop or a failover to another host.
      */
-    private fun restartedApplication(): ConfigurableApplicationContext =
+    /** Another API process on the same database, Valkey and provider, as after a restart or a config change. */
+    private fun restartedApplication(vararg extra: String, provider: String = "payjp"): ConfigurableApplicationContext =
         SpringApplicationBuilder(ApiApplication::class.java)
             .profiles("integration-test")
             .initializers(
@@ -1078,7 +1224,7 @@ class PayjpWebhookReconciliationIntegrationTest @Autowired constructor(
                     context.beanFactory.registerSingleton("excludeTestComponents", ExcludeTestComponents())
                     (context as GenericApplicationContext).registerBean(
                         ScriptedPaymentFlowProvider::class.java,
-                        Supplier { provider },
+                        Supplier { this.provider },
                         BeanDefinitionCustomizer { it.isPrimary = true }
                     )
                 }
@@ -1091,8 +1237,9 @@ class PayjpWebhookReconciliationIntegrationTest @Autowired constructor(
                 "--spring.data.redis.host=${redis.host}",
                 "--spring.data.redis.port=${redis.getMappedPort(6379)}",
                 "--server.port=0",
-                "--app.payment.provider=payjp",
-                "--app.payment.payjp.secret-key=" + "sk_" + "test_integrationdummy"
+                "--app.payment.provider=$provider",
+                "--app.payment.payjp.secret-key=" + "sk_" + "test_integrationdummy",
+                *extra
             )
 
     private class ExcludeTestComponents : TypeExcludeFilter() {

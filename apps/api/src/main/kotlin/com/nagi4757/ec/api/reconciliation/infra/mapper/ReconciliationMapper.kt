@@ -15,6 +15,8 @@ interface ReconciliationMapper {
     ): Int
 
     fun selectWebhookEventByEventId(eventId: String): WebhookEventRecord?
+    fun countOpenPaymentAttempts(): Int
+    fun countOpenRefundAttempts(): Int
     fun selectDueWebhookEvents(@Param("limit") limit: Int, @Param("maxAttempts") maxAttempts: Int): List<WebhookEventRecord>
     fun selectExhaustedWebhookEvents(@Param("limit") limit: Int, @Param("maxAttempts") maxAttempts: Int): List<WebhookEventRecord>
     fun updateWebhookEventClaim(

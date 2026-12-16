@@ -14,13 +14,12 @@ GitHub workflows at main `95ce286` (2026-12-13). No AWS call was made.
 
 ## Preconditions
 
-- Merge order (designed 2026-12-13): Cognito #142, #143, #147, #148, #144,
-  #149 (merged on 2026-12-16 with #164; flags off, not deployed to the Demo);
-  then PAY.JP #162, #165, #166, #167, #168; then the
-  #169 compatibility fix (a PR cut from main once both #144 and #167 are in);
-  then #170 (drain and admin button); then the activation code of section 1.
-  Each PR is checked against the latest main and needs CI SUCCESS on its own
-  run before it merges (the stacked PRs have had no CI run yet).
+- Merge order (designed 2026-12-13, done 2026-12-16): Cognito #142, #143,
+  #147, #148, #144, #149 (with #164; flags off); then PAY.JP #162, #165, #166,
+  #167, #168; then the #169 fix (#194, cut from main once both #144 and #167
+  were in); then #170 (drain and admin button). Each merged on its own CI run
+  against the latest main. None of it is deployed to the Demo. Next is the
+  activation code of section 1 (Draft PR #179, not merged).
 - The Flyway numbers settled with Cognito: PAY.JP uses V16 to V18, and
   Cognito's V14 and V15 are on main since 2026-12-16. Flyway refuses a lower
   version after a higher one has been applied, so the PAY.JP migrations keep
@@ -38,8 +37,13 @@ All must hold before step 1 of section 5. Any one missing is a stop.
 - The fallback works before it is needed: the drain switch (#170) is merged,
   and its behaviour was checked locally (refused before reserving; open orders
   keep paying, cancelling and refunding).
-- If Cognito is on for the store, the #169 fix is merged, so the 3-D Secure
-  return can sign in again to the same order.
+- If Cognito is on for the store, the #169 fix (#194) is merged, so the
+  3-D Secure return can sign in again to the same order.
+- #192 is fixed: signing out clears the client secret handed to the payment
+  page and the tab's open order, so the next member in the same tab cannot
+  open them.
+- #193 is resolved: a drain can finish even with flows left at
+  `requires_payment_method` and attempts never sent.
 - No secret enters the Terraform state, a plan or a log (section 2).
 - The night and weekend stop, the Spot / On-Demand failover and the existing
   deploy approvals (`demo-backend`, `demo-frontend`) are unchanged.
@@ -72,7 +76,7 @@ All must hold before step 1 of section 5. Any one missing is a stop.
   `VITE_PAYJP_LOCAL_TEST_ENABLED=true` and a `pk_test_` key. A Demo build needs
   a switch of its own name, with the same guard: the build still refuses any
   `VITE_*` value that looks like a secret key or a live public key.
-- **Drain switch** for the fallback in section 6 (implemented in #170, Draft):
+- **Drain switch** for the fallback in section 6 (#170):
   `app.payment.payjp.new-checkouts-enabled=false` refuses new PAY.JP checkouts
   while the provider stays `payjp`, so that payment-status, resume, cancel,
   refunds, the webhook, the jobs and the admin reconciles keep working for the

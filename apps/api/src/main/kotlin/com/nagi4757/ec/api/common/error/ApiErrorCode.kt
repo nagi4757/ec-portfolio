@@ -70,6 +70,7 @@ enum class ApiErrorCode(
     RESOURCE_NOT_FOUND(HttpStatus.NOT_FOUND, "Resource was not found"),
     TOO_MANY_REQUESTS(HttpStatus.TOO_MANY_REQUESTS, "Too many requests; try again shortly"),
     PAYLOAD_TOO_LARGE(HttpStatus.PAYLOAD_TOO_LARGE, "Request body is too large"),
+    NEW_PAYMENTS_SUSPENDED(HttpStatus.SERVICE_UNAVAILABLE, "New payments are paused; try again later"),
     CONFLICT(HttpStatus.CONFLICT, "Request conflicts with the current resource state"),
     INTERNAL_SERVER_ERROR(HttpStatus.INTERNAL_SERVER_ERROR, "An unexpected error occurred")
 }

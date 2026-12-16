@@ -140,6 +140,10 @@ export default function CheckoutPage() {
                 setErrorKey('store.errors.api.productNotAvailable')
             } else if (isApiErrorCode(cause, 'INSUFFICIENT_STOCK')) {
                 setErrorKey('store.stock.insufficient')
+            } else if (isApiErrorCode(cause, 'NEW_PAYMENTS_SUSPENDED')) {
+                // Nothing was reserved. The key stays: a later retry of this purchase
+                // is the same checkout.
+                setErrorKey('store.checkout.paymentsSuspended')
             } else if (isApiErrorCode(cause, 'PAYMENT_ATTEMPT_IN_PROGRESS')) {
                 // Another payment of this customer is still open: it is continued,
                 // not replaced. Without a record of it here, the orders list has it.
