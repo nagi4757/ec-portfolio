@@ -238,6 +238,7 @@ export const storeKo = {
             openPaymentTitle: '결제가 완료되지 않은 주문이 있습니다',
             openPaymentDescription: '새 주문을 만들기 전에 그 주문의 결제를 완료하거나 결제를 그만두어 주세요.',
             continuePayment: '결제 계속하기',
+            signInToContinue: '결제 상태를 확인하려면 다시 로그인해 주세요. 주문은 그대로 확보되어 있습니다.',
         },
         shipping: {
             title: '배송지',

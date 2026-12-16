@@ -92,3 +92,26 @@ describe('the PAY.JP calls', () => {
         }
     })
 })
+
+describe('a signed-out return from 3-D Secure (#169)', () => {
+    const page = () => read('features/checkout/pages/PayjpPaymentPage.tsx')
+
+    it('offers a Cognito sign-in that comes back to this payment, only for a checked order id', () => {
+        const gate = page().slice(page().indexOf('if (!authStore.isLoggedIn()) {'), page().indexOf('if (!config || !validOrder) {'))
+        expect(gate).toContain('const resumable = cognitoSession !== null && validOrder')
+        expect(gate).toContain("navigate(resumable ? signInPath(orderId, returned) : '/login')")
+    })
+
+    it('never sends the customer to sign in by itself', () => {
+        // Only a click leaves for the sign-in, so a failed sign-in cannot loop.
+        const effects = page().split('useEffect(').slice(1).map((effect) => effect.slice(0, effect.indexOf('}, [')))
+        for (const effect of effects) {
+            expect(effect).not.toMatch(/signInPath|navigate\(['`]\/login/)
+        }
+    })
+
+    it('asks the server before anything else once signed in, and never checks out again', () => {
+        expect(page()).toContain('returned ? CheckoutAPI.paymentStatus(orderId) : CheckoutAPI.resume(orderId)')
+        expect(page()).not.toContain('CheckoutAPI.submit')
+    })
+})

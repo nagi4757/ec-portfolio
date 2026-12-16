@@ -12,6 +12,7 @@ import {
     isSettled,
     pollWhileProcessing,
     returnUrl,
+    signInPath,
     viewFrom,
     widgetLocale,
 } from '@/features/checkout/payjp/flow'
@@ -26,6 +27,7 @@ import {
 import { payjpPayments } from '@/features/checkout/payjp/payments'
 import { authStore } from '@/lib/authStore'
 import { cartStore } from '@/lib/cartStore'
+import { cognitoSession } from '@/lib/cognitoAuth'
 
 const VIEW_MESSAGE_KEY: Record<Exclude<PaymentView['kind'], 'pay'>, string> = {
     awaiting: 'store.payjp.notCompleted',
@@ -208,10 +210,16 @@ export default function PayjpPaymentPage({ returned = false }: { returned?: bool
     }
 
     if (!authStore.isLoggedIn()) {
+        // A Cognito sign-in lives in memory only: a reload or the return from 3-D
+        // Secure arrives here signed out. Signing in comes back to this payment. The
+        // customer starts it, so a failed sign-in can never bounce back here in a loop.
+        const resumable = cognitoSession !== null && validOrder
         return (
             <main style={pageStyle}>
-                <p>{t('store.checkout.loginRequired')}</p>
-                <button type="button" onClick={() => navigate('/login')}>{t('actions.login')}</button>
+                <p>{t(resumable ? 'store.payjp.signInToContinue' : 'store.checkout.loginRequired')}</p>
+                <button type="button" onClick={() => navigate(resumable ? signInPath(orderId, returned) : '/login')}>
+                    {t('actions.login')}
+                </button>
             </main>
         )
     }

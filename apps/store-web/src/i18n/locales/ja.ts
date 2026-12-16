@@ -238,6 +238,7 @@ export const storeJa = {
             openPaymentTitle: 'お支払いが完了していない注文があります',
             openPaymentDescription: '新しい注文を作成する前に、その注文のお支払いを完了するか、支払いをやめてください。',
             continuePayment: 'お支払いを続ける',
+            signInToContinue: 'お支払いの状態を確認するには、もう一度ログインしてください。注文はそのまま確保されています。',
         },
         shipping: {
             title: '配送先',
