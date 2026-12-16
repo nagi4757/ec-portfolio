@@ -13,8 +13,11 @@ import com.nagi4757.ec.api.order.domain.model.ShippingAddress
 import com.nagi4757.ec.api.order.domain.repository.OrderRepository
 import com.nagi4757.ec.api.payment.domain.model.PaymentAttempt
 import com.nagi4757.ec.api.payment.domain.model.PaymentAttemptStatus
+import com.nagi4757.ec.api.payment.domain.model.PaymentProvider
 import com.nagi4757.ec.api.payment.domain.repository.AppliedPaymentResult
 import com.nagi4757.ec.api.payment.domain.repository.PaymentAttemptRepository
+import com.nagi4757.ec.api.payment.domain.repository.ProviderPaymentIdRecord
+import com.nagi4757.ec.api.payment.domain.repository.ProviderRequestClaim
 import com.nagi4757.ec.api.product.domain.model.Product
 import com.nagi4757.ec.api.product.domain.repository.ProductRepository
 import org.junit.jupiter.api.Assertions.assertEquals
@@ -370,6 +373,7 @@ class RecordingUserRepository : UserRepository {
     override fun findById(id: Long): User? = null
     override fun findByEmail(email: String): User? = null
     override fun create(user: User): Long = error("not used")
+    override fun updateEmail(id: Long, email: String) = error("not used")
 
     override fun lockForUpdate(id: Long): Boolean {
         locked = id
@@ -384,6 +388,7 @@ private class BlockingUserRepository(
     override fun findById(id: Long): User? = null
     override fun findByEmail(email: String): User? = null
     override fun create(user: User): Long = error("not used")
+    override fun updateEmail(id: Long, email: String) = error("not used")
 
     override fun lockForUpdate(id: Long): Boolean {
         lockEntered.countDown()
@@ -402,7 +407,8 @@ class RecordingPaymentAttemptRepository : PaymentAttemptRepository {
         idempotencyKey: String,
         requestFingerprint: String,
         amountJpy: Long,
-        orderId: Long
+        orderId: Long,
+        provider: PaymentProvider
     ): PaymentAttempt {
         val attempt = PaymentAttempt(
             id = nextId++,
@@ -413,7 +419,8 @@ class RecordingPaymentAttemptRepository : PaymentAttemptRepository {
             externalPaymentId = null,
             orderId = orderId,
             createdAt = null,
-            updatedAt = null
+            updatedAt = null,
+            provider = provider
         )
         created += attempt
         byKey[idempotencyKey] = attempt
@@ -438,6 +445,26 @@ class RecordingPaymentAttemptRepository : PaymentAttemptRepository {
         byKey.values.firstOrNull {
             it.orderId == orderId && it.status == PaymentAttemptStatus.SUCCESS
         }
+
+    override fun findByOrderId(orderId: Long): PaymentAttempt? =
+        byKey.values.lastOrNull { it.orderId == orderId }
+
+    override fun findByProviderPaymentId(provider: PaymentProvider, externalPaymentId: String): PaymentAttempt? =
+        byKey.values.firstOrNull { it.provider == provider && it.externalPaymentId == externalPaymentId }
+
+    // The provider-flow fences are exercised against MariaDB in the integration
+    // tests; T1 never calls them.
+    override fun claimProviderRequest(id: Long, requestKey: String): ProviderRequestClaim =
+        error("not used by T1")
+
+    override fun markProviderRequestResendable(id: Long): Unit = error("not used by T1")
+
+    override fun blockProviderRequest(id: Long): Unit = error("not used by T1")
+
+    override fun recordProviderPaymentId(id: Long, externalPaymentId: String): ProviderPaymentIdRecord =
+        error("not used by T1")
+
+    override fun closeWithoutProviderPayment(id: Long): Boolean = error("not used by T1")
 
     override fun applyResult(
         id: Long,

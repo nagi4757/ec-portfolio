@@ -11,11 +11,16 @@ interface RefundAttemptMapper {
     fun selectById(id: Long): RefundAttemptRecord?
     fun selectActiveByOrderId(orderId: Long): RefundAttemptRecord?
     fun selectLatestByOrderId(orderId: Long): RefundAttemptRecord?
+    fun selectByPayjpRefundId(externalRefundId: String): RefundAttemptRecord?
     fun updateRefundAttemptResult(
         @Param("id") id: Long,
         @Param("status") status: String,
         @Param("externalRefundId") externalRefundId: String?
     ): Int
+    fun updateProviderFailure(@Param("id") id: Long, @Param("externalRefundId") externalRefundId: String?): Int
+    fun updateProviderRequestClaim(@Param("id") id: Long, @Param("requestKey") requestKey: String): Int
+    fun updateProviderRequestResendable(id: Long): Int
+    fun updateProviderRequestBlocked(id: Long): Int
 }
 
 data class RefundAttemptRecord(
@@ -29,5 +34,8 @@ data class RefundAttemptRecord(
     val externalRefundId: String? = null,
     val orderStatusBefore: String = "",
     val createdAt: LocalDateTime? = null,
-    val updatedAt: LocalDateTime? = null
+    val updatedAt: LocalDateTime? = null,
+    val providerRequestKey: String? = null,
+    val providerRequestSentAt: LocalDateTime? = null,
+    val providerRequestState: String? = null
 )

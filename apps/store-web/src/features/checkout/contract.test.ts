@@ -71,6 +71,18 @@ describe('checkout is the only order creation path', () => {
         expect(conflictBranch).toContain('idempotencyConflict')
         expect(conflictBranch).not.toContain('clearIdempotencyKey')
     })
+
+    it('keeps the key when PAY.JP is draining', () => {
+        const checkoutPage = readSource('features/orders/pages/CheckoutPage.tsx')
+        const drainBranch = checkoutPage.slice(
+            checkoutPage.indexOf("isApiErrorCode(cause, 'NEW_PAYMENTS_SUSPENDED')"),
+            checkoutPage.indexOf("isApiErrorCode(cause, 'PAYMENT_ATTEMPT_IN_PROGRESS')"),
+        )
+
+        // Nothing was reserved; a later retry of the same purchase uses the same key.
+        expect(drainBranch).toContain('store.checkout.paymentsSuspended')
+        expect(drainBranch).not.toContain('clearIdempotencyKey')
+    })
 })
 
 describe('order status presentation', () => {

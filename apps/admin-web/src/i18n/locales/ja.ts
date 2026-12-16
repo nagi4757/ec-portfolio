@@ -5,6 +5,18 @@ export const adminJa = {
             categories: 'カテゴリー',
             orders: '注文',
         },
+        cognito: {
+            signIn: {
+                description: '管理者アカウントでログインします。認証画面でメールアドレス、パスワード、認証アプリのコードを入力してください。',
+                button: 'ログイン画面へ進む',
+            },
+            signInAgain: '別のアカウントでログインする',
+            errors: {
+                startFailed: 'ログイン画面を開けませんでした。時間をおいて再度お試しください。',
+                callbackFailed: 'ログインを完了できませんでした。もう一度ログインしてください。',
+                sessionExpired: 'ログインの有効期限が切れました。もう一度ログインしてください。',
+            },
+        },
         auth: {
             title: '管理者ログイン',
             email: 'メールアドレス',
@@ -96,6 +108,17 @@ export const adminJa = {
                 productName: '商品名',
                 unitPrice: '単価',
                 quantity: '数量',
+            },
+            paymentCheck: {
+                title: '決済状態',
+                action: '決済状態を再確認',
+                checking: '確認中...',
+                paid: '決済が確定しました。',
+                open: 'まだ決済は確定していません。状態は変わっていません。時間をおいて再確認してください。',
+                failed: '決済は完了していません（PAY.JP 側で取り消し済み）。最新の注文状態を表示しています。',
+                notFound: 'この注文には照会できる外部決済がありません。',
+                limited: '照会の回数が上限に達しました。1 分ほどおいて再確認してください。',
+                error: '確認の応答を受け取れませんでした。決済の状態は変わっていません。',
             },
             refund: {
                 action: 'キャンセルして返金',

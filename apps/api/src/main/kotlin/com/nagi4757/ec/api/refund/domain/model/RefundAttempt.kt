@@ -1,6 +1,7 @@
 package com.nagi4757.ec.api.refund.domain.model
 
 import com.nagi4757.ec.api.order.domain.model.OrderStatus
+import com.nagi4757.ec.api.payment.domain.model.ProviderRequestState
 import java.time.LocalDateTime
 
 /**
@@ -21,7 +22,11 @@ data class RefundAttempt(
     /** The order status to restore if the refund is refused. */
     val orderStatusBefore: OrderStatus,
     val createdAt: LocalDateTime?,
-    val updatedAt: LocalDateTime?
+    val updatedAt: LocalDateTime?,
+    /** PAY.JP only: the server's key for the refund request, echoed in its metadata. */
+    val providerRequestKey: String? = null,
+    val providerRequestSentAt: LocalDateTime? = null,
+    val providerRequestState: ProviderRequestState? = null
 ) {
     init {
         require(idempotencyKey.isNotBlank()) { "Idempotency key must not be blank" }
@@ -63,14 +68,18 @@ enum class RefundAttemptStatus {
      * PENDING -> REFUNDED | FAILED | UNKNOWN
      * UNKNOWN -> REFUNDED | UNKNOWN
      *
-     * UNKNOWN may not become FAILED. Once the provider has failed to tell us what
-     * happened, the refund may already have gone through; a later "failed" answer to
-     * a duplicate request describes that retry, not the original. Accepting it would
-     * put the order back into a paid state while the customer's money is gone.
+     * UNKNOWN may not become FAILED through a gateway answer. Once the provider has
+     * failed to tell us what happened, the refund may already have gone through; a
+     * later "failed" answer to a duplicate request describes that retry, not the
+     * original. Accepting it would put the order back into a paid state while the
+     * customer's money is gone.
      *
-     * Only a provider contract that can prove the original refund definitively
-     * failed would justify reopening this, which is a question for the PAY.JP
-     * adapter.
+     * The one exception is evidence about the original refund itself, which only
+     * PAY.JP provides: its refund object, found by the stored id or by our exact
+     * metadata, saying failed or canceled, or a refusal of the very key the
+     * original was sent with. That goes through
+     * [com.nagi4757.ec.api.refund.domain.repository.RefundAttemptRepository.applyProviderFailure],
+     * never through this table.
      */
     fun canTransitionTo(target: RefundAttemptStatus): Boolean = when (this) {
         PENDING -> target != PENDING

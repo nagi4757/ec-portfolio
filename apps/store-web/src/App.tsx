@@ -3,13 +3,21 @@ import ProductListPage from '@/features/products/pages/ProductListPage';
 import ProductDetailPage from '@/features/products/pages/ProductDetailPage';
 import LoginPage from '@/features/auth/pages/LoginPage';
 import SignUpPage from '@/features/auth/pages/SignUpPage';
+import AuthCallbackPage from '@/features/auth/pages/AuthCallbackPage';
+import LoginIdHelpPage from '@/features/auth/pages/LoginIdHelpPage';
+import PasswordHelpPage from '@/features/auth/pages/PasswordHelpPage';
+import MyPage from '@/features/account/pages/MyPage';
+import EmailChangePage from '@/features/account/pages/EmailChangePage';
+import PasswordChangePage from '@/features/account/pages/PasswordChangePage';
 import CartPage from '@/features/cart/pages/CartPage';
 import CheckoutPage from '@/features/orders/pages/CheckoutPage';
+import PayjpPaymentPage from '@/features/checkout/pages/PayjpPaymentPage';
 import OrderListPage from '@/features/orders/pages/OrderListPage';
 import OrderDetailPage from '@/features/orders/pages/OrderDetailPage';
 import { CartAPI } from '@/features/cart/api';
 import { authStore } from '@/lib/authStore';
 import { cartStore } from '@/lib/cartStore';
+import { cognitoMember, cognitoSession } from '@/lib/cognitoAuth';
 import LanguageSwitcher from '@/components/LanguageSwitcher';
 import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -41,8 +49,9 @@ function Header() {
     }, [location.pathname]);
 
     function handleLogout() {
-        authStore.clear();
         cartStore.setTotalQuantity(0);
+        // A Cognito sign-out leaves for the managed login logout and comes back to '/'.
+        void authStore.signOut();
         navigate('/', { replace: true });
     }
 
@@ -58,6 +67,9 @@ function Header() {
                 </Link>
                 {user && (
                     <Link to="/orders" style={navLink}>{t('store.navigation.myOrders')}</Link>
+                )}
+                {cognitoMember.get() && (
+                    <Link to="/mypage" style={navLink}>{t('store.account.title')}</Link>
                 )}
                 {user ? (
                     <>
@@ -76,19 +88,46 @@ function Header() {
     );
 }
 
+/** Sends the user to sign in again when the Cognito session ends (refresh failed or the API refused the token). */
+function CognitoSessionWatcher() {
+    const navigate = useNavigate();
+
+    useEffect(() => cognitoSession?.subscribe((event) => {
+        if (event !== 'expired') return;
+        cartStore.setTotalQuantity(0);
+        const returnTo = `${window.location.pathname}${window.location.search}`;
+        navigate(`/login?reason=expired&returnTo=${encodeURIComponent(returnTo)}`, { replace: true });
+    }), [navigate]);
+
+    return null;
+}
+
 export default function App() {
     return (
         <BrowserRouter>
+            <CognitoSessionWatcher />
             <Header />
             <Routes>
                 <Route path="/" element={<ProductListPage />} />
                 <Route path="/products/:id" element={<ProductDetailPage />} />
                 <Route path="/cart" element={<CartPage />} />
                 <Route path="/checkout" element={<CheckoutPage />} />
+                <Route path="/checkout/payment/:orderId" element={<PayjpPaymentPage />} />
+                <Route path="/checkout/payment/:orderId/return" element={<PayjpPaymentPage returned />} />
                 <Route path="/orders" element={<OrderListPage />} />
                 <Route path="/orders/:id" element={<OrderDetailPage />} />
                 <Route path="/login" element={<LoginPage />} />
                 <Route path="/signup" element={<SignUpPage />} />
+                {cognitoSession && (
+                    <>
+                        <Route path="/auth/callback" element={<AuthCallbackPage session={cognitoSession} />} />
+                        <Route path="/help/login-id" element={<LoginIdHelpPage />} />
+                        <Route path="/help/password" element={<PasswordHelpPage session={cognitoSession} />} />
+                        <Route path="/mypage" element={<MyPage session={cognitoSession} />} />
+                        <Route path="/mypage/email" element={<EmailChangePage session={cognitoSession} />} />
+                        <Route path="/mypage/password" element={<PasswordChangePage session={cognitoSession} />} />
+                    </>
+                )}
             </Routes>
         </BrowserRouter>
     );

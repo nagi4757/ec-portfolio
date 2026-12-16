@@ -82,6 +82,28 @@ class PaymentIdempotencyConflictException :
 
 class EmailAlreadyExistsException : ApplicationException(ApiErrorCode.EMAIL_ALREADY_EXISTS)
 
+class SignUpClosedException : ApplicationException(ApiErrorCode.SIGN_UP_CLOSED)
+
 class InvalidCredentialsException : ApplicationException(ApiErrorCode.INVALID_CREDENTIALS)
 
 class UserCreationFailedException : ApplicationException(ApiErrorCode.USER_CREATION_FAILED)
+
+/**
+ * A call that would reach the payment provider was refused by the server's own limit
+ * (or the limit could not be read). Nothing was changed; the caller may try again later.
+ */
+class TooManyRequestsException : ApplicationException(ApiErrorCode.TOO_MANY_REQUESTS)
+
+class PayloadTooLargeException : ApplicationException(ApiErrorCode.PAYLOAD_TOO_LARGE)
+
+/**
+ * The external identity is already linked to a user, or the user already has an
+ * identity at that issuer. A link is never replaced silently.
+ */
+class IdentityAlreadyLinkedException : ApplicationException(ApiErrorCode.IDENTITY_ALREADY_LINKED)
+
+/**
+ * PAY.JP is draining: no new checkout starts. Nothing was reserved; orders already
+ * open keep their payment-status, resume, cancel and refunds.
+ */
+class NewPaymentsSuspendedException : ApplicationException(ApiErrorCode.NEW_PAYMENTS_SUSPENDED)
