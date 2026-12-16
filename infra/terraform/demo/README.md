@@ -1017,7 +1017,9 @@ No state machine is started by hand and no rehearsal runs after this apply. The 
 - `scripts/runtime-asl.test.mjs` and `runtime-asl.mutation.mjs`: the five definitions against fixtures, with mutants of every write fence and the arming gate.
 - `scripts/ssm/ssm_test.py` and `scripts/runtime-iam.test.py`: the SSM documents and the runtime IAM documents.
 - `scripts/cold-standby-plan-gate.test.sh` and `cold-standby-plan-gate.mutation.sh`: the gate on synthetic plans and on mutants of each of its checks.
-  - In CI the mutants run in eight shards (`--shard I/8 --report FILE`, round robin over the fixed mutant list). `scripts/cold-standby-plan-gate.shards.py` accepts the run only with all eight reports from the same commit, each mutant reported once, every control passed and every mutant killed.
+  - In CI the mutants run in eight shards (`--shard I/8 --report FILE`, round robin over the fixed mutant list), side by side with the offline suite job; the mutation scope is a job of its own. Each mutant runs in a fresh fork of an untouched process: its recorded killer test alone first, and the whole suite, in a process that ran no mutant code, when that does not kill it. Each shard also runs the control, the whole suite on the unmodified gate. `scripts/cold-standby-plan-gate.shards.py` accepts the run only with all eight reports from the same commit, each mutant reported once, every control passed and every mutant killed.
+  - The recorded killers (`scripts/cold-standby-plan-gate.killers.json`) are the first failing test of each mutant when every mutant last ran the whole suite; `--mutation --record-killers FILE` writes them only when every mutant is killed. They only order the tests: only an assertion failure kills a mutant, so a killer that passes, errors or crashes leaves the verdict to the whole suite. A recorded killer that is no longer a test of the suite, or that fails alone on the unmodified gate, is not used; a mutant with no record runs the whole suite; a malformed record fails the run. `scripts/cold-standby-plan-gate.mutation.test.py` tests the runner on a synthetic gate and suite.
+  - Measured on 2026-12-15 with the same 650 mutants, one run each (main `666356e` push run 49362998238, PR #191 run 49455535766): the same 650 mutant IDs, none missing or duplicated, every per-mutant verdict identical; slowest shard 1974 → 166 s; cold standby path (first cold standby job start → last end) 36.4 → 3.1 min; runner time of the cold standby jobs 189.3 → 17.8 min.
   - `scripts/cold-standby-plan-gate.scope.sh` skips the mutants for a change whose every path is known not to be read by the gate or its suite. The Demo files it skips are listed one by one, so a new Demo file is unknown. Gate paths, unknown paths, schedules and manual runs run all of them. `scope.test.sh` checks the scope's gate list against what the exporter, the gate and the suite read (`scope.references.py`).
 
 ### Open points
@@ -1950,6 +1952,78 @@ The saved plan step also sends the two final rendered definitions of the plan (f
 ### Rollback
 
 A revert and an apply of the two definitions. The previous definitions do not read the new attributes; an item they leave behind is ignored.
+
+## #155 Stage 1: two Spot instance types in the same subnet (code only)
+
+The Spot group draws from one capacity pool, `t3a.medium` in ap-northeast-1a. After the interruptions of 2026-12-09 and 12-10 the replacement Spot failed to launch for lack of capacity, three times on 12-09 (13:24) and five times on 12-10 (12:08–12:10), with `There is no Spot capacity available that matches your request.` Stage 1 of [#155](https://github.com/nagi4757/ec-portfolio/issues/155) adds a second pool in the same subnet; Stage 2 (another Availability Zone) is not part of it. Code only: not applied.
+
+### The change
+
+- `aws_launch_template.ecs_spot`: `instance_market_options` removed. A group with a MixedInstancesPolicy refuses a launch template that requests Spot itself; the group requests Spot instead. Nothing else in the template changes (AMI, user data, IMDS, CPU credits, instance profile, EBS, network interface, tags). `instance_type` stays `t3a.medium`; the group overrides it.
+- `aws_autoscaling_group.ecs_spot`: the `launch_template` block becomes a `mixed_instances_policy`:
+  - `launch_template_specification`: the same template, `version = latest_version` (a number, never `$Latest`, as before);
+  - `override`: `t3a.medium` and `t3.medium`, no weights;
+  - `instances_distribution`: `on_demand_base_capacity = 0`, `on_demand_percentage_above_base_capacity = 0`, `spot_allocation_strategy = "price-capacity-optimized"`, and no `spot_max_price`, so the Spot price is capped at the On-Demand rate as before.
+- Unchanged: the subnet and Availability Zone, min 0 / max 2, `capacity_rebalance = false`, the health check, the tags, the lifecycle hook, `ignore_changes = [desired_capacity]`, no `instance_refresh`, the On-Demand cold standby (`t3a.medium`), the runtime definitions, IAM and ECS.
+
+`t3.medium` (Intel) and `t3a.medium` (AMD) are both x86_64 with 2 vCPU and 4 GiB and the same ENI and IP limits; the same AMI, user data and DAEMON service run on both. The runtime reads no instance type, launch template or Availability Zone. It reads the group's size, `CapacityRebalance` and InService count, and each instance's `InstanceLifecycle` (`spot` only), instance profile and state. With 0% On-Demand every instance the group launches is Spot.
+
+`price-capacity-optimized` takes the pools with the most spare capacity for the instances requested, then the cheaper of them. In ap-northeast-1a the two pools differed by about 0.001 USD/h from 2026-12-03 to 12-10, `t3.medium` being the cheaper (`describe-spot-price-history`).
+
+### Tests
+
+- `scripts/cold-standby-plan-test.py`: 255 tests. `SpotMixedTests` checks the `spot-mixed` mode below, one violation at a time, on the group as the real saved plan of 2026-12-15 planned it (`fixtures/terraform116-provider662-spot-mixed-group.json`, a masked projection of that group only), and reads `compute_spot.tf` to check that the source is the contract the gate holds. The mode's checks are mutated with the others (650 mutants: 37 checks of the mode and 28 scope mutants among them).
+- `terraform fmt` and `terraform validate` (without a backend).
+
+### Plan delta
+
+The real saved plan of 2026-12-15 02:25 JST (main 629d617; refused by the gate as first merged, see Not verified, and not applied):
+
+```
+Plan: 0 to add, 2 to change, 0 to destroy.
+```
+
+`aws_launch_template.ecs_spot` (a new version, 5 to 6, without `instance_market_options`) and `aws_autoscaling_group.ecs_spot` (`mixed_instances_policy` from none to the policy), both in place, and the output `ecs_spot_launch_template_version`. No instance is launched or replaced: the group has no instance refresh, and the workflows own its desired capacity.
+
+### Plan gate (`spot-mixed`)
+
+```bash
+scripts/cold-standby-plan-gate.sh spot-mixed "$PRIVATE_DIR/spot-mixed.tfplan" "$PRIVATE_DIR/spot-mixed.plan.json" <sha256 of the 12-digit account id> <desired image SHA>@<its version>
+scripts/cold-standby-plan-gate.sh verify "$PRIVATE_DIR/spot-mixed.tfplan" <saved_plan_sha256> <source_commit>
+```
+
+The mode accepts only the following plan, and the other modes are unchanged:
+
+- exactly two in-place updates, the template and the group;
+- the template: `instance_market_options` from `[{market_type = "spot"}]` to none, and the version from 5 to unknown; nothing else, and only the version unknown;
+- the group: only `mixed_instances_policy` changes, from none to exactly the policy above. `launch_template` (the same template, version `"5"`) stays in the plan exactly as refreshed: AWS provider 6.62.0 keeps it Optional + Computed and sends `LaunchTemplate` only when it changes, and the source the plan was made from (its `configuration`) sets no top-level `launch_template` and names the template by its id and `latest_version` in the policy. The policy: the two types in that order, no weight, no per-type template or requirements, 0 / 0 On-Demand, `price-capacity-optimized`, no max price, the same template id. The template version in it is unknown. Three settings AWS fills are each unknown, null (as the real plan showed the first and the third) or the one value AWS gives them (`on_demand_allocation_strategy` `prioritized`, `spot_instance_pools` 0, the template name). Unset settings may be null, empty or `[]`. The refreshed group is min 0, max 2, rebalance off, with no instance refresh, and nothing else changes;
+- the template version output updates with the template; every other output no-op;
+- the state P3-c3 left: every definition, document and P3-c0 grant the reviewed source, the P3-c state, and `desired_capacity` owned by the runtime;
+- made at rest, after day-close: the refreshed group 0 / 0 / 2 and kept at 0 by the update, the API service (`DAEMON`) at 0, the On-Demand host and RDS `stopped`;
+- the runtime's night drift of the two capacities it owns, this mode only: the group's `desired_capacity` and the API service's `desired_count`, each optional, each one entry, an update with no unknown, bound to the refreshed state, and that one field from 1 to 0. The state P3-c3 left recorded the daytime posture (1 and 1), and the real night plan of 2026-12-07 22:38 JST showed both. They are checked first and then taken out; every other drift goes to the shared check unchanged;
+- every other resource no-op, and no drift beyond the existing allow-list, except the `version` of the desired image parameter, with the rule and the read-back argument of `p3c1`.
+
+The shared allow-list is unchanged, and no other mode takes the night drift (`cognito` and `p3c3` refuse it, tested). The other modes refuse this plan, and this mode refuses a plan made before P3-c3 is applied. After the merge, every mode refuses a plan from main until this change is applied, `cognito` included.
+
+### Apply
+
+At rest, after day-close (desired capacity 0, no Spot running): a credentialed saved plan with the Plan role, `spot-mixed`, `verify` right before the apply, the apply and a convergence plan (`No changes`), each with its own approval. The next day-open launches from the new settings. No IAM change is expected: the Apply role already updates this group (`autoscaling:UpdateAutoScalingGroup` on its ARN), creates the template version (tag condition) and has `ec2:RunInstances` with no instance type condition ([access README](../access/README.md)). Auto Scaling checks the launch when the group is updated; that is not verified before the apply.
+
+The gate reads the plan only. The run checks the live runtime right before each step as well, and both must hold: mode `off`, that night's day-close `SUCCEEDED`, the group 0 / 0 / 2 with no instance, no running or pending ECS task, the On-Demand host and RDS stopped, no runtime lock or maintenance, no running workflow. Each step starts in a window clear of the hourly 22:15-06:15 backstop and On-Demand stop actions.
+
+After the apply the state records the at-rest posture, so a later daytime plan of any mode shows the two capacities from 0 to 1 and is refused. Plans that follow are made at rest too, until a design for this is agreed (a separate task).
+
+### Not verified
+
+- The plan representation is now from a real plan: the saved plan of 2026-12-15 02:25 JST was refused by the gate as first merged (`SPOTMIX group changed fields`: it expected `launch_template` to become none, and the three settings AWS fills unknown), the run stopped there, and the gate was corrected to that plan. Not verified yet: the refresh after the apply. The provider reads `launch_template` as none when AWS returns no top-level `LaunchTemplate`, so the state is expected to hold the policy only and the convergence plan `No changes`; the apply run checks both.
+- That AWS accepts the update with the Apply role.
+- A launch of either type, `InstanceLifecycle=spot`, readiness and the move of the origin address, on the first day-open after the apply; which type is launched and any launch failure are observed then.
+- The JVM performance of `t3.medium` against `t3a.medium` (not measured).
+- A capacity shortage of the whole Availability Zone: both pools are in ap-northeast-1a (Stage 2).
+
+### Rollback
+
+A revert and an apply after day-close: the template requests Spot again (a new version) and the group returns to its `launch_template` block, both in place. `spot-mixed` does not accept that plan; the rollback plan needs its own reviewed check.
 
 ## Cognito user pool (code only)
 
