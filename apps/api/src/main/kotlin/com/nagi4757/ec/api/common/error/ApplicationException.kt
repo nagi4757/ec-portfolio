@@ -82,6 +82,8 @@ class PaymentIdempotencyConflictException :
 
 class EmailAlreadyExistsException : ApplicationException(ApiErrorCode.EMAIL_ALREADY_EXISTS)
 
+class SignUpClosedException : ApplicationException(ApiErrorCode.SIGN_UP_CLOSED)
+
 class InvalidCredentialsException : ApplicationException(ApiErrorCode.INVALID_CREDENTIALS)
 
 class UserCreationFailedException : ApplicationException(ApiErrorCode.USER_CREATION_FAILED)
