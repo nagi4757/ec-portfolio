@@ -1,4 +1,9 @@
-// 토큰/유저 정보를 localStorage에 저장하는 간단한 auth 스토어
+import { cognitoMember, cognitoSession } from '@/lib/cognitoAuth'
+
+// The legacy sign-in keeps its token and user in localStorage. With Cognito
+// sign-in on, administrators use the Admin app client only (ADR-002, P2): a
+// legacy token left in this browser is not used, and the member lives in
+// memory (cognitoAuth).
 const TOKEN_KEY = 'admin_access_token'
 const USER_KEY = 'admin_user'
 
@@ -11,9 +16,11 @@ export type AuthUser = {
 
 export const authStore = {
     getToken(): string | null {
+        if (cognitoSession) return null
         return localStorage.getItem(TOKEN_KEY)
     },
     getUser(): AuthUser | null {
+        if (cognitoSession) return cognitoMember.get()
         try {
             const raw = localStorage.getItem(USER_KEY)
             const user: unknown = raw ? JSON.parse(raw) : null
@@ -37,6 +44,11 @@ export const authStore = {
         localStorage.removeItem(USER_KEY)
     },
     isLoggedIn(): boolean {
-        return !!this.getToken()
+        return cognitoSession ? cognitoMember.get() !== null : !!this.getToken()
+    },
+    /** Signs out of whichever sign-in is active. A Cognito sign-out leaves the page. */
+    async signOut() {
+        this.clear()
+        if (cognitoSession?.isSignedIn()) await cognitoSession.signOut()
     },
 }
