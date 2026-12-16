@@ -440,7 +440,7 @@ write_staged_configuration() {
             '    location @ec_portfolio_rate_limited {' \
             '        default_type application/json;' \
             '        add_header Retry-After 10 always;' \
-            '        return 429 '"'"'{"timestamp":"$time_iso8601","status":429,"code":"TOO_MANY_REQUESTS","message":"Too many requests. Try again later.","path":"","correlationId":"$request_id","fieldErrors":[]}'"'"';' \
+            '        return 429 '"'"'{"timestamp":"$time_iso8601","status":429,"code":"TOO_MANY_REQUESTS","message":"Too many requests; try again shortly","path":"","correlationId":"$request_id","fieldErrors":[]}'"'"';' \
             '    }' \
             '}'
     } >"$runtime_directory/origin-server.conf"

@@ -38,7 +38,8 @@ import org.springframework.web.bind.annotation.RestController
 @Validated
 @Tag(name = "Admin - Refunds")
 @SecurityRequirement(name = OpenApiConfig.BEARER_AUTH_NAME)
-@ApiErrorCodes(ApiErrorCode.UNAUTHORIZED, ApiErrorCode.ACCESS_DENIED)
+// TOO_MANY_REQUESTS: the per-order limit on PAY.JP refunds (ADR-004 B7).
+@ApiErrorCodes(ApiErrorCode.UNAUTHORIZED, ApiErrorCode.ACCESS_DENIED, ApiErrorCode.TOO_MANY_REQUESTS)
 class RefundAdminController(
     private val refundCoordinator: RefundCoordinator
 ) {

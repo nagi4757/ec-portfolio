@@ -8,6 +8,7 @@ import com.nagi4757.ec.api.order.domain.model.OrderStatus
 import com.nagi4757.ec.api.order.domain.repository.OrderRepository
 import com.nagi4757.ec.api.payment.domain.repository.PaymentAttemptRepository
 import com.nagi4757.ec.api.refund.domain.repository.RefundAttemptRepository
+import org.slf4j.LoggerFactory
 import org.springframework.stereotype.Service
 import org.springframework.transaction.annotation.Isolation
 import org.springframework.transaction.annotation.Transactional
@@ -27,8 +28,11 @@ import org.springframework.transaction.annotation.Transactional
 class RefundRequestService(
     private val orderRepository: OrderRepository,
     private val paymentAttemptRepository: PaymentAttemptRepository,
-    private val refundAttemptRepository: RefundAttemptRepository
+    private val refundAttemptRepository: RefundAttemptRepository,
+    private val refundRouting: RefundRouting
 ) {
+    private val log = LoggerFactory.getLogger(javaClass)
+
     @Transactional(isolation = Isolation.READ_COMMITTED)
     fun start(command: RefundCommand): RefundStartOutcome {
         val order = orderRepository.lockForUpdate(command.orderId)
@@ -66,6 +70,13 @@ class RefundRequestService(
         if (externalPaymentId.isNullOrBlank()) {
             // Guaranteed by a database CHECK, so reaching this means the invariant
             // was bypassed. Refusing is the only safe answer.
+            throw RefundNotEligibleException()
+        }
+        if (!refundRouting.canRefund(charge.provider)) {
+            // The charge was made with a provider this deployment cannot reach, such
+            // as a PAY.JP charge after switching back to the mock. Refused before the
+            // order is touched, so it is not left in REFUND_PENDING.
+            log.warn("Order {} was paid with {}, which is not configured; refund refused", command.orderId, charge.provider)
             throw RefundNotEligibleException()
         }
 

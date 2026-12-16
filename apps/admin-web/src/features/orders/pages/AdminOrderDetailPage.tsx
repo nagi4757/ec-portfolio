@@ -1,7 +1,9 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 import { OrderAdminApi } from '@/features/orders/api'
+import { PaymentAdminApi } from '@/features/payment/api'
+import { checkOfError, checkOfResponse, PAYMENT_CHECK_MESSAGE_KEY, type PaymentCheck } from '@/features/payment/recheck'
 import { RefundAdminApi } from '@/features/refund/api'
 import { clearRefundKey, resolveRefundKey } from '@/features/refund/idempotency'
 import { isApiErrorCode } from '@/lib/api'
@@ -30,6 +32,10 @@ export default function AdminOrderDetailPage() {
     const [error, setError] = useState<string | null>(null)
     const [updating, setUpdating] = useState(false)
     const [refunding, setRefunding] = useState(false)
+    const [checkingPayment, setCheckingPayment] = useState(false)
+    const [paymentCheck, setPaymentCheck] = useState<PaymentCheck | null>(null)
+    // The state above re-renders; this stops a second click within the same render.
+    const checkingPaymentRef = useRef(false)
 
     const loadOrder = useCallback(async () => {
         if (!id) {
@@ -141,6 +147,29 @@ export default function AdminOrderDetailPage() {
         }
     }
 
+    /**
+     * Asks the server to look the payment up now. The operator never chooses the
+     * outcome: the provider's answer decides, and only the server records it.
+     */
+    async function checkPayment() {
+        if (!id || !order || checkingPaymentRef.current) return
+        checkingPaymentRef.current = true
+        setCheckingPayment(true)
+        try {
+            const check = checkOfResponse(await PaymentAdminApi.reconcile(Number(id)))
+            setPaymentCheck(check)
+            if (check.kind === 'paid' || check.kind === 'open') setOrder(check.order)
+        } catch (cause) {
+            const check = checkOfError(cause)
+            setPaymentCheck(check)
+            // A failed payment cancelled the order on the server: show what it is now.
+            if (check.kind === 'failed') await loadOrder()
+        } finally {
+            checkingPaymentRef.current = false
+            setCheckingPayment(false)
+        }
+    }
+
     if (loading) return <div style={{ padding: 24 }}>{t('admin.common.loading')}</div>
     if (error) {
         return (
@@ -201,6 +230,28 @@ export default function AdminOrderDetailPage() {
                     )}
                 </div>
 
+                {order.status === 'PAYMENT_PENDING' && (
+                    <div>
+                        <div style={label}>{t('admin.order.paymentCheck.title')}</div>
+                        <button
+                            type="button"
+                            disabled={checkingPayment || updating}
+                            onClick={checkPayment}
+                            style={{
+                                border: '1px solid #0369a1',
+                                borderRadius: 6,
+                                padding: '8px 14px',
+                                background: checkingPayment ? '#e2e8f0' : '#fff',
+                                color: '#0369a1',
+                                cursor: checkingPayment ? 'not-allowed' : 'pointer',
+                                fontWeight: 600,
+                            }}
+                        >
+                            {checkingPayment ? t('admin.order.paymentCheck.checking') : t('admin.order.paymentCheck.action')}
+                        </button>
+                    </div>
+                )}
+
                 {(isRefundable(order.status) || order.status === 'REFUND_PENDING') && (
                     <div>
                         <div style={label}>{t('admin.order.refund.action')}</div>
@@ -227,6 +278,15 @@ export default function AdminOrderDetailPage() {
                     </div>
                 )}
             </div>
+
+            {paymentCheck && (
+                <p
+                    role={paymentCheck.kind === 'error' || paymentCheck.kind === 'failed' ? 'alert' : 'status'}
+                    style={{ margin: '12px 0 0', fontSize: 14 }}
+                >
+                    {t(PAYMENT_CHECK_MESSAGE_KEY[paymentCheck.kind])}
+                </p>
+            )}
 
             <section style={shippingBox}>
                 <h2 style={{ marginTop: 0 }}>{t('admin.shipping.title')}</h2>

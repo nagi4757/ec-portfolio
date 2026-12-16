@@ -80,7 +80,7 @@ Admin 화면은 헤더의 계정 표시를 마스킹했습니다. ID 4는 판매
 - **ECS on EC2 Spot과 Valkey sidecar** — Spot host 위의 ECS service에서 Spring Boot와 Valkey를 하나의 task로 실행하고, ALB·NAT Gateway 없이 origin을 구성
 - **On-Demand cold standby와 자동 failover / failback** — Spot을 확보할 수 없거나 중단되면 정지 중인 On-Demand host를 자동으로 기동하고, Elastic IP를 옮겨 origin을 전환. 정상 Spot이 돌아오면 Spot으로 복귀
 - **Step Functions와 DynamoDB에 의한 운영 자동화** — 기동·감시·전환·정지를 5개의 state machine으로 구현. DynamoDB lease(token·기한·fencing 조건부 쓰기)로 runtime을 변경할 수 있는 workflow를 항상 하나로 제한
-- **build-only CI와 Terraform release** — CI는 immutable image publish까지만 수행. API release는 Terraform의 image SHA pin으로 진행. plan gate의 mutation test(397 mutant)를 8 shard로 나눠 병렬화해 CI를 260.1분에서 7.9~9.9분으로 단축(약 96~97%, 실측)
+- **build-only CI와 Terraform release** — CI는 immutable image publish까지만 수행. API release는 Terraform의 image SHA pin으로 진행. plan gate의 mutation test를 8 shard로 나눠 병렬화해 전체 mutant를 실행하는 CI를 260.1분에서 7.9~9.9분으로 단축(약 96~97%, 2026-12-07에 mutant 397개로 실측)
 
 ## 시스템 아키텍처
 
@@ -201,7 +201,7 @@ EventBridge Scheduler와 EventBridge가 5개의 Step Functions workflow를 기�
 - **frontend / backend 순서** — 각 Environment의 마지막 성공 기록(Backend는 Publish job의 성공이며 운영 중인 API 반영을 뜻하지 않습니다)을 기준으로 배포 입력에 차이가 있을 때 승인을 요청합니다. 판정에 실패하면 Publish와 배포를 시작하지 않습니다. Frontend만 바뀌면 Publish를 생략할 수 있고, 둘 다 바뀌면 Publish가 성공해야 Frontend를 배포합니다. 새 endpoint가 필요한 frontend는 해당 `ecs_api_image_sha`를 apply한 뒤에 `demo-frontend`를 승인합니다.
 - **승인 게이트** — API image publish는 `demo-backend`, frontend 배포는 `demo-frontend` GitHub Environment의 승인이 필요합니다.
 - **운영과 계측에 같은 container 정의** — Spot host 크기를 정하기 위한 계측용 ECS stack은 운영과 같은 Terraform local에서 container 정의를 생성합니다.
-- **CI 고속화** — runtime plan gate는 397개 mutant로 테스트 자체의 검출력을 확인합니다. mutant마다 fork해 병렬로 실행하고, 다시 8개 shard로 나눠 병렬 job으로 실행합니다. 모든 shard 결과를 집계해 397개가 각각 한 번씩 kill되었는지 확인합니다. mutant 수와 검증 강도는 그대로 두고, 전체 mutation을 실행하는 CI를 260.1분에서 7.9~9.9분으로 단축했습니다(약 96~97%, 실측). gate가 읽지 않는다고 확인된 변경에서는 mutation을 생략하며, 애플리케이션만의 변경은 약 3분입니다(실측).
+- **CI 고속화** — runtime plan gate는 mutant로 테스트 자체의 검출력을 확인합니다(mutant는 gate 변경과 함께 늘어납니다). mutant마다 fork해 병렬로 실행하고, 다시 8개 shard로 나눠 병렬 job으로 실행합니다. 모든 shard 결과를 집계해 모든 mutant가 각각 한 번씩 kill되었는지 확인합니다. mutant를 줄이지 않고 검증 강도를 그대로 둔 채, 전체 mutation을 실행하는 CI를 260.1분에서 7.9~9.9분으로 단축했습니다(약 96~97%, 2026-12-07에 당시 397개로 실측). gate가 읽지 않는다고 확인된 변경에서는 mutation을 생략하며, 애플리케이션만의 변경은 약 3분입니다(실측). 또한 각 mutant를 먼저 기록된 killer test의 단독 실행으로 판정하고, 그것으로 kill되지 않은 mutant만 suite 전체로 판정하도록 바꿨습니다. mutant별 판정은 기존과 같으며, 비교한 두 run에서도 일치했습니다. 전체 mutation을 실행하는 cold standby 경로(첫 cold standby job 시작부터 마지막 job 종료까지)는 36.4분에서 3.1분, 가장 느린 shard는 1974초에서 166초, cold standby job의 runner 사용량은 189.3분에서 17.8분이 되었습니다(2026-12-15, 같은 650개 mutant로 main push run과 PR run을 1회씩 비교한 실측).
 
 | 영역 | 구현 |
 |---|---|
@@ -292,7 +292,7 @@ docs              아키텍처 설계, ADR, 구성도
 - 계측용 ECS stack의 container 정의를 운영과 공통화(2026-12-08)
 - Store / Admin 일본어·한국어 표시: 2026-12-09 Demo에 배포하고, Store와 Admin 각 7개 화면에서 표시 언어와 다른 문자가 없음을 실제 화면으로 확인([#117](https://github.com/nagi4757/ec-portfolio/issues/117))
 - 금액과 우편번호 표시([#133](https://github.com/nagi4757/ec-portfolio/issues/133)): 2026-12-09 Demo에 배포하고, Store 상품 목록·상세, 주문 내역·상세에서 금액이 ja `円` / ko `엔`, 주문 상세의 우편번호가 ja `〒` / ko `우편번호`로 표시됨을 실제 화면으로 확인. Admin 금액 표시는 로컬 mock 환경에서만 확인
-- plan gate mutation test 병렬화와 8 shard 분할로 CI 단축(260.1분 → 7.9~9.9분, 약 96~97%, 실측. mutant 397개 유지)
+- plan gate mutation test 병렬화와 8 shard 분할로 CI 단축(260.1분 → 7.9~9.9분, 약 96~97%, 2026-12-07에 mutant 397개로 실측. mutant는 줄이지 않음)
 
 ### 운영 미확인
 
@@ -301,20 +301,24 @@ docs              아키텍처 설계, ADR, 구성도
 - 2026-12-08 Spot 중단에서 발견된 결함 수정(#115, 2026-12-08 18:08 AWS 적용, 19:39 convergence plan `No changes`. 18:08 중단에서 중복 prepare와 prepare 중 recovery가 운영 환경에서 `SUCCEEDED`로 끝난 것을 확인. 그 밖의 경로는 운영 미확인): EIP holder를 읽는 5곳에서 연결되지 않은 EIP를 "holder 없음"으로 다시 읽음. DynamoDB transaction 취소(`TransactionConflict`)를 2회까지 재시도. 중복 prepare, prepare 중 recovery, 중단 통지 직후의 health 실패를 쓰기 없는 성공으로 종료. ASL replay 테스트(488건)와 mutation test(1,059 mutant)로 확인했습니다. EIP가 연결되지 않은 시간의 단축은 포함하지 않습니다
 - 2026-12-09 13:21 Spot 중단에서 발견된 결함 수정([#138](https://github.com/nagi4757/ec-portfolio/issues/138), 2026-12-10 10:45 AWS 적용, 11:40 convergence plan `No changes`): 종료 중인 Spot host의 네트워크 인터페이스와 겹친 EIP 연결을 확인된 형식의 오류로 한정해 재시도. `degraded`에서의 복구에서 준비된 On-Demand host를 정지하지 않고 재사용. 재시도는 2026-12-10 12:05 중단에서 운영 환경에서 동작했습니다. 재사용 경로는 운영 미확인입니다
 - Spot 중단 failover 도중 중단되는 Spot host의 정기 refresh 실패 기록이 prepare에 의한 mode 변경(`failover-prep`)과 겹쳤을 때 `od-standby`를 `FAILED`가 아닌 `refresh-superseded`로 종료하는 수정([#152](https://github.com/nagi4757/ec-portfolio/issues/152), 2026-12-10 20:40 AWS 적용, 21:40 convergence plan `No changes`). 운영 미확인입니다
+- EIP가 연결되지 않은 시간의 단축(#124, P3-c5): 중단 경고나 terminate hook이 기록되고 API task가 멈췄으며 On-Demand host가 이번 기동으로 ready가 된 경우에만, promote-od의 60초 안정화 대기를 생략하는 변경(2026-12-16 21:10에 AWS에 적용했고, 21:40의 convergence plan은 `No changes`). 운영 중단에서는 미확인이며 단축 효과는 미측정입니다
 
 ### 진행 중
 
-- Amazon Cognito 인증: 인증 설계 방침을 Auth0에서 Amazon Cognito로 바꾸고 착수했습니다. Terraform이 Cognito user pool을 생성·조회하기 위한 IAM 권한 설계와 Demo의 Cognito 리소스(user pool, Store / Admin App Client 등) Terraform 정의를 main에 Merge했습니다(둘 다 AWS 미적용, user pool 미생성). Demo의 Cognito 리소스 정의는 Spot 중단 시 복구 결함 수정(#138)을 먼저 적용하기 위해 일시적으로 Demo root에서 빼 두었습니다(`infra/terraform/demo/deferred/`). 설계는 [ADR-002](adr/ADR-002-cognito-authentication.md)에 정리했습니다. 현재 인증은 자체 JWT입니다
+- Amazon Cognito 인증: 인증 설계 방침을 Auth0에서 Amazon Cognito로 바꾸고 착수했습니다. Terraform이 Cognito user pool을 생성·조회하기 위한 IAM 권한 설계와 Demo의 Cognito 리소스(user pool, Store / Admin App Client 등) Terraform 정의를 main에 Merge했습니다(둘 다 AWS 미적용, user pool 미생성). Demo의 Cognito 리소스 정의는 Spot 중단 시 복구 결함 수정(#138)을 먼저 적용하기 위해 일시적으로 Demo root에서 빼 두었습니다(`infra/terraform/demo/deferred/`). 설계는 [ADR-002](adr/ADR-002-cognito-authentication.md)에 정리했습니다. API의 Cognito access token 검증, ID 대응표(`user_identities`), 회원 등록과 이메일 주소 동기화 API와 Store / Admin의 Cognito 로그인(Authorization Code + PKCE, 토큰은 메모리에만 보관, 회원가입·로그인 ID·비밀번호 재설정 안내, 마이페이지)은 feature flag(기본 off) 뒤에 구현해 2026-12-16에 main에 Merge했습니다. Demo에는 아직 배포하지 않았고(배포하면 Flyway V14 / V15가 적용됩니다), Demo에서는 비활성입니다. 현재 인증은 자체 JWT입니다
+
+- Spot 조달 다양화([#155](https://github.com/nagi4757/ec-portfolio/issues/155) Stage 1): Spot Auto Scaling group을 같은 subnet(ap-northeast-1a)에서 `t3a.medium`과 `t3.medium`의 MixedInstancesPolicy(`price-capacity-optimized`, On-Demand 0%)로 바꿔, capacity 부족으로 후속 Spot launch가 실패하는 경우를 줄입니다. On-Demand cold standby는 바꾸지 않습니다. 2026-12-15 23:25에 AWS에 적용했고, 2026-12-16 00:25의 convergence plan은 `No changes`입니다. 다음 날 아침 day-open의 Spot은 새 launch template(version 6)으로 `t3a.medium`에서 기동했습니다. Stage 2(AZ 추가)는 미구현입니다
+- origin Nginx의 viewer별 제한([#121](https://github.com/nagi4757/ec-portfolio/issues/121)): CloudFront가 붙인 viewer address별로 API 전체를 초당 10회(burst 40)와 동시 20개로, 비밀번호 로그인과 회원가입을 추가로 분당 10회(burst 5)로 제한하고, 초과하면 API와 같은 형식의 `429`와 `Retry-After`를 반환합니다. AWS에는 미적용이며, Spot host에는 다음 runtime bundle apply(plan gate mode `spot-bundle`)로, On-Demand host에는 별도 절차로 반영합니다
 
 ### 계획
 
-- 실제 결제 provider adapter 도입. 현재는 mock gateway이며, 같은 idempotency key의 replay 보장이나 provider status lookup 중 하나를 도입 전에 확인해야 합니다
+- Demo에서 PAY.JP test mode 활성화. PAY.JP API v2 Payment Flow의 status lookup에 기반한 2단계 checkout(전액 환불과 결과 불명 해소, webhook과 자동 reconciliation, 신규 checkout 중지 포함)은 2026-12-16에 main에 Merge했습니다. provider 기본값은 mock이며, PAY.JP는 개발자 머신의 test mode에서만 켤 수 있습니다. 1~3단계는 test mode에서 실제 API로 E2E를 확인했고, webhook은 stub으로만 확인했습니다([ADR-004](adr/ADR-004-payjp-v2-payment-provider.md), [docs/payjp-local-test-mode.md](payjp-local-test-mode.md)). Demo는 여전히 mock gateway이며, Demo에서의 활성화는 하지 않았습니다. 활성화 전에 해결할 조건이 있습니다([docs/payjp-demo-activation.md](payjp-demo-activation.md))
 - Valkey 영속화 방침 재검토. 현재 sidecar는 영속화하지 않으므로 host 교체와 야간 정지 시 장바구니 내용이 사라집니다(Demo로서 허용한 제약)
-- EIP가 연결되지 않은 시간의 단축(향후 개선 과제로 보류)
 
 ### 알려진 문제
 
 - Spot 중단 후 On-Demand 운용 중에 `od-standby`의 Spot launch loop breaker(`CoolSpot`)가 launch에 성공한 정상 Spot까지 종료해 Spot으로의 복귀가 늦어집니다. 성공한 launch도 실패와 같이 세고, 60분 cooldown은 실제로는 90분이 됩니다(2026-12-09와 2026-12-10 발생. 서비스는 On-Demand host로 계속되며 수동 조작은 필요 없음). 수정은 review 중이며 AWS에는 아직 적용하지 않았습니다([#154](https://github.com/nagi4757/ec-portfolio/issues/154)).
+- Spot host가 기동 후 한 번만 수행하는 EIP 자기 승격이 실패하면, 정상이고 readiness를 마친 Spot이 있어도 `origin-guard`는 그 Spot을 승격하지 않고 EIP가 어느 host에도 연결되지 않은 채 On-Demand 기동(prepare)을 기다립니다. 그날의 기동 횟수(3회)를 다 쓴 날은 수동 승격이나 22:00 `day-close`까지 API가 부재합니다(replay로 확인, 운영에서는 미발생). 수정(P3-c4)은 2026-12-16에 AWS에 적용했습니다(운영 미확인. [#141](https://github.com/nagi4757/ec-portfolio/issues/141)).
 
 그 밖의 미해결 과제는 [GitHub Issues](https://github.com/nagi4757/ec-portfolio/issues)에서 관리합니다.
 
@@ -323,8 +327,11 @@ docs              아키텍처 설계, ADR, 구성도
 - [Demo AWS Architecture](architecture/aws-demo.md) — Demo 환경의 현재 구성, 운영 자동화 상세, 운영 기록, 비용(영어)
 - [Production AWS Architecture](architecture/aws-production.md) — 운영을 상정한 목표 구성. 미구축(영어)
 - [ADR-001](adr/ADR-001-cost-optimized-demo-aws.md) — 초기 단일 EC2 구성에서 ALB / ECS / NAT Gateway를 채택하지 않은 판단(ECS는 이후 EC2 Spot 위에서 채택. 영어)
-- [ADR-002](adr/ADR-002-cognito-authentication.md) — Amazon Cognito 인증 전환 설계(내부 ID 유지, 관리자 권한의 3가지 조건, 토큰 검증과 보관, 전환과 롤백. 영어)
+- [ADR-002](adr/ADR-002-cognito-authentication.md) — Amazon Cognito 인증 전환 설계(내부 ID 유지, 관리자 권한의 3가지 조건, 토큰 검증과 보관, 회원가입과 계정 복구, 전환과 롤백. 영어)
+- [ADR-003](adr/ADR-003-cognito-account-management.md) — 이메일 주소 변경과 비밀번호 변경 방식의 비교와 권장안(제안 단계, #145. 영어)
+- [ADR-004](adr/ADR-004-payjp-v2-payment-provider.md) — PAY.JP API v2의 멱등성과 status lookup 계약 확인, Payment Flow 기반 결제 설계(개발자 머신의 test mode까지 구현해 2026-12-16에 Merge, Demo는 미적용으로 mock gateway 그대로. 영어)
 - [Phase 5F-3c boot smoke](phase5f3c-boot-smoke.md) — 기동 시 자동 수렴을 실제 환경에서 확인한 기록(영어)
+- [Cognito rollout](cognito-rollout.md) — Cognito PR의 Merge 순서와 실제 결과, 설정 전달, User Pool 생성 후 Demo E2E 절차(PR Merge는 2026-12-16 완료. AWS 적용, Demo 배포, Demo E2E는 미실시. flag 활성화 전 조건 포함. 영어)
 - [Access Terraform](../infra/terraform/access/README.md) — Terraform Plan / Apply 권한과 guardrail
 - [Runtime deployment](../infra/runtime/demo/README.md) / [Terraform](../infra/terraform/demo/README.md) — 운영 절차와 인프라 구성
 - [구성도 생성](diagrams/build_diagrams.py) — README의 SVG 구성도([아이콘 출처](diagrams/icons/SOURCE.md))

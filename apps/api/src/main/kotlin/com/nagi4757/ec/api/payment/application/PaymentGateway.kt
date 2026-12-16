@@ -16,7 +16,10 @@ interface PaymentGateway {
      * A real provider that does not offer that guarantee needs an authoritative
      * status lookup instead, and this resume path has to be revisited against it
      * before the adapter ships. The mock replays its stored result, so the guarantee
-     * holds today but is not yet proven against anything external.
+     * holds for it. PAY.JP replays only for 24 hours and not after a 500, so its
+     * refunds do not come here: they go through
+     * [com.nagi4757.ec.api.refund.application.PaymentFlowRefundService], which looks
+     * the refund up instead.
      */
     fun refund(request: RefundPaymentRequest): RefundPaymentResult
 }

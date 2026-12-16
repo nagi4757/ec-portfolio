@@ -999,7 +999,7 @@ The account digest comes from the reviewed baseline, not from the plan. Expected
 - accepts exactly the 25 creates with the values the reviewed source renders to (state machine definitions, IAM and trust documents, SSM content), no replace, delete, import or move, every existing resource and output a no-op, and only the listed drift fields;
 - requires every new schedule and rule to be `DISABLED`, known at plan time;
 - lets AWS provider 6.62.0 leave unknown only the settings it computes and the source does not set, by exact address (`PROVIDER_COMPUTED_UNKNOWN` in `scripts/cold-standby-plan-addresses.json`): logging, tracing, encryption and version description of the five state machines, `inline_policy` of the three roles, point-in-time recovery and global secondary indexes of the table. Each must be unknown as a whole with no planned value; any other unknown of a checked setting, or a planned value that turns one on, is a rejection. The database's `latest_restorable_time` may drift with its `status`, as in the measurement stack plans;
-- requires the Demo source to be committed and unchanged while it runs, and records the commit, the account digest, the Terraform version and the digests of the saved plan and of the plan JSON.
+- requires the Demo source to be committed and unchanged while it runs (the Demo root and `infra/runtime/demo`, which the Spot bundle and the measurement commands are read from; tracked, staged or untracked changes), and records the commit, the account digest, the Terraform version and the digests of the saved plan and of the plan JSON.
 
 `verify` checks, right before the apply, that the saved plan still has the reviewed digest and the checkout is still the reviewed commit with a clean Demo source. Terraform itself refuses a saved plan whose state changed after it was made. Any rejected plan is kept as evidence and not applied. After the apply a convergence plan reports `No changes`, and a read-only check confirms the four new schedules and three rules are `DISABLED`, no state machine has an execution, and the On-Demand host, Elastic IP, database, Spot group and the existing schedules are as before.
 
@@ -1017,7 +1017,9 @@ No state machine is started by hand and no rehearsal runs after this apply. The 
 - `scripts/runtime-asl.test.mjs` and `runtime-asl.mutation.mjs`: the five definitions against fixtures, with mutants of every write fence and the arming gate.
 - `scripts/ssm/ssm_test.py` and `scripts/runtime-iam.test.py`: the SSM documents and the runtime IAM documents.
 - `scripts/cold-standby-plan-gate.test.sh` and `cold-standby-plan-gate.mutation.sh`: the gate on synthetic plans and on mutants of each of its checks.
-  - In CI the mutants run in eight shards (`--shard I/8 --report FILE`, round robin over the fixed mutant list). `scripts/cold-standby-plan-gate.shards.py` accepts the run only with all eight reports from the same commit, each mutant reported once, every control passed and every mutant killed.
+  - In CI the mutants run in eight shards (`--shard I/8 --report FILE`, round robin over the fixed mutant list), side by side with the offline suite job; the mutation scope is a job of its own. Each mutant runs in a fresh fork of an untouched process: its recorded killer test alone first, and the whole suite, in a process that ran no mutant code, when that does not kill it. Each shard also runs the control, the whole suite on the unmodified gate. `scripts/cold-standby-plan-gate.shards.py` accepts the run only with all eight reports from the same commit, each mutant reported once, every control passed and every mutant killed.
+  - The recorded killers (`scripts/cold-standby-plan-gate.killers.json`) are the first failing test of each mutant when every mutant last ran the whole suite; `--mutation --record-killers FILE` writes them only when every mutant is killed. They only order the tests: only an assertion failure kills a mutant, so a killer that passes, errors or crashes leaves the verdict to the whole suite. A recorded killer that is no longer a test of the suite, or that fails alone on the unmodified gate, is not used; a mutant with no record runs the whole suite; a malformed record fails the run. `scripts/cold-standby-plan-gate.mutation.test.py` tests the runner on a synthetic gate and suite.
+  - Measured on 2026-12-15 with the same 650 mutants, one run each (main `666356e` push run 49362998238, PR #191 run 49455535766): the same 650 mutant IDs, none missing or duplicated, every per-mutant verdict identical; slowest shard 1974 → 166 s; cold standby path (first cold standby job start → last end) 36.4 → 3.1 min; runner time of the cold standby jobs 189.3 → 17.8 min.
   - `scripts/cold-standby-plan-gate.scope.sh` skips the mutants for a change whose every path is known not to be read by the gate or its suite. The Demo files it skips are listed one by one, so a new Demo file is unknown. Gate paths, unknown paths, schedules and manual runs run all of them. `scope.test.sh` checks the scope's gate list against what the exporter, the gate and the suite read (`scope.references.py`).
 
 ### Open points
@@ -1317,7 +1319,7 @@ Applied on top of the converged P3-a5 state. One defect, found by the rehearsal 
 | `od-standby` | `PromoteOd` → … → `ReacquireE2e`; also `EarlyParking`, `RequestFailback` and `RestoreRequest` | the same |
 | `day-close` | `ParkEip` → … → `ReacquireClose`, later `ReacquireFinal` | the same, then `Failure`; mode stays `day-close`, RDS can stay available |
 
-The child takes the lease at `Bootstrap` and keeps it through `WaitStable` (60 s) and, when it moves the address, `WaitAddress` (10 s). The parent decides on the holder alone. When the address is already on the target, as on a rehearsal close after a failover, the parent re-acquires while the child is still in `WaitStable`, whatever the latencies.
+The child takes the lease at `Bootstrap` and keeps it through `WaitStable` (60 s; a promote-od child skips it only on the conditions of [#124](#phase-6c-5c-the-conditional-skip-of-waitstable-124-p3-c5)) and, when it moves the address, `WaitAddress` (10 s). The parent decides on the holder alone. When the address is already on the target, as on a rehearsal close after a failover, the parent re-acquires while the child is still in `WaitStable`, whatever the latencies.
 
 ### The wait
 
@@ -1717,6 +1719,8 @@ The address was on no host for about 9 minutes (measured: it lost the Spot host 
 
    **Known limit.** A failed adoption is one outcome, whatever failed: the host's new readiness, or the promotion (for example the P0 retries exhausted while the interrupted host's interface lingers). Both end `degraded` with the adoption counted, so the next tick stops a host that may have been able to serve. With the day's three starts used, nothing starts it again that day. This change does not tell the two apart; a test holds the current behavior.
 
+   After that stop, with the starts used, the origin comes back the same day only through a new Spot host (#141, replayed). A healthy Spot of the group with a valid readiness attestation that has moved the address to itself (`ec-portfolio-spot-eip-promotion.service`, once after it is accepted InService) is recovered by the next tick (`RecoverObserved`, then `spot-active`), with no start. One that has not moved it is promoted by the next tick since P3-c4 (below), also with no start. If no Spot qualifies (none launched, none attested, an interruption recorded), the address stays unheld until the host is promoted by hand or until `day-close`.
+
 The definitions call no new API. They read and write only existing control-table keys (`ready#`, `day#`), and they start the child execution. `scripts/runtime-iam.test.py` passes with no IAM change. `day-open`, `ready-check` and `day-close` do not change.
 
 ### Tests
@@ -1951,6 +1955,310 @@ The saved plan step also sends the two final rendered definitions of the plan (f
 
 A revert and an apply of the two definitions. The previous definitions do not read the new attributes; an item they leave behind is ignored.
 
+## #155 Stage 1: two Spot instance types in the same subnet
+
+**Applied on 2026-12-15.** The apply at 23:25 JST (state serial 73 → 74, launch template version 5 → 6, the group on the MixedInstancesPolicy) and the convergence plan at 00:25 on 2026-12-16 (`No changes`). The run's own post-check stopped on the order of the template's tag specifications (the same four tags), and the apply was judged applied from the live template before the convergence. The next day-open's Spot launched at 07:21 from version 6 (`t3a.medium`, Spot) and took the origin address.
+
+The Spot group draws from one capacity pool, `t3a.medium` in ap-northeast-1a. After the interruptions of 2026-12-09 and 12-10 the replacement Spot failed to launch for lack of capacity, three times on 12-09 (13:24) and five times on 12-10 (12:08–12:10), with `There is no Spot capacity available that matches your request.` Stage 1 of [#155](https://github.com/nagi4757/ec-portfolio/issues/155) adds a second pool in the same subnet; Stage 2 (another Availability Zone) is not part of it. Code only: not applied.
+
+### The change
+
+- `aws_launch_template.ecs_spot`: `instance_market_options` removed. A group with a MixedInstancesPolicy refuses a launch template that requests Spot itself; the group requests Spot instead. Nothing else in the template changes (AMI, user data, IMDS, CPU credits, instance profile, EBS, network interface, tags). `instance_type` stays `t3a.medium`; the group overrides it.
+- `aws_autoscaling_group.ecs_spot`: the `launch_template` block becomes a `mixed_instances_policy`:
+  - `launch_template_specification`: the same template, `version = latest_version` (a number, never `$Latest`, as before);
+  - `override`: `t3a.medium` and `t3.medium`, no weights;
+  - `instances_distribution`: `on_demand_base_capacity = 0`, `on_demand_percentage_above_base_capacity = 0`, `spot_allocation_strategy = "price-capacity-optimized"`, and no `spot_max_price`, so the Spot price is capped at the On-Demand rate as before.
+- Unchanged: the subnet and Availability Zone, min 0 / max 2, `capacity_rebalance = false`, the health check, the tags, the lifecycle hook, `ignore_changes = [desired_capacity]`, no `instance_refresh`, the On-Demand cold standby (`t3a.medium`), the runtime definitions, IAM and ECS.
+
+`t3.medium` (Intel) and `t3a.medium` (AMD) are both x86_64 with 2 vCPU and 4 GiB and the same ENI and IP limits; the same AMI, user data and DAEMON service run on both. The runtime reads no instance type, launch template or Availability Zone. It reads the group's size, `CapacityRebalance` and InService count, and each instance's `InstanceLifecycle` (`spot` only), instance profile and state. With 0% On-Demand every instance the group launches is Spot.
+
+`price-capacity-optimized` takes the pools with the most spare capacity for the instances requested, then the cheaper of them. In ap-northeast-1a the two pools differed by about 0.001 USD/h from 2026-12-03 to 12-10, `t3.medium` being the cheaper (`describe-spot-price-history`).
+
+### Tests
+
+- `scripts/cold-standby-plan-test.py`: 255 tests. `SpotMixedTests` checks the `spot-mixed` mode below, one violation at a time, on the group as the real saved plan of 2026-12-15 planned it (`fixtures/terraform116-provider662-spot-mixed-group.json`, a masked projection of that group only), and reads `compute_spot.tf` to check that the source is the contract the gate holds. The mode's checks are mutated with the others (650 mutants: 37 checks of the mode and 28 scope mutants among them).
+- `terraform fmt` and `terraform validate` (without a backend).
+
+### Plan delta
+
+The real saved plan of 2026-12-15 02:25 JST (main 629d617; refused by the gate as first merged, see Not verified, and not applied):
+
+```
+Plan: 0 to add, 2 to change, 0 to destroy.
+```
+
+`aws_launch_template.ecs_spot` (a new version, 5 to 6, without `instance_market_options`) and `aws_autoscaling_group.ecs_spot` (`mixed_instances_policy` from none to the policy), both in place, and the output `ecs_spot_launch_template_version`. No instance is launched or replaced: the group has no instance refresh, and the workflows own its desired capacity.
+
+### Plan gate (`spot-mixed`)
+
+```bash
+scripts/cold-standby-plan-gate.sh spot-mixed "$PRIVATE_DIR/spot-mixed.tfplan" "$PRIVATE_DIR/spot-mixed.plan.json" <sha256 of the 12-digit account id> <desired image SHA>@<its version>
+scripts/cold-standby-plan-gate.sh verify "$PRIVATE_DIR/spot-mixed.tfplan" <saved_plan_sha256> <source_commit>
+```
+
+The mode accepts only the following plan, and the other modes are unchanged:
+
+- exactly two in-place updates, the template and the group;
+- the template: `instance_market_options` from `[{market_type = "spot"}]` to none, and the version from 5 to unknown; nothing else, and only the version unknown;
+- the group: only `mixed_instances_policy` changes, from none to exactly the policy above. `launch_template` (the same template, version `"5"`) stays in the plan exactly as refreshed: AWS provider 6.62.0 keeps it Optional + Computed and sends `LaunchTemplate` only when it changes, and the source the plan was made from (its `configuration`) sets no top-level `launch_template` and names the template by its id and `latest_version` in the policy. The policy: the two types in that order, no weight, no per-type template or requirements, 0 / 0 On-Demand, `price-capacity-optimized`, no max price, the same template id. The template version in it is unknown. Three settings AWS fills are each unknown, null (as the real plan showed the first and the third) or the one value AWS gives them (`on_demand_allocation_strategy` `prioritized`, `spot_instance_pools` 0, the template name). Unset settings may be null, empty or `[]`. The refreshed group is min 0, max 2, rebalance off, with no instance refresh, and nothing else changes;
+- the template version output updates with the template; every other output no-op;
+- the state P3-c3 left: every definition, document and P3-c0 grant the reviewed source, the P3-c state, and `desired_capacity` owned by the runtime;
+- made at rest, after day-close: the refreshed group 0 / 0 / 2 and kept at 0 by the update, the API service (`DAEMON`) at 0, the On-Demand host and RDS `stopped`;
+- the runtime's night drift of the two capacities it owns, this mode only: the group's `desired_capacity` and the API service's `desired_count`, each optional, each one entry, an update with no unknown, bound to the refreshed state, and that one field from 1 to 0. The state P3-c3 left recorded the daytime posture (1 and 1), and the real night plan of 2026-12-07 22:38 JST showed both. They are checked first and then taken out; every other drift goes to the shared check unchanged;
+- every other resource no-op, and no drift beyond the existing allow-list, except the `version` of the desired image parameter, with the rule and the read-back argument of `p3c1`.
+
+The shared allow-list is unchanged, and no other mode takes the night drift (`cognito` and `p3c3` refuse it, tested). The other modes refuse this plan, and this mode refuses a plan made before P3-c3 is applied. After the merge, every mode refuses a plan from main until this change is applied, `cognito` included.
+
+### Apply
+
+At rest, after day-close (desired capacity 0, no Spot running): a credentialed saved plan with the Plan role, `spot-mixed`, `verify` right before the apply, the apply and a convergence plan (`No changes`), each with its own approval. The next day-open launches from the new settings. No IAM change is expected: the Apply role already updates this group (`autoscaling:UpdateAutoScalingGroup` on its ARN), creates the template version (tag condition) and has `ec2:RunInstances` with no instance type condition ([access README](../access/README.md)). Auto Scaling checks the launch when the group is updated; that is not verified before the apply.
+
+The gate reads the plan only. The run checks the live runtime right before each step as well, and both must hold: mode `off`, that night's day-close `SUCCEEDED`, the group 0 / 0 / 2 with no instance, no running or pending ECS task, the On-Demand host and RDS stopped, no runtime lock or maintenance, no running workflow. Each step starts in a window clear of the hourly 22:15-06:15 backstop and On-Demand stop actions.
+
+After the apply the state recorded the at-rest posture. A later plan in the other posture is accepted only with `--runtime-posture` (#178); P3-c4 was planned that way in daytime and recorded the daytime posture.
+
+### Not verified
+
+- The plan representation is now from a real plan: the saved plan of 2026-12-15 02:25 JST was refused by the gate as first merged (`SPOTMIX group changed fields`: it expected `launch_template` to become none, and the three settings AWS fills unknown), the run stopped there, and the gate was corrected to that plan. The refresh after the apply has since been seen: the convergence plan showed `No changes`.
+- A `t3.medium` launch: the first day-open after the apply launched `t3a.medium` (Spot, readiness and the origin address as designed).
+- The JVM performance of `t3.medium` against `t3a.medium` (not measured).
+- A capacity shortage of the whole Availability Zone: both pools are in ap-northeast-1a (Stage 2).
+
+### Rollback
+
+A revert and an apply after day-close: the template requests Spot again (a new version) and the group returns to its `launch_template` block, both in place. `spot-mixed` does not accept that plan; the rollback plan needs its own reviewed check.
+
+## Phase 6C-5c P3-c4: a healthy Spot promoted to an unheld address (#141)
+
+With the address held by no instance, `Reconcile` asked for a prepare even when the group had a healthy Spot that could serve ([#141](https://github.com/nagi4757/ec-portfolio/issues/141)). The Spot host promotes itself once after it is accepted InService (`ec-portfolio-spot-eip-promotion.service`) and never retries, so when that one promotion failed, the address stayed unheld until a prepare started the On-Demand host, until a manual promotion, or, with the day's three starts used (the P1 known limit above), until `day-close`. Found by replay, not observed in production.
+
+### The change
+
+`origin-guard` only. Just before the prepare it replaces, `Reconcile` gains one branch: mode `spot-active` or `degraded`, the address held by no instance, exactly one InService and Healthy instance in the group, `running`, a Spot of the Spot instance profile, inside the prepare window (weekdays 07:00 to 21:40 JST, as `PrepareGate`). It reads the instance's readiness attestation, its instance record and the promotion record (`ReadUnheldReady`, `ReadUnheldRecord`, `ReadUnheldPromotion`: consistent reads, the usual bounded retry, failing closed), and evaluates `PromotionPolicy` itself on them (`UnheldSpotPolicy`):
+
+- the attestation is for this instance, the live image and the live task definition, and still valid;
+- no interruption notice or terminating record, no rebalance recommendation in the last 30 minutes, launched at least 60 seconds ago;
+- at most 2 promotions in 30 minutes and 6 a day.
+
+If it accepts, `RecoverUnheld` requests a `promote-spot` of that instance, marked as this recovery, and the existing path follows: `PromotionPolicy`, the lease (`Bootstrap`), the stable snapshot, `StablePromotionPolicy`, `FenceAssociate` (the attestation, the instance record and the promotion count in the same transaction), the association and `spot-active`. If it refuses, the tick asks for the prepare exactly as before. The day's starts are not used, so the recovery also works after they are spent.
+
+Holding the lease, the stable snapshot reads the address again. If it is now held by any instance other than this Spot (the On-Demand host, another Spot), the run releases with no move and no write (a new branch of `StablePromotionPolicy`). If the Spot host promoted itself in the meantime, no second association is made (`AssociationNeeded`), or the association names the same instance. A Spot that an interruption notice names never gets here: the notice is recorded first, and the policy refuses it.
+
+Kept as they were: the lease and every fence, maintenance, `writeUntil`, the redrive limit, failure ownership (a failure here never moves `spot-active` or `degraded` to another mode), the night (the mode is `off` or `day-close`), and every other branch of `Reconcile`. The definition calls no new API. `scripts/runtime-iam.test.py` passes with no IAM change.
+
+**When no Spot qualifies** (none launched, still Pending, two in the group, no or an expired attestation, an interruption recorded, the limits reached), the address stays unheld as before: a prepare when the starts allow it, otherwise until a manual promotion or `day-close`. Allowing a second adoption after a promotion failure (#141 option B) is not part of this change; it is needed only for a day with the starts spent and no qualifying Spot.
+
+### Tests
+
+- `scripts/runtime-asl.test.mjs`: 688 tests (660 on main). The #141 replay (starts spent after a failed adoption, the On-Demand host stopped) is promoted by the next tick with no start, in `degraded` and in `spot-active`. Each refusal keeps the prepare and moves nothing: no attestation, an expired one, one of another image, task definition or instance, an interruption, terminating or recent rebalance record, a launch under 60 s, the two limits, two healthy Spots, another instance profile, a Spot not running, a Spot still Pending, outside the prepare window and on the weekend. Also: the interruption notice, maintenance, and the races: the Spot host promoting itself before the stable read and before the association, the On-Demand host or another Spot of the group taking the address (released with no write), an instance outside the group taking it (the snapshot gate fails closed), and an interruption recorded after the decision (refused, the mode left as it was).
+- `scripts/runtime-asl.mutation.mjs`: 1187/1187 killed (1178 on main). The 9 new ones: the one-Spot rule, the window, the modes, the running and profile checks, the fallback to the prepare, the policy drifting from `PromotionPolicy`, and the stable branch and its holder condition.
+- `scripts/cold-standby-plan-test.py`: 278 tests (265 on main). The earlier transitions are judged on the source without this change, this change's anchor is pinned, and the `p3c4` mode below is checked on synthetic plans and on 33 new mutants (each of its 15 checks, and 18 for its scope and its order), all killed.
+
+### Plan delta
+
+Expected, not from a real plan:
+
+```
+Plan: 0 to add, 1 to change, 0 to destroy.
+```
+
+`aws_sfn_state_machine.runtime["origin_guard"]`, in place, in `definition` only.
+
+### Plan gate (`p3c4`)
+
+```bash
+scripts/cold-standby-plan-gate.sh p3c4 "$PRIVATE_DIR/p3c4.tfplan" "$PRIVATE_DIR/p3c4.plan.json" <sha256 of the 12-digit account id> <desired image SHA>@<its version>
+scripts/cold-standby-plan-gate.sh verify "$PRIVATE_DIR/p3c4.tfplan" <saved_plan_sha256> <source_commit>
+```
+
+The mode accepts only the following plan, and the other modes are unchanged:
+
+- exactly one in-place update, `aws_sfn_state_machine.runtime["origin_guard"]`, in `definition` only;
+- the new definition is the reviewed source;
+- the stored definition is the one P3-c3 left: the reviewed source without `UnheldSpot`, the three reads, `UnheldSpotPolicy`, `RecoverUnheld` and the two branches, and nothing else different;
+- the new content, as the gate itself reads it: the pick of the one healthy Spot; the three reads (key, consistency, retry, fail-closed catch, order); `UnheldSpotPolicy` with the condition of `PromotionPolicy` itself, falling back to `BootstrapPrepare`; the exact request of `RecoverUnheld`; the `Reconcile` branch with its exact condition, just before the prepare; the `StablePromotionPolicy` branch, exactly, after the promote-od recovery;
+- the state P3-c3 left, every other resource and output no-op, and no drift beyond the allow-list, with the read-back argument of `p3c1`, as `p3c3`.
+
+The tests pin the digests of the fixture rendering: the stored definition is main's (`fa65e62e…`), the new one this change's (`bb5118e9…`). The other modes refuse this plan: `p3c3` (one update), `p3c2` and `cognito` (a stored definition is not the source).
+
+### Apply
+
+**Applied on 2026-12-16.** The saved plan at 17:10 JST (`PASS p3c4 0/1/0` with `--runtime-posture day`, `ValidateStateMachineDefinition` OK with no diagnostic), the apply at 17:40 (state serial 74 → 75) and the convergence plan at 18:10 (`No changes`). The real definition digest of `origin_guard` moved from `fd414105…` to `f3231c2c…`; the other four machines are unchanged. The first tick on the new definition (18:00) succeeded with the address held, so the unheld path has not run in production.
+
+A credentialed saved plan with the Plan role, `p3c4` above, `ValidateStateMachineDefinition` on the final definition as for `p3c3`, `verify` right before the apply, then the apply and a convergence plan (`No changes`). Each step needs its own approval. **Order:** after #155 Stage 1 is applied and converged, because that plan must leave `origin_guard` unchanged. After the merge, every other mode that requires the stored definitions to be the source, `cognito` included, refuses a plan from main until P3-c4 is applied.
+
+### Not verified
+
+- In production. It needs the Spot host's own promotion to fail while the Spot is healthy; nothing forces that.
+- The Spot host's promotion and the guard's association can both run. Both name the same instance, so the second is a reassociation to the same instance; the fixture models it as a no-op. EC2's behavior for that call is not exercised here.
+
+### Rollback
+
+A revert and an apply of `origin_guard`. The previous definition never reads the request's `recovery` field.
+
+## Phase 6C-5c: the conditional skip of `WaitStable` (#124, P3-c5)
+
+**Applied on 2026-12-16.** The saved plan at 20:40 JST (`PASS p3c5 0/1/0` without `--runtime-posture`,
+`ValidateStateMachineDefinition` OK with no diagnostic), the apply at 21:10 (state serial 75 → 76) and the convergence plan
+at 21:40 (`No changes`). The real definition digest of `origin_guard` moved from `f3231c2c…` to `6eed5983…`; the other four
+machines are unchanged. The tick at 21:30 on the new definition succeeded on the usual path, so the skip has not run in
+production. P3-c4 (#141, which changes `origin_guard` too) was applied before it.
+
+The promote-od child of a prepare waits 60 s (`WaitStable`) after taking the lease. The wait changes one decision only:
+`StablePromotionPolicy`'s recovered branch, which keeps a Spot holder that is healthy again (`AbortOdMode`,
+`spot-recovered`). That branch needs a holder record with neither `interruptionAt` nor `terminatingAt`, and neither is ever
+removed, so with either recorded the wait cannot change the outcome; it only keeps the API down longer.
+
+On 2026-12-10 12:05 (#124): the API task stopped at 12:05:36, the child started at 12:07:06.3 with `interruptionAt` on the
+holder and the service at 0/0/0, and waited 12:07:09–12:08:10. The Spot ended inside the wait (12:07:37–52), so the first
+`Associate` met its deleted interface (12:08:11.8) and the P0 retry moved the address at 12:08:29.5.
+
+### The change (`runtime-asl-build.py`, `STABLE_SKIP`)
+
+`Dispatch` → `StableSkipChoice` → `SkipStable` → `ReReadTarget` (no wait) when all of these hold on the snapshot before the
+lease; otherwise `WaitStable` (60 s) as before:
+
+| Condition | Why |
+| --- | --- |
+| `promote-od`, mode `failover-prep`, target the On-Demand host, running, on `od_eni_id`, one address of the allocation | only the child of a prepare; failback, restore-od, park-od and promote-spot keep the wait |
+| the holder is a running Spot of the group (lifecycle `spot`, the Spot profile) | the address moves straight from the running Spot with `AllowReassociation`, before its interface is deleted |
+| its record has `interruptionAt` or `terminatingAt`, at or before now and less than 10 minutes old | the recovered branch can no longer be taken; `rebalanceAt` alone, a transient health failure or no signal keep the wait |
+| the API service has desired, running and pending all 0 | no API task anywhere (the On-Demand host is not in the cluster); a count that lags only keeps the wait |
+| `ready#` of the On-Demand host for this image and task definition, unexpired, `readyAt` at or after today's `odStartedAt` | a proof of this start, not an older one |
+
+The decision is confirmed once on the first snapshot under the lease (`StableSkipConfirm`, between `ReadHolderRecord` and
+`StablePromotionPolicy`): if any condition no longer holds (a task started, the Spot ended, the address moved), the run goes
+to `StableSkipRevoked` → `WaitStable` and continues as before. A P0 retry after a confirmed skip does not re-judge it.
+
+Everything after the wait is unchanged: the full re-read, `StablePromotionPolicy`, `StableTarget`, `AssociationNeeded`,
+`FenceAssociate` (lease, mode, arming, maintenance, `ready#`), `WaitAddress` and the parent's re-acquire. The child holds
+the lease about 60 s less; the parent's re-acquire waits (6 × 20 s) and `ReadOdPromotion` polling are upper bounds, and
+the parent still sees the holder before the child releases (`WaitAddress`).
+
+One addition to the P0 classification (`ClassifyAssociateError`): after a confirmed skip, the snapshot may still show the
+doomed Spot running when it ends just before `Associate`. Its deleted interface is then retried as in P0 when the holder is
+a Spot of the group with `interruptionAt` or `terminatingAt` recorded. The P3-c1 clause is kept verbatim beside it; without
+a skip, a running holder is still refused as before.
+
+### Expected effect (estimate, not measured)
+
+On the 12-10 times, the address would have moved at about 12:07:12 instead of 12:08:30: the replay goes from 85 s (60 s
+wait, 15 s retry wait, 10 s `WaitAddress`) to 10 s, and the API outage from about 174 s to about 96 s. The real effect is
+measured at the next interruption after the apply, as #124 records each one.
+
+### Tests
+
+- `runtime-asl.test.mjs` (`#124 …`, 25 cases; 713 tests, 688 on main): the 12-10 replay on the same evidence before and after (85 s → 10 s, one
+  `Associate` from a running Spot, no retry); each condition alone keeps the wait (13 cases); a terminate hook skips like
+  the notice; a transient health failure keeps the wait and a Spot healthy again within it is kept; revoked under the lease
+  (a task starts, the Spot ends, the address moves); the Spot ending between the confirmed snapshot and `Associate` is
+  retried, the same race without a skip is refused, and an access error after a skip still fails; failback and restore-od
+  keep the wait; the od-standby parent still waits for a child that skipped.
+- `runtime-asl.mutation.mjs`: 15 mutants of the skip (each clause, the confirmation, its once-only rule, the retry clause
+  and its tie to the skip), all killed; 1202/1202 in total (1187 on main).
+- `cold-standby-plan-test.py`: 290 tests (278 on main). The earlier transitions are judged on the source without this change
+  (`without_stable_skip`), its anchor is pinned (`STABLE_SKIP_REVIEWED`), and the `p3c5` mode below is checked on
+  synthetic plans and on 36 new mutants (its checks, the clauses it reads, its scope and its order).
+
+### Plan delta
+
+Expected, not from a real plan:
+
+```
+Plan: 0 to add, 1 to change, 0 to destroy.
+```
+
+`aws_sfn_state_machine.runtime["origin_guard"]`, in place, in `definition` only.
+
+### Plan gate (`p3c5`)
+
+```bash
+scripts/cold-standby-plan-gate.sh p3c5 "$PRIVATE_DIR/p3c5.tfplan" "$PRIVATE_DIR/p3c5.plan.json" <sha256 of the 12-digit account id> <desired image SHA>@<its version>
+scripts/cold-standby-plan-gate.sh verify "$PRIVATE_DIR/p3c5.tfplan" <saved_plan_sha256> <source_commit>
+```
+
+The mode accepts only the following plan, and the other modes are unchanged:
+
+- exactly one in-place update, `aws_sfn_state_machine.runtime["origin_guard"]`, in `definition` only;
+- the new definition is the reviewed source;
+- the stored definition is the one P3-c4 left: the reviewed source without the five states, with `Dispatch`,
+  `ReadHolderRecord`, `Init` and the `ClassifyAssociateError` clause as before, and nothing else different;
+- the new content, as the gate itself reads it: the skip condition with each clause bounded on both sides and no
+  disjunction; the same condition under the lease; the three marks and where each leads; the moved edges; the retry
+  clause tied to a confirmed skip;
+- the state P3-c4 left, every other resource and output no-op, and no drift beyond the allow-list, with the read-back
+  argument of `p3c1`, as `p3c4`.
+
+The tests pin the digests of the fixture rendering: the stored definition is P3-c4's (`bb5118e9…`), the new one this
+change's (`8e2fb4d2…`). The other modes refuse this plan: `p3c4` (added states), `p3c3` and `p3c1` (one update), `p3c2`
+and `cognito` (a stored definition is not the source).
+
+### Apply
+
+A credentialed saved plan with the Plan role, `p3c5` above, `ValidateStateMachineDefinition` on the final definition as
+for `p3c4`, `verify` right before the apply, then the apply and a convergence plan (`No changes`). Each step needs its
+own approval. **Order:** after P3-c4 is applied and converged (done on 2026-12-16); a plan of both changes at once is refused
+by every mode. The P3-c4 apply recorded the daytime posture (the group's `desired_capacity` and the service's
+`desired_count` at 1), so a daytime plan takes no `--runtime-posture` and a plan at rest takes `rest` (#178). Before the apply
+AWS stored P3-c4's real rendering (`f3231c2c…`, state serial 75); the digests above are the fixture's.
+
+### Not verified
+
+- The skip on a real interruption (only the 12-10 history is replayed).
+- How fast the ECS service counts reflect a drained task at other times (one observation, 12-10).
+- `terminatingAt` recorded by something other than an interruption (an ASG scale-in): the skip needs mode `failover-prep`,
+  which only a prepare sets.
+
+### Rollback
+
+Revert the change and apply the previous definition: the wait is back for every run. Nothing is stored by the skip.
+
+## Runtime bundle update: the Nginx per-viewer limits (#121)
+
+**Not applied.** `configure-origin.sh` is one of the files of the Spot runtime bundle, so the per-viewer limits ([aws-demo.md](../../../docs/architecture/aws-demo.md)) reach a Spot host only through a new bundle: a new S3 object version, a new launch template version whose loader pins it, and the group naming that template version. It is applied with the `spot-bundle` gate mode below, after #155 Stage 1, P3-c4 and P3-c5 are each applied and converged (all three are: the state is serial 76).
+
+### Plan delta
+
+Expected, not from a real plan:
+
+```
+Plan: 0 to add, 3 to change, 0 to destroy.
+```
+
+`aws_s3_object.spot_runtime_bundle` (`source_hash` and a new `version_id`), `aws_launch_template.ecs_spot` (a new version, 6 to 7, with a new loader in `user_data`) and `aws_autoscaling_group.ecs_spot` (the template version its MixedInstancesPolicy names), all in place, and the outputs `ecs_spot_launch_template_version`, `spot_runtime_bundle_version_id` and `spot_runtime_bundle_sha256`. No instance is launched or replaced: the group has no instance refresh. The next Spot the group launches runs the new bundle; a running Spot keeps the one it started with.
+
+### Plan gate (`spot-bundle`)
+
+```bash
+scripts/cold-standby-plan-gate.sh spot-bundle "$PRIVATE_DIR/spot-bundle.tfplan" "$PRIVATE_DIR/spot-bundle.plan.json" <sha256 of the 12-digit account id> <desired image SHA>@<its version>
+scripts/cold-standby-plan-gate.sh verify "$PRIVATE_DIR/spot-bundle.tfplan" <saved_plan_sha256> <source_commit>
+```
+
+The mode accepts only the following plan, and the other modes are unchanged:
+
+- exactly three in-place updates, each bound to the refreshed state, with exactly the unknown values below;
+- the object: only `source_hash` (a new 64-digit hex digest) and `version_id` (unknown) change, on the same bucket, key, source and content type;
+- the template: only `latest_version` and `user_data` change, both unknown (the new loader names the new object version). The stored template is version 6, the one #155 Stage 1 left, without `instance_market_options`, and its loader pins exactly the object being replaced: the bucket, the key, the version ID and the digest, each on one line, once;
+- the group: only the template version of its MixedInstancesPolicy changes, to unknown; it named the template's version 6; the rest of the policy (`t3a.medium` and `t3.medium`, 0% On-Demand, `price-capacity-optimized`), min 0 / max 2, no capacity rebalance and no instance refresh are as #155 Stage 1 left them, and its desired capacity is 0 or 1 as refreshed;
+- the template version and the object version outputs follow their resources (unknown), the digest output is the new digest, and every other output is no-op;
+- every runtime definition is the reviewed source, every other resource is no-op, and no drift beyond the allow-list, with the read-back argument of `p3c1`.
+
+The mode prints the digests before and after (`bundle_sha256_before` / `bundle_sha256_after`). The other modes refuse this plan: `spot-mixed` (two updates, from template version 5), `p3c5` and the earlier modes (one or two definition updates).
+
+### Tests
+
+`scripts/cold-standby-plan-test.py`: 300 tests (290 before). `SpotBundleTests` checks the mode on a synthetic plan in the shapes of the Phase 6C-5c-2 bundle plan, one violation at a time, and reads `locals.tf` and `compute_spot.tf` (the files the gate's scope reads) for the object key and the group's template version and loader pins. The object, the loader template and the outputs are not read by the suite; a source that leaves the contract there is refused by the gate on the real plan. The mode's checks and 45 scope mutants are in the mutation run.
+
+### Apply
+
+In daytime (a weekday, 08:08–21:50 JST, outside the `origin-guard` ticks), like P3-c5: the group's capacity cannot drift in this plan, and the state records the daytime posture of the P3-c5 apply, so the plan takes no `--runtime-posture` and a plan at rest is refused. A credentialed saved plan with the Plan role, `spot-bundle`, `verify` right before the apply, then the apply and a convergence plan (`No changes`), each with its own approval. The running Spot keeps its configuration (no instance refresh); a Spot launched after the apply, the replacement after an interruption or the next day-open's, runs the new bundle. After the apply, the live object version's digest is compared with `bundle_sha256_after`, and the next Spot launch is watched until InService. No IAM change is expected: the Apply role already writes this object and updates the template and the group.
+
+The On-Demand host keeps its Nginx configuration on disk; a bundle does not change it. It gets the limits with `deploy-origin-runtime.sh` and `configure-origin.sh` ([runtime README](../../runtime/demo/README.md)), which need the host running and their own approval. Until then the On-Demand host serves without the limits.
+
+### Rollback
+
+A revert and an apply: a new object version with the previous content and a new template version (forward-only; the previous object versions are kept, see [Bundle rollback](#bundle-rollback)). `spot-bundle` does not accept that plan, because the stored template is then version 7; the rollback plan needs its own reviewed check.
+
 ## Cognito user pool (code only)
 
 `deferred/cognito.tf` defines the Amazon Cognito user pool that Store and Admin sign-in
@@ -2131,6 +2439,26 @@ Until an application uses the pool, nothing depends on it: a revert removes it
 from the code, and the plan then fails on `prevent_destroy` instead of deleting
 it. An unused pool costs nothing. Deleting it needs deletion protection turned
 off and the administrator's own access, with its own approval.
+
+## Plan gate: the runtime posture (#161)
+
+Two capacities belong to the runtime, not to Terraform, which ignores them after the create: the Spot group's `desired_capacity` and the API service's `desired_count` (`DAEMON`). The state keeps the values of the last apply, so a plan made in the other posture refreshes them as drift: 1 → 0 in a plan at rest (after `day-close`) against a daytime apply, as on 2026-12-07 at 22:38 JST, and 0 → 1 in a daytime plan against an apply at rest, as on 2026-12-07 at 12:38 and 2026-12-08 at 09:15 JST. No mode accepts either, so after an apply at rest (#155 Stage 1), every daytime plan is refused with `PG4 unexpected drift` ([#161](https://github.com/nagi4757/ec-portfolio/issues/161)).
+
+Every mode but `verify` takes `--runtime-posture day|rest` right after the mode:
+
+```bash
+scripts/cold-standby-plan-gate.sh cognito --runtime-posture day "$PRIVATE_DIR/cognito.tfplan" "$PRIVATE_DIR/cognito.plan.json" <sha256 of the 12-digit account id> <desired image SHA>@<its version>
+```
+
+Before the mode judges the plan, the gate takes out the drift of those two capacities, and only when each of these holds:
+
+- `day` accepts exactly 0 → 1 and `rest` exactly 1 → 0, of `desired_capacity` on `aws_autoscaling_group.ecs_spot` and of `desired_count` on `aws_ecs_service.api`. Any other value, the other direction, or a second entry for one of them is refused (`POSTURE drift …`).
+- the drift is an update with no unknown, import or move, in that one field alone, bound to the refreshed state, and the planned change of that resource is a no-op. A plan that changes the resource itself is refused.
+- every other drift stays in the plan, and the mode judges it as before; the shared allow-list is unchanged.
+
+Without the option, every mode judges exactly as before, and its output is unchanged. With it, the output records `runtime_posture`. The posture is what the operator states about the moment of the plan; the gate checks only that the drift matches it, not the time of day or the state of the hosts, which each mode checks where it needs them. `spot-mixed` (#155 Stage 1) is made at rest and takes out the night drift of the same two capacities itself, so it judges its plan without the option; with `rest`, the posture refuses the group's drift, because that plan updates the group.
+
+Tests (`scripts/cold-standby-plan-test.py`, 265 tests, 255 on main): in each of the 15 modes other than `spot-mixed`, a plan refreshed in a posture with no drift is judged as before, and the same plan with the drift of an apply in the other posture is judged exactly the same with the matching posture, refused without one (`PG4 unexpected drift` where the plan otherwise passes) and refused with the other one; the Cognito daytime plan after an apply at rest (the case of #161); each refused value, field, shape and binding; the command line. Mutants: each of the 6 `POSTURE` checks, and 12 for the direction, the values, the field, the binding, the order in the gate, the output and the command line: 18/18 killed.
 
 ## Local validation
 

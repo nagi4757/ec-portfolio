@@ -8,6 +8,9 @@ import { isApiErrorCode } from '@/lib/api'
 import { ORDER_STATUS_TRANSLATION_KEY } from '@/types/order'
 import type { Order, OrderStatus } from '@/types/order'
 import { isDirectlyCancellable, isRefundable } from '@/types/refund'
+import { payjpConfig } from '@/features/checkout/payjp/config'
+
+const PAYJP = payjpConfig()
 
 const statusColor: Record<OrderStatus, string> = {
     LEGACY_UNPAID: '#64748b',
@@ -253,6 +256,13 @@ export default function OrderDetailPage() {
                             ? t('store.order.actions.refunding')
                             : t('store.order.actions.refund')}
                     </button>
+                </div>
+            )}
+            {PAYJP && order.status === 'PAYMENT_PENDING' && (
+                // A PAY.JP payment not finished yet, e.g. from another tab. The page
+                // asks the server; a mock order there is simply not found.
+                <div style={{ marginTop: 20, textAlign: 'right' }}>
+                    <Link to={`/checkout/payment/${order.id}`}>{t('store.payjp.continuePayment')}</Link>
                 </div>
             )}
             {order.status === 'REFUND_PENDING' && (

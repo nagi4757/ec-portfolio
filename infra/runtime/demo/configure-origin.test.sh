@@ -179,7 +179,7 @@ body="$(sed -n "s/^ *return 429 '\(.*\)';$/\1/p" <<<"$server_config")"
 filled="${body//\$time_iso8601/2026-12-13T00:00:00+09:00}"
 filled="${filled//\$request_id/0123456789abcdef0123456789abcdef}"
 [[ "$filled" != *'$'* ]] || fail "The 429 body may use only \$time_iso8601 and \$request_id: $body"
-python3 -I -c 'import json, sys; d = json.loads(sys.argv[1]); assert d["status"] == 429 and d["code"] == "TOO_MANY_REQUESTS" and d["path"] == "" and d["fieldErrors"] == [], d' "$filled" ||
+python3 -I -c 'import json, sys; d = json.loads(sys.argv[1]); assert d["status"] == 429 and d["code"] == "TOO_MANY_REQUESTS" and d["message"] == "Too many requests; try again shortly" and d["path"] == "" and d["fieldErrors"] == [], d' "$filled" ||
     fail "The 429 body must be the API error shape: $body"
 
 # The key is the last X-Forwarded-For entry when it is an address, and empty otherwise.
