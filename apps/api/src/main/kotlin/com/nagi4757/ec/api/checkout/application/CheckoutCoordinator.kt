@@ -2,13 +2,12 @@ package com.nagi4757.ec.api.checkout.application
 
 import com.nagi4757.ec.api.common.error.PaymentIdempotencyConflictException
 import com.nagi4757.ec.api.order.domain.model.Order
-import com.nagi4757.ec.api.order.domain.repository.OrderRepository
 import com.nagi4757.ec.api.payment.application.ChargePaymentRequest
 import com.nagi4757.ec.api.payment.application.ChargePaymentResult
 import com.nagi4757.ec.api.payment.application.ChargePaymentStatus
 import com.nagi4757.ec.api.payment.application.PaymentGateway
 import com.nagi4757.ec.api.payment.domain.model.PaymentAttempt
-import com.nagi4757.ec.api.payment.domain.model.PaymentAttemptStatus
+import com.nagi4757.ec.api.payment.domain.model.PaymentProvider
 import com.nagi4757.ec.api.payment.domain.repository.PaymentAttemptRepository
 import org.slf4j.LoggerFactory
 import org.springframework.dao.DuplicateKeyException
@@ -53,10 +52,8 @@ import org.springframework.stereotype.Service
 class CheckoutCoordinator(
     private val reservationService: CheckoutReservationService,
     private val paymentResultService: PaymentResultService,
-    private val finalizeService: CheckoutFinalizeService,
-    private val cartSnapshotCleaner: CartSnapshotCleaner,
+    private val settlement: CheckoutSettlement,
     private val paymentAttemptRepository: PaymentAttemptRepository,
-    private val orderRepository: OrderRepository,
     private val paymentGateway: PaymentGateway
 ) {
     private val log = LoggerFactory.getLogger(javaClass)
@@ -94,44 +91,15 @@ class CheckoutCoordinator(
     }
 
     /**
-     * Continues a checkout that already has an attempt.
-     *
-     * The line items are taken from the stored order snapshot, never from the live
-     * cart: by this point the cart may have been trimmed by a successful checkout, or
-     * changed by the customer while the payment was in flight, so it no longer
-     * describes the request this key stands for.
-     *
-     * The payment method and shipping address come from the incoming request. A
-     * change to either is a different purchase, and reusing the key for it must be
-     * refused rather than quietly charged against the original order.
+     * Continues a checkout that already has an attempt, once
+     * [CheckoutSettlement.ownedOrder] has accepted this request for it.
      */
     private fun resume(command: CheckoutCommand, attempt: PaymentAttempt): CheckoutResult {
-        val orderId = requireNotNull(attempt.orderId) {
-            "Payment attempt ${attempt.id} has no order; it was not created by checkout"
-        }
-        val order = orderRepository.findById(orderId)
-            ?: error("Order $orderId referenced by attempt ${attempt.id} is missing")
-
-        // Ownership is checked before anything about the order is read into a
-        // response. An idempotency key is guessable, and a key belonging to another
-        // customer must never expose their order, address or items. This is reported
-        // as a plain conflict so the response cannot be used to probe for valid keys.
-        if (order.userId != command.userId) {
-            log.warn(
-                "User {} presented idempotency key belonging to another account; refusing",
-                command.userId
-            )
-            throw PaymentIdempotencyConflictException()
-        }
-
-        val fingerprint = CheckoutRequestFingerprint.from(
-            userId = command.userId,
-            currency = CHECKOUT_CURRENCY,
-            paymentMethodId = command.paymentMethodId,
-            shippingAddress = command.shippingAddress,
-            lines = order.toLineSnapshots()
-        )
-        if (fingerprint != attempt.requestFingerprint) {
+        val order = settlement.ownedOrder(command, attempt)
+        if (attempt.provider != PaymentProvider.MOCK) {
+            // An attempt opened with a browser-paid provider may have a payable flow.
+            // Charging it here, or settling it from this gateway's answer, could
+            // return its stock while that flow can still be paid.
             throw PaymentIdempotencyConflictException()
         }
 
@@ -140,7 +108,7 @@ class CheckoutCoordinator(
             // still runs: a previous call may have died between T2 and T3, leaving a
             // paid order stuck in PAYMENT_PENDING. It is idempotent, so on an ordinary
             // replay it changes nothing and the cart is left alone.
-            return finalizeAndReport(order, attempt.status)
+            return settlement.finalizeAndReport(order, attempt.status)
         }
 
         // PENDING or TIMEOUT. The gateway is idempotent for this key, so re-driving
@@ -170,7 +138,7 @@ class CheckoutCoordinator(
 
         val applied = paymentResultService.record(attemptId, usableResult(chargeResult, attemptId))
 
-        return finalizeAndReport(order, applied.attempt.status)
+        return settlement.finalizeAndReport(order, applied.attempt.status)
     }
 
     /**
@@ -190,33 +158,5 @@ class CheckoutCoordinator(
             return ChargePaymentResult(ChargePaymentStatus.TIMEOUT)
         }
         return result
-    }
-
-    /**
-     * T3, and T4 when T3 was the call that moved the order.
-     *
-     * Cleanup hangs off [FinalizeOutcome.changed] rather than off the payment result,
-     * because subtracting cart quantities is not idempotent: running it on a replay
-     * would take the same quantities twice and remove lines the customer added after
-     * checking out.
-     */
-    private fun finalizeAndReport(order: Order, settledStatus: PaymentAttemptStatus): CheckoutResult {
-        val finalized = finalizeService.finalize(
-            orderId = requireNotNull(order.id),
-            attemptStatus = settledStatus
-        )
-
-        if (finalized.changed && settledStatus == PaymentAttemptStatus.SUCCESS) {
-            cartSnapshotCleaner.removeReservedLines(order)
-        }
-
-        return CheckoutResult(order = finalized.order, outcome = settledStatus.toOutcome())
-    }
-
-    private fun PaymentAttemptStatus.toOutcome(): CheckoutOutcome = when (this) {
-        PaymentAttemptStatus.SUCCESS -> CheckoutOutcome.PAID
-        PaymentAttemptStatus.DECLINED -> CheckoutOutcome.DECLINED
-        PaymentAttemptStatus.FAILED -> CheckoutOutcome.FAILED
-        PaymentAttemptStatus.TIMEOUT, PaymentAttemptStatus.PENDING -> CheckoutOutcome.PENDING_CONFIRMATION
     }
 }
