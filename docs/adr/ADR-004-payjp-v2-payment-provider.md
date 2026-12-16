@@ -2,7 +2,7 @@
 
 <!-- markdownlint-disable MD013 MD060 -->
 
-- Status: Proposed. The direction (option 3, a two-step checkout decided by a server-side status lookup) was approved on 2026-12-12, and test mode confirmed what it relies on (below). Steps 1 to 4 of the delivery plan are stacked Draft PRs (#165, #166, #167, #168), and a local test-mode E2E of steps 1 to 3 (E1 to E7) passed on 2026-12-13. Step 4 (B5, B7) is verified against a stub only; no real webhook was received. The provider stays off by default and starts only in a local test setup (Configuration). Nothing is merged or deployed, no live-mode call is made, and no SSM parameter, IAM or Terraform change is made. The mock gateway stays the only provider outside a developer machine.
+- Status: Proposed. The direction (option 3, a two-step checkout decided by a server-side status lookup) was approved on 2026-12-12, and test mode confirmed what it relies on (below). Steps 1 to 4 of the delivery plan (#165, #166, #167, #168), the Cognito return fix for #169 (#194) and the drain with the admin re-check (#170) merged to main on 2026-12-16, and a local test-mode E2E of steps 1 to 3 (E1 to E7) passed on 2026-12-13. Step 4 (B5, B7) is verified against a stub only; no real webhook was received. The provider stays off by default and starts only in a local test setup (Configuration). Nothing is deployed to the Demo, no live-mode call is made, and no SSM parameter, IAM or Terraform change is made. The mock gateway stays the only provider outside a developer machine.
 - Date: 2026-12-12 (revised the same day: the official OpenAPI specification, the safety contract B1 to B6; revised 2026-12-13: resume, local activation, card only, re-sends refused for the credentials, the local E2E, then B5 as implemented and B7, the call limits)
 - Decision owners: Architect / Backend / Frontend
 - Related: #163; README "計画"; `PaymentGateway`, `CheckoutCoordinator` (T1 to T4), `RefundCoordinator` (R1 to R3)
@@ -328,12 +328,12 @@ Observed test-mode behaviour is recorded apart from what the documentation guara
 - A 3-D Secure start page reloaded after about two hours answered 400. Reopening the order's payment page (resume) paid the same flow.
 - `last_payment_error` kept `three_d_secure_failed` or `card_declined` after the flow succeeded, as in question 5.
 
-## Delivery plan (each a Draft PR, after test mode)
+## Delivery plan (each a PR, after test mode; all merged on 2026-12-16)
 
-1. Backend: the REST client, B2 step 1, B3 step 2, B1 mapping (mock path unchanged) — Draft PR #165
-2. Backend: B4 full refunds, and lookup-based recovery of unknown creates and refunds — Draft PR #166
-3. Frontend: payments.js, 3-D Secure return, duplicate-click guard, pending and reload recovery (resume), local test-mode activation — Draft PR #167; local E2E E1 to E7 passed 2026-12-13
-4. Webhook inbox and processing, the automatic reconciliation pass (B5), and the provider call limits (B7) — Draft PR #168, with the retry bound, claim lease and fencing, the operator payment reconcile and the 429 pause
+1. Backend: the REST client, B2 step 1, B3 step 2, B1 mapping (mock path unchanged) — PR #165
+2. Backend: B4 full refunds, and lookup-based recovery of unknown creates and refunds — PR #166
+3. Frontend: payments.js, 3-D Secure return, duplicate-click guard, pending and reload recovery (resume), local test-mode activation — PR #167; local E2E E1 to E7 passed 2026-12-13
+4. Webhook inbox and processing, the automatic reconciliation pass (B5), and the provider call limits (B7) — PR #168, with the retry bound, claim lease and fencing, the operator payment reconcile and the 429 pause
 
 ## Consequences
 
