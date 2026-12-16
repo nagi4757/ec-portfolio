@@ -312,12 +312,12 @@ docs              アーキテクチャ設計、ADR、構成図
 
 - PAY.JP test mode の Demo での有効化。PAY.JP API v2 の Payment Flow の status lookup に基づく 2 段階の checkout（全額返金と結果不明の解消、Webhook と自動 reconciliation、新規 checkout の停止を含む）は 2026-12-16 に main に Merge しました。provider の既定は mock で、PAY.JP は開発者マシンの test mode でだけ有効にできます。段階 1〜3 は test mode で実 API の E2E を確認し、Webhook は stub での確認だけです（[ADR-004](docs/adr/ADR-004-payjp-v2-payment-provider.md)、[docs/payjp-local-test-mode.md](docs/payjp-local-test-mode.md)）。Demo は mock gateway のままで、Demo での有効化は未実施です。有効化の前に解決する条件があります（[docs/payjp-demo-activation.md](docs/payjp-demo-activation.md)）
 - Valkey の永続化方針の見直し。現在の sidecar は永続化しないため、host の置き換えと夜間停止でカートの内容は失われます（Demo として許容している制約）
-- EIP が関連付いていない時間の短縮（今後の改善として保留）
+- EIP が関連付いていない時間の短縮（#124）: 中断警告か terminate hook が記録され、API の task が止まり、On-Demand host がこの起動で ready になっているときだけ、promote-od の 60 秒の安定化の待機を省くコードを用意しています（未適用。plan gate の mode `p3c5` で適用します。先に必要な P3-c4 は 2026-12-16 に適用済みです）
 
 ### 既知の課題
 
 - Spot 中断後の On-Demand 運用中に、`od-standby` の Spot launch の loop breaker（`CoolSpot`）が、launch に成功した健全な Spot も終了し、Spot への復帰が遅れます。成功した launch も失敗と同じように数え、60 分の cooldown は実際には 90 分になります（2026-12-09 と 2026-12-10 に発生。サービスは On-Demand host で継続し、手動の操作は不要）。修正は review 中で、AWS には未適用です（[#154](https://github.com/nagi4757/ec-portfolio/issues/154)）。
-- Spot host が起動後に 1 回だけ行う EIP の自己昇格が失敗すると、健全で readiness 済みの Spot があっても `origin-guard` はその Spot を昇格せず、EIP はどの host にも関連付かないまま On-Demand の起動（prepare）を待ちます。その日の起動回数（3 回）を使い切った日は、手動の昇格か 22:00 の `day-close` まで API が不在になります（replay で確認、本番では未発生）。修正（P3-c4）は AWS には未適用です（[#141](https://github.com/nagi4757/ec-portfolio/issues/141)）。
+- Spot host が起動後に 1 回だけ行う EIP の自己昇格が失敗すると、健全で readiness 済みの Spot があっても `origin-guard` はその Spot を昇格せず、EIP はどの host にも関連付かないまま On-Demand の起動（prepare）を待ちます。その日の起動回数（3 回）を使い切った日は、手動の昇格か 22:00 の `day-close` まで API が不在になります（replay で確認、本番では未発生）。修正（P3-c4）は 2026-12-16 に AWS に適用しました（本番では未確認。[#141](https://github.com/nagi4757/ec-portfolio/issues/141)）。
 
 そのほかの未解決の課題は [GitHub Issues](https://github.com/nagi4757/ec-portfolio/issues) で管理しています。
 

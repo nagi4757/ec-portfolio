@@ -1319,7 +1319,7 @@ Applied on top of the converged P3-a5 state. One defect, found by the rehearsal 
 | `od-standby` | `PromoteOd` → … → `ReacquireE2e`; also `EarlyParking`, `RequestFailback` and `RestoreRequest` | the same |
 | `day-close` | `ParkEip` → … → `ReacquireClose`, later `ReacquireFinal` | the same, then `Failure`; mode stays `day-close`, RDS can stay available |
 
-The child takes the lease at `Bootstrap` and keeps it through `WaitStable` (60 s) and, when it moves the address, `WaitAddress` (10 s). The parent decides on the holder alone. When the address is already on the target, as on a rehearsal close after a failover, the parent re-acquires while the child is still in `WaitStable`, whatever the latencies.
+The child takes the lease at `Bootstrap` and keeps it through `WaitStable` (60 s; a promote-od child skips it only on the conditions of [#124](#phase-6c-5c-the-conditional-skip-of-waitstable-124-p3-c5)) and, when it moves the address, `WaitAddress` (10 s). The parent decides on the holder alone. When the address is already on the target, as on a rehearsal close after a failover, the parent re-acquires while the child is still in `WaitStable`, whatever the latencies.
 
 ### The wait
 
@@ -2082,6 +2082,8 @@ The tests pin the digests of the fixture rendering: the stored definition is mai
 
 ### Apply
 
+**Applied on 2026-12-16.** The saved plan at 17:10 JST (`PASS p3c4 0/1/0` with `--runtime-posture day`, `ValidateStateMachineDefinition` OK with no diagnostic), the apply at 17:40 (state serial 74 → 75) and the convergence plan at 18:10 (`No changes`). The real definition digest of `origin_guard` moved from `fd414105…` to `f3231c2c…`; the other four machines are unchanged. The first tick on the new definition (18:00) succeeded with the address held, so the unheld path has not run in production.
+
 A credentialed saved plan with the Plan role, `p3c4` above, `ValidateStateMachineDefinition` on the final definition as for `p3c3`, `verify` right before the apply, then the apply and a convergence plan (`No changes`). Each step needs its own approval. **Order:** after #155 Stage 1 is applied and converged, because that plan must leave `origin_guard` unchanged. After the merge, every other mode that requires the stored definitions to be the source, `cognito` included, refuses a plan from main until P3-c4 is applied.
 
 ### Not verified
@@ -2092,6 +2094,120 @@ A credentialed saved plan with the Plan role, `p3c4` above, `ValidateStateMachin
 ### Rollback
 
 A revert and an apply of `origin_guard`. The previous definition never reads the request's `recovery` field.
+
+## Phase 6C-5c: the conditional skip of `WaitStable` (#124, P3-c5)
+
+**Not applied.** It is applied as P3-c5 with the `p3c5` gate mode below. P3-c4 (#141, which changes `origin_guard`
+too) was applied and converged on 2026-12-16.
+
+The promote-od child of a prepare waits 60 s (`WaitStable`) after taking the lease. The wait changes one decision only:
+`StablePromotionPolicy`'s recovered branch, which keeps a Spot holder that is healthy again (`AbortOdMode`,
+`spot-recovered`). That branch needs a holder record with neither `interruptionAt` nor `terminatingAt`, and neither is ever
+removed, so with either recorded the wait cannot change the outcome; it only keeps the API down longer.
+
+On 2026-12-10 12:05 (#124): the API task stopped at 12:05:36, the child started at 12:07:06.3 with `interruptionAt` on the
+holder and the service at 0/0/0, and waited 12:07:09–12:08:10. The Spot ended inside the wait (12:07:37–52), so the first
+`Associate` met its deleted interface (12:08:11.8) and the P0 retry moved the address at 12:08:29.5.
+
+### The change (`runtime-asl-build.py`, `STABLE_SKIP`)
+
+`Dispatch` → `StableSkipChoice` → `SkipStable` → `ReReadTarget` (no wait) when all of these hold on the snapshot before the
+lease; otherwise `WaitStable` (60 s) as before:
+
+| Condition | Why |
+| --- | --- |
+| `promote-od`, mode `failover-prep`, target the On-Demand host, running, on `od_eni_id`, one address of the allocation | only the child of a prepare; failback, restore-od, park-od and promote-spot keep the wait |
+| the holder is a running Spot of the group (lifecycle `spot`, the Spot profile) | the address moves straight from the running Spot with `AllowReassociation`, before its interface is deleted |
+| its record has `interruptionAt` or `terminatingAt`, at or before now and less than 10 minutes old | the recovered branch can no longer be taken; `rebalanceAt` alone, a transient health failure or no signal keep the wait |
+| the API service has desired, running and pending all 0 | no API task anywhere (the On-Demand host is not in the cluster); a count that lags only keeps the wait |
+| `ready#` of the On-Demand host for this image and task definition, unexpired, `readyAt` at or after today's `odStartedAt` | a proof of this start, not an older one |
+
+The decision is confirmed once on the first snapshot under the lease (`StableSkipConfirm`, between `ReadHolderRecord` and
+`StablePromotionPolicy`): if any condition no longer holds (a task started, the Spot ended, the address moved), the run goes
+to `StableSkipRevoked` → `WaitStable` and continues as before. A P0 retry after a confirmed skip does not re-judge it.
+
+Everything after the wait is unchanged: the full re-read, `StablePromotionPolicy`, `StableTarget`, `AssociationNeeded`,
+`FenceAssociate` (lease, mode, arming, maintenance, `ready#`), `WaitAddress` and the parent's re-acquire. The child holds
+the lease about 60 s less; the parent's re-acquire waits (6 × 20 s) and `ReadOdPromotion` polling are upper bounds, and
+the parent still sees the holder before the child releases (`WaitAddress`).
+
+One addition to the P0 classification (`ClassifyAssociateError`): after a confirmed skip, the snapshot may still show the
+doomed Spot running when it ends just before `Associate`. Its deleted interface is then retried as in P0 when the holder is
+a Spot of the group with `interruptionAt` or `terminatingAt` recorded. The P3-c1 clause is kept verbatim beside it; without
+a skip, a running holder is still refused as before.
+
+### Expected effect (estimate, not measured)
+
+On the 12-10 times, the address would have moved at about 12:07:12 instead of 12:08:30: the replay goes from 85 s (60 s
+wait, 15 s retry wait, 10 s `WaitAddress`) to 10 s, and the API outage from about 174 s to about 96 s. The real effect is
+measured at the next interruption after the apply, as #124 records each one.
+
+### Tests
+
+- `runtime-asl.test.mjs` (`#124 …`, 25 cases; 713 tests, 688 on main): the 12-10 replay on the same evidence before and after (85 s → 10 s, one
+  `Associate` from a running Spot, no retry); each condition alone keeps the wait (13 cases); a terminate hook skips like
+  the notice; a transient health failure keeps the wait and a Spot healthy again within it is kept; revoked under the lease
+  (a task starts, the Spot ends, the address moves); the Spot ending between the confirmed snapshot and `Associate` is
+  retried, the same race without a skip is refused, and an access error after a skip still fails; failback and restore-od
+  keep the wait; the od-standby parent still waits for a child that skipped.
+- `runtime-asl.mutation.mjs`: 15 mutants of the skip (each clause, the confirmation, its once-only rule, the retry clause
+  and its tie to the skip), all killed; 1202/1202 in total (1187 on main).
+- `cold-standby-plan-test.py`: 290 tests (278 on main). The earlier transitions are judged on the source without this change
+  (`without_stable_skip`), its anchor is pinned (`STABLE_SKIP_REVIEWED`), and the `p3c5` mode below is checked on
+  synthetic plans and on 36 new mutants (its checks, the clauses it reads, its scope and its order).
+
+### Plan delta
+
+Expected, not from a real plan:
+
+```
+Plan: 0 to add, 1 to change, 0 to destroy.
+```
+
+`aws_sfn_state_machine.runtime["origin_guard"]`, in place, in `definition` only.
+
+### Plan gate (`p3c5`)
+
+```bash
+scripts/cold-standby-plan-gate.sh p3c5 "$PRIVATE_DIR/p3c5.tfplan" "$PRIVATE_DIR/p3c5.plan.json" <sha256 of the 12-digit account id> <desired image SHA>@<its version>
+scripts/cold-standby-plan-gate.sh verify "$PRIVATE_DIR/p3c5.tfplan" <saved_plan_sha256> <source_commit>
+```
+
+The mode accepts only the following plan, and the other modes are unchanged:
+
+- exactly one in-place update, `aws_sfn_state_machine.runtime["origin_guard"]`, in `definition` only;
+- the new definition is the reviewed source;
+- the stored definition is the one P3-c4 left: the reviewed source without the five states, with `Dispatch`,
+  `ReadHolderRecord`, `Init` and the `ClassifyAssociateError` clause as before, and nothing else different;
+- the new content, as the gate itself reads it: the skip condition with each clause bounded on both sides and no
+  disjunction; the same condition under the lease; the three marks and where each leads; the moved edges; the retry
+  clause tied to a confirmed skip;
+- the state P3-c4 left, every other resource and output no-op, and no drift beyond the allow-list, with the read-back
+  argument of `p3c1`, as `p3c4`.
+
+The tests pin the digests of the fixture rendering: the stored definition is P3-c4's (`bb5118e9…`), the new one this
+change's (`8e2fb4d2…`). The other modes refuse this plan: `p3c4` (added states), `p3c3` and `p3c1` (one update), `p3c2`
+and `cognito` (a stored definition is not the source).
+
+### Apply
+
+A credentialed saved plan with the Plan role, `p3c5` above, `ValidateStateMachineDefinition` on the final definition as
+for `p3c4`, `verify` right before the apply, then the apply and a convergence plan (`No changes`). Each step needs its
+own approval. **Order:** after P3-c4 is applied and converged (done on 2026-12-16); a plan of both changes at once is refused
+by every mode. The P3-c4 apply recorded the daytime posture (the group's `desired_capacity` and the service's
+`desired_count` at 1), so a daytime plan takes no `--runtime-posture` and a plan at rest takes `rest` (#178). In AWS the
+stored definition is P3-c4's real rendering (`f3231c2c…`, state serial 75); the digests above are the fixture's.
+
+### Not verified
+
+- The skip on a real interruption (only the 12-10 history is replayed).
+- How fast the ECS service counts reflect a drained task at other times (one observation, 12-10).
+- `terminatingAt` recorded by something other than an interruption (an ASG scale-in): the skip needs mode `failover-prep`,
+  which only a prepare sets.
+
+### Rollback
+
+Revert the change and apply the previous definition: the wait is back for every run. Nothing is stored by the skip.
 
 ## Cognito user pool (code only)
 

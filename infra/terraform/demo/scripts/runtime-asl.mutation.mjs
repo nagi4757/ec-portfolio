@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Offline mutations execute real generated JSONata and the strict fixture's atomic DynamoDB condition interpreter.
 import assert from 'node:assert/strict';
-import {launchDocs,noon1210,failuresOnly,churn,graceFixture,superviseNow,launchRun,odActiveAt,jst,LAUNCH_DAY,scaledIn,resumedSpot,racing,racingTick,raceWhile,unobserved} from './runtime-asl.test.mjs';
+import {doomedHolder,launchDocs,noon1210,failuresOnly,churn,graceFixture,superviseNow,launchRun,odActiveAt,jst,LAUNCH_DAY,scaledIn,resumedSpot,racing,racingTick,raceWhile,unobserved} from './runtime-asl.test.mjs';
 import {unheldSpotSpentStarts} from './runtime-asl.test.mjs';
 import {bootingOd,odRunningEvent,proofRequested,failbackChild,failbackInput,odStopRequested,failbackParent,failbackParentInput,readDoc,fixture,transform,evaluate,contract,vars,replay,caughtResponseLossFixture,notReady,readyResult,hostFailure,prepareFixture,prepareInput,sent,afterFirstRead,raceSpot,raceFixture,guardSignal,guardPromote,foreignLease,QUIESCE,orphanFixture,reconcile,awsWrites,crossedClose,failingRun,racingPrepares,closeFixture,closeInput,runClose,closing,lostResponse,handoff,odHeldClose,closeHandoff,handoffDecisions,LEASE_HANDOFF,RDS_START_PENDING,rdsStart,rdsPolls,recoveredPromotion,spotRecovered,readers,readerRun,guardNotice,preparesSent,peerFixture,guardPrepare,lateDuplicate,preparing,withHook,interruptedSpot,odStateEvent,guardHealth,failingRefresh,promoteOdChild,promoteOdInput,staleEniError,accessDeniedError,ec2Cause,SPOT_ENI,unheldOd,unheldOdAt,adoptRun,adoptRequested,failbackReady,supersededRefresh,cancelCause} from './runtime-asl.test.mjs';
 const fixed=Date.parse('2026-10-21T09:00:00.000Z'),SPOT='i-00000000000000002';
@@ -560,5 +560,36 @@ await behavioral('approval-reset-no-write','origin-guard',()=>fixture({mode:md()
  await lm('superseded-succeeds',d=>raceWhile('tallied',d),d=>{d.standby.States.CooldownRecheck.Default='Failure'},x=>x.s.status!=='PASS');
  await lm('candidate-read-fails-closed',async d=>{const m=unobserved(1200000);m.o.failAt='ReadCandidateRecord';return superviseNow(m,d.standby)},d=>{d.standby.States.ReadCandidateRecord.Catch[0].Next='ActionChoice'},r=>r.status==='PASS');
  await lm('cooldown-read-fails-closed',async d=>{const m=await racing(d);m.o.failAt='ReadCooldownRecord';return racingTick(m,d)},d=>{d.standby.States.ReadCooldownRecord.Catch[0].Next='ReleaseCooldownSuperseded'},x=>x.s.status==='PASS');
+}
+// #124: each clause of the WaitStable skip, the confirmation under the lease, and the retry it allows, against the fixture
+// that clause alone refuses. The control keeps the wait (or the refusal); the mutant changes it.
+{
+ const OD=vars.od_instance_id,promoteOd={trigger:'manual',scheduledTime:'manual-MOCK-PromoteOd',intent:'promote-od'};
+ const skip=['StableSkipChoice','StableSkipConfirm'],skips=m=>m.trace.includes('SkipStable')&&!m.trace.includes('WaitStable');
+ const cutBoth=(part,to='true')=>d=>{for(const n of skip){const c=d.States[n].Choices.find(x=>x.Next!=='StablePromotionPolicy');assert.ok(c.Condition.includes(part),n+' '+part);c.Condition=c.Condition.replace(part,to)}};
+ const record=edit=>()=>{const m=doomedHolder();edit(m);return m};
+ const sk=(label,factory,edit,input=promoteOd)=>behavioral('stable-skip-'+label,'origin-guard',factory,input,edit,async(r,m,mut)=>assert.equal(skips(m),mut,label+' '+m.trace.slice(-4).join(',')));
+ const signal=/ and \(\$signalAt:=[^;]*;[^]*?<600000\)/;
+ await sk('signal',record(m=>{delete m.store.get('instance#'+SPOT).interruptionAt}),d=>{for(const n of skip){const c=d.States[n].Choices.find(x=>x.Next!=='StablePromotionPolicy');assert.ok(signal.test(c.Condition));c.Condition=c.Condition.replace(signal,'')}});
+ await sk('window',record(m=>{m.store.get('instance#'+SPOT).interruptionAt.N=String(fixed-600000)}),cutBoth(' and $millis()-$signalAt<600000',''));
+ await sk('not-yet',record(m=>{m.store.get('instance#'+SPOT).interruptionAt.N=String(fixed+1000)}),cutBoth(' and $signalAt<=$millis()',''));
+ await sk('service-desired',record(m=>{m.o.service.desired=1}),cutBoth('$service.DesiredCount=0'));
+ await sk('service-running',record(m=>{m.o.service.running=1}),cutBoth('$service.RunningCount=0'));
+ await sk('service-pending',record(m=>{m.o.service.pending=1}),cutBoth('$service.PendingCount=0'));
+ await sk('proof-of-this-start',record(m=>{m.store.get('ready#'+OD).readyAt.N=String(fixed-90000)}),cutBoth('$number($ready.readyAt.N)>=$number($tickDay.odStartedAt.N)'));
+ await sk('mode',record(m=>{m.store.get('mode').state.S='degraded'}),cutBoth("$mode.state.S='failover-prep'"));
+ await sk('holder-running',record(m=>{m.o.spotState='shutting-down'}),cutBoth("$instances[InstanceId=$holder][0].State.Name='running'"));
+ await sk('holder-profile',record(m=>{m.o.badSpotProfile=true}),cutBoth("$instances[InstanceId=$holder][0].IamInstanceProfile.Arn='${spot_instance_profile_arn}'".replace('${spot_instance_profile_arn}',vars.spot_instance_profile_arn)));
+ await sk('intent',()=>doomedHolder({spotEndsAfterMs:null}),cutBoth("$request.intent='promote-od'"),{trigger:'manual',scheduledTime:'manual-MOCK-RestoreRequest',intent:'restore-od'});
+ // Under the lease: a decision the first snapshot no longer supports keeps the wait.
+ await sk('confirm',()=>doomedHolder({at:{ReReadTarget:x=>{x.o.service={desired:1,running:0,pending:1}}}}),d=>{d.States.StableSkipConfirm.Default='StableSkipConfirmed'});
+ // Once: a P0 retry after a confirmed skip re-reads with the holder gone and must not fall back into the wait.
+ const race=()=>doomedHolder({spotEndsAfterMs:null,at:{Associate:(x,end)=>end(x)}});
+ await behavioral('stable-skip-confirm-once','origin-guard',race,promoteOd,d=>{d.States.StableSkipConfirm.Choices.shift()},async(r,m,mut)=>assert.equal(m.trace.includes('WaitStable'),mut));
+ // The retry it allows: without the clause, a Spot ending between the confirmed snapshot and Associate degrades the mode.
+ await behavioral('stable-skip-retry','origin-guard',race,promoteOd,d=>{const c=d.States.ClassifyAssociateError.Choices[0],part=/ or \(\$stableSkip = 'confirmed'[^]*?terminatingAt\.N\)\)\)/;assert.ok(part.test(c.Condition));c.Condition=c.Condition.replace(part,'')},async(r,m,mut)=>assert.equal(r.status,mut?'FAIL':'PASS'));
+ // And it stays tied to the skip: with the wait kept, the same race is still refused.
+ const raceNoSkip=()=>doomedHolder({spotEndsAfterMs:null,service:{desired:1,running:1,pending:0},at:{Associate:(x,end)=>end(x)}});
+ await behavioral('stable-skip-retry-only-after-skip','origin-guard',raceNoSkip,promoteOd,d=>{const c=d.States.ClassifyAssociateError.Choices[0];assert.ok(c.Condition.includes("$stableSkip = 'confirmed'"));c.Condition=c.Condition.replace("$stableSkip = 'confirmed'","true")},async(r,m,mut)=>assert.equal(r.status,mut?'PASS':'FAIL'));
 }
 console.log('RESULT: ASL MUTATION PASS '+killed+'/'+killed+' killed; unmutated controls='+controls+'; '+JSON.stringify(byType)+'; real AWS calls=0');

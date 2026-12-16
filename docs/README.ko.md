@@ -312,12 +312,12 @@ docs              아키텍처 설계, ADR, 구성도
 
 - Demo에서 PAY.JP test mode 활성화. PAY.JP API v2 Payment Flow의 status lookup에 기반한 2단계 checkout(전액 환불과 결과 불명 해소, webhook과 자동 reconciliation, 신규 checkout 중지 포함)은 2026-12-16에 main에 Merge했습니다. provider 기본값은 mock이며, PAY.JP는 개발자 머신의 test mode에서만 켤 수 있습니다. 1~3단계는 test mode에서 실제 API로 E2E를 확인했고, webhook은 stub으로만 확인했습니다([ADR-004](adr/ADR-004-payjp-v2-payment-provider.md), [docs/payjp-local-test-mode.md](payjp-local-test-mode.md)). Demo는 여전히 mock gateway이며, Demo에서의 활성화는 하지 않았습니다. 활성화 전에 해결할 조건이 있습니다([docs/payjp-demo-activation.md](payjp-demo-activation.md))
 - Valkey 영속화 방침 재검토. 현재 sidecar는 영속화하지 않으므로 host 교체와 야간 정지 시 장바구니 내용이 사라집니다(Demo로서 허용한 제약)
-- EIP가 연결되지 않은 시간의 단축(향후 개선 과제로 보류)
+- EIP가 연결되지 않은 시간의 단축(#124): 중단 경고나 terminate hook이 기록되고 API task가 멈췄으며 On-Demand host가 이번 기동으로 ready가 된 경우에만, promote-od의 60초 안정화 대기를 생략하는 코드를 준비했습니다(미적용. plan gate mode `p3c5`로 적용. 선행 조건인 P3-c4는 2026-12-16에 적용 완료)
 
 ### 알려진 문제
 
 - Spot 중단 후 On-Demand 운용 중에 `od-standby`의 Spot launch loop breaker(`CoolSpot`)가 launch에 성공한 정상 Spot까지 종료해 Spot으로의 복귀가 늦어집니다. 성공한 launch도 실패와 같이 세고, 60분 cooldown은 실제로는 90분이 됩니다(2026-12-09와 2026-12-10 발생. 서비스는 On-Demand host로 계속되며 수동 조작은 필요 없음). 수정은 review 중이며 AWS에는 아직 적용하지 않았습니다([#154](https://github.com/nagi4757/ec-portfolio/issues/154)).
-- Spot host가 기동 후 한 번만 수행하는 EIP 자기 승격이 실패하면, 정상이고 readiness를 마친 Spot이 있어도 `origin-guard`는 그 Spot을 승격하지 않고 EIP가 어느 host에도 연결되지 않은 채 On-Demand 기동(prepare)을 기다립니다. 그날의 기동 횟수(3회)를 다 쓴 날은 수동 승격이나 22:00 `day-close`까지 API가 부재합니다(replay로 확인, 운영에서는 미발생). 수정(P3-c4)은 AWS에는 아직 적용하지 않았습니다([#141](https://github.com/nagi4757/ec-portfolio/issues/141)).
+- Spot host가 기동 후 한 번만 수행하는 EIP 자기 승격이 실패하면, 정상이고 readiness를 마친 Spot이 있어도 `origin-guard`는 그 Spot을 승격하지 않고 EIP가 어느 host에도 연결되지 않은 채 On-Demand 기동(prepare)을 기다립니다. 그날의 기동 횟수(3회)를 다 쓴 날은 수동 승격이나 22:00 `day-close`까지 API가 부재합니다(replay로 확인, 운영에서는 미발생). 수정(P3-c4)은 2026-12-16에 AWS에 적용했습니다(운영 미확인. [#141](https://github.com/nagi4757/ec-portfolio/issues/141)).
 
 그 밖의 미해결 과제는 [GitHub Issues](https://github.com/nagi4757/ec-portfolio/issues)에서 관리합니다.
 

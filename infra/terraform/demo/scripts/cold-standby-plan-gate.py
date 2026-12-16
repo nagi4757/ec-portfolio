@@ -359,6 +359,7 @@ USAGE = ("usage: cold-standby-plan-gate.sh p3a <saved.tfplan> <plan.json> <appro
          "       cold-standby-plan-gate.sh p3c3 <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>\n"
          "       cold-standby-plan-gate.sh spot-mixed <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>\n"
          "       cold-standby-plan-gate.sh p3c4 <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>\n"
+         "       cold-standby-plan-gate.sh p3c5 <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>\n"
          "       cold-standby-plan-gate.sh cognito <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>\n"
          "       cold-standby-plan-gate.sh verify <saved.tfplan> <saved-plan-sha256> <source-commit>\n"
          "Every mode but verify also takes --runtime-posture day|rest right after the mode: the posture the plan was made in.\n"
@@ -1996,6 +1997,102 @@ def validate_p3c4(plan, rendered, grants, read_back, ignores=None):
             "desired_image_sha": desired["value"], "desired_version": desired["version"],
             "scope": "saved-plan gate only; apply still requires separate approval"}
 
+# P3-c5 (#124) changes origin_guard alone, on the definition P3-c4 left: a promote-od child skips WaitStable only when the
+# Spot holder has an interruption or terminating signal of the last 10 minutes and nothing else can change the outcome,
+# confirms that once under the lease, and otherwise waits as before. It adds five states, moves three edges and one
+# variable, and widens the associate retry to the deleted interface of that confirmed holder; nothing else.
+P3C5_GUARD = P3C1_GUARD
+P3C5_ADDED = frozenset({"StableSkipChoice", "SkipStable", "StableSkipConfirm", "StableSkipConfirmed", "StableSkipRevoked"})
+P3C5_CHANGED = frozenset({"Init", "Dispatch", "ReadHolderRecord", "ClassifyAssociateError"})
+P3C5_HOLDER_BEFORE = "($holder = '' or $instances[InstanceId=$holder][0].State.Name in ['shutting-down','terminated'])"
+P3C5_HOLDER_AFTER = ("(($holder = '' or $instances[InstanceId=$holder][0].State.Name in ['shutting-down','terminated'])"
+                     " or ($stableSkip = 'confirmed' and $holder in $group.Instances.InstanceId and $instances[InstanceId=$holder][0].InstanceLifecycle = 'spot'"
+                     " and ($exists($holderRecord.interruptionAt.N) or $exists($holderRecord.terminatingAt.N))))")
+# Each clause the skip needs, read in the condition itself with what bounds it on both sides (so no clause can be
+# extended in place): the child and its target, the Spot holder, a recent signal, the API stopped, and the On-Demand
+# host ready in this boot. The condition has no disjunction, so none of them can be bypassed.
+P3C5_SKIP_CLAUSES = ("{% $request.intent='promote-od' and $mode.state.S='failover-prep' and $target='",
+                     " and $holder!='' and $holder!='",
+                     " and $holder in $group.Instances.InstanceId and $instances[InstanceId=$holder][0].State.Name='running' and ",
+                     " and $instances[InstanceId=$holder][0].InstanceLifecycle='spot' and ",
+                     "; $signalAt>0 and $signalAt<=$millis() and $millis()-$signalAt<600000) and ",
+                     " and $service.DesiredCount=0 and $service.RunningCount=0 and $service.PendingCount=0 and ",
+                     " and $ready.sha.S=$liveSha and $ready.taskDefinition.S=$tdArn and $number($ready.validUntil.N)>$millis() and ",
+                     " and $number($ready.readyAt.N)>=$number($tickDay.odStartedAt.N) %}")
+
+
+def p3c5_mark(value, nxt):
+    return {"Type": "Pass", "Assign": {"stableSkip": value}, "Next": nxt}
+
+
+def p3c5_reviewed(states):
+    """What the gate reads in the new content itself: the skip condition with every clause, the same condition again under
+    the lease, the three marks and where each leads, the edges moved, and the retry clause bound to the confirmed skip."""
+    choice = states["StableSkipChoice"]
+    check(isinstance(choice.get("Choices"), list) and len(choice["Choices"]) == 1 and set(choice) == {"Type", "Choices", "Default"}
+          and choice["Type"] == "Choice" and choice["Default"] == "WaitStable" and choice["Choices"][0].get("Next") == "SkipStable", "P3C5 skip choice")
+    condition = choice["Choices"][0].get("Condition")
+    check(isinstance(condition, str) and condition.startswith(P3C5_SKIP_CLAUSES[0]) and condition.endswith(P3C5_SKIP_CLAUSES[-1])
+          and all(condition.count(clause) == 1 for clause in P3C5_SKIP_CLAUSES) and " or " not in condition, "P3C5 skip condition")
+    check(states["StableSkipConfirm"] == {"Type": "Choice", "Choices": [{"Condition": "{% $stableSkip!='pending' %}", "Next": "StablePromotionPolicy"},
+                                                                        {"Condition": condition, "Next": "StableSkipConfirmed"}],
+                                          "Default": "StableSkipRevoked"}, "P3C5 confirm")
+    check(states["SkipStable"] == p3c5_mark("pending", "ReReadTarget") and states["StableSkipConfirmed"] == p3c5_mark("confirmed", "StablePromotionPolicy")
+          and states["StableSkipRevoked"] == p3c5_mark("revoked", "WaitStable"), "P3C5 marks")
+    check(states["Dispatch"].get("Default") == "StableSkipChoice" and states["ReadHolderRecord"].get("Next") == "StableSkipConfirm"
+          and states["Init"]["Assign"].get("stableSkip") == "", "P3C5 edges")
+    check(states["ClassifyAssociateError"]["Choices"][0]["Condition"].count(P3C5_HOLDER_AFTER) == 1, "P3C5 associate retry")
+
+
+def p3c5_previous(definition):
+    """The definition the reviewed one replaces: without the five states, with the edges, the variable and the retry clause
+    as P3-c4 left them."""
+    document = json.loads(json.dumps(definition))
+    states = document["States"]
+    for name in P3C5_ADDED:
+        del states[name]
+    states["Dispatch"]["Default"] = "WaitStable"
+    states["ReadHolderRecord"]["Next"] = "StablePromotionPolicy"
+    del states["Init"]["Assign"]["stableSkip"]
+    choice = states["ClassifyAssociateError"]["Choices"][0]
+    choice["Condition"] = choice["Condition"].replace(P3C5_HOLDER_AFTER, P3C5_HOLDER_BEFORE)
+    return document
+
+
+def validate_p3c5(plan, rendered, grants, read_back, ignores=None):
+    """0 add / 1 change / 0 destroy on the state P3-c4 left: origin_guard alone updates in place, definition only, from
+    exactly the definition P3-c4 applied to the reviewed source. Every other resource and output no-op, and no drift
+    beyond the allow-list except the desired image parameter written again with the same SHA it was read back with."""
+    changes, managed, prior, prior_managed = cutover_common(plan, rendered, grants, "P3C5", updating={P3C5_GUARD})
+    actions = {address: value.get("change", {}).get("actions") for address, value in managed.items()}
+    changed = {address for address, action in actions.items() if action != ["no-op"]}
+    check(changed == {P3C5_GUARD}, "P3C5 exact updates")
+    check(set(managed) == set(prior_managed), "P3C5 all prior resources represented")
+    for address, resource in prior_managed.items():
+        if address in changed:
+            continue
+        change = managed[address]["change"]
+        check(change.get("before") == change.get("after") == resource.get("values"), "P3C5 existing changed " + address)
+        check(not change.get("after_unknown") and not managed[address].get("previous_address") and not change.get("importing"), "P3C5 existing unknown/moved")
+    p3c_state(prior_managed, rendered, ignores, "P3C5")
+    before, after = p3a3_update(managed, prior, P3C5_GUARD, set())
+    check(p3a2_changed_keys(before, after) == {"definition"}, "P3C5 machine changed fields")
+    old, new = strict_json(before["definition"]), strict_json(after["definition"])
+    check(new == strict_json(rendered["resources"][P3C5_GUARD]["definition"]), "P3C5 machine reviewed definition")
+    old_states, new_states = p3c1_states(old, "before"), p3c1_states(new, "after")
+    check(set(new_states) - set(old_states) == P3C5_ADDED and set(old_states) <= set(new_states), "P3C5 added states")
+    check({name for name in old_states if old_states[name] != new_states[name]} == P3C5_CHANGED, "P3C5 changed states")
+    p3c5_reviewed(new_states)
+    check(p3c5_previous(new) == old, "P3C5 definition changes beyond the reviewed states")
+    cutover_tail(plan, managed, "P3C5")
+    settled = p3c1_desired(plan, prior_managed, read_back)
+    drift_check(settled)
+    desired = prior_managed[P3C1_DESIRED]["values"]
+    return {"result": "PASS", "mode": "p3c5", "creates": 0, "changes": len(changed), "destroys": 0,
+            "desired_image_sha": desired["value"], "desired_version": desired["version"],
+            "scope": "saved-plan gate only; apply still requires separate approval"}
+
+
 def cognito_planned(owner):
     """Every value the plan knows for each Cognito create; the unknown ones are COGNITO_COMPUTED and COGNITO_REFERENCES.
     The pool: Essentials tier, deletion protection, email as the sign-in name, self sign-up closed, MFA required with
@@ -2207,6 +2304,8 @@ def gate(saved_value, plan_value, approved_account_sha, mode="p3a", read_back=No
         result = validate_spot_mixed(plan, exporter.export(context), exporter.export_grants(context), read_back)
     elif mode == "p3c4":
         result = validate_p3c4(plan, exporter.export(context), exporter.export_grants(context), read_back)
+    elif mode == "p3c5":
+        result = validate_p3c5(plan, exporter.export(context), exporter.export_grants(context), read_back)
     elif mode == "cognito":
         result = validate_cognito(plan, exporter.export(context), exporter.export_grants(context), read_back, cognito_contract.real_inputs())
     else:
@@ -2231,12 +2330,12 @@ def verify(saved_value, saved_sha, commit):
 
 
 def main(argv):
-    # p3c1 to p3c4, spot-mixed and cognito alone take a fifth argument: the desired image parameter read back right before the plan.
-    read_back_modes = ("p3c1", "p3c2", "p3c3", "p3c4", "spot-mixed", "cognito")
+    # p3c1 to p3c5, spot-mixed and cognito alone take a fifth argument: the desired image parameter read back right before the plan.
+    read_back_modes = ("p3c1", "p3c2", "p3c3", "p3c4", "p3c5", "spot-mixed", "cognito")
     posture = None
     if len(argv) > 3 and argv[1] != "verify" and argv[2] == "--runtime-posture":
         posture, argv = argv[3], argv[:2] + argv[4:]
-    if len(argv) < 2 or argv[1] not in ("p3a", "p3a2", "p3a3", "p3a4", "p3a5", "p3a6", "p3c0", "p3a7", "p3a8", "p3c", "p3r", "p3c1", "p3c2", "p3c3", "p3c4", "spot-mixed", "cognito", "verify") \
+    if len(argv) < 2 or argv[1] not in ("p3a", "p3a2", "p3a3", "p3a4", "p3a5", "p3a6", "p3c0", "p3a7", "p3a8", "p3c", "p3r", "p3c1", "p3c2", "p3c3", "p3c4", "p3c5", "spot-mixed", "cognito", "verify") \
             or len(argv) != (6 if argv[1] in read_back_modes else 5) or posture not in (None, *RUNTIME_POSTURES):
         print(USAGE, file=sys.stderr)
         return 2

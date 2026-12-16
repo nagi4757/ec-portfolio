@@ -89,7 +89,8 @@
         "event": "{% $exists($request.event) ? $request.event : {} %}",
         "nowJst": "{% $fromMillis($millis(), '[Y0001]-[M01]-[D01]T[H01]:[m01]:[s01]', '+0900') %}",
         "dayKey": "{% 'day#' & $fromMillis($millis(), '[Y0001]-[M01]-[D01]', '+0900') %}",
-        "dispatch": ""
+        "dispatch": "",
+        "stableSkip": ""
       },
       "Next": "ValidateInput"
     },
@@ -1200,7 +1201,7 @@
           "Next": "FencePrepare"
         }
       ],
-      "Default": "WaitStable"
+      "Default": "StableSkipChoice"
     },
     "FenceSupervise": {
       "Type": "Task",
@@ -2082,7 +2083,7 @@
       "Type": "Choice",
       "Choices": [
         {
-          "Condition": "{% ($eni := $substringBefore($substringAfter($associateCause, \"The networkInterface ID '\"), \"'\"); $associateError = 'Ec2.Ec2Exception' and $contains($associateCause, /^The networkInterface ID 'eni-[0-9a-f]{8,17}' does not exist \\(Service: Ec2, Status Code: 400, Request ID: [0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\\)( \\(SDK Attempt Count: [0-9]+\\))?$/) and $count($addresses) = 1 and $addresses[0].NetworkInterfaceId = $eni and $eni != '${od_eni_id}' and $not($eni in $instances[InstanceId=$target].NetworkInterfaces.NetworkInterfaceId) and $holder != $target and $holder != '${od_instance_id}' and ($holder = '' or $instances[InstanceId=$holder][0].State.Name in ['shutting-down','terminated'])) %}",
+          "Condition": "{% ($eni := $substringBefore($substringAfter($associateCause, \"The networkInterface ID '\"), \"'\"); $associateError = 'Ec2.Ec2Exception' and $contains($associateCause, /^The networkInterface ID 'eni-[0-9a-f]{8,17}' does not exist \\(Service: Ec2, Status Code: 400, Request ID: [0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\\)( \\(SDK Attempt Count: [0-9]+\\))?$/) and $count($addresses) = 1 and $addresses[0].NetworkInterfaceId = $eni and $eni != '${od_eni_id}' and $not($eni in $instances[InstanceId=$target].NetworkInterfaces.NetworkInterfaceId) and $holder != $target and $holder != '${od_instance_id}' and (($holder = '' or $instances[InstanceId=$holder][0].State.Name in ['shutting-down','terminated']) or ($stableSkip = 'confirmed' and $holder in $group.Instances.InstanceId and $instances[InstanceId=$holder][0].InstanceLifecycle = 'spot' and ($exists($holderRecord.interruptionAt.N) or $exists($holderRecord.terminatingAt.N))))) %}",
           "Next": "AssociateFailure"
         }
       ],
@@ -3542,7 +3543,7 @@
         },
         "ConsistentRead": true
       },
-      "Next": "StablePromotionPolicy",
+      "Next": "StableSkipConfirm",
       "Retry": [
         {
           "ErrorEquals": [
@@ -3583,6 +3584,51 @@
         }
       ],
       "Default": "Failure"
+    },
+    "StableSkipChoice": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Condition": "{% $request.intent='promote-od' and $mode.state.S='failover-prep' and $target='${od_instance_id}' and $instances[InstanceId='${od_instance_id}'][0].State.Name='running' and $count($instances[InstanceId='${od_instance_id}'][0].NetworkInterfaces)=1 and $instances[InstanceId='${od_instance_id}'][0].NetworkInterfaces[0].NetworkInterfaceId='${od_eni_id}' and $count($addresses)=1 and $addresses[0].AllocationId='${eip_allocation_id}' and $holder!='' and $holder!='${od_instance_id}' and $holder in $group.Instances.InstanceId and $instances[InstanceId=$holder][0].State.Name='running' and $instances[InstanceId=$holder][0].InstanceLifecycle='spot' and $instances[InstanceId=$holder][0].IamInstanceProfile.Arn='${spot_instance_profile_arn}' and ($signalAt:=$max([$exists($holderRecord.interruptionAt.N) ? $number($holderRecord.interruptionAt.N) : 0, $exists($holderRecord.terminatingAt.N) ? $number($holderRecord.terminatingAt.N) : 0]); $signalAt>0 and $signalAt<=$millis() and $millis()-$signalAt<600000) and $service.DesiredCount=0 and $service.RunningCount=0 and $service.PendingCount=0 and $ready.instanceId.S='${od_instance_id}' and $ready.sha.S=$liveSha and $ready.taskDefinition.S=$tdArn and $number($ready.validUntil.N)>$millis() and $exists($ready.readyAt.N) and $exists($tickDay.odStartedAt.N) and $number($ready.readyAt.N)>=$number($tickDay.odStartedAt.N) %}",
+          "Next": "SkipStable"
+        }
+      ],
+      "Default": "WaitStable"
+    },
+    "SkipStable": {
+      "Type": "Pass",
+      "Assign": {
+        "stableSkip": "pending"
+      },
+      "Next": "ReReadTarget"
+    },
+    "StableSkipConfirm": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Condition": "{% $stableSkip!='pending' %}",
+          "Next": "StablePromotionPolicy"
+        },
+        {
+          "Condition": "{% $request.intent='promote-od' and $mode.state.S='failover-prep' and $target='${od_instance_id}' and $instances[InstanceId='${od_instance_id}'][0].State.Name='running' and $count($instances[InstanceId='${od_instance_id}'][0].NetworkInterfaces)=1 and $instances[InstanceId='${od_instance_id}'][0].NetworkInterfaces[0].NetworkInterfaceId='${od_eni_id}' and $count($addresses)=1 and $addresses[0].AllocationId='${eip_allocation_id}' and $holder!='' and $holder!='${od_instance_id}' and $holder in $group.Instances.InstanceId and $instances[InstanceId=$holder][0].State.Name='running' and $instances[InstanceId=$holder][0].InstanceLifecycle='spot' and $instances[InstanceId=$holder][0].IamInstanceProfile.Arn='${spot_instance_profile_arn}' and ($signalAt:=$max([$exists($holderRecord.interruptionAt.N) ? $number($holderRecord.interruptionAt.N) : 0, $exists($holderRecord.terminatingAt.N) ? $number($holderRecord.terminatingAt.N) : 0]); $signalAt>0 and $signalAt<=$millis() and $millis()-$signalAt<600000) and $service.DesiredCount=0 and $service.RunningCount=0 and $service.PendingCount=0 and $ready.instanceId.S='${od_instance_id}' and $ready.sha.S=$liveSha and $ready.taskDefinition.S=$tdArn and $number($ready.validUntil.N)>$millis() and $exists($ready.readyAt.N) and $exists($tickDay.odStartedAt.N) and $number($ready.readyAt.N)>=$number($tickDay.odStartedAt.N) %}",
+          "Next": "StableSkipConfirmed"
+        }
+      ],
+      "Default": "StableSkipRevoked"
+    },
+    "StableSkipConfirmed": {
+      "Type": "Pass",
+      "Assign": {
+        "stableSkip": "confirmed"
+      },
+      "Next": "StablePromotionPolicy"
+    },
+    "StableSkipRevoked": {
+      "Type": "Pass",
+      "Assign": {
+        "stableSkip": "revoked"
+      },
+      "Next": "WaitStable"
     },
     "AbortOdMode": {
       "Type": "Task",
