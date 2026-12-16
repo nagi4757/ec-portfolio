@@ -46,6 +46,12 @@ interface PaymentFlowProvider {
 
     /** The refunds of one flow (one page of at most 100). */
     fun listRefunds(paymentFlowId: String): ProviderRefundListResult
+
+    /**
+     * The provider's copy of an event, so a webhook delivery is acted on through
+     * what PAY.JP says, never through the body that was posted to us.
+     */
+    fun getEvent(eventId: String): ProviderEventLookupResult
 }
 
 sealed interface PaymentFlowPageResult {

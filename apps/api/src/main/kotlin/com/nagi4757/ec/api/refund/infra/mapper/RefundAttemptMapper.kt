@@ -11,6 +11,7 @@ interface RefundAttemptMapper {
     fun selectById(id: Long): RefundAttemptRecord?
     fun selectActiveByOrderId(orderId: Long): RefundAttemptRecord?
     fun selectLatestByOrderId(orderId: Long): RefundAttemptRecord?
+    fun selectByPayjpRefundId(externalRefundId: String): RefundAttemptRecord?
     fun updateRefundAttemptResult(
         @Param("id") id: Long,
         @Param("status") status: String,

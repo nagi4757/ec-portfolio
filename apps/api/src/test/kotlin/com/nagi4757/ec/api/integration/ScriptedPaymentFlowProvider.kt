@@ -10,6 +10,8 @@ import com.nagi4757.ec.api.payment.application.PaymentFlowPageResult
 import com.nagi4757.ec.api.payment.application.PaymentFlowProvider
 import com.nagi4757.ec.api.payment.application.PaymentFlowSnapshot
 import com.nagi4757.ec.api.payment.application.PaymentFlowStatus
+import com.nagi4757.ec.api.payment.application.ProviderEventLookupResult
+import com.nagi4757.ec.api.payment.application.ProviderEventSnapshot
 import com.nagi4757.ec.api.payment.application.ProviderRefundCreateResult
 import com.nagi4757.ec.api.payment.application.ProviderRefundListResult
 import com.nagi4757.ec.api.payment.application.ProviderRefundLookupResult
@@ -50,7 +52,8 @@ data class ScriptedRefund(
  * - a cancel moves an unsettled flow to canceled and is refused otherwise;
  * - a lookup returns the flow with its client secret, and lists come newest first;
  * - a flow keeps `succeeded` after a refund, and a second refund of a refunded
- *   flow is refused with `already_refunded`.
+ *   flow is refused with `already_refunded`;
+ * - an event is known only once it was published, and answers 404 otherwise.
  *
  * Tests script what the network does on top of that: answers that replace the
  * provider's (nothing created), answers lost after the provider acted, gates that
@@ -101,6 +104,10 @@ class ScriptedPaymentFlowProvider : PaymentFlowProvider {
     /** Replaces the answer of the flow's refund list. */
     @Volatile var refundListOverride: ProviderRefundListResult? = null
 
+    val eventGets = CopyOnWriteArrayList<String>()
+    @Volatile var eventLookupAvailable = true
+    private val events = ConcurrentHashMap<String, ProviderEventSnapshot>()
+
     private val flows = ConcurrentHashMap<String, ScriptedFlow>()
     private val flowByKey = ConcurrentHashMap<String, String>()
     private val refunds = ConcurrentHashMap<String, ScriptedRefund>()
@@ -118,7 +125,20 @@ class ScriptedPaymentFlowProvider : PaymentFlowProvider {
         afterRefundCreated = {}; refundGate = null; refundEntered = CountDownLatch(1)
         refundStatusOnCreate = ProviderRefundStatus.SUCCEEDED; refundLookupAvailable = true; refundListOverride = null
         flows.clear(); flowByKey.clear(); refunds.clear(); refundByKey.clear()
+        eventGets.clear(); eventLookupAvailable = true; events.clear()
     }
+
+    /** An event PAY.JP published about a resource; [publishedAs] lets a test publish something else. */
+    fun publishEvent(
+        id: String,
+        type: String,
+        resourceId: String,
+        resourceObject: String = if (type.startsWith("refund.")) "payment_refund" else "payment_flow",
+        liveMode: Boolean = false
+    ): ProviderEventSnapshot =
+        ProviderEventSnapshot(id, type, liveMode, resourceObject, resourceId).also { events[id] = it }
+
+    fun refundOf(flowId: String) = refundsOf(flowId).single()
 
     fun flowCount() = flows.size
     fun statusOf(id: String) = flows.getValue(id).status
@@ -235,6 +255,12 @@ class ScriptedPaymentFlowProvider : PaymentFlowProvider {
         if (!refundLookupAvailable) return ProviderRefundListResult.Unavailable
         refundListOverride?.let { return it }
         return ProviderRefundListResult.Found(refundsOf(paymentFlowId).map { refundSnapshot(it.id) }, hasMore = false)
+    }
+
+    override fun getEvent(eventId: String): ProviderEventLookupResult {
+        eventGets += eventId
+        if (!eventLookupAvailable) return ProviderEventLookupResult.Unavailable
+        return events[eventId]?.let { ProviderEventLookupResult.Found(it) } ?: ProviderEventLookupResult.NotFound
     }
 
     private fun snapshot(id: String): PaymentFlowSnapshot {

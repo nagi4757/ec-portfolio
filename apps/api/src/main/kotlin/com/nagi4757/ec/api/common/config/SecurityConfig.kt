@@ -57,6 +57,10 @@ class SecurityConfig(
                         "/actuator/health/readiness"
                     ).permitAll()
                     .requestMatchers("/api/public/**", "/error").permitAll()
+                    // Called by PAY.JP with its webhook token, never with a JWT. The
+                    // controller exists only with app.payment.provider=payjp and
+                    // refuses any delivery without the configured token.
+                    .requestMatchers(HttpMethod.POST, "/api/webhooks/payjp").permitAll()
                     .requestMatchers(HttpMethod.POST, CognitoAccountAccess.REGISTRATION_PATH)
                     .access(CognitoAccountAccess.registration())
                     .requestMatchers(HttpMethod.POST, CognitoAccountAccess.EMAIL_SYNC_PATH)

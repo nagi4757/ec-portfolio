@@ -46,6 +46,7 @@ import org.springframework.jdbc.datasource.DriverManagerDataSource
 import org.springframework.test.context.ActiveProfiles
 import org.springframework.test.web.servlet.MockMvc
 import org.springframework.test.web.servlet.get
+import org.springframework.test.web.servlet.post
 import org.springframework.transaction.annotation.Transactional
 import org.testcontainers.containers.GenericContainer
 import org.testcontainers.containers.MariaDBContainer
@@ -121,12 +122,12 @@ class InfrastructureIntegrationTest @Autowired constructor(
     }
 
     @Test
-    fun `applies Flyway migrations V1 through V17 and initializes existing products`() {
+    fun `applies Flyway migrations V1 through V18 and initializes existing products`() {
         val appliedVersions = flyway.info().applied()
             .mapNotNull { it.version?.version }
 
         assertThat(appliedVersions).containsExactly(
-            "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17"
+            "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18"
         )
         val existingStock = jdbcTemplate.queryForList(
             "SELECT stock_quantity FROM products WHERE id IN (1, 2, 3) ORDER BY id",
@@ -138,6 +139,17 @@ class InfrastructureIntegrationTest @Autowired constructor(
             Boolean::class.java
         )
         assertThat(existingActive).containsExactly(true, true, true)
+    }
+
+    @Test
+    fun `without PAY JP the webhook path has no handler, so nothing is accepted or stored`() {
+        mockMvc.post("/api/webhooks/payjp") {
+            header("X-Payjp-Webhook-Token", "whtok_" + "infrastructuredummy")
+            contentType = org.springframework.http.MediaType.APPLICATION_JSON
+            content = """{"id":"evnt_mock","type":"payment_flow.succeeded","livemode":false,"data":{"id":"pfw_mock"}}"""
+        }.andExpect { status { isNotFound() } }
+
+        assertThat(jdbcTemplate.queryForObject("SELECT COUNT(*) FROM payjp_webhook_events", Int::class.java)).isZero()
     }
 
     @Test
@@ -443,7 +455,8 @@ class InfrastructureIntegrationTest @Autowired constructor(
                 .load()
                 .migrate()
 
-            assertThat(migrationResult.migrationsExecuted).isEqualTo(12)
+            // V6 through V18.
+            assertThat(migrationResult.migrationsExecuted).isEqualTo(13)
             assertThat(legacyJdbcTemplate.queryForObject(
                 "SELECT status FROM orders LIMIT 1",
                 String::class.java

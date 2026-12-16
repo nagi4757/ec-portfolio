@@ -23,6 +23,7 @@ import com.nagi4757.ec.api.payment.application.PaymentFlowCreateResult
 import com.nagi4757.ec.api.payment.application.PaymentFlowPageResult
 import com.nagi4757.ec.api.payment.application.PaymentFlowProvider
 import com.nagi4757.ec.api.payment.application.PaymentFlowStatus
+import com.nagi4757.ec.api.payment.application.ProviderCallLimiter
 import com.nagi4757.ec.api.payment.domain.repository.PaymentAttemptRepository
 import com.nagi4757.ec.api.payment.infra.payjp.PayjpPaymentFlowProvider
 import com.nagi4757.ec.api.product.domain.model.Product
@@ -87,7 +88,10 @@ import java.util.concurrent.TimeUnit
     properties = [
         "app.payment.provider=payjp",
         // Shaped like a test key, valid for nothing; the provider bean is replaced.
-        "app.payment.payjp.secret-key=" + "sk_" + "test_integrationdummy"
+        "app.payment.payjp.secret-key=" + "sk_" + "test_integrationdummy",
+        // Some cases scan one attempt's flow list several times to test the paging
+        // itself; the per-attempt scan limit has its own tests.
+        "app.payment.payjp.limits.flow-scan-per-minute=1000"
     ]
 )
 @ActiveProfiles("integration-test")
@@ -102,7 +106,8 @@ class PaymentFlowCheckoutIntegrationTest @Autowired constructor(
     private val paymentResultService: PaymentResultService,
     private val settlement: CheckoutSettlement,
     private val paymentAttemptRepository: PaymentAttemptRepository,
-    private val orderRepository: OrderRepository
+    private val orderRepository: OrderRepository,
+    private val limiter: ProviderCallLimiter
 ) {
     @BeforeEach
     fun reset() = provider.reset()
@@ -803,7 +808,8 @@ class PaymentFlowCheckoutIntegrationTest @Autowired constructor(
             settlement,
             paymentAttemptRepository,
             orderRepository,
-            PayjpPaymentFlowProvider(builder.build(), liveMode = false)
+            PayjpPaymentFlowProvider(builder.build(), liveMode = false),
+            limiter
         )
         return service to server
     }

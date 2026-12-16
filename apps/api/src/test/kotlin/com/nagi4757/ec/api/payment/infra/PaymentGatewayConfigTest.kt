@@ -5,16 +5,20 @@ import com.nagi4757.ec.api.payment.application.PaymentGateway
 import com.nagi4757.ec.api.payment.infra.payjp.PayjpConfig
 import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.Test
+import org.mockito.Mockito.mock
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty
 import org.springframework.boot.test.context.runner.ApplicationContextRunner
+import org.springframework.data.redis.core.StringRedisTemplate
 
 /**
  * A gateway that approves payments on request must never be reachable by accident.
  * These tests pin the binding to explicit configuration.
  */
 class PaymentGatewayConfigTest {
+    // The PAY.JP call limiter's Valkey template; never reached by these tests.
     private val runner = ApplicationContextRunner()
         .withUserConfiguration(PaymentGatewayConfig::class.java)
+        .withBean(StringRedisTemplate::class.java, { mock(StringRedisTemplate::class.java) })
 
     @Test
     fun `binds the mock gateway only when the provider is explicitly set to mock`() {

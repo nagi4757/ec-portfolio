@@ -1,5 +1,6 @@
 package com.nagi4757.ec.api.payment.infra.payjp
 
+import com.nagi4757.ec.api.payment.application.ProviderCallLimit
 import org.springframework.boot.context.properties.ConfigurationProperties
 import java.time.Duration
 
@@ -18,12 +19,70 @@ data class PayjpProperties(
     val localTestEnabled: Boolean = false,
     val baseUrl: String = API_BASE_URL,
     val connectTimeout: Duration = Duration.ofSeconds(3),
-    val readTimeout: Duration = Duration.ofSeconds(10)
+    val readTimeout: Duration = Duration.ofSeconds(10),
+    /**
+     * The token PAY.JP sends in `X-Payjp-Webhook-Token` (a static token, no signature).
+     * Blank: every webhook is refused, and recovery runs on reconciliation alone.
+     */
+    val webhookToken: String = "",
+    val limits: Limits = Limits(),
+    val jobs: Jobs = Jobs()
 ) {
-    /** Never prints a key. */
+    /** Never prints a key or the webhook token. */
     override fun toString(): String =
         "PayjpProperties(mode=$mode, localTestEnabled=$localTestEnabled, baseUrl=$baseUrl, " +
-            "connectTimeout=$connectTimeout, readTimeout=$readTimeout)"
+            "connectTimeout=$connectTimeout, readTimeout=$readTimeout, " +
+            "webhookToken=${if (webhookToken.isBlank()) "unset" else "set"}, limits=$limits, jobs=$jobs)"
+
+    /**
+     * Calls per minute ([ProviderCallLimit]). Each counts in one-minute windows, except
+     * the shared lookup budget: it counts a sixth of its value per ten seconds, so that
+     * a window boundary lets through at most a third of a minute's budget at once.
+     */
+    data class Limits(
+        val customerPerMinute: Int = 20,
+        val operatorOrderPerMinute: Int = 6,
+        val flowScanPerMinute: Int = 1,
+        val automaticPerMinute: Int = 15,
+        val providerLookupsPerMinute: Int = 120
+    ) {
+        fun perMinute(limit: ProviderCallLimit): Int = when (limit) {
+            ProviderCallLimit.CUSTOMER -> customerPerMinute
+            ProviderCallLimit.OPERATOR_ORDER -> operatorOrderPerMinute
+            ProviderCallLimit.FLOW_SCAN -> flowScanPerMinute
+            ProviderCallLimit.AUTOMATIC -> automaticPerMinute
+            ProviderCallLimit.PROVIDER_LOOKUP -> providerLookupsPerMinute
+        }
+    }
+
+    /**
+     * The webhook inbox worker and the reconciliation pass. Each task runs them on
+     * the single scheduler thread, so they never overlap within a task; across tasks
+     * every item is claimed in the database first.
+     */
+    data class Jobs(
+        val enabled: Boolean = true,
+        val initialDelay: Duration = Duration.ofSeconds(60),
+        val inboxInterval: Duration = Duration.ofSeconds(30),
+        val inboxBatchSize: Int = 5,
+        val inboxMaxAttempts: Int = 8,
+        val inboxRetryBase: Duration = Duration.ofSeconds(30),
+        val inboxRetryMax: Duration = Duration.ofHours(1),
+        val reconcileInterval: Duration = Duration.ofSeconds(60),
+        val reconcileBatchSize: Int = 5,
+        /** An attempt younger than this may still be in the customer's hands. */
+        val reconcileMinAge: Duration = Duration.ofMinutes(2),
+        val reconcileMaxChecks: Int = 12,
+        /** At least [claimLease]: a reconciliation claim holds its attempt until the next check. */
+        val reconcileRetryBase: Duration = Duration.ofMinutes(3),
+        val reconcileRetryMax: Duration = Duration.ofHours(6),
+        /**
+         * How long a claimed inbox event is held for its worker. Longer than one item can
+         * take (checked against the HTTP timeouts), so a live worker is never overtaken;
+         * a worker that died leaves the event to the next one once it ends.
+         */
+        val claimLease: Duration = Duration.ofMinutes(3)
+    )
 
     /**
      * Refuses a configuration that could reach live mode, a key that does not belong
@@ -37,6 +96,7 @@ data class PayjpProperties(
      * The messages never contain a key.
      */
     fun checked(activeProfiles: Collection<String>): PayjpProperties {
+        checkOperations()
         check(mode == TEST_MODE) {
             "app.payment.payjp.mode must be '$TEST_MODE': live mode is not enabled (ADR-004)"
         }
@@ -61,6 +121,51 @@ data class PayjpProperties(
         return this
     }
 
+    /**
+     * The webhook token must not be an API key put in the wrong place, and must be
+     * long enough not to be guessed. Limits and job settings must be positive and
+     * bounded. The messages never contain the token.
+     */
+    private fun checkOperations() {
+        if (webhookToken.isNotBlank()) {
+            check(!webhookToken.startsWith("sk_") && !webhookToken.startsWith("pk_")) {
+                "app.payment.payjp.webhook-token must be the webhook token, not an API key"
+            }
+            check(webhookToken.length >= MIN_WEBHOOK_TOKEN_LENGTH && webhookToken.none { it.isWhitespace() }) {
+                "app.payment.payjp.webhook-token is not a usable token"
+            }
+        }
+        ProviderCallLimit.entries.forEach { limit ->
+            check(limits.perMinute(limit) in 1..MAX_PER_MINUTE) {
+                "app.payment.payjp.limits: every limit must be between 1 and $MAX_PER_MINUTE per minute"
+            }
+        }
+        with(jobs) {
+            check(listOf(inboxBatchSize, reconcileBatchSize).all { it in 1..MAX_BATCH }) {
+                "app.payment.payjp.jobs: batch sizes must be between 1 and $MAX_BATCH"
+            }
+            check(listOf(inboxMaxAttempts, reconcileMaxChecks).all { it in 1..MAX_TRIES }) {
+                "app.payment.payjp.jobs: attempt limits must be between 1 and $MAX_TRIES"
+            }
+            val durations = listOf(
+                initialDelay, inboxInterval, inboxRetryBase, inboxRetryMax,
+                reconcileInterval, reconcileMinAge, reconcileRetryBase, reconcileRetryMax
+            )
+            check(durations.all { it >= Duration.ofSeconds(1) }) {
+                "app.payment.payjp.jobs: every interval must be at least one second"
+            }
+            check(inboxRetryMax >= inboxRetryBase && reconcileRetryMax >= reconcileRetryBase) {
+                "app.payment.payjp.jobs: a retry maximum must not be below its base"
+            }
+            check(claimLease >= connectTimeout.plus(readTimeout).multipliedBy(MAX_CALLS_PER_ITEM.toLong())) {
+                "app.payment.payjp.jobs.claim-lease must cover $MAX_CALLS_PER_ITEM provider calls at the HTTP timeouts"
+            }
+            check(reconcileRetryBase >= claimLease) {
+                "app.payment.payjp.jobs.reconcile-retry-base must not be below the claim lease"
+            }
+        }
+    }
+
     companion object {
         const val TEST_MODE = "test"
         const val API_BASE_URL = "https://api.pay.jp"
@@ -69,5 +174,15 @@ data class PayjpProperties(
         private val TEST_PROFILES = setOf("test", "integration-test")
         private val TEST_SECRET_KEY = Regex("^sk_test_[A-Za-z0-9]+$")
         private val TEST_PUBLIC_KEY = Regex("^pk_test_[A-Za-z0-9]+$")
+        private const val MIN_WEBHOOK_TOKEN_LENGTH = 16
+        private const val MAX_PER_MINUTE = 6_000
+        private const val MAX_BATCH = 50
+        private const val MAX_TRIES = 50
+
+        /**
+         * The most provider calls one job item makes: an event, a flow, three pages of
+         * the flow list, and one more lookup of the decided resource.
+         */
+        const val MAX_CALLS_PER_ITEM = 6
     }
 }

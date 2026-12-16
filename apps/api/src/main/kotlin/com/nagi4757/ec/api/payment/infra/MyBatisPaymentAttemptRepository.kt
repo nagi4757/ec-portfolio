@@ -57,6 +57,9 @@ class MyBatisPaymentAttemptRepository(
     override fun findByOrderId(orderId: Long): PaymentAttempt? =
         mapper.selectByOrderId(orderId)?.toDomain()
 
+    override fun findByProviderPaymentId(provider: PaymentProvider, externalPaymentId: String): PaymentAttempt? =
+        mapper.selectByProviderPaymentId(provider.code, externalPaymentId)?.toDomain()
+
     override fun claimProviderRequest(id: Long, requestKey: String): ProviderRequestClaim {
         val granted = mapper.updateProviderRequestClaim(id, requestKey) == 1
         return ProviderRequestClaim(attempt = reload(id), granted = granted)

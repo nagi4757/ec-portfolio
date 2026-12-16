@@ -41,6 +41,9 @@ interface RefundAttemptRepository {
      */
     fun findLatestByOrderId(orderId: Long): RefundAttempt?
 
+    /** The attempt that holds the PAY.JP refund [externalRefundId], if any. */
+    fun findByPayjpRefundId(externalRefundId: String): RefundAttempt?
+
     /**
      * Records a provider outcome against a non-terminal attempt and returns the
      * attempt as it now stands. [AppliedRefundResult.applied] reports whether this
