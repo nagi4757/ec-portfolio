@@ -14,18 +14,17 @@ GitHub workflows at main `95ce286` (2026-12-13). No AWS call was made.
 
 ## Preconditions
 
-- Merge order (designed 2026-12-13, nothing merged yet): Cognito #142, #143,
-  #147, #148, #144, #149; then PAY.JP #162, #165, #166, #167, #168; then the
+- Merge order (designed 2026-12-13): Cognito #142, #143, #147, #148, #144,
+  #149 (merged on 2026-12-16 with #164; flags off, not deployed to the Demo);
+  then PAY.JP #162, #165, #166, #167, #168; then the
   #169 compatibility fix (a PR cut from main once both #144 and #167 are in);
   then #170 (drain and admin button); then the activation code of section 1.
   Each PR is checked against the latest main and needs CI SUCCESS on its own
   run before it merges (the stacked PRs have had no CI run yet).
 - The Flyway numbers settled with Cognito: PAY.JP uses V16 to V18, and
-  Cognito's open PRs use V14 and V15. Flyway refuses a lower version after a
-  higher one has been applied, so the Demo database must not reach V16 before
-  V14 and V15 exist on main. Either Cognito's migrations merge first, or the
-  backend is not deployed between the two merges, or the PAY.JP migrations are
-  renumbered when they merge.
+  Cognito's V14 and V15 are on main since 2026-12-16. Flyway refuses a lower
+  version after a higher one has been applied, so the PAY.JP migrations keep
+  V16 (#165), V17 (#166) and V18 (#168) and merge in that order.
 - The local real E2E (E1 to E7) passed on 2026-12-13; it is not repeated here.
 
 ## Activation conditions
@@ -410,8 +409,9 @@ section 6. Remove the dashboard webhook URL when the trial ends.
 
 ## 9. Expected Terraform change scope
 
-The code for this is in #179 (`payjp.tf`). Its default is `off`, so merging it
-changes nothing on AWS. `payjp_demo_stage` moves `off` -> `parameters` -> `on`,
+The code for this is in Draft PR #179 (`payjp.tf`, not merged). Its default
+is `off`, so merging it changes nothing on AWS. `payjp_demo_stage` moves
+`off` -> `parameters` -> `on`,
 and each step is its own approved saved plan and apply
 (`infra/terraform/demo/README.md`, "PAY.JP test mode"). Until a step is
 applied, the Demo runs stage `off` with the mock provider.

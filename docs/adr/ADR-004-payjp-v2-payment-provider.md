@@ -302,7 +302,7 @@ The design, the expected Terraform change scope and the runbook are in `docs/pay
 
 ### Database
 
-One migration per step: V16 for the attempt columns (#165), V17 for the refund attempt columns (#166), and V18 for the webhook inbox and the reconciliation columns (`reconcile_checks`, `reconcile_next_at`) (#168). Cognito's open PRs take V14 and V15, and Flyway refuses an out-of-order version, so the numbers are confirmed when each is merged.
+One migration per step: V16 for the attempt columns (#165), V17 for the refund attempt columns (#166), and V18 for the webhook inbox and the reconciliation columns (`reconcile_checks`, `reconcile_next_at`) (#168). Cognito's V14 and V15 are on main since 2026-12-16, and Flyway refuses an out-of-order version, so the three merge in this order.
 
 ## Open questions and their state
 
