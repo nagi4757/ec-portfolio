@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
+import { safeReturnTo } from '@ec/auth'
 import { ApiError } from '@/lib/api'
 import type { CheckoutResponse } from '@/types/checkout'
 import type { Order } from '@/types/order'
@@ -7,7 +8,9 @@ import {
     followUpOf,
     isSettled,
     pollWhileProcessing,
+    paymentPath,
     returnUrl,
+    signInPath,
     viewFrom,
     viewOf,
     viewOfError,
@@ -108,5 +111,24 @@ describe('the return from PAY.JP', () => {
     it('shows the widget in a language payments.js has', () => {
         expect(widgetLocale('ja')).toBe('ja')
         expect(widgetLocale('ko')).toBe('en')
+    })
+})
+
+describe('signing in again to the same payment (#169)', () => {
+    const returnToOf = (path: string) => new URL(path, 'https://store.example').searchParams.get('returnTo')
+
+    it('comes back to the same order, to the status check after 3-D Secure', () => {
+        expect(signInPath(42, true)).toBe('/login?returnTo=%2Fcheckout%2Fpayment%2F42%2Freturn')
+        expect(signInPath(42, false)).toBe('/login?returnTo=%2Fcheckout%2Fpayment%2F42')
+        expect(returnToOf(signInPath(42, true))).toBe(paymentPath(42, true))
+    })
+
+    it('carries a path the sign-in accepts as it is, and nothing else', () => {
+        for (const returned of [true, false]) {
+            const returnTo = returnToOf(signInPath(7, returned)) ?? ''
+            expect(safeReturnTo(returnTo, 'rejected')).toBe(returnTo)
+            expect(returnTo).toMatch(/^\/checkout\/payment\/7(\/return)?$/)
+            expect(returnTo).not.toMatch(/[?#]|secret|payment_flow|pfw_/)
+        }
     })
 })

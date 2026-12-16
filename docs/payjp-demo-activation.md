@@ -81,9 +81,10 @@ All must hold before step 1 of section 5. Any one missing is a stop.
   (implemented in #170): "決済状態を再確認" on the order page of a
   `PAYMENT_PENDING` order. It shows the provider's answer and offers no manual
   paid or failed decision.
-- **Cognito, if it is on** (#169; a compatibility patch, tested in the combined
-  tree, turned into a PR once #144 and #167 are both on main). Cognito keeps its
-  tokens in memory, so the full-page 3-D Secure round trip, or a reload, comes
+- **Cognito, if it is on** (#169; fixed by PR #194, cut from main once #144 and
+  #167 were merged; the check with a real User Pool and 3-D Secure is step 8 of
+  section 8 and has not run). Cognito keeps its tokens in memory, so the
+  full-page 3-D Secure round trip, or a reload, comes
   back signed out. Without the fix the page shows "login required" with a plain
   link to `/login`, and the sign-in comes back to the home page. The payment
   itself is safe (the server settles it). With the fix the page says the order
