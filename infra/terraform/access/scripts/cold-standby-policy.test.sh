@@ -33,7 +33,10 @@ readonly GATE_SCRIPT="$SCRIPT_DIRECTORY/policy-gate.sh"
 readonly APPLY_SHA="326e60d18d480c759f259c330aed3ce83e76d09a57c7c10c9afaabbe17d632f7"
 readonly STANDBY_SHA="01f97613658bd6bfefd6ddf605c1dd1766f905f1eeb168ecfa20745c86ee569d"
 readonly OPERATOR_SHA="740d96e849a4708c68940e9255e7e53e609db3e120cf5d3c660676b4655938fe"
-readonly PLAN_SHA="0cddfdab77886feef085f7382ab373ff4812ea2f7553cd37729dba482cfda8fd"
+readonly PLAN_SHA="ecfe0636ed2f142841321d75d011bc47568a2e77302e7c55d7864335f0ec5be0"
+# The Plan document before the execution definition read (version 2), kept in IAM
+# as the rollback version of that change.
+readonly PLAN_DEFINITION_CHECK_SHA="0cddfdab77886feef085f7382ab373ff4812ea2f7553cd37729dba482cfda8fd"
 # The Plan document before the definition check, kept in IAM as the rollback version.
 readonly PLAN_PREVIOUS_SHA="f885a264c5798030da5c918b21b594579f5202417cf89a4be8d4134ba8afc84b"
 
@@ -43,6 +46,7 @@ readonly OPERATOR_HEADING='### `ECPortfolioColdStandbyOperator`'
 readonly PLAN_HEADING='### `ECPortfolioTerraformPlanRuntimeOrchestration`'
 readonly ACCESS_ADMIN_HEADING='### `ECPortfolioAccessAdmin` inline policy'
 readonly PLAN_CHANGE_HEADING='### Adding the definition check to the Plan policy'
+readonly PLAN_EXECUTION_DEFINITION_HEADING='### Adding the execution definition read to the Plan policy'
 
 # The shape gate. Input: one policy document. Argument: $kind (apply, standby,
 # operator or plan). Output: one line per violation; none means the document
@@ -118,7 +122,8 @@ def action_table: {
        "states:ListExecutions")
       | {key: ., value: machine_arns}] | from_entries)
     + {"states:ValidateStateMachineDefinition": ["*"]}
-    + {"states:DescribeExecution": execution_arns, "states:GetExecutionHistory": execution_arns}
+    + {"states:DescribeExecution": execution_arns, "states:GetExecutionHistory": execution_arns,
+       "states:DescribeStateMachineForExecution": execution_arns}
     + ([("dynamodb:DescribeTable", "dynamodb:DescribeContinuousBackups", "dynamodb:DescribeTimeToLive",
          "dynamodb:ListTagsOfResource", "dynamodb:GetItem")
       | {key: ., value: [table_arn]}] | from_entries)
@@ -349,23 +354,34 @@ for index in 0 1 2 3; do
 $gate_output"
 done
 
-# The Plan document is the previous version plus the definition check and nothing
-# else, and its change keeps that previous version for the rollback: the read-back
+# The Plan document is version 2 plus the execution definition read and nothing
+# else, and version 2 is the first version plus the definition check and nothing
+# else. Each change keeps the version before it for the rollback: the read-back
 # names its digest, the rollback makes it the default again, and no step deletes a
 # version.
-jq 'del(.Statement[] | select(.Sid == "ValidateStateMachineDefinitions"))' "$work_directory/plan.json" \
+jq '(.Statement[] | select(.Sid == "ReadExactRuntimeExecutions") | .Action)
+    |= map(select(. != "states:DescribeStateMachineForExecution"))' "$work_directory/plan.json" \
+    >"$work_directory/plan-definition-check.json"
+[[ "$("$GATE_SCRIPT" canonical "$work_directory/plan-definition-check.json")" == "$PLAN_DEFINITION_CHECK_SHA" ]] ||
+    fail "plan: the document is not version 2 plus DescribeStateMachineForExecution in ReadExactRuntimeExecutions"
+jq 'del(.Statement[] | select(.Sid == "ValidateStateMachineDefinitions"))' "$work_directory/plan-definition-check.json" \
     >"$work_directory/plan-previous.json"
 [[ "$("$GATE_SCRIPT" canonical "$work_directory/plan-previous.json")" == "$PLAN_PREVIOUS_SHA" ]] ||
-    fail "plan: the document is not the previous version plus ValidateStateMachineDefinitions"
-plan_change="$(awk -v heading="$PLAN_CHANGE_HEADING" '$0 == heading { found = 1; next } found && /^#/ { exit } found { print }' "$README")"
-[[ -n "$plan_change" ]] || fail "no section: $PLAN_CHANGE_HEADING"
-printf '%s' "$plan_change" | grep -Fq "\`$PLAN_PREVIOUS_SHA\`" ||
-    fail "the Plan change does not name the previous version's digest for the read-back"
-printf '%s' "$plan_change" | grep -Fq 'iam:SetDefaultPolicyVersion' ||
-    fail "the Plan change does not roll back by making the previous version the default"
-if printf '%s' "$plan_change" | grep -Eiq 'DeletePolicyVersion|delete-policy-version'; then
-    fail "the Plan change must not delete a policy version"
-fi
+    fail "plan: version 2 is not the previous version plus ValidateStateMachineDefinitions"
+check_plan_change() {
+    local heading="$1" previous_sha="$2" change
+    change="$(awk -v heading="$heading" '$0 == heading { found = 1; next } found && /^#/ { exit } found { print }' "$README")"
+    [[ -n "$change" ]] || fail "no section: $heading"
+    printf '%s' "$change" | grep -Fq "\`$previous_sha\`" ||
+        fail "$heading: the change does not name the previous version's digest for the read-back"
+    printf '%s' "$change" | grep -Fq 'iam:SetDefaultPolicyVersion' ||
+        fail "$heading: the change does not roll back by making the previous version the default"
+    if printf '%s' "$change" | grep -Eiq 'DeletePolicyVersion|delete-policy-version'; then
+        fail "$heading: the change must not delete a policy version"
+    fi
+}
+check_plan_change "$PLAN_CHANGE_HEADING" "$PLAN_PREVIOUS_SHA"
+check_plan_change "$PLAN_EXECUTION_DEFINITION_HEADING" "$PLAN_DEFINITION_CHECK_SHA"
 
 # The gate must see every statement: a positive control that is not empty.
 run_gate apply <(jq '.Statement += [{"Sid": "Probe", "Effect": "Allow", "Action": "ec2:RunInstances", "Resource": "*"}]' \
@@ -498,6 +514,16 @@ expect_rejected plan "PassRole in the Plan document" \
     '.Statement += [{"Sid": "P", "Effect": "Allow", "Action": "iam:PassRole", "Resource": "arn:aws:iam::<ACCOUNT_ID>:role/ec-portfolio-demo-runtime-orchestrator", "Condition": {"StringEquals": {"iam:PassedToService": "states.amazonaws.com"}}}]'
 expect_rejected plan "executions of od-standby not readable" \
     'st("ReadExactRuntimeExecutions").Resource |= map(select(test("od-standby") | not))'
+expect_rejected plan "the execution definition read on the state machines" \
+    '.Statement += [{"Sid": "D", "Effect": "Allow", "Action": "states:DescribeStateMachineForExecution", "Resource": "arn:aws:states:ap-northeast-1:<ACCOUNT_ID>:stateMachine:ec-portfolio-demo-od-standby"}]'
+expect_rejected plan "the execution definition read on every execution" \
+    '.Statement += [{"Sid": "D", "Effect": "Allow", "Action": "states:DescribeStateMachineForExecution", "Resource": "arn:aws:states:ap-northeast-1:<ACCOUNT_ID>:execution:*"}]'
+expect_rejected plan "the execution definition read on *" \
+    '.Statement += [{"Sid": "D", "Effect": "Allow", "Action": "states:DescribeStateMachineForExecution", "Resource": "*"}]'
+expect_rejected plan "the execution definition read as a pattern" \
+    'st("ReadExactRuntimeExecutions").Action = ["states:DescribeExecution", "states:GetExecutionHistory", "states:Describe*"]'
+expect_rejected apply "the execution definition read in the Apply document" \
+    '(.Statement[] | select(.Action | if type == "array" then index("states:GetExecutionHistory") else . == "states:GetExecutionHistory" end) | .Action) += ["states:DescribeStateMachineForExecution"]'
 expect_rejected plan "the EIP writer role unread" \
     'st("ReadExactRuntimeRolePolicies").Resource |= map(select(test("eip-writer") | not))'
 expect_rejected plan "CreateStateMachine on * instead of the definition check" \

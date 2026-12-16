@@ -1,13 +1,17 @@
 import { useState } from 'react'
-import { Link, useNavigate } from 'react-router-dom'
+import { Link, useNavigate, useSearchParams } from 'react-router-dom'
 import { authApi } from '@/features/auth/api'
 import { authStore } from '@/lib/authStore'
 import { ApiError } from '@/lib/api'
 import { useTranslation } from 'react-i18next'
+import CognitoSignIn from '@/features/auth/components/CognitoSignIn'
+import { infoBox, subTitle, text } from '@/features/auth/components/authStyles'
+import { cognitoSession } from '@/lib/cognitoAuth'
 
 export default function LoginPage() {
     const navigate = useNavigate()
     const { t } = useTranslation()
+    const [params] = useSearchParams()
     const [email, setEmail] = useState('')
     const [password, setPassword] = useState('')
     const [error, setError] = useState<string | null>(null)
@@ -34,6 +38,17 @@ export default function LoginPage() {
         <div style={wrap}>
             <div style={card}>
                 <h1 style={title}>{t('actions.login')}</h1>
+                {params.get('reason') === 'expired' && (
+                    <div role="status" style={{ ...infoBox, marginBottom: 16 }}>{t('store.cognito.errors.sessionExpired')}</div>
+                )}
+                {cognitoSession && (
+                    <>
+                        <CognitoSignIn session={cognitoSession} returnTo={params.get('returnTo') ?? undefined} />
+                        {/* Until existing members are linked (P3), they keep the legacy sign-in. */}
+                        <h2 style={subTitle}>{t('store.cognito.signIn.legacyTitle')}</h2>
+                        <p style={{ ...text, marginBottom: 12 }}>{t('store.cognito.signIn.legacyDescription')}</p>
+                    </>
+                )}
                 <form onSubmit={handleSubmit} style={form}>
                     <label style={labelStyle}>
                         <span style={labelText}>{t('store.auth.email')}</span>
