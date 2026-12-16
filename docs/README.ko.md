@@ -304,7 +304,7 @@ docs              아키텍처 설계, ADR, 구성도
 
 ### 진행 중
 
-- Amazon Cognito 인증: 인증 설계 방침을 Auth0에서 Amazon Cognito로 바꾸고 착수했습니다. Terraform이 Cognito user pool을 생성·조회하기 위한 IAM 권한 설계와 Demo의 Cognito 리소스(user pool, Store / Admin App Client 등) Terraform 정의를 main에 Merge했습니다(둘 다 AWS 미적용, user pool 미생성). Demo의 Cognito 리소스 정의는 Spot 중단 시 복구 결함 수정(#138)을 먼저 적용하기 위해 일시적으로 Demo root에서 빼 두었습니다(`infra/terraform/demo/deferred/`). 설계는 [ADR-002](adr/ADR-002-cognito-authentication.md)에 정리했습니다. API의 Cognito access token 검증, ID 대응표(`user_identities`), 회원 등록과 이메일 주소 동기화 API와 Store / Admin의 Cognito 로그인(Authorization Code + PKCE, 토큰은 메모리에만 보관, 회원가입·로그인 ID·비밀번호 재설정 안내, 마이페이지)은 feature flag(기본 off) 뒤에 구현했으며, Demo에서는 비활성입니다. 현재 인증은 자체 JWT입니다
+- Amazon Cognito 인증: 인증 설계 방침을 Auth0에서 Amazon Cognito로 바꾸고 착수했습니다. Terraform이 Cognito user pool을 생성·조회하기 위한 IAM 권한 설계와 Demo의 Cognito 리소스(user pool, Store / Admin App Client 등) Terraform 정의를 main에 Merge했습니다(둘 다 AWS 미적용, user pool 미생성). Demo의 Cognito 리소스 정의는 Spot 중단 시 복구 결함 수정(#138)을 먼저 적용하기 위해 일시적으로 Demo root에서 빼 두었습니다(`infra/terraform/demo/deferred/`). 설계는 [ADR-002](adr/ADR-002-cognito-authentication.md)에 정리했습니다. API의 Cognito access token 검증, ID 대응표(`user_identities`), 회원 등록과 이메일 주소 동기화 API와 Store / Admin의 Cognito 로그인(Authorization Code + PKCE, 토큰은 메모리에만 보관, 회원가입·로그인 ID·비밀번호 재설정 안내, 마이페이지)은 feature flag(기본 off) 뒤에 구현해 2026-12-16에 main에 Merge했습니다. Demo에는 아직 배포하지 않았고(배포하면 Flyway V14 / V15가 적용됩니다), Demo에서는 비활성입니다. 현재 인증은 자체 JWT입니다
 
 - Spot 조달 다양화([#155](https://github.com/nagi4757/ec-portfolio/issues/155) Stage 1): Spot Auto Scaling group을 같은 subnet(ap-northeast-1a)에서 `t3a.medium`과 `t3.medium`의 MixedInstancesPolicy(`price-capacity-optimized`, On-Demand 0%)로 바꿔, capacity 부족으로 후속 Spot launch가 실패하는 경우를 줄입니다. On-Demand cold standby는 바꾸지 않습니다. Terraform 변경과 plan gate(`spot-mixed`)를 준비했습니다. AWS에는 미적용입니다
 
@@ -328,7 +328,7 @@ docs              아키텍처 설계, ADR, 구성도
 - [ADR-002](adr/ADR-002-cognito-authentication.md) — Amazon Cognito 인증 전환 설계(내부 ID 유지, 관리자 권한의 3가지 조건, 토큰 검증과 보관, 회원가입과 계정 복구, 전환과 롤백. 영어)
 - [ADR-003](adr/ADR-003-cognito-account-management.md) — 이메일 주소 변경과 비밀번호 변경 방식의 비교와 권장안(제안 단계, #145. 영어)
 - [Phase 5F-3c boot smoke](phase5f3c-boot-smoke.md) — 기동 시 자동 수렴을 실제 환경에서 확인한 기록(영어)
-- [Cognito rollout](cognito-rollout.md) — Cognito Draft PR의 Merge 순서와 확인 사항, 설정 전달, User Pool 생성 후 Demo E2E 절차(계획, 미실시. 영어)
+- [Cognito rollout](cognito-rollout.md) — Cognito PR의 Merge 순서와 실제 결과, 설정 전달, User Pool 생성 후 Demo E2E 절차(PR Merge는 2026-12-16 완료. AWS 적용, Demo 배포, Demo E2E는 미실시. flag 활성화 전 조건 포함. 영어)
 - [Access Terraform](../infra/terraform/access/README.md) — Terraform Plan / Apply 권한과 guardrail
 - [Runtime deployment](../infra/runtime/demo/README.md) / [Terraform](../infra/terraform/demo/README.md) — 운영 절차와 인프라 구성
 - [구성도 생성](diagrams/build_diagrams.py) — README의 SVG 구성도([아이콘 출처](diagrams/icons/SOURCE.md))
