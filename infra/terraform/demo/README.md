@@ -1719,6 +1719,8 @@ The address was on no host for about 9 minutes (measured: it lost the Spot host 
 
    **Known limit.** A failed adoption is one outcome, whatever failed: the host's new readiness, or the promotion (for example the P0 retries exhausted while the interrupted host's interface lingers). Both end `degraded` with the adoption counted, so the next tick stops a host that may have been able to serve. With the day's three starts used, nothing starts it again that day. This change does not tell the two apart; a test holds the current behavior.
 
+   After that stop, with the starts used, the origin comes back the same day only through a new Spot host (#141, replayed). A healthy Spot of the group with a valid readiness attestation that has moved the address to itself (`ec-portfolio-spot-eip-promotion.service`, once after it is accepted InService) is recovered by the next tick (`RecoverObserved`, then `spot-active`), with no start. One that has not moved it is promoted by the next tick since P3-c4 (below), also with no start. If no Spot qualifies (none launched, none attested, an interruption recorded), the address stays unheld until the host is promoted by hand or until `day-close`.
+
 The definitions call no new API. They read and write only existing control-table keys (`ready#`, `day#`), and they start the child execution. `scripts/runtime-iam.test.py` passes with no IAM change. `day-open`, `ready-check` and `day-close` do not change.
 
 ### Tests
@@ -2024,6 +2026,72 @@ After the apply the state records the at-rest posture, so a later daytime plan o
 ### Rollback
 
 A revert and an apply after day-close: the template requests Spot again (a new version) and the group returns to its `launch_template` block, both in place. `spot-mixed` does not accept that plan; the rollback plan needs its own reviewed check.
+
+## Phase 6C-5c P3-c4: a healthy Spot promoted to an unheld address (#141)
+
+With the address held by no instance, `Reconcile` asked for a prepare even when the group had a healthy Spot that could serve ([#141](https://github.com/nagi4757/ec-portfolio/issues/141)). The Spot host promotes itself once after it is accepted InService (`ec-portfolio-spot-eip-promotion.service`) and never retries, so when that one promotion failed, the address stayed unheld until a prepare started the On-Demand host, until a manual promotion, or, with the day's three starts used (the P1 known limit above), until `day-close`. Found by replay, not observed in production.
+
+### The change
+
+`origin-guard` only. Just before the prepare it replaces, `Reconcile` gains one branch: mode `spot-active` or `degraded`, the address held by no instance, exactly one InService and Healthy instance in the group, `running`, a Spot of the Spot instance profile, inside the prepare window (weekdays 07:00 to 21:40 JST, as `PrepareGate`). It reads the instance's readiness attestation, its instance record and the promotion record (`ReadUnheldReady`, `ReadUnheldRecord`, `ReadUnheldPromotion`: consistent reads, the usual bounded retry, failing closed), and evaluates `PromotionPolicy` itself on them (`UnheldSpotPolicy`):
+
+- the attestation is for this instance, the live image and the live task definition, and still valid;
+- no interruption notice or terminating record, no rebalance recommendation in the last 30 minutes, launched at least 60 seconds ago;
+- at most 2 promotions in 30 minutes and 6 a day.
+
+If it accepts, `RecoverUnheld` requests a `promote-spot` of that instance, marked as this recovery, and the existing path follows: `PromotionPolicy`, the lease (`Bootstrap`), the stable snapshot, `StablePromotionPolicy`, `FenceAssociate` (the attestation, the instance record and the promotion count in the same transaction), the association and `spot-active`. If it refuses, the tick asks for the prepare exactly as before. The day's starts are not used, so the recovery also works after they are spent.
+
+Holding the lease, the stable snapshot reads the address again. If it is now held by any instance other than this Spot (the On-Demand host, another Spot), the run releases with no move and no write (a new branch of `StablePromotionPolicy`). If the Spot host promoted itself in the meantime, no second association is made (`AssociationNeeded`), or the association names the same instance. A Spot that an interruption notice names never gets here: the notice is recorded first, and the policy refuses it.
+
+Kept as they were: the lease and every fence, maintenance, `writeUntil`, the redrive limit, failure ownership (a failure here never moves `spot-active` or `degraded` to another mode), the night (the mode is `off` or `day-close`), and every other branch of `Reconcile`. The definition calls no new API. `scripts/runtime-iam.test.py` passes with no IAM change.
+
+**When no Spot qualifies** (none launched, still Pending, two in the group, no or an expired attestation, an interruption recorded, the limits reached), the address stays unheld as before: a prepare when the starts allow it, otherwise until a manual promotion or `day-close`. Allowing a second adoption after a promotion failure (#141 option B) is not part of this change; it is needed only for a day with the starts spent and no qualifying Spot.
+
+### Tests
+
+- `scripts/runtime-asl.test.mjs`: 688 tests (660 on main). The #141 replay (starts spent after a failed adoption, the On-Demand host stopped) is promoted by the next tick with no start, in `degraded` and in `spot-active`. Each refusal keeps the prepare and moves nothing: no attestation, an expired one, one of another image, task definition or instance, an interruption, terminating or recent rebalance record, a launch under 60 s, the two limits, two healthy Spots, another instance profile, a Spot not running, a Spot still Pending, outside the prepare window and on the weekend. Also: the interruption notice, maintenance, and the races: the Spot host promoting itself before the stable read and before the association, the On-Demand host or another Spot of the group taking the address (released with no write), an instance outside the group taking it (the snapshot gate fails closed), and an interruption recorded after the decision (refused, the mode left as it was).
+- `scripts/runtime-asl.mutation.mjs`: 1187/1187 killed (1178 on main). The 9 new ones: the one-Spot rule, the window, the modes, the running and profile checks, the fallback to the prepare, the policy drifting from `PromotionPolicy`, and the stable branch and its holder condition.
+- `scripts/cold-standby-plan-test.py`: 278 tests (265 on main). The earlier transitions are judged on the source without this change, this change's anchor is pinned, and the `p3c4` mode below is checked on synthetic plans and on 33 new mutants (each of its 15 checks, and 18 for its scope and its order), all killed.
+
+### Plan delta
+
+Expected, not from a real plan:
+
+```
+Plan: 0 to add, 1 to change, 0 to destroy.
+```
+
+`aws_sfn_state_machine.runtime["origin_guard"]`, in place, in `definition` only.
+
+### Plan gate (`p3c4`)
+
+```bash
+scripts/cold-standby-plan-gate.sh p3c4 "$PRIVATE_DIR/p3c4.tfplan" "$PRIVATE_DIR/p3c4.plan.json" <sha256 of the 12-digit account id> <desired image SHA>@<its version>
+scripts/cold-standby-plan-gate.sh verify "$PRIVATE_DIR/p3c4.tfplan" <saved_plan_sha256> <source_commit>
+```
+
+The mode accepts only the following plan, and the other modes are unchanged:
+
+- exactly one in-place update, `aws_sfn_state_machine.runtime["origin_guard"]`, in `definition` only;
+- the new definition is the reviewed source;
+- the stored definition is the one P3-c3 left: the reviewed source without `UnheldSpot`, the three reads, `UnheldSpotPolicy`, `RecoverUnheld` and the two branches, and nothing else different;
+- the new content, as the gate itself reads it: the pick of the one healthy Spot; the three reads (key, consistency, retry, fail-closed catch, order); `UnheldSpotPolicy` with the condition of `PromotionPolicy` itself, falling back to `BootstrapPrepare`; the exact request of `RecoverUnheld`; the `Reconcile` branch with its exact condition, just before the prepare; the `StablePromotionPolicy` branch, exactly, after the promote-od recovery;
+- the state P3-c3 left, every other resource and output no-op, and no drift beyond the allow-list, with the read-back argument of `p3c1`, as `p3c3`.
+
+The tests pin the digests of the fixture rendering: the stored definition is main's (`fa65e62e…`), the new one this change's (`bb5118e9…`). The other modes refuse this plan: `p3c3` (one update), `p3c2` and `cognito` (a stored definition is not the source).
+
+### Apply
+
+A credentialed saved plan with the Plan role, `p3c4` above, `ValidateStateMachineDefinition` on the final definition as for `p3c3`, `verify` right before the apply, then the apply and a convergence plan (`No changes`). Each step needs its own approval. **Order:** after #155 Stage 1 is applied and converged, because that plan must leave `origin_guard` unchanged. After the merge, every other mode that requires the stored definitions to be the source, `cognito` included, refuses a plan from main until P3-c4 is applied.
+
+### Not verified
+
+- In production. It needs the Spot host's own promotion to fail while the Spot is healthy; nothing forces that.
+- The Spot host's promotion and the guard's association can both run. Both name the same instance, so the second is a reassociation to the same instance; the fixture models it as a no-op. EC2's behavior for that call is not exercised here.
+
+### Rollback
+
+A revert and an apply of `origin_guard`. The previous definition never reads the request's `recovery` field.
 
 ## Cognito user pool (code only)
 

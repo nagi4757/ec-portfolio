@@ -317,6 +317,7 @@ docs              アーキテクチャ設計、ADR、構成図
 ### 既知の課題
 
 - Spot 中断後の On-Demand 運用中に、`od-standby` の Spot launch の loop breaker（`CoolSpot`）が、launch に成功した健全な Spot も終了し、Spot への復帰が遅れます。成功した launch も失敗と同じように数え、60 分の cooldown は実際には 90 分になります（2026-12-09 と 2026-12-10 に発生。サービスは On-Demand host で継続し、手動の操作は不要）。修正は review 中で、AWS には未適用です（[#154](https://github.com/nagi4757/ec-portfolio/issues/154)）。
+- Spot host が起動後に 1 回だけ行う EIP の自己昇格が失敗すると、健全で readiness 済みの Spot があっても `origin-guard` はその Spot を昇格せず、EIP はどの host にも関連付かないまま On-Demand の起動（prepare）を待ちます。その日の起動回数（3 回）を使い切った日は、手動の昇格か 22:00 の `day-close` まで API が不在になります（replay で確認、本番では未発生）。修正（P3-c4）は AWS には未適用です（[#141](https://github.com/nagi4757/ec-portfolio/issues/141)）。
 
 そのほかの未解決の課題は [GitHub Issues](https://github.com/nagi4757/ec-portfolio/issues) で管理しています。
 

@@ -792,6 +792,10 @@
           "Next": "BootstrapRefresh"
         },
         {
+          "Condition": "{% $mode.state.S in ['spot-active','degraded'] and $holder='' and $count($group.Instances[LifecycleState='InService' and HealthStatus='Healthy'])=1 and $instances[InstanceId=$group.Instances[LifecycleState='InService' and HealthStatus='Healthy'][0].InstanceId][0].State.Name='running' and $instances[InstanceId=$group.Instances[LifecycleState='InService' and HealthStatus='Healthy'][0].InstanceId][0].InstanceLifecycle='spot' and $instances[InstanceId=$group.Instances[LifecycleState='InService' and HealthStatus='Healthy'][0].InstanceId][0].IamInstanceProfile.Arn='${spot_instance_profile_arn}' and ($mode.scope.S='rehearsal' or ($number($fromMillis($millis(),'[F1]','+0900'))<=5 and $fromMillis($millis(),'[H01]:[m01]','+0900')>='07:00' and $fromMillis($millis(),'[H01]:[m01]','+0900')<'21:40')) %}",
+          "Next": "UnheldSpot"
+        },
+        {
           "Condition": "{% $mode.state.S in ['spot-active','degraded'] and ($holder='' or $event.\"detail-type\"='EC2 Spot Instance Interruption Warning' and $event.detail.\"instance-id\"=$holder) %}",
           "Next": "BootstrapPrepare"
         },
@@ -3570,6 +3574,10 @@
           "Next": "AbortOdMode"
         },
         {
+          "Condition": "{% $request.recovery='unheld-spot' and $not($holder in ['', $target]) %}",
+          "Next": "Release"
+        },
+        {
           "Condition": "{% ((($request.intent='park-od' and $mode.state.S='day-close' and $count($group.Instances)=0 and $group.DesiredCapacity=0 and $instances[InstanceId='${od_instance_id}'][0].State.Name='stopped' and $odPublic=false)) or ((($not($exists($promotion.dayMoves.N)) or $promotion.day.S!=$fromMillis($millis(),'[Y0001]-[M01]-[D01]','+0900') or $number($promotion.dayMoves.N)<6) and $count($promotion.times.L[$number(N)>$millis()-1800000])<2) and ((($request.intent='promote-od-early' and $mode.state.S='failover-prep' and ($holder='' or $instances[InstanceId=$holder][0].State.Name in ['terminated','shutting-down','stopped']) and $target='${od_instance_id}')) or (($ready.instanceId.S=$target and $ready.sha.S=$liveSha and $ready.taskDefinition.S=$tdArn and $number($ready.validUntil.N)>$millis()) and ((($target!='${od_instance_id}' and $not($exists($instanceRecord.interruptionAt)) and $not($exists($instanceRecord.terminatingAt)) and ($not($exists($instanceRecord.rebalanceAt.N)) or $number($instanceRecord.rebalanceAt.N)<$millis()-1800000) and $millis()-$toMillis($instances[InstanceId=$target][0].LaunchTime)>=60000)) or ($target='${od_instance_id}' and $instances[InstanceId=$target][0].State.Name='running' and $mode.state.S in ['failover-prep','failback','degraded','od-active','spot-active'])))))) and ($mode.state.S!='degraded' or $holder!='${od_instance_id}' or $target!='${od_instance_id}' or $ready.proofKind.S='recovery-endToEnd') %}",
           "Next": "StableTarget"
         }
@@ -5689,6 +5697,139 @@
         }
       ],
       "TimeoutSeconds": 60
+    },
+    "UnheldSpot": {
+      "Type": "Pass",
+      "Assign": {
+        "target": "{% $group.Instances[LifecycleState='InService' and HealthStatus='Healthy'][0].InstanceId %}"
+      },
+      "Next": "ReadUnheldReady"
+    },
+    "ReadUnheldReady": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:getItem",
+      "Arguments": {
+        "TableName": "${table_name}",
+        "Key": {
+          "pk": {
+            "S": "{% 'ready#' & $target %}"
+          }
+        },
+        "ConsistentRead": true
+      },
+      "Next": "ReadUnheldRecord",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "States.TaskFailed"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 2,
+          "BackoffRate": 2
+        }
+      ],
+      "Assign": {
+        "ready": "{% $exists($states.result.Item) ? $states.result.Item : {} %}"
+      },
+      "TimeoutSeconds": 60,
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "Failure"
+        }
+      ]
+    },
+    "ReadUnheldRecord": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:getItem",
+      "Arguments": {
+        "TableName": "${table_name}",
+        "Key": {
+          "pk": {
+            "S": "{% 'instance#' & $target %}"
+          }
+        },
+        "ConsistentRead": true
+      },
+      "Next": "ReadUnheldPromotion",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "States.TaskFailed"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 2,
+          "BackoffRate": 2
+        }
+      ],
+      "Assign": {
+        "instanceRecord": "{% $exists($states.result.Item) ? $states.result.Item : {} %}"
+      },
+      "TimeoutSeconds": 60,
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "Failure"
+        }
+      ]
+    },
+    "ReadUnheldPromotion": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:getItem",
+      "Arguments": {
+        "TableName": "${table_name}",
+        "Key": {
+          "pk": {
+            "S": "promotion"
+          }
+        },
+        "ConsistentRead": true
+      },
+      "Next": "UnheldSpotPolicy",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "States.TaskFailed"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 2,
+          "BackoffRate": 2
+        }
+      ],
+      "Assign": {
+        "promotion": "{% $exists($states.result.Item) ? $states.result.Item : {} %}"
+      },
+      "TimeoutSeconds": 60,
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "Failure"
+        }
+      ]
+    },
+    "UnheldSpotPolicy": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Condition": "{% ((($request.intent='park-od' and $mode.state.S='day-close' and $count($group.Instances)=0 and $group.DesiredCapacity=0 and $instances[InstanceId='${od_instance_id}'][0].State.Name='stopped' and $odPublic=false)) or ((($not($exists($promotion.dayMoves.N)) or $promotion.day.S!=$fromMillis($millis(),'[Y0001]-[M01]-[D01]','+0900') or $number($promotion.dayMoves.N)<6) and $count($promotion.times.L[$number(N)>$millis()-1800000])<2) and ((($request.intent='promote-od-early' and $mode.state.S='failover-prep' and ($holder='' or $instances[InstanceId=$holder][0].State.Name in ['terminated','shutting-down','stopped']) and $target='${od_instance_id}')) or (($ready.instanceId.S=$target and $ready.sha.S=$liveSha and $ready.taskDefinition.S=$tdArn and $number($ready.validUntil.N)>$millis()) and ((($target!='${od_instance_id}' and $not($exists($instanceRecord.interruptionAt)) and $not($exists($instanceRecord.terminatingAt)) and ($not($exists($instanceRecord.rebalanceAt.N)) or $number($instanceRecord.rebalanceAt.N)<$millis()-1800000) and $millis()-$toMillis($instances[InstanceId=$target][0].LaunchTime)>=60000)) or ($target='${od_instance_id}' and $instances[InstanceId=$target][0].State.Name='running' and $mode.state.S in ['failover-prep','failback','degraded','od-active','spot-active'])))))) and ($mode.state.S!='degraded' or $holder!='${od_instance_id}' or $target!='${od_instance_id}' or $ready.proofKind.S='recovery-endToEnd') %}",
+          "Next": "RecoverUnheld"
+        }
+      ],
+      "Default": "BootstrapPrepare"
+    },
+    "RecoverUnheld": {
+      "Type": "Pass",
+      "Assign": {
+        "request": "{% $merge([$request, {'intent':'promote-spot','target':$target,'recovery':'unheld-spot'}]) %}",
+        "dispatch": "associate"
+      },
+      "Next": "PromotionPolicy"
     }
   }
 }
