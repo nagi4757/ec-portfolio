@@ -1,6 +1,7 @@
 package com.nagi4757.ec.api.auth.presentation.user
 
 import com.nagi4757.ec.api.auth.application.AuthService
+import com.nagi4757.ec.api.auth.domain.model.UserRole
 import com.nagi4757.ec.api.auth.presentation.shared.AuthUserResponse
 import com.nagi4757.ec.api.auth.presentation.shared.toAuthUserResponse
 import com.nagi4757.ec.api.common.config.ApiErrorCodes
@@ -32,6 +33,8 @@ class AuthUserController(
         val user = authService.getById(principal.userId)
             ?: throw ResponseStatusException(HttpStatus.NOT_FOUND, "User not found")
 
-        return user.toAuthUserResponse()
+        // The role this request is authorized with, never more than the database
+        // holds: a Store token of an ADMIN shows USER, as the API treats it.
+        return user.toAuthUserResponse(role = user.role.atMost(UserRole.fromGranted(principal.role)))
     }
 }

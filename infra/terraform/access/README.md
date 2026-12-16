@@ -2679,6 +2679,16 @@ not create, change, start or read any state machine. It has no resource-level
 permission, so the statement names `*`, as the same statement in
 `ECPortfolioTerraformApplyRuntimeOrchestration` does.
 
+`states:DescribeStateMachineForExecution` (#125) returns the definition an
+execution ran, as Step Functions recorded it when the execution started. A run
+that starts while an apply updates its state machine may run either definition;
+without this read the operator can only infer which one from state names in the
+history, and a run that passes no state unique to either definition stays
+undecided (the failover of 2026-12-08 18:08, one second after the #115 update).
+It is a read of the same executions as `DescribeExecution` and
+`GetExecutionHistory`, so it joins `ReadExactRuntimeExecutions` on the same five
+execution ARNs.
+
 ```json
 {
   "Version": "2012-10-17",
@@ -2711,7 +2721,8 @@ permission, so the statement names `*`, as the same statement in
       "Effect": "Allow",
       "Action": [
         "states:DescribeExecution",
-        "states:GetExecutionHistory"
+        "states:GetExecutionHistory",
+        "states:DescribeStateMachineForExecution"
       ],
       "Resource": [
         "arn:aws:states:ap-northeast-1:<ACCOUNT_ID>:execution:ec-portfolio-demo-day-open:*",
@@ -2796,7 +2807,7 @@ permission, so the statement names `*`, as the same statement in
 }
 ```
 
-Canonical SHA-256: `0cddfdab77886feef085f7382ab373ff4812ea2f7553cd37729dba482cfda8fd`. 3,426 of 6,144 characters.
+Canonical SHA-256: `ecfe0636ed2f142841321d75d011bc47568a2e77302e7c55d7864335f0ec5be0`. 3,468 of 6,144 characters.
 
 ### Verification of the cold standby policies
 
@@ -2881,9 +2892,10 @@ document.
 ### Adding the definition check to the Plan policy
 
 `ECPortfolioTerraformPlanRuntimeOrchestration` was created without
-`ValidateStateMachineDefinitions`. The document above adds that one statement and
-nothing else; the other four documents are unchanged. The previous version stays
-in IAM for the rollback. Each step is approved separately; any AccessDenied or
+`ValidateStateMachineDefinitions`. Version 2 added that one statement and nothing
+else (the document above without the execution definition read of the next
+section); the other four documents were unchanged. The previous version stays in
+IAM for the rollback. Each step is approved separately; any AccessDenied or
 difference is a STOP.
 
 1. Discovery: Plan carries 7 and Apply 17 customer managed policy references, and
@@ -2911,6 +2923,49 @@ Rollback: the administrator makes the previous version the default again
 (`iam:SetDefaultPolicyVersion`) and deletes nothing; the read-back of step 3 then
 shows the previous version as the default, and the Demo plan fails closed with
 the same AccessDenied.
+
+### Adding the execution definition read to the Plan policy
+
+The document above adds `states:DescribeStateMachineForExecution` to
+`ReadExactRuntimeExecutions` (#125) and nothing else: the same five execution
+ARNs, no new statement, and the other four documents are unchanged. The Demo
+root's plans do not need it; it is for the operator's records of runs that
+overlap a state machine update. Until it is applied the operator keeps the
+current method (state names unique to one definition) and records a run that
+passes none as undecided. Each step is approved separately; any AccessDenied or
+difference is a STOP.
+
+1. Discovery: Plan carries 7 and Apply 17 customer managed policy references, and
+   the baseline equals the previous one. The Plan policy has fewer than five
+   versions; with five the change STOPs here and no version is deleted to make
+   room.
+2. An administrator renders the Plan document above from merged `main`, checks its
+   canonical SHA-256 against the one recorded with it, fills `<ACCOUNT_ID>` and
+   creates it as a new version of `ECPortfolioTerraformPlanRuntimeOrchestration`
+   with `--set-as-default`. The previous version is kept, not deleted, and the
+   policy stays attached under the same name, so no permission set reference
+   changes.
+3. Discovery: Plan 7 and Apply 17 again; the permission set baseline equals the
+   previous one, and the customer managed policy export differs only in this
+   policy's row (default version, version count and document digest). Read back
+   as AccessAdmin: the new version is the default and its canonical SHA-256 is the
+   one recorded with the document above; the previous version is still present,
+   not the default, and its canonical SHA-256 is
+   `0cddfdab77886feef085f7382ab373ff4812ea2f7553cd37729dba482cfda8fd`, the
+   document with the definition check and without this read.
+4. As `ec-portfolio-plan`: `aws stepfunctions describe-state-machine-for-execution`
+   on one recent execution of each of the five state machines returns its
+   definition (not printed in a record; its revision and update date are). The
+   negative check uses an execution ARN that does not exist, of a state machine
+   name outside the five, so it needs no real execution: the call must be
+   `AccessDeniedException`. `ExecutionDoesNotExist` means the call passed
+   authorization and is a STOP. The Demo root's saved plans are not affected; no
+   Demo plan is needed for this change.
+
+Rollback: the administrator makes the previous version the default again
+(`iam:SetDefaultPolicyVersion`) and deletes nothing; the read-back of step 3 then
+shows the previous version as the default, and the read of step 4 fails closed
+with the same AccessDenied as before.
 
 ### Rollback
 
