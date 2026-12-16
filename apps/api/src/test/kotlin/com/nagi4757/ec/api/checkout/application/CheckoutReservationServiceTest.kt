@@ -370,6 +370,7 @@ class RecordingUserRepository : UserRepository {
     override fun findById(id: Long): User? = null
     override fun findByEmail(email: String): User? = null
     override fun create(user: User): Long = error("not used")
+    override fun updateEmail(id: Long, email: String) = error("not used")
 
     override fun lockForUpdate(id: Long): Boolean {
         locked = id
@@ -384,6 +385,7 @@ private class BlockingUserRepository(
     override fun findById(id: Long): User? = null
     override fun findByEmail(email: String): User? = null
     override fun create(user: User): Long = error("not used")
+    override fun updateEmail(id: Long, email: String) = error("not used")
 
     override fun lockForUpdate(id: Long): Boolean {
         lockEntered.countDown()

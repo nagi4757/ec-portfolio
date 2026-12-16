@@ -12,6 +12,7 @@
     "test:watch": "vitest"
   },
   "dependencies": {
+    "@ec/auth": "0.1.0",
     "@ec/i18n": "0.1.0",
     "i18next": "^26.4.0",
     "react": "^19.2.0",

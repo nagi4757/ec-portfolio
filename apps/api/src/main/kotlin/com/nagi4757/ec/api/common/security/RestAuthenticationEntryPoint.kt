@@ -1,6 +1,5 @@
 package com.nagi4757.ec.api.common.security
 
-import com.nagi4757.ec.api.common.error.ApiErrorCode
 import jakarta.servlet.http.HttpServletRequest
 import jakarta.servlet.http.HttpServletResponse
 import org.springframework.security.core.AuthenticationException
@@ -16,6 +15,6 @@ class RestAuthenticationEntryPoint(
         response: HttpServletResponse,
         authException: AuthenticationException
     ) {
-        errorResponseWriter.write(request, response, ApiErrorCode.UNAUTHORIZED)
+        errorResponseWriter.write(request, response, AuthenticationFailure.of(request))
     }
 }
