@@ -304,7 +304,7 @@ docs              アーキテクチャ設計、ADR、構成図
 
 ### 進行中
 
-- Amazon Cognito による認証: 認証設計の方針を Auth0 から Amazon Cognito に変更し、着手しています。Terraform が Cognito user pool を作成・参照するための IAM 権限の設計と、Demo の Cognito リソース（user pool、Store / Admin の App Client など）の Terraform 定義を main に Merge しました（どちらも AWS には未適用で、user pool は未作成）。Demo の Cognito リソースの定義は、Spot 中断時の復旧不具合の修正（#138）を先に適用するため、一時的に Demo root から外しています（`infra/terraform/demo/deferred/`）。設計は [ADR-002](docs/adr/ADR-002-cognito-authentication.md) にまとめています。API 側の Cognito access token の検証、ID の対応表（`user_identities`）、会員登録とメールアドレスの同期の API と、Store / Admin の Cognito ログイン（Authorization Code + PKCE、トークンはメモリだけに保持、会員登録・ログイン ID・パスワード再設定の案内、マイページ）は feature flag（既定 off）の後ろに実装済みで、Demo では無効です。現在の認証は自前の JWT です
+- Amazon Cognito による認証: 認証設計の方針を Auth0 から Amazon Cognito に変更し、着手しています。Terraform が Cognito user pool を作成・参照するための IAM 権限の設計と、Demo の Cognito リソース（user pool、Store / Admin の App Client など）の Terraform 定義を main に Merge しました（どちらも AWS には未適用で、user pool は未作成）。Demo の Cognito リソースの定義は、Spot 中断時の復旧不具合の修正（#138）を先に適用するため、一時的に Demo root から外しています（`infra/terraform/demo/deferred/`）。設計は [ADR-002](docs/adr/ADR-002-cognito-authentication.md) にまとめています。API 側の Cognito access token の検証、ID の対応表（`user_identities`）、会員登録とメールアドレスの同期の API と、Store / Admin の Cognito ログイン（Authorization Code + PKCE、トークンはメモリだけに保持、会員登録・ログイン ID・パスワード再設定の案内、マイページ）は feature flag（既定 off）の後ろに実装し、2026-12-16 に main に Merge しました。Demo にはまだ配布しておらず（配布すると Flyway の V14 / V15 が適用されます）、Demo では無効です。現在の認証は自前の JWT です
 
 - Spot の調達の多様化（[#155](https://github.com/nagi4757/ec-portfolio/issues/155) Stage 1）: Spot の Auto Scaling group を、同じ subnet（ap-northeast-1a）のまま `t3a.medium` と `t3.medium` の MixedInstancesPolicy（`price-capacity-optimized`、On-Demand 0%）にし、capacity 不足による後継 Spot の launch 失敗を減らします。On-Demand の cold standby は変えません。Terraform の変更と plan gate（`spot-mixed`）を用意しました。AWS には未適用です
 
@@ -328,6 +328,7 @@ docs              アーキテクチャ設計、ADR、構成図
 - [ADR-002](docs/adr/ADR-002-cognito-authentication.md) — Amazon Cognito による認証への移行の設計（内部 ID の維持、管理者権限の 3 条件、トークンの検証と保管、会員登録とアカウント復旧、移行とロールバック。英語）
 - [ADR-003](docs/adr/ADR-003-cognito-account-management.md) — メールアドレス変更とパスワード変更の方式の比較と推奨案（提案中、#145。英語）
 - [Phase 5F-3c boot smoke](docs/phase5f3c-boot-smoke.md) — 起動時の自動収束を実環境で確認した記録（英語）
+- [Cognito rollout](docs/cognito-rollout.md) — Cognito の PR の Merge 順序と実際の結果、設定の受け渡し、User Pool 作成後の Demo E2E の手順（PR の Merge は 2026-12-16 に完了。AWS への適用、Demo への配布、Demo E2E は未実施。flag を有効にする前の条件を含みます。英語）
 - [Access Terraform](infra/terraform/access/README.md) — Terraform の Plan / Apply 権限と guardrail
 - [Runtime deployment](infra/runtime/demo/README.md) / [Terraform](infra/terraform/demo/README.md) — 運用手順とインフラ構成
 - [構成図の生成](docs/diagrams/build_diagrams.py) — README の SVG 構成図（[アイコンの出典](docs/diagrams/icons/SOURCE.md)）
