@@ -80,7 +80,7 @@ The account shown in the Admin header is masked. ID 4 is a deactivated test prod
 - **ECS on EC2 Spot with a Valkey sidecar** — one ECS task on a Spot host runs Spring Boot and Valkey; the origin works without an ALB or a NAT Gateway
 - **On-Demand cold standby with automatic failover and failback** — when Spot is unavailable or interrupted, the stopped On-Demand host is started automatically and the Elastic IP moves to it; when a healthy Spot host is back, the origin returns to Spot
 - **Runtime automation with Step Functions and DynamoDB** — five state machines start, watch, switch and stop the runtime. A DynamoDB lease (token, expiry and fenced conditional writes) lets only one workflow change the runtime at a time
-- **Build-only CI and releases through Terraform** — CI stops at publishing an immutable image; an API release pins the image SHA in Terraform. The plan gate's mutation test (397 mutants) runs in parallel across 8 shards, which cut the CI from 260.1 to 7.9–9.9 minutes (about 96–97%, measured)
+- **Build-only CI and releases through Terraform** — CI stops at publishing an immutable image; an API release pins the image SHA in Terraform. The plan gate's mutation test runs in parallel across 8 shards, which cut the full-mutation CI from 260.1 to 7.9–9.9 minutes (about 96–97%, measured on 2026-12-07 with 397 mutants)
 
 ## System architecture
 
@@ -201,7 +201,7 @@ The state list, each workflow's decisions and the detailed operations record are
 - **Frontend after backend** — each environment checks its inputs against its last successful job before requesting approval (for the backend, that is the publish job, not an update of the running API). If the check itself fails, neither Publish nor the frontend deployment starts. A frontend-only release can skip Publish. A combined release requires Publish to succeed first. A frontend that needs a new endpoint is approved in `demo-frontend` only after the matching `ecs_api_image_sha` is applied.
 - **Approval gates** — publishing the API image needs approval in the `demo-backend` GitHub Environment, deploying the frontends in `demo-frontend`.
 - **Same container definitions for production and measurement** — the measurement ECS stack, used to size the Spot hosts, builds its container definitions from the same Terraform locals as production.
-- **Faster CI** — the runtime plan gate proves its own detection power with 397 mutants. Each mutant runs in a forked process in parallel, and the mutants are split into 8 shards that run as parallel jobs; the shard reports are merged to confirm that each of the 397 was killed exactly once. With the same mutants and the same strength, the full-mutation CI went from 260.1 to 7.9–9.9 minutes (about 96–97%, measured). Changes the gate provably does not read skip the mutation; an application-only change takes about 3 minutes (measured).
+- **Faster CI** — the runtime plan gate proves its own detection power with mutants (their number grows as the gate changes). Each mutant runs in a forked process in parallel, and the mutants are split into 8 shards that run as parallel jobs; the shard reports are merged to confirm that every mutant was killed exactly once. Without dropping mutants or weakening the check, the full-mutation CI went from 260.1 to 7.9–9.9 minutes (about 96–97%, measured on 2026-12-07 with the 397 mutants of that time). Changes the gate provably does not read skip the mutation; an application-only change takes about 3 minutes (measured). Each mutant is now judged first by its recorded killer test run alone, and only a mutant that this does not kill is judged by the whole suite. The per-mutant verdicts are the same as before, and they matched in the two runs compared. The full-mutation cold standby path (from the start of the first cold standby job to the end of the last) went from 36.4 to 3.1 minutes, the slowest shard from 1974 to 166 seconds, and the runner time of the cold standby jobs from 189.3 to 17.8 minutes (measured on 2026-12-15 with the same 650 mutants, one main push run against one PR run).
 
 | Area | Implementation |
 |---|---|
@@ -292,7 +292,7 @@ Deployment and operations: [infra/runtime/demo/README.md](../infra/runtime/demo/
 - Shared container definitions for the measurement ECS stack and production (2026-12-08)
 - Japanese and Korean Store / Admin UI: deployed to the Demo on 2026-12-09; on the live site, seven Store and seven Admin screens show no text in the other language ([#117](https://github.com/nagi4757/ec-portfolio/issues/117))
 - Amount and postal code display ([#133](https://github.com/nagi4757/ec-portfolio/issues/133)): deployed to the Demo on 2026-12-09; on the live site, amounts in the Store product list and detail and the order history and detail read ja `円` / ko `엔`, and the postal code in the order detail reads ja `〒` / ko `우편번호`. The Admin amounts were checked only against a local mock
-- Faster CI by parallel and sharded plan gate mutation tests (260.1 → 7.9–9.9 minutes, about 96–97%, measured; all 397 mutants kept)
+- Faster CI by parallel and sharded plan gate mutation tests (260.1 → 7.9–9.9 minutes, about 96–97%, measured on 2026-12-07 with 397 mutants; no mutant dropped)
 
 ### Not yet seen in production
 
@@ -304,11 +304,13 @@ Deployment and operations: [infra/runtime/demo/README.md](../infra/runtime/demo/
 
 ### In progress
 
-- Amazon Cognito authentication: the authentication design moved from Auth0 to Amazon Cognito and work has started. The IAM permissions Terraform needs to create and read a Cognito user pool and the Terraform definition of the Demo Cognito resources (the user pool, the Store and Admin app clients and the rest) are merged to main; neither is applied to AWS and no user pool exists yet. The Demo Cognito definition is moved out of the Demo root for now (`infra/terraform/demo/deferred/`), so that the fix for the Spot interruption recovery defect (#138) can be applied first. The design is in [ADR-002](adr/ADR-002-cognito-authentication.md). The API currently uses its own JWT
+- Amazon Cognito authentication: the authentication design moved from Auth0 to Amazon Cognito and work has started. The IAM permissions Terraform needs to create and read a Cognito user pool and the Terraform definition of the Demo Cognito resources (the user pool, the Store and Admin app clients and the rest) are merged to main; neither is applied to AWS and no user pool exists yet. The Demo Cognito definition is moved out of the Demo root for now (`infra/terraform/demo/deferred/`), so that the fix for the Spot interruption recovery defect (#138) can be applied first. The design is in [ADR-002](adr/ADR-002-cognito-authentication.md). The API's validation of Cognito access tokens, the identity table (`user_identities`), the member registration and email address refresh endpoints, and the Store and Admin Cognito sign-in (authorization code with PKCE, tokens kept in memory only, guidance for sign-up, the login ID and password reset, and an account page) are implemented behind a feature flag that is off by default and merged to main on 2026-12-16. They are not deployed to the Demo yet (the deploy applies Flyway V14 / V15), and the flag is off there. The API currently uses its own JWT
+
+- Diversifying the Spot capacity ([#155](https://github.com/nagi4757/ec-portfolio/issues/155) Stage 1): the Spot Auto Scaling group moves, in the same subnet (ap-northeast-1a), to a MixedInstancesPolicy of `t3a.medium` and `t3.medium` (`price-capacity-optimized`, 0% On-Demand), to reduce replacement launches that fail for lack of capacity. The On-Demand cold standby is unchanged. The Terraform change and its plan gate (`spot-mixed`) are ready; not applied to AWS
 
 ### Planned
 
-- A real payment provider adapter. The gateway is a mock today; before adding a provider, either its replay guarantee for the same idempotency key or a status lookup must be confirmed
+- A real payment provider adapter. The gateway is a mock today. The official PAY.JP API v2 documentation guarantees a replay for the same idempotency key for 24 hours only, and money moves when the browser confirms the payment (with 3-D Secure). So instead of replacing the existing charge, the plan is a two-step checkout based on a status lookup of the Payment Flow ([ADR-004](adr/ADR-004-payjp-v2-payment-provider.md); direction approved, and the API behaviour it relies on was confirmed in test mode. The implementation is merging in staged PRs; the provider still defaults to the mock, and the Demo keeps the mock gateway)
 - Revisit Valkey persistence. The sidecar does not persist, so a host replacement or the night stop loses the carts (an accepted Demo limitation)
 - Shortening the time the Elastic IP has no association (deferred as a future improvement)
 
@@ -323,8 +325,11 @@ Other open work is tracked in [GitHub Issues](https://github.com/nagi4757/ec-por
 - [Demo AWS Architecture](architecture/aws-demo.md) — the current Demo environment, runtime automation details, operations record and cost
 - [Production AWS Architecture](architecture/aws-production.md) — the target design for a production service; not built
 - [ADR-001](adr/ADR-001-cost-optimized-demo-aws.md) — why the original single-EC2 demo had no ALB, ECS or NAT Gateway (ECS was later adopted on EC2 Spot)
-- [ADR-002](adr/ADR-002-cognito-authentication.md) — the move to Amazon Cognito sign-in: the internal ID kept, three conditions for administrator access, token validation and storage, transition and rollback
+- [ADR-002](adr/ADR-002-cognito-authentication.md) — the move to Amazon Cognito sign-in: the internal ID kept, three conditions for administrator access, token validation and storage, sign-up and account recovery, transition and rollback
+- [ADR-003](adr/ADR-003-cognito-account-management.md) — how email and password changes are done: the options compared and the recommendation (proposed, #145)
+- [ADR-004](adr/ADR-004-payjp-v2-payment-provider.md) — the PAY.JP API v2 idempotency and status lookup contracts as checked, and the payment design with the Payment Flow (direction approved and confirmed in test mode; the implementation is merging in stages and the Demo keeps the mock gateway)
 - [Phase 5F-3c boot smoke](phase5f3c-boot-smoke.md) — the record of the boot-time convergence verified on the real host
+- [Cognito rollout](cognito-rollout.md) — the merge order of the Cognito PRs and what was done, the settings delivery, and the Demo E2E steps after the User Pool is created (the PRs were merged on 2026-12-16; the AWS changes, the Demo deploy and the Demo E2E are not done; includes the conditions before any flag is turned on)
 - [Access Terraform](../infra/terraform/access/README.md) — Terraform Plan / Apply permissions and guardrails
 - [Runtime deployment](../infra/runtime/demo/README.md) / [Terraform](../infra/terraform/demo/README.md) — operations procedures and infrastructure
 - [Diagram generator](diagrams/build_diagrams.py) — the README's SVG diagrams ([icon source](diagrams/icons/SOURCE.md))

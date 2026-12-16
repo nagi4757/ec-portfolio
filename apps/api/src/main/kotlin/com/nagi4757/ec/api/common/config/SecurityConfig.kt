@@ -3,6 +3,7 @@ package com.nagi4757.ec.api.common.config
 import com.nagi4757.ec.api.common.security.JwtAuthenticationFilter
 import com.nagi4757.ec.api.common.security.RestAccessDeniedHandler
 import com.nagi4757.ec.api.common.security.RestAuthenticationEntryPoint
+import com.nagi4757.ec.api.common.security.cognito.CognitoAccountAccess
 import org.springframework.context.annotation.Bean
 import org.springframework.context.annotation.Configuration
 import org.springframework.beans.factory.annotation.Value
@@ -60,6 +61,10 @@ class SecurityConfig(
                     // controller exists only with app.payment.provider=payjp and
                     // refuses any delivery without the configured token.
                     .requestMatchers(HttpMethod.POST, "/api/webhooks/payjp").permitAll()
+                    .requestMatchers(HttpMethod.POST, CognitoAccountAccess.REGISTRATION_PATH)
+                    .access(CognitoAccountAccess.registration())
+                    .requestMatchers(HttpMethod.POST, CognitoAccountAccess.EMAIL_SYNC_PATH)
+                    .access(CognitoAccountAccess.emailSync())
                     .requestMatchers("/api/admin/**").hasRole("ADMIN")
                     .requestMatchers("/api/user/**").hasAnyRole("USER", "ADMIN")
                     .anyRequest().denyAll()
