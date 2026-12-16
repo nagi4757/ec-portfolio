@@ -12,6 +12,10 @@ interface PaymentAttemptMapper {
     fun selectActiveByUserId(userId: Long): PaymentAttemptRecord?
     fun selectSuccessfulByOrderId(orderId: Long): PaymentAttemptRecord?
     fun selectByOrderId(orderId: Long): PaymentAttemptRecord?
+    fun selectByProviderPaymentId(
+        @Param("provider") provider: String,
+        @Param("externalPaymentId") externalPaymentId: String
+    ): PaymentAttemptRecord?
     fun updateProviderRequestClaim(@Param("id") id: Long, @Param("requestKey") requestKey: String): Int
     fun updateProviderRequestResendable(id: Long): Int
     fun updateProviderRequestBlocked(id: Long): Int

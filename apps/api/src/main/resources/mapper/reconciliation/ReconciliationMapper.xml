@@ -1,0 +1,172 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.nagi4757.ec.api.reconciliation.infra.mapper.ReconciliationMapper">
+
+    <resultMap id="webhookEventResultMap" type="com.nagi4757.ec.api.reconciliation.infra.mapper.WebhookEventRecord">
+        <id property="id" column="id"/>
+        <result property="eventId" column="event_id"/>
+        <result property="eventType" column="event_type"/>
+        <result property="resourceId" column="resource_id"/>
+        <result property="status" column="status"/>
+        <result property="attempts" column="attempts"/>
+    </resultMap>
+
+    <resultMap id="reconcileItemResultMap" type="com.nagi4757.ec.api.reconciliation.infra.mapper.ReconcileItemRecord">
+        <id property="id" column="id"/>
+        <result property="orderId" column="order_id"/>
+        <result property="checks" column="reconcile_checks"/>
+    </resultMap>
+
+    <!-- A duplicate event id fails on the unique key; nothing is stored then. -->
+    <insert id="insertWebhookEvent">
+        INSERT INTO payjp_webhook_events (event_id, event_type, livemode, resource_id, status, last_error, processed_at)
+        VALUES (
+            #{eventId},
+            #{eventType},
+            #{liveMode},
+            #{resourceId},
+            #{status},
+            #{lastError},
+            CASE WHEN #{status} = 'PENDING' THEN NULL ELSE CURRENT_TIMESTAMP(6) END
+        )
+    </insert>
+
+    <select id="selectWebhookEventByEventId" resultMap="webhookEventResultMap">
+        SELECT id, event_id, event_type, resource_id, status, attempts
+        FROM payjp_webhook_events
+        WHERE event_id = #{eventId}
+    </select>
+
+    <select id="selectDueWebhookEvents" resultMap="webhookEventResultMap">
+        SELECT id, event_id, event_type, resource_id, status, attempts
+        FROM payjp_webhook_events
+        WHERE status = 'PENDING'
+          AND attempts &lt; #{maxAttempts}
+          AND next_attempt_at &lt;= CURRENT_TIMESTAMP(6)
+        ORDER BY next_attempt_at, id
+        LIMIT #{limit}
+    </select>
+
+    <!-- The last allowed attempt was claimed and its lease ended without a finish. -->
+    <select id="selectExhaustedWebhookEvents" resultMap="webhookEventResultMap">
+        SELECT id, event_id, event_type, resource_id, status, attempts
+        FROM payjp_webhook_events
+        WHERE status = 'PENDING'
+          AND attempts &gt;= #{maxAttempts}
+          AND next_attempt_at &lt;= CURRENT_TIMESTAMP(6)
+        ORDER BY next_attempt_at, id
+        LIMIT #{limit}
+    </select>
+
+    <!--
+        One row: this worker owns the attempt. The attempt count it read must still be
+        current, below the limit, and the attempt due, so of two workers that read the
+        same row only one moves it, and no restart claims past the limit. The lease
+        holds the row while the worker runs. The database clock decides, as for every
+        send claim.
+    -->
+    <update id="updateWebhookEventClaim">
+        UPDATE payjp_webhook_events
+        SET attempts = attempts + 1,
+            next_attempt_at = CURRENT_TIMESTAMP(6) + INTERVAL #{leaseSeconds} SECOND
+        WHERE id = #{id}
+          AND status = 'PENDING'
+          AND attempts = #{attempts}
+          AND attempts &lt; #{maxAttempts}
+          AND next_attempt_at &lt;= CURRENT_TIMESTAMP(6)
+    </update>
+
+    <!--
+        Fenced by the claimed attempt: a worker whose claim was superseded (its lease
+        ended and another worker claimed the row) changes nothing.
+    -->
+    <update id="updateWebhookEventFinished">
+        UPDATE payjp_webhook_events
+        SET status = #{status},
+            last_error = #{code},
+            processed_at = CURRENT_TIMESTAMP(6)
+        WHERE id = #{id}
+          AND status = 'PENDING'
+          AND attempts = #{claimedAttempt}
+    </update>
+
+    <update id="updateWebhookEventRetry">
+        UPDATE payjp_webhook_events
+        SET last_error = #{code},
+            next_attempt_at = CURRENT_TIMESTAMP(6) + INTERVAL #{delaySeconds} SECOND
+        WHERE id = #{id}
+          AND status = 'PENDING'
+          AND attempts = #{claimedAttempt}
+    </update>
+
+    <!--
+        Open PAY.JP attempts with something to look up (a stored flow, or a create that
+        was sent and may have made one), and settled ones whose order T3 never moved.
+        Never-checked attempts come first. An attempt never sent has nothing to find
+        and is left to the customer's cancel.
+    -->
+    <select id="selectDuePaymentAttempts" resultMap="reconcileItemResultMap">
+        SELECT a.id, a.order_id, a.reconcile_checks
+        FROM payment_attempts a
+        JOIN orders o ON o.id = a.order_id
+        WHERE a.provider = 'payjp'
+          AND a.reconcile_checks &lt; #{maxChecks}
+          AND (a.reconcile_next_at IS NULL OR a.reconcile_next_at &lt;= CURRENT_TIMESTAMP(6))
+          AND a.created_at &lt;= CURRENT_TIMESTAMP - INTERVAL #{minAgeSeconds} SECOND
+          AND (
+                (a.status IN ('PENDING', 'TIMEOUT')
+                 AND (a.external_payment_id IS NOT NULL OR a.provider_request_key IS NOT NULL))
+             OR (a.status IN ('SUCCESS', 'DECLINED', 'FAILED') AND o.status = 'PAYMENT_PENDING')
+          )
+        ORDER BY a.reconcile_next_at IS NOT NULL, a.reconcile_next_at, a.id
+        LIMIT #{limit}
+    </select>
+
+    <!--
+        Unsettled refunds of PAY.JP charges with something to look up (a stored refund
+        id, or a request that was sent), and settled ones whose order R3 never moved.
+        Only the order's newest attempt may finalise it, as in R3 itself. A refund never
+        sent has nothing to find: only a customer's or an operator's request sends it.
+    -->
+    <select id="selectDueRefundAttempts" resultMap="reconcileItemResultMap">
+        SELECT r.id, r.order_id, r.reconcile_checks
+        FROM refund_attempts r
+        JOIN payment_attempts p ON p.id = r.payment_attempt_id
+        JOIN orders o ON o.id = r.order_id
+        WHERE p.provider = 'payjp'
+          AND r.reconcile_checks &lt; #{maxChecks}
+          AND (r.reconcile_next_at IS NULL OR r.reconcile_next_at &lt;= CURRENT_TIMESTAMP(6))
+          AND r.created_at &lt;= CURRENT_TIMESTAMP - INTERVAL #{minAgeSeconds} SECOND
+          AND (
+                (r.status IN ('PENDING', 'UNKNOWN')
+                 AND (r.external_refund_id IS NOT NULL OR r.provider_request_state IS NOT NULL))
+             OR (r.status IN ('REFUNDED', 'FAILED')
+                 AND o.status = 'REFUND_PENDING'
+                 AND NOT EXISTS (
+                     SELECT 1 FROM refund_attempts n WHERE n.order_id = r.order_id AND n.id &gt; r.id
+                 ))
+          )
+        ORDER BY r.reconcile_next_at IS NOT NULL, r.reconcile_next_at, r.id
+        LIMIT #{limit}
+    </select>
+
+    <!-- As the inbox claim: the check count read must still be current and the check due. -->
+    <update id="updatePaymentAttemptReconcileClaim">
+        UPDATE payment_attempts
+        SET reconcile_checks = reconcile_checks + 1,
+            reconcile_next_at = CURRENT_TIMESTAMP(6) + INTERVAL #{delaySeconds} SECOND
+        WHERE id = #{id}
+          AND reconcile_checks = #{checks}
+          AND (reconcile_next_at IS NULL OR reconcile_next_at &lt;= CURRENT_TIMESTAMP(6))
+    </update>
+
+    <update id="updateRefundAttemptReconcileClaim">
+        UPDATE refund_attempts
+        SET reconcile_checks = reconcile_checks + 1,
+            reconcile_next_at = CURRENT_TIMESTAMP(6) + INTERVAL #{delaySeconds} SECOND
+        WHERE id = #{id}
+          AND reconcile_checks = #{checks}
+          AND (reconcile_next_at IS NULL OR reconcile_next_at &lt;= CURRENT_TIMESTAMP(6))
+    </update>
+</mapper>

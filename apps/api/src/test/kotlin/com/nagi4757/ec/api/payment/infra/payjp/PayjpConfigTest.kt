@@ -3,17 +3,21 @@ package com.nagi4757.ec.api.payment.infra.payjp
 import com.nagi4757.ec.api.payment.application.PaymentFlowProvider
 import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.Test
+import org.mockito.Mockito.mock
 import org.springframework.boot.test.context.assertj.AssertableApplicationContext
 import org.springframework.boot.test.context.runner.ApplicationContextRunner
 import org.springframework.core.env.StandardEnvironment
 import org.springframework.core.env.SystemEnvironmentPropertySource
+import org.springframework.data.redis.core.StringRedisTemplate
 
 /**
  * The PAY.JP client exists only when asked for, only with test keys, and outside
  * tests only on a developer machine that switched it on explicitly (ADR-004).
  */
 class PayjpConfigTest {
+    // The call limiter's Valkey template; never reached by these tests.
     private val runner = ApplicationContextRunner().withUserConfiguration(PayjpConfig::class.java)
+        .withBean(StringRedisTemplate::class.java, { mock(StringRedisTemplate::class.java) })
 
     @Test
     fun `nothing is bound with the mock provider or without a provider`() {
@@ -121,9 +125,47 @@ class PayjpConfigTest {
     }
 
     @Test
-    fun `the properties never print a key`() {
-        val printed = PayjpProperties(secretKey = TEST_KEY, publicKey = TEST_PUBLIC_KEY).toString()
-        assertThat(printed).doesNotContain(TEST_KEY).doesNotContain(TEST_PUBLIC_KEY)
+    fun `the properties never print a key or the webhook token`() {
+        val printed = PayjpProperties(secretKey = TEST_KEY, publicKey = TEST_PUBLIC_KEY, webhookToken = WEBHOOK_TOKEN).toString()
+        assertThat(printed).doesNotContain(TEST_KEY).doesNotContain(TEST_PUBLIC_KEY).doesNotContain(WEBHOOK_TOKEN)
+        assertThat(printed).contains("webhookToken=set")
+    }
+
+    @Test
+    fun `a webhook token that is an API key, short or spaced is refused, without printing it`() {
+        listOf(TEST_KEY, TEST_PUBLIC_KEY, "whtok_short", "whtok_with space_0001").forEach { token ->
+            runner.withProfiles("integration-test")
+                .withPropertyValues("app.payment.provider=payjp", "app.payment.payjp.secret-key=$TEST_KEY", "app.payment.payjp.webhook-token=$token")
+                .run { context ->
+                    assertRefused(context, "app.payment.payjp.webhook-token")
+                    assertThat(generateSequence(context.startupFailure) { it.cause }.joinToString { it.message.orEmpty() })
+                        .doesNotContain(token)
+                }
+        }
+        // No token at all is allowed: webhooks are then refused, and reconciliation alone recovers.
+        runner.withProfiles("integration-test")
+            .withPropertyValues("app.payment.provider=payjp", "app.payment.payjp.secret-key=$TEST_KEY")
+            .run { context -> assertThat(context).hasNotFailed() }
+    }
+
+    @Test
+    fun `limits and job settings out of their bounds are refused`() {
+        listOf(
+            "app.payment.payjp.limits.customer-per-minute=0",
+            "app.payment.payjp.limits.provider-lookups-per-minute=100000",
+            "app.payment.payjp.jobs.inbox-batch-size=0",
+            "app.payment.payjp.jobs.reconcile-batch-size=51",
+            "app.payment.payjp.jobs.reconcile-max-checks=0",
+            "app.payment.payjp.jobs.inbox-interval=0s",
+            "app.payment.payjp.jobs.reconcile-retry-max=1s",
+            // Shorter than six calls at the HTTP timeouts: a live worker could be overtaken.
+            "app.payment.payjp.jobs.claim-lease=30s",
+            "app.payment.payjp.jobs.reconcile-retry-base=2m"
+        ).forEach { setting ->
+            runner.withProfiles("integration-test")
+                .withPropertyValues("app.payment.provider=payjp", "app.payment.payjp.secret-key=$TEST_KEY", setting)
+                .run { context -> assertRefused(context, "app.payment.payjp.") }
+        }
     }
 
     private fun assertRefused(context: AssertableApplicationContext, expected: String) {
@@ -143,6 +185,7 @@ class PayjpConfigTest {
         const val LIVE_KEY = "sk_" + "live_configtestdummy"
         const val TEST_PUBLIC_KEY = "pk_" + "test_configtestdummy"
         const val LIVE_PUBLIC_KEY = "pk_" + "live_configtestdummy"
+        const val WEBHOOK_TOKEN = "whtok_" + "configtestdummy0001"
         const val SWITCH = "app.payment.payjp.local-test-enabled=true"
         const val PUBLIC = "app.payment.payjp.public-key=$TEST_PUBLIC_KEY"
         val LOCAL = listOf("app.payment.provider=payjp", "app.payment.payjp.secret-key=$TEST_KEY", SWITCH, PUBLIC)

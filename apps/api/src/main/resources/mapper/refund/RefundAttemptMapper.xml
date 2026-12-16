@@ -109,6 +109,34 @@
     </select>
 
     <!--
+        The refund attempt holding a PAY.JP refund, for a webhook that names it. A
+        refund always belongs to the provider of the charge it reverses.
+    -->
+    <select id="selectByPayjpRefundId" resultMap="refundAttemptResultMap">
+        SELECT
+            r.id,
+            r.idempotency_key,
+            r.request_fingerprint,
+            r.order_id,
+            r.payment_attempt_id,
+            r.amount_jpy,
+            r.status,
+            r.external_refund_id,
+            r.order_status_before,
+            r.created_at,
+            r.updated_at,
+            r.provider_request_key,
+            r.provider_request_sent_at,
+            r.provider_request_state
+        FROM refund_attempts r
+        JOIN payment_attempts p ON p.id = r.payment_attempt_id
+        WHERE r.external_refund_id = #{externalRefundId}
+          AND p.provider = 'payjp'
+        ORDER BY r.id
+        LIMIT 1
+    </select>
+
+    <!--
         Only a legal transition may be written.
 
         A terminal attempt is never rewritten: a concurrent retry must not overwrite

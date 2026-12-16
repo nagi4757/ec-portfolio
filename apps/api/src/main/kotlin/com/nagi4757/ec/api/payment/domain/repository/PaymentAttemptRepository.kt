@@ -53,6 +53,9 @@ interface PaymentAttemptRepository {
     /** The attempt checkout opened for an order, if any. */
     fun findByOrderId(orderId: Long): PaymentAttempt?
 
+    /** The attempt of [provider] that holds the provider's payment [externalPaymentId], if any. */
+    fun findByProviderPaymentId(provider: PaymentProvider, externalPaymentId: String): PaymentAttempt?
+
     /**
      * Claims the provider-side create before it is sent, recording the key and the
      * first send time once. [ProviderRequestClaim.granted] is true for exactly one

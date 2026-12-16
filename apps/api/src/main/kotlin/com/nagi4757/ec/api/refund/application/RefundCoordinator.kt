@@ -4,8 +4,10 @@ import com.nagi4757.ec.api.common.error.ApiErrorCode
 import com.nagi4757.ec.api.common.error.RefundIdempotencyConflictException
 import com.nagi4757.ec.api.common.error.RefundNotEligibleException
 import com.nagi4757.ec.api.common.error.ResourceNotFoundException
+import com.nagi4757.ec.api.common.error.TooManyRequestsException
 import com.nagi4757.ec.api.order.domain.repository.OrderRepository
 import com.nagi4757.ec.api.payment.application.PaymentGateway
+import com.nagi4757.ec.api.payment.application.ReconcileOutcome
 import com.nagi4757.ec.api.payment.application.RefundPaymentRequest
 import com.nagi4757.ec.api.payment.domain.model.PaymentAttempt
 import com.nagi4757.ec.api.payment.domain.model.PaymentAttemptStatus
@@ -55,6 +57,10 @@ import org.springframework.stereotype.Service
  * when the provider's answer allows it (ADR-004 B4). A refund whose provider is not
  * configured is never sent anywhere: R1 refuses a new one, and an existing one
  * stays as it is.
+ *
+ * A retry or a reconcile of a PAY.JP refund counts against the customer's limit, or
+ * the order's for an operator, before anything is sent ([PaymentFlowRefundService.admitsCustomer]).
+ * The automatic reconciliation ([reconcileAutomatically]) only looks up.
  */
 @Service
 class RefundCoordinator(
@@ -90,7 +96,8 @@ class RefundCoordinator(
 
         return when (started) {
             is RefundStartOutcome.Existing -> resume(command, started.attempt)
-            is RefundStartOutcome.Started -> drive(started.attempt)
+            // R1 opens one refund per order, so a new one needs no further limit.
+            is RefundStartOutcome.Started -> drive(started.attempt, Caller.NewRefund)
         }
     }
 
@@ -107,7 +114,33 @@ class RefundCoordinator(
         val attempt = reconcileService.load(command)
             ?: throw RefundNotEligibleException()
 
-        return continueAttempt(attempt)
+        return continueAttempt(attempt, Caller.of(command.userId))
+    }
+
+    /**
+     * The automatic reconciliation of one refund attempt (ADR-004 B5), with no caller.
+     *
+     * - A settled attempt whose order was left in REFUND_PENDING (R2 recorded, R3
+     *   failed) is finalised from the stored outcome, without asking the provider.
+     * - An unsettled PAY.JP refund is looked up by its id, or on its flow by our
+     *   metadata ([PaymentFlowRefundService.lookUp]).
+     *
+     * Nothing is sent, not even with the stored key, and time alone fails nothing.
+     * A refund of a mock charge is left to its own retries.
+     */
+    fun reconcileAutomatically(refundAttemptId: Long): ReconcileOutcome {
+        val attempt = refundAttemptRepository.findById(refundAttemptId) ?: return ReconcileOutcome.NOT_OURS
+        val charge = paymentAttemptRepository.findById(attempt.paymentAttemptId)
+        if (charge?.provider != PaymentProvider.PAYJP) return ReconcileOutcome.NOT_OURS
+        checkFingerprint(attempt)
+        if (attempt.status.isTerminal()) return finalizeAndReport(attempt).toReconcileOutcome()
+
+        val refunds = refundRouting.paymentFlowRefunds()
+        if (refunds == null) {
+            log.error("Refund attempt {} reverses a PAY.JP charge, but PAY.JP is not configured; not looked up", attempt.id)
+            return ReconcileOutcome.UNDECIDED
+        }
+        return finalizeAndReport(refunds.lookUp(attempt, resolveCharge(attempt))).toReconcileOutcome()
     }
 
     /**
@@ -129,27 +162,15 @@ class RefundCoordinator(
             throw RefundIdempotencyConflictException()
         }
 
-        return continueAttempt(attempt)
+        return continueAttempt(attempt, Caller.of(command.userId))
     }
 
     /**
      * The shared tail of every path that acts on an attempt that already exists,
      * whether a keyed retry or a reconciliation reached it.
      */
-    private fun continueAttempt(attempt: RefundAttempt): RefundResult {
-        // Recompute the fingerprint from what is persisted now and compare it with
-        // what was stored when the refund opened. Storing it without ever checking
-        // it would document an invariant nothing enforces; this is the check that
-        // makes a key describing a different charge or amount fail closed.
-        val expected = RefundRequestFingerprint.from(
-            orderId = attempt.orderId,
-            paymentAttemptId = attempt.paymentAttemptId,
-            amountJpy = attempt.amountJpy
-        )
-        if (expected != attempt.requestFingerprint) {
-            log.warn("Refund attempt {} no longer matches its stored fingerprint; refusing", attempt.id)
-            throw RefundIdempotencyConflictException()
-        }
+    private fun continueAttempt(attempt: RefundAttempt, caller: Caller): RefundResult {
+        checkFingerprint(attempt)
 
         if (attempt.status.isTerminal()) {
             // Settled, so the provider is not called again. Finalisation still runs:
@@ -161,10 +182,28 @@ class RefundCoordinator(
 
         // PENDING or UNKNOWN: the refund may not have been issued, or its outcome was
         // never learned. Re-driving with the same key is how it gets resolved.
-        return drive(attempt)
+        return drive(attempt, caller)
     }
 
-    private fun drive(attempt: RefundAttempt): RefundResult {
+    /**
+     * Recompute the fingerprint from what is persisted now and compare it with what
+     * was stored when the refund opened. Storing it without ever checking it would
+     * document an invariant nothing enforces; this is the check that makes a key
+     * describing a different charge or amount fail closed.
+     */
+    private fun checkFingerprint(attempt: RefundAttempt) {
+        val expected = RefundRequestFingerprint.from(
+            orderId = attempt.orderId,
+            paymentAttemptId = attempt.paymentAttemptId,
+            amountJpy = attempt.amountJpy
+        )
+        if (expected != attempt.requestFingerprint) {
+            log.warn("Refund attempt {} no longer matches its stored fingerprint; refusing", attempt.id)
+            throw RefundIdempotencyConflictException()
+        }
+    }
+
+    private fun drive(attempt: RefundAttempt, caller: Caller): RefundResult {
         val charge = resolveCharge(attempt)
         if (charge.provider == PaymentProvider.PAYJP) {
             val refunds = refundRouting.paymentFlowRefunds()
@@ -173,6 +212,12 @@ class RefundCoordinator(
                 log.error("Refund attempt {} reverses a PAY.JP charge, but PAY.JP is not configured; nothing sent", attempt.id)
                 return finalizeAndReport(attempt)
             }
+            val admitted = when (caller) {
+                Caller.NewRefund -> true
+                is Caller.Customer -> refunds.admitsCustomer(caller.userId)
+                Caller.Operator -> refunds.admitsOperator(attempt.orderId)
+            }
+            if (!admitted) throw TooManyRequestsException()
             return finalizeAndReport(refunds.drive(attempt, charge))
         }
 
@@ -234,6 +279,22 @@ class RefundCoordinator(
         val finalized = finalizeService.finalize(attempt)
 
         return RefundResult(order = finalized.order, outcome = attempt.status.toOutcome())
+    }
+
+    private fun RefundResult.toReconcileOutcome(): ReconcileOutcome = when (outcome) {
+        RefundOutcome.REFUNDED, RefundOutcome.FAILED -> ReconcileOutcome.SETTLED
+        RefundOutcome.PENDING_CONFIRMATION -> ReconcileOutcome.UNDECIDED
+    }
+
+    /** Who asked an existing refund to continue; decides which limit it counts against. */
+    private sealed interface Caller {
+        data object NewRefund : Caller
+        data class Customer(val userId: Long) : Caller
+        data object Operator : Caller
+
+        companion object {
+            fun of(userId: Long?): Caller = userId?.let(::Customer) ?: Operator
+        }
     }
 
     private fun RefundAttemptStatus.toOutcome(): RefundOutcome = when (this) {

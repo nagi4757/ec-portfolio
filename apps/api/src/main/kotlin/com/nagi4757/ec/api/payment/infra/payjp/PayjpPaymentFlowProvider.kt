@@ -16,6 +16,8 @@ import com.nagi4757.ec.api.payment.application.PaymentFlowProvider
 import com.nagi4757.ec.api.payment.application.PaymentFlowSnapshot
 import com.nagi4757.ec.api.payment.application.PaymentFlowStatus
 import com.nagi4757.ec.api.payment.application.PaymentFlowVerification
+import com.nagi4757.ec.api.payment.application.ProviderEventLookupResult
+import com.nagi4757.ec.api.payment.application.ProviderEventSnapshot
 import com.nagi4757.ec.api.payment.application.ProviderRefundCreateResult
 import com.nagi4757.ec.api.payment.application.ProviderRefundListResult
 import com.nagi4757.ec.api.payment.application.ProviderRefundLookupResult
@@ -25,6 +27,9 @@ import org.slf4j.LoggerFactory
 import org.springframework.http.MediaType
 import org.springframework.web.client.RestClient
 import org.springframework.web.client.RestClientException
+import java.time.Duration
+import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
 
 /**
  * PAY.JP API v2 payment flows over HTTP. PAY.JP has no Java or Kotlin SDK.
@@ -43,11 +48,14 @@ import org.springframework.web.client.RestClientException
  * - Any other 4xx: refused; no flow exists for the key.
  *
  * A refund is classified the same way. Lists are read one page at a time and never
- * logged: a flow list carries every flow's client secret.
+ * logged: a flow list carries every flow's client secret. So does an event of a flow,
+ * of which only the identity and the resource id are read.
  */
 class PayjpPaymentFlowProvider(
     private val restClient: RestClient,
-    override val liveMode: Boolean
+    override val liveMode: Boolean,
+    /** Told how long PAY.JP asked us to wait after a 429 (`Retry-After`). */
+    private val onRateLimited: (Duration) -> Unit = {}
 ) : PaymentFlowProvider {
     private val log = LoggerFactory.getLogger(javaClass)
     private val json = jacksonObjectMapper().configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false)
@@ -172,6 +180,18 @@ class PayjpPaymentFlowProvider(
         return ProviderRefundListResult.Found(refunds, page.hasMore == true)
     }
 
+    override fun getEvent(eventId: String): ProviderEventLookupResult {
+        val answer = send("GET /v2/events/{id}") {
+            restClient.get().uri("/v2/events/{id}", eventId)
+        }
+        return when {
+            answer is Answer.Ok -> parseEvent(answer.body)?.let { ProviderEventLookupResult.Found(it) }
+                ?: ProviderEventLookupResult.Unavailable
+            answer is Answer.Failed && answer.status == 404 -> ProviderEventLookupResult.NotFound
+            else -> ProviderEventLookupResult.Unavailable
+        }
+    }
+
     private fun classifyCreateFailure(answer: Answer.Failed): PaymentFlowCreateResult = when (classifyFailure(answer)) {
         Failure.Resendable -> PaymentFlowCreateResult.Unknown(sameKeyResendable = true)
         Failure.NotResendable -> PaymentFlowCreateResult.Unknown(sameKeyResendable = false)
@@ -198,6 +218,7 @@ class PayjpPaymentFlowProvider(
                 } else {
                     val code = errorCode(body)
                     log.warn("PAY.JP {} answered {} ({})", label, status, code)
+                    if (status == TOO_MANY_REQUESTS) onRateLimited(retryAfter(response.headers.getFirst(RETRY_AFTER)))
                     Answer.Failed(status, code)
                 }
             } ?: Answer.NoResponse
@@ -207,6 +228,18 @@ class PayjpPaymentFlowProvider(
             log.warn("PAY.JP {} got no answer ({})", label, error.javaClass.simpleName)
             Answer.NoResponse
         }
+
+    /**
+     * The guide asks to wait for `Retry-After` and does not say whether it is seconds
+     * or a date, so both are read. Without a readable value, a minute.
+     */
+    private fun retryAfter(value: String?): Duration {
+        val text = value?.trim().orEmpty()
+        text.toLongOrNull()?.let { return Duration.ofSeconds(it.coerceAtLeast(0)) }
+        return runCatching {
+            Duration.between(java.time.Instant.now(), ZonedDateTime.parse(text, DateTimeFormatter.RFC_1123_DATE_TIME).toInstant())
+        }.getOrNull()?.takeUnless { it.isNegative } ?: DEFAULT_RETRY_AFTER
+    }
 
     private fun errorCode(body: ByteArray): String? =
         runCatching { json.readValue<PayjpErrorBody>(body).code }.getOrNull()
@@ -260,6 +293,21 @@ class PayjpPaymentFlowProvider(
         )
     }
 
+    /** Only the event's identity and `data.object` / `data.id`; the rest of `data` is skipped. */
+    private fun parseEvent(body: ByteArray): ProviderEventSnapshot? {
+        val parsed = runCatching { json.readValue<PayjpEventBody>(body) }
+            .onFailure { log.error("PAY.JP event could not be read ({})", it.javaClass.simpleName) }
+            .getOrNull()
+            ?: return null
+        return ProviderEventSnapshot(
+            id = parsed.id ?: return null,
+            type = parsed.type ?: return null,
+            liveMode = parsed.livemode ?: return null,
+            resourceObject = parsed.data?.objectType,
+            resourceId = parsed.data?.id
+        )
+    }
+
     /** A list envelope; an unreadable one is no answer. */
     private fun parseList(body: ByteArray): PayjpListBody? =
         runCatching { json.readValue<PayjpListBody>(body) }
@@ -305,6 +353,21 @@ class PayjpPaymentFlowProvider(
         override fun toString(): String = "PayjpListBody(size=${data?.size}, hasMore=$hasMore)"
     }
 
+    private class PayjpEventBody(
+        val id: String? = null,
+        val type: String? = null,
+        val livemode: Boolean? = null,
+        val data: PayjpEventData? = null
+    ) {
+        override fun toString(): String = "PayjpEventBody(id=$id, type=$type)"
+    }
+
+    /** The two fields read from an event's resource; everything else in it is skipped. */
+    private class PayjpEventData(
+        val id: String? = null,
+        @JsonProperty("object") val objectType: String? = null
+    )
+
     private class PayjpErrorBody(val code: String? = null)
 
     private companion object {
@@ -316,6 +379,9 @@ class PayjpPaymentFlowProvider(
         const val METADATA_REFUND_ATTEMPT_ID = "refund_attempt_id"
         const val PAGE_LIMIT = 100
         val RESENDABLE_STATUSES = setOf(429, 502, 503, 504)
+        const val TOO_MANY_REQUESTS = 429
+        const val RETRY_AFTER = "Retry-After"
+        val DEFAULT_RETRY_AFTER: Duration = Duration.ofMinutes(1)
         val CREDENTIAL_STATUSES = setOf(401, 403)
         val PAYMENT_METHOD_TYPES = listOf("card")
         val REFUND_STATUSES = mapOf(
