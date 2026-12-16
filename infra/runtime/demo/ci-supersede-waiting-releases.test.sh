@@ -100,7 +100,8 @@ job() {
     printf '{"name": "%s", "status": "%s", "steps": %s}' "$1" "$2" "$steps"
 }
 pending() { printf '[%s]\n' "$2" >"$fixtures/pending-$1.json"; }
-jobs() { local id="$1"; shift; local IFS=,; printf '{"jobs": [%s]}\n' "$*" >"$fixtures/jobs-$id.json"; }
+# jobs <run id> <job>...: a complete job list, as GitHub returns it (total_count included).
+jobs() { local id="$1"; shift; local IFS=,; printf '{"total_count": %s, "jobs": [%s]}\n' "$#" "$*" >"$fixtures/jobs-$id.json"; }
 
 readonly ENVIRONMENT_RECORD='{"environment": {"name": "demo-backend"}}'
 readonly PUBLISH="Publish Demo API image"
@@ -233,7 +234,84 @@ CURRENT_SHA="${sha_c:0:12}" run_script
 CURRENT_RUN_ID="abc" run_script
 (( status != 0 )) || fail "a non-numeric run ID must fail"
 
-# --- 4. the workflow wiring --------------------------------------------------
+# --- 4. the pending approvals have to match waiting protected jobs ----------
+
+# expect_kept <reason> <case>: run 101 is kept for that reason; nothing is cancelled.
+expect_kept() {
+    run_script
+    (( status == 0 )) || fail "$2 must not fail: $output"
+    [[ -z "$cancelled" ]] || fail "$2 cancelled: $cancelled"
+    assert_contains "$output" "Keeping run 101 ($sha_b): $1" "$2"
+}
+# expect_stopped <message> <case>: the script stops on a malformed read; nothing is cancelled.
+expect_stopped() {
+    run_script
+    (( status != 0 )) || fail "$2 must fail: $output"
+    [[ -z "$cancelled" ]] || fail "$2 cancelled: $cancelled"
+    assert_contains "$output" "$1" "$2"
+}
+
+printf '{"workflow_runs": [%s]}\n' "$(run_record 101 "$sha_b" waiting)" >"$fixtures/runs.json"
+readonly FRONTEND_RECORD='{"environment": {"name": "demo-frontend"}}'
+
+# The shape of a real waiting run (2026-12-16): every other job finished, Publish
+# waiting with an empty step list, the frontend deployment not created yet, and
+# the pending approval with all of its fields. It is cancelled.
+printf '[{"current_user_can_approve": true, "environment": {"html_url": "https://example.invalid/env", "id": 1, "name": "demo-backend", "node_id": "EN_1", "url": "https://example.invalid/api/env"}, "reviewers": [], "wait_timer": 0, "wait_timer_started_at": "2026-12-16T00:32:54Z"}]\n' \
+    >"$fixtures/pending-101.json"
+{
+    printf '{"total_count": 4, "jobs": ['
+    printf '{"name": "Release scope", "status": "completed", "steps": [{"name": "Checkout"}]},'
+    printf '{"name": "Backend", "status": "completed", "steps": [{"name": "Checkout"}]},'
+    printf '{"name": "Cold standby offline tests", "status": "completed", "steps": [{"name": "Checkout"}]},'
+    printf '{"name": "%s", "status": "waiting", "steps": []}' "$PUBLISH"
+    printf ']}\n'
+} >"$fixtures/jobs-101.json"
+run_script
+(( status == 0 )) || fail "the real waiting shape failed: $output"
+[[ "$cancelled" == "101 " ]] || fail "the real waiting shape must be cancelled, got: '$cancelled'"
+# A waiting job without a steps field counts as no step started.
+printf '{"total_count": 1, "jobs": [{"name": "%s", "status": "waiting"}]}\n' "$PUBLISH" >"$fixtures/jobs-101.json"
+run_script
+[[ "$cancelled" == "101 " ]] || fail "a waiting job without steps must be cancellable, got: '$cancelled' $output"
+
+pending 101 "$ENVIRONMENT_RECORD"
+printf '{"total_count": 0, "jobs": []}\n' >"$fixtures/jobs-101.json"
+expect_kept "the job list is empty or incomplete (0 of 0)" "an empty job list"
+jobs 101 '{"name": "Backend", "status": "completed", "steps": [{}]}'
+expect_kept "no single waiting $PUBLISH for the pending demo-backend approval" "a run without its protected job"
+printf '{"total_count": 25, "jobs": [%s]}\n' "$(job "$PUBLISH" waiting 0)" >"$fixtures/jobs-101.json"
+expect_kept "the job list is empty or incomplete (1 of 25)" "a truncated job list"
+jobs 101 "$(job "$PUBLISH" waiting 0)" "$(job "$PUBLISH" waiting 0)"
+expect_kept "no single waiting $PUBLISH for the pending demo-backend approval" "a protected job listed twice"
+jobs 101 "$(job "$PUBLISH" completed 9)" "$(job "$DEPLOY" waiting 0)"
+expect_kept "no single waiting $PUBLISH for the pending demo-backend approval" "a backend approval with only the frontend deployment waiting"
+pending 101 "$FRONTEND_RECORD"
+jobs 101 "$(job "$PUBLISH" waiting 0)"
+expect_kept "no single waiting $DEPLOY for the pending demo-frontend approval" "a frontend approval with no frontend deployment"
+pending 101 '{"environment": {"name": "production"}}'
+expect_kept "unknown Environment production" "an approval for an unknown Environment"
+pending 101 "$ENVIRONMENT_RECORD,$FRONTEND_RECORD"
+jobs 101 "$(job "$PUBLISH" waiting 0)" "$(job "$DEPLOY" pending 0)"
+expect_kept "no single waiting $DEPLOY for the pending demo-frontend approval" "two approvals with one waiting job"
+jobs 101 "$(job "$PUBLISH" waiting 0)" "$(job "$DEPLOY" waiting 0)"
+run_script
+[[ "$cancelled" == "101 " ]] || fail "two approvals with both jobs waiting must be cancelled, got: '$cancelled' $output"
+pending 101 "$ENVIRONMENT_RECORD,$FRONTEND_RECORD"
+jobs 101 "$(job "$PUBLISH" waiting 0)" "$(job "$DEPLOY" in_progress 2)"
+expect_kept "a protected job is running or has started" "a running frontend deployment beside a waiting Publish"
+
+pending 101 "$ENVIRONMENT_RECORD"
+printf '{"jobs": [%s]}\n' "$(job "$PUBLISH" waiting 0)" >"$fixtures/jobs-101.json"
+expect_stopped "Unable to read the jobs of run 101." "a job list without total_count"
+jobs 101 "$(job "$PUBLISH" waiting 0)"
+pending 101 '{"environment": {}}'
+expect_stopped "Unable to read the pending approvals of run 101." "an approval without an Environment name"
+pending 101 '{"environment": {"name": "demo backend"}}'
+expect_stopped "Unable to read the pending approvals of run 101." "an Environment name that is not a plain name"
+pending 101 "$ENVIRONMENT_RECORD"
+
+# --- 5. the workflow wiring --------------------------------------------------
 
 job_block="$(awk '/^  supersede-waiting-releases:$/ { found = 1; print; next } found && /^  [a-z]/ { exit } found { print }' "$WORKFLOW_FILE")"
 [[ -n "$job_block" ]] || fail "ci.yml has no supersede-waiting-releases job"

@@ -18,7 +18,12 @@ set -euo pipefail
 #     stale changes nothing);
 #   - the other run is an unfinished push run on main for a strict ancestor of
 #     this run's commit;
-#   - it has a pending Environment approval;
+#   - it has a pending Environment approval, every one of them for a known
+#     Environment (demo-backend: Publish, demo-frontend: the frontend
+#     deployment);
+#   - its job list is complete and not empty, and for each pending approval it
+#     holds exactly one of that Environment's protected job, waiting with no
+#     step started;
 #   - none of its protected jobs is running or has started a step. A running
 #     Publish or frontend deployment is never cancelled. A completed one is
 #     not affected by the cancellation.
@@ -64,33 +69,73 @@ keep() {
     summary "| $1 | \`${2:0:7}\` | kept | $3 |"
 }
 
-# protected_jobs_idle <run id>: succeeds when no protected job of the run is
-# running or has started a step. Exits on a failed or malformed read.
+# environment_job <environment>: the protected job that waits for this
+# Environment's approval. Nothing for an Environment this script does not know.
+environment_job() {
+    case "$1" in
+        demo-backend) printf '%s\n' "$PUBLISH_JOB" ;;
+        demo-frontend) printf '%s\n' "$DEPLOY_JOB" ;;
+    esac
+}
+
+# protected_jobs_idle <run id> <pending Environments, one per line>: succeeds
+# only when the run's complete job list holds, for each pending Environment, its
+# own protected job waiting with no step started, and no protected job of the
+# run is running or has started a step. Anything else, or anything that cannot
+# be shown, sets keep_reason and returns 1. Exits on a failed or malformed read.
 protected_jobs_idle() {
-    local run_id="$1" listing status steps name
+    local run_id="$1" environments="$2" listing total listed status steps name
+    local environment job publish="" deploy="" record
 
     listing="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/jobs?per_page=100" \
-        --jq '.jobs | if type != "array" then error("invalid jobs") else .[] end
-              | select(.name == "'"$PUBLISH_JOB"'" or .name == "'"$DEPLOY_JOB"'")
-              | "\(.status) \(.steps // [] | length) \(.name)"')" ||
+        --jq 'if (.jobs | type) != "array" or (.total_count | type) != "number" then error("invalid jobs") else
+                "\(.total_count) \(.jobs | length)",
+                (.jobs[] | select(.name == "'"$PUBLISH_JOB"'" or .name == "'"$DEPLOY_JOB"'")
+                 | "\(.status) \(.steps // [] | length) \(.name)")
+              end')" ||
         fail "Unable to read the jobs of run $run_id."
+    read -r total listed <<<"$listing"
+    [[ "$total" =~ ^[0-9]+$ && "$listed" =~ ^[0-9]+$ ]] || fail "Unexpected job count in run $run_id: $total $listed"
+    if (( listed == 0 || listed != total )); then
+        keep_reason="the job list is empty or incomplete ($listed of $total)"
+        return 1
+    fi
     while read -r status steps name; do
         [[ -n "$status" ]] || continue
         [[ "$steps" =~ ^[0-9]+$ ]] || fail "Unexpected job record in run $run_id: $status $steps $name"
+        record="$status $steps"
+        case "$name" in
+            "$PUBLISH_JOB") [[ -z "$publish" ]] && publish="$record" || publish="duplicate" ;;
+            "$DEPLOY_JOB") [[ -z "$deploy" ]] && deploy="$record" || deploy="duplicate" ;;
+        esac
         case "$status" in
             completed) ;;
             queued | waiting | pending | requested)
-                (( steps == 0 )) || return 1
+                (( steps == 0 )) || { keep_reason="a protected job is running or has started"; return 1; }
                 ;;
-            *) return 1 ;;
+            *) keep_reason="a protected job is running or has started"; return 1 ;;
         esac
-    done <<<"$listing"
+    done < <(printf '%s\n' "$listing" | tail -n +2)
+    while read -r environment; do
+        [[ -n "$environment" ]] || continue
+        job="$(environment_job "$environment")"
+        if [[ -z "$job" ]]; then
+            keep_reason="unknown Environment $environment"
+            return 1
+        fi
+        record="$deploy"
+        [[ "$job" != "$PUBLISH_JOB" ]] || record="$publish"
+        if [[ "$record" != "waiting 0" ]]; then
+            keep_reason="no single waiting $job for the pending $environment approval"
+            return 1
+        fi
+    done <<<"$environments"
     return 0
 }
 
 main() {
     local remote_head listing run_id head_sha status pending ancestor_status
-    local cancelled=0 kept=0
+    local cancelled=0 kept=0 keep_reason
 
     require_environment GITHUB_REPOSITORY
     require_environment GITHUB_RUN_ID
@@ -130,18 +175,20 @@ main() {
             continue
         fi
 
+        # One Environment name per pending approval; a record without one is malformed.
         pending="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/pending_deployments" \
-            --jq 'if type != "array" then error("invalid pending deployments") else length end')" ||
+            --jq 'if type != "array" then error("invalid pending deployments") else .[] end
+                  | .environment.name | if type == "string" and test("^[A-Za-z0-9._-]+$") then . else error("invalid environment") end')" ||
             fail "Unable to read the pending approvals of run $run_id."
-        [[ "$pending" =~ ^[0-9]+$ ]] || fail "Unexpected pending approval count for run $run_id: $pending"
-        if (( pending == 0 )); then
+        if [[ -z "$pending" ]]; then
             keep "$run_id" "$head_sha" "no pending Environment approval"
             kept=$((kept + 1))
             continue
         fi
 
-        if ! protected_jobs_idle "$run_id"; then
-            keep "$run_id" "$head_sha" "a protected job is running or has started"
+        keep_reason=""
+        if ! protected_jobs_idle "$run_id" "$pending"; then
+            keep "$run_id" "$head_sha" "$keep_reason"
             kept=$((kept + 1))
             continue
         fi
