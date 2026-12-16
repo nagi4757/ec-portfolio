@@ -168,7 +168,10 @@ jobs:
 
       # Scope decisions are tested offline on every pull request.
       - name: Test protected release job scope
-        run: infra/runtime/demo/ci-release-scope.test.sh
+        run: |
+          set -euo pipefail
+          infra/runtime/demo/ci-release-scope.test.sh
+          infra/runtime/demo/ci-supersede-waiting-releases.test.sh
 
       - name: Test origin TLS persistence contract
         run: |
@@ -421,6 +424,42 @@ jobs:
       - name: Check the shard reports
         if: needs.cold-standby-scope.outputs.mutation == 'run'
         run: python3 -I -B infra/terraform/demo/scripts/cold-standby-plan-gate.shards.py "$RUNNER_TEMP/plan-gate-mutation" 8
+
+  # A protected job waiting for approval keeps its concurrency slot, so newer
+  # releases queue behind a run that can only be rejected as stale (#119). The
+  # run for the current main head cancels older main runs whose protected jobs
+  # are waiting for approval and have not started; it never cancels a running
+  # Publish or deployment. It takes no protected environment and no release slot.
+  # It runs when this run's protected jobs are about to queue (after the jobs
+  # they need), not at its start: an older run pushed a few minutes earlier is
+  # usually still in its tests at that start, and only joins the queue later.
+  # It also runs when those jobs failed: the older run is stale either way.
+  supersede-waiting-releases:
+    name: Supersede waiting releases
+    if: >-
+      !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs:
+      - release-scope
+      - backend
+      - frontend
+      - docker
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      contents: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_SHA: ${{ github.sha }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Cancel superseded runs waiting for approval
+        run: infra/runtime/demo/ci-supersede-waiting-releases.sh
 
   # Each environment has its own last successful main deployment. Decide before
   # acquiring either protected environment or its concurrency slot.
