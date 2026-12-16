@@ -52,8 +52,8 @@ import org.springframework.stereotype.Service
  * the same idempotency key, which the mock answers by replaying its stored result.
  * A PAY.JP charge goes to [PaymentFlowRefundService], which resolves an unknown
  * refund by looking it up (by id, or on its flow by our metadata) and re-sends only
- * when the provider's answer allows it (ADR-004 B4). Without PAY.JP configured, a
- * PAY.JP refund is never sent anywhere: R1 refuses a new one, and an existing one
+ * when the provider's answer allows it (ADR-004 B4). A refund whose provider is not
+ * configured is never sent anywhere: R1 refuses a new one, and an existing one
  * stays as it is.
  */
 @Service
@@ -65,7 +65,6 @@ class RefundCoordinator(
     private val refundAttemptRepository: RefundAttemptRepository,
     private val paymentAttemptRepository: PaymentAttemptRepository,
     private val orderRepository: OrderRepository,
-    private val paymentGateway: PaymentGateway,
     private val refundRouting: RefundRouting
 ) {
     private val log = LoggerFactory.getLogger(javaClass)
@@ -177,6 +176,11 @@ class RefundCoordinator(
             return finalizeAndReport(refunds.drive(attempt, charge))
         }
 
+        val paymentGateway = refundRouting.paymentGateway()
+        if (paymentGateway == null) {
+            log.error("Refund attempt {} reverses a mock charge, but the mock is not configured; nothing sent", attempt.id)
+            return finalizeAndReport(attempt)
+        }
         val result = paymentGateway.refund(
             RefundPaymentRequest(
                 // Both come from the charge this refund was opened against, never

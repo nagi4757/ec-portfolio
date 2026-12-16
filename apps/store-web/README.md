@@ -67,6 +67,21 @@ The shared package `packages/auth` (`@ec/auth`) does the OIDC work for both apps
   2. it clears the tokens in memory;
   3. it leaves for managed login's `/logout`, which comes back to `/`.
 
+## PAY.JP test mode (local only)
+
+By default the checkout offers the demo (mock) payment methods. A local build given
+`VITE_PAYJP_LOCAL_TEST_ENABLED=true` and a `pk_test_` key in `VITE_PAYJP_PUBLIC_KEY`
+shows PAY.JP instead: `/checkout/payment/:orderId` takes the card in PAY.JP's own widget,
+and `/checkout/payment/:orderId/return` receives the browser back from 3-D Secure.
+
+- Only the API's payment status settles an order; the browser's answer never does.
+- The client secret stays in memory. Only the open order id is kept in `sessionStorage`.
+- The build refuses a secret key or a live key in any `VITE_*` value.
+- The demo build sets no `VITE_PAYJP_*` variable.
+
+Starting the API and the store with the out-of-repo test keys, the bundle check, and the
+real-API E2E scenarios are in [docs/payjp-local-test-mode.md](../../docs/payjp-local-test-mode.md).
+
 ## API and authentication assumptions
 
 The client sends `Authorization: Bearer <token>` when a saved token exists, and `Content-Type: application/json` for JSON request bodies. It does not enable cross-origin cookie credentials.

@@ -11,6 +11,7 @@ import EmailChangePage from '@/features/account/pages/EmailChangePage';
 import PasswordChangePage from '@/features/account/pages/PasswordChangePage';
 import CartPage from '@/features/cart/pages/CartPage';
 import CheckoutPage from '@/features/orders/pages/CheckoutPage';
+import PayjpPaymentPage from '@/features/checkout/pages/PayjpPaymentPage';
 import OrderListPage from '@/features/orders/pages/OrderListPage';
 import OrderDetailPage from '@/features/orders/pages/OrderDetailPage';
 import { CartAPI } from '@/features/cart/api';
@@ -111,6 +112,8 @@ export default function App() {
                 <Route path="/products/:id" element={<ProductDetailPage />} />
                 <Route path="/cart" element={<CartPage />} />
                 <Route path="/checkout" element={<CheckoutPage />} />
+                <Route path="/checkout/payment/:orderId" element={<PayjpPaymentPage />} />
+                <Route path="/checkout/payment/:orderId/return" element={<PayjpPaymentPage returned />} />
                 <Route path="/orders" element={<OrderListPage />} />
                 <Route path="/orders/:id" element={<OrderDetailPage />} />
                 <Route path="/login" element={<LoginPage />} />
