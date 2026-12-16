@@ -2206,6 +2206,26 @@ from the code, and the plan then fails on `prevent_destroy` instead of deleting
 it. An unused pool costs nothing. Deleting it needs deletion protection turned
 off and the administrator's own access, with its own approval.
 
+## Plan gate: the runtime posture (#161)
+
+Two capacities belong to the runtime, not to Terraform, which ignores them after the create: the Spot group's `desired_capacity` and the API service's `desired_count` (`DAEMON`). The state keeps the values of the last apply, so a plan made in the other posture refreshes them as drift: 1 → 0 in a plan at rest (after `day-close`) against a daytime apply, as on 2026-12-07 at 22:38 JST, and 0 → 1 in a daytime plan against an apply at rest, as on 2026-12-07 at 12:38 and 2026-12-08 at 09:15 JST. No mode accepts either, so after an apply at rest (#155 Stage 1), every daytime plan is refused with `PG4 unexpected drift` ([#161](https://github.com/nagi4757/ec-portfolio/issues/161)).
+
+Every mode but `verify` takes `--runtime-posture day|rest` right after the mode:
+
+```bash
+scripts/cold-standby-plan-gate.sh cognito --runtime-posture day "$PRIVATE_DIR/cognito.tfplan" "$PRIVATE_DIR/cognito.plan.json" <sha256 of the 12-digit account id> <desired image SHA>@<its version>
+```
+
+Before the mode judges the plan, the gate takes out the drift of those two capacities, and only when each of these holds:
+
+- `day` accepts exactly 0 → 1 and `rest` exactly 1 → 0, of `desired_capacity` on `aws_autoscaling_group.ecs_spot` and of `desired_count` on `aws_ecs_service.api`. Any other value, the other direction, or a second entry for one of them is refused (`POSTURE drift …`).
+- the drift is an update with no unknown, import or move, in that one field alone, bound to the refreshed state, and the planned change of that resource is a no-op. A plan that changes the resource itself is refused.
+- every other drift stays in the plan, and the mode judges it as before; the shared allow-list is unchanged.
+
+Without the option, every mode judges exactly as before, and its output is unchanged. With it, the output records `runtime_posture`. The posture is what the operator states about the moment of the plan; the gate checks only that the drift matches it, not the time of day or the state of the hosts, which each mode checks where it needs them. `spot-mixed` (#155 Stage 1) is made at rest and takes out the night drift of the same two capacities itself, so it judges its plan without the option; with `rest`, the posture refuses the group's drift, because that plan updates the group.
+
+Tests (`scripts/cold-standby-plan-test.py`, 265 tests, 255 on main): in each of the 15 modes other than `spot-mixed`, a plan refreshed in a posture with no drift is judged as before, and the same plan with the drift of an apply in the other posture is judged exactly the same with the matching posture, refused without one (`PG4 unexpected drift` where the plan otherwise passes) and refused with the other one; the Cognito daytime plan after an apply at rest (the case of #161); each refused value, field, shape and binding; the command line. Mutants: each of the 6 `POSTURE` checks, and 12 for the direction, the values, the field, the binding, the order in the gate, the output and the command line: 18/18 killed.
+
 ## Local validation
 
 Run static checks in the isolated code worktree without AWS credentials or runtime input files:

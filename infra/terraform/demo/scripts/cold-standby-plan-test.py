@@ -2806,6 +2806,7 @@ def suite():
                                unittest.defaultTestLoader.loadTestsFromTestCase(SpotMixedTests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(CutoverDriftTests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(CognitoTests),
+                               unittest.defaultTestLoader.loadTestsFromTestCase(RuntimePostureTests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(EntryTests)])
 
 
@@ -5671,6 +5672,19 @@ class CognitoTests(CutoverCase):
 
 
 SCOPE_MUTATIONS = [
+    ("posture: the modes judge the plan as shown", 'plan = runtime_posture(shown, posture)', 'plan = shown'),
+    ("posture: the result without the posture", '        result.update(runtime_posture=posture)\n', '        pass\n'),
+    ("posture: day and rest swapped", 'RUNTIME_POSTURES = {"day": (0, 1), "rest": (1, 0)}', 'RUNTIME_POSTURES = {"day": (1, 0), "rest": (0, 1)}'),
+    ("posture: either direction", '(before.get(field), after.get(field)) == RUNTIME_POSTURES[posture]', '(before.get(field), after.get(field)) in RUNTIME_POSTURES.values()'),
+    ("posture: any value toward the posture", '(before.get(field), after.get(field)) == RUNTIME_POSTURES[posture]', 'after.get(field) == RUNTIME_POSTURES[posture][1]'),
+    ("posture: other fields with it", 'check(changed == {field} and (before.get(field)', 'check(field in changed and (before.get(field)'),
+    ("posture: the other address's field", 'for address, field in RUNTIME_OWNED.items():', 'for address, field in zip(RUNTIME_OWNED, ("desired_capacity", "desired_capacity")):'),
+    ("posture: two entries of an address", '        check(len(entries) <= 1, "POSTURE drift duplicate")\n', ''),
+    ("posture: the planned change not bound", ' and\n                  planned.get("actions") == ["no-op"] and planned.get("before") == planned.get("after") == after, "POSTURE drift refreshed no-op binding")',
+     ', "POSTURE drift refreshed no-op binding")'),
+    ("posture: the refreshed state not bound", 'isinstance(after, dict) and prior.get(address, {}).get("values") == after and\n', 'isinstance(after, dict) and\n'),
+    ("posture: the CLI takes any posture", ' or posture not in (None, *RUNTIME_POSTURES):', ':'),
+    ("posture: verify takes a posture", 'argv[1] != "verify" and argv[2] == "--runtime-posture"', 'argv[2] == "--runtime-posture"'),
     ("p3c2: the mode has no entry", 'elif mode == "p3c2":', 'elif mode == "never":'),
     ("p3c2: od_standby judged as an unchanged machine", 'grants, "P3C2", updating={P3C2_STANDBY})', 'grants, "P3C2")'),
     ("p3c2: the drift check skipped", '    drift_check(undrifted)\n', ''),
@@ -5971,6 +5985,239 @@ KILLED_STATUSES = (RUN_KILLED, RUN_KILLED_ALONE)
 KILLERS = HERE / "cold-standby-plan-gate.killers.json"
 KILLERS_FORMAT = 1
 
+# The two capacities the runtime owns (#161), refreshed in the posture a plan is made in.
+POSTURE_GROUP, POSTURE_SERVICE = "aws_autoscaling_group.ecs_spot", "aws_ecs_service.api"
+
+
+def posture_refreshed(plan, address, value):
+    """The refreshed value of one runtime-owned capacity, in the state, the planned no-op change and the planned values."""
+    field = G.RUNTIME_OWNED[address]
+    for values in ([r["values"] for r in plan["prior_state"]["values"]["root_module"]["resources"] if r["address"] == address] +
+                   [resource(plan, address)["change"]["before"], resource(plan, address)["change"]["after"]] +
+                   [r["values"] for r in plan["planned_values"]["root_module"]["resources"] if r["address"] == address]):
+        values[field] = value
+
+
+def posture_drift(plan, address, recorded, refreshed):
+    """The refresh of one runtime-owned capacity: the state of the last apply recorded one value, the runtime now has
+    another (as the real plans of 2026-12-07 12:38 and 22:38 JST showed it)."""
+    posture_refreshed(plan, address, refreshed)
+    field = G.RUNTIME_OWNED[address]
+    values = copy.deepcopy(prior_entry(plan, address)["values"])
+    return {"address": address, "mode": "managed", "type": address.split(".")[0], "name": address.split(".")[1], "change": {
+        "actions": ["update"], "before": {**values, field: recorded}, "after": values, "after_unknown": {}}}
+
+
+def posture_modes():
+    """Every mode: its exact plan, as the mode's tests build it, and the mode's own validation."""
+    return {
+        "p3a": (lambda: copy.deepcopy(PLAN), lambda plan: G.validate(plan, RENDERED)),
+        "p3a2": (p3a2_plan, G.validate_p3a2),
+        "p3a3": (p3a3_plan, lambda plan: G.validate_p3a3(plan, RENDERED)),
+        "p3a4": (p3a4_plan, lambda plan: G.validate_p3a4(plan, RENDERED)),
+        "p3a5": (p3a5_plan, lambda plan: G.validate_p3a5(plan, RENDERED)),
+        "p3a6": (p3a6_plan, lambda plan: G.validate_p3a6(plan, RENDERED)),
+        "p3c0": (p3c0_plan, lambda plan: G.validate_p3c0(plan, RENDERED, GRANTS)),
+        "p3a7": (p3a7_plan, lambda plan: G.validate_p3a7(plan, RENDERED, GRANTS)),
+        "p3a8": (p3a8_plan, lambda plan: G.validate_p3a8(plan, RENDERED, GRANTS)),
+        "p3c": (p3c_plan, lambda plan: G.validate_p3c(plan, RENDERED_LIVE, GRANTS, CUTOVER)),
+        "p3r": (p3r_plan, lambda plan: G.validate_p3r(plan, RENDERED, GRANTS, ROLLBACK, [])),
+        "p3c1": (p3c1_plan, lambda plan: G.validate_p3c1(plan, RENDERED_LIVE, GRANTS, P3C1_READ_BACK)),
+        "p3c2": (p3c2_plan, lambda plan: G.validate_p3c2(plan, RENDERED_LIVE, GRANTS, P3C1_READ_BACK)),
+        "p3c3": (p3c3_plan, lambda plan: G.validate_p3c3(plan, RENDERED_LIVE, GRANTS, P3C1_READ_BACK)),
+        "cognito": (cognito_plan, lambda plan: G.validate_cognito(plan, RENDERED_LIVE, GRANTS, P3C1_READ_BACK, COGNITO_INPUTS)),
+    }
+
+
+def outcome(call):
+    try:
+        return call()
+    except G.Rejected as error:
+        return "REJECT " + str(error)
+
+
+class RuntimePostureTests(unittest.TestCase):
+    """--runtime-posture day|rest (#161): the drift of the two capacities the runtime owns toward the posture, and only
+    that, is taken out before the mode judges the plan; without the argument nothing changes."""
+
+    @staticmethod
+    def postured(posture, address=POSTURE_GROUP, values=None):
+        """The cognito plan with one drift of a runtime-owned capacity: toward the posture, or (recorded, refreshed)."""
+        plan = cognito_plan()
+        plan["resource_drift"].append(posture_drift(plan, address, *(values or G.RUNTIME_POSTURES[posture])))
+        return plan
+
+    def reject(self, plan, posture, prefix):
+        with self.assertRaises(G.Rejected) as caught:
+            G.runtime_posture(plan, posture)
+        self.assertTrue(str(caught.exception).startswith(prefix), str(caught.exception))
+
+    def test_the_contract(self):
+        self.assertEqual(G.RUNTIME_OWNED, {POSTURE_GROUP: "desired_capacity", POSTURE_SERVICE: "desired_count"})
+        self.assertEqual(G.RUNTIME_POSTURES, {"day": (0, 1), "rest": (1, 0)})
+        for address in G.RUNTIME_OWNED:
+            self.assertNotIn(address, G.DRIFT)
+            self.assertNotIn(address, ORIGINAL.ADDRESSES["CUTOVER_DRIFT_RULES"])
+
+    def test_every_mode_judges_the_postured_plan_as_the_plan_without_the_drift(self):
+        """In each mode: the plan refreshed in a posture, with no drift, is judged as before (O1). With the drift of an
+        apply in the other posture, the matching posture is judged exactly as O1, no posture refuses as before, and the
+        other posture refuses the drift itself."""
+        for mode, (factory, validate) in posture_modes().items():
+            for posture, other in (("day", "rest"), ("rest", "day")):
+                start, end = G.RUNTIME_POSTURES[posture]
+                for addresses in ((POSTURE_GROUP,), (POSTURE_SERVICE,), (POSTURE_GROUP, POSTURE_SERVICE)):
+                    with self.subTest(mode=mode, posture=posture, addresses=addresses):
+                        refreshed = factory()
+                        for address in addresses:
+                            posture_refreshed(refreshed, address, end)
+                        expected = outcome(lambda: validate(copy.deepcopy(refreshed)))
+                        self.assertEqual(outcome(lambda: validate(G.runtime_posture(copy.deepcopy(refreshed), posture))), expected)
+                        drifted = factory()
+                        for address in addresses:
+                            drifted["resource_drift"].append(posture_drift(drifted, address, start, end))
+                        # A plan that changes the capacity's resource itself (P3-a2 updates the group) is refused: the
+                        # drift is taken out only beside a no-op.
+                        updated = [address for address in addresses if resource(drifted, address)["change"]["actions"] != ["no-op"]]
+                        self.assertEqual(outcome(lambda: validate(G.runtime_posture(copy.deepcopy(drifted), posture))),
+                                         "REJECT POSTURE drift refreshed no-op binding" if updated else expected)
+                        unpostured = outcome(lambda: validate(copy.deepcopy(drifted)))
+                        self.assertTrue(isinstance(unpostured, str) and unpostured.startswith("REJECT"), (mode, unpostured))
+                        if not isinstance(expected, str):
+                            self.assertEqual(unpostured, "REJECT PG4 unexpected drift")
+                        with self.assertRaises(G.Rejected) as caught:
+                            G.runtime_posture(drifted, other)
+                        self.assertEqual(str(caught.exception), "POSTURE drift " + ("refreshed no-op binding" if updated else G.RUNTIME_OWNED[addresses[0]]))
+
+    def test_the_cognito_plan_in_daytime_after_an_at_rest_apply(self):
+        """The case of #161: #155 Stage 1 applied at rest records 0; the daytime cognito plan refreshes 1."""
+        plan = cognito_plan()
+        for address in G.RUNTIME_OWNED:
+            plan["resource_drift"].append(posture_drift(plan, address, 0, 1))
+        validate = posture_modes()["cognito"][1]
+        self.assertEqual(outcome(lambda: validate(copy.deepcopy(plan))), "REJECT PG4 unexpected drift")
+        self.assertEqual(validate(G.runtime_posture(copy.deepcopy(plan), "day"))["mode"], "cognito")
+        self.reject(copy.deepcopy(plan), "rest", "POSTURE drift desired_capacity")
+
+    def test_no_posture_returns_the_plan_itself(self):
+        plan = self.postured("day")
+        self.assertIs(G.runtime_posture(plan, None), plan)
+        plan = cognito_plan()
+        self.assertEqual(G.runtime_posture(copy.deepcopy(plan), "day"), plan)
+
+    def test_only_the_named_direction_and_values(self):
+        # Refused even when there is no drift to take out.
+        for posture in ("night", "", "DAY"):
+            self.reject(cognito_plan(), posture, "POSTURE unknown")
+        self.reject(self.postured("day"), "night", "POSTURE unknown")
+        for posture, values in (("day", (1, 0)), ("rest", (0, 1)), ("day", (0, 2)), ("day", (2, 1)), ("rest", (2, 0)), ("rest", (1, 2)),
+                                ("day", (None, 1)), ("day", ("0", 1)), ("rest", (1, None))):
+            for address in G.RUNTIME_OWNED:
+                self.reject(self.postured(posture, address, values), posture, "POSTURE drift " + G.RUNTIME_OWNED[address])
+
+    def test_only_the_one_field(self):
+        for address, other in ((POSTURE_GROUP, "max_size"), (POSTURE_GROUP, "desired_capacity_type"), (POSTURE_SERVICE, "task_definition"), (POSTURE_SERVICE, "desired_capacity")):
+            plan = self.postured("day", address)
+            plan["resource_drift"][-1]["change"]["before"][other] = "MOCK-other"
+            self.reject(plan, "day", "POSTURE drift " + G.RUNTIME_OWNED[address])
+        # The other address's field is not this address's.
+        plan = cognito_plan()
+        posture_refreshed(plan, POSTURE_SERVICE, 1)
+        values = copy.deepcopy(prior_entry(plan, POSTURE_SERVICE)["values"])
+        plan["resource_drift"].append({"address": POSTURE_SERVICE, "mode": "managed", "type": "aws_ecs_service", "name": "api", "change": {
+            "actions": ["update"], "before": {**values, "desired_capacity": 0}, "after": values, "after_unknown": {}}})
+        self.reject(plan, "day", "POSTURE drift desired_count")
+
+    def test_the_drift_shape(self):
+        for edit in (lambda d: d["change"].update(actions=["delete"]), lambda d: d["change"].update(actions=["update", "create"]),
+                     lambda d: d["change"].update(after_unknown={"desired_capacity": True}), lambda d: d["change"].update(importing={"id": "MOCK"}),
+                     lambda d: d.update(previous_address="aws_autoscaling_group.old")):
+            plan = self.postured("day")
+            edit(plan["resource_drift"][-1])
+            self.reject(plan, "day", "POSTURE drift action/unknown")
+        plan = self.postured("day")
+        plan["resource_drift"].append(copy.deepcopy(plan["resource_drift"][-1]))
+        self.reject(plan, "day", "POSTURE drift duplicate")
+        plan = self.postured("day")
+        plan["resource_drift"] = {POSTURE_GROUP: plan["resource_drift"][-1]}
+        self.reject(plan, "day", "POSTURE drift shape")
+        plan = self.postured("day")
+        plan["prior_state"]["values"]["root_module"]["resources"].append(copy.deepcopy(prior_entry(plan, POSTURE_GROUP)))
+        self.reject(plan, "day", "POSTURE prior")
+
+    def test_the_drift_is_bound_to_the_refreshed_state_and_a_no_op(self):
+        for edit in (lambda p: p["resource_drift"][-1]["change"].update(before=None),
+                     lambda p: p["resource_drift"][-1]["change"].update(after=None),
+                     lambda p: prior_entry(p, POSTURE_GROUP)["values"].update(desired_capacity=0),
+                     lambda p: prior_entry(p, POSTURE_GROUP)["values"].update(max_size=3),
+                     lambda p: resource(p, POSTURE_GROUP)["change"].update(actions=["update"]),
+                     lambda p: resource(p, POSTURE_GROUP)["change"]["after"].update(desired_capacity=0),
+                     lambda p: resource(p, POSTURE_GROUP)["change"]["before"].update(desired_capacity=0),
+                     lambda p: p["resource_changes"].remove(resource(p, POSTURE_GROUP))):
+            plan = self.postured("day")
+            edit(plan)
+            self.reject(plan, "day", "POSTURE drift refreshed no-op binding")
+
+    def test_every_other_drift_is_left_to_the_mode(self):
+        plan = self.postured("day")
+        plan["resource_drift"].append(other_drift(plan, LAST_GOOD))
+        taken = G.runtime_posture(copy.deepcopy(plan), "day")
+        self.assertEqual([d["address"] for d in taken["resource_drift"]], [LAST_GOOD])
+        self.assertEqual(outcome(lambda: posture_modes()["cognito"][1](taken)), "REJECT PG4 unexpected drift")
+        # A malformed entry is not taken out, and the mode refuses it.
+        plan = self.postured("day")
+        plan["resource_drift"].append("MOCK-not-a-drift")
+        self.assertEqual(G.runtime_posture(copy.deepcopy(plan), "day")["resource_drift"], ["MOCK-not-a-drift"])
+
+    def test_the_command_line(self):
+        entry = EntryTests("test_p3a3_mode_runs_its_own_validation")
+        entry.setUp()
+        plan = cognito_plan()
+        for address in G.RUNTIME_OWNED:
+            plan["resource_drift"].append(posture_drift(plan, address, 0, 1))
+        with tempfile.TemporaryDirectory() as temporary:
+            entry.show_plan = plan
+            saved, path = entry.files(temporary, plan)
+            code, out, err = entry.call("cognito", "--runtime-posture", "day", str(saved), str(path), ACCOUNT_SHA, P3C1_READ_BACK)
+            self.assertEqual(code, 0, err)
+            result = json.loads(out)
+            self.assertEqual((result.get("mode"), result.get("runtime_posture"), result.get("plan_json_sha256")), ("cognito", "day", hashlib.sha256(path.read_bytes()).hexdigest()))
+            code, out, err = entry.call("cognito", str(saved), str(path), ACCOUNT_SHA, P3C1_READ_BACK)
+            self.assertEqual((code, out), (1, ""))
+            self.assertIn("REJECT PG4 unexpected drift", err)
+            code, out, err = entry.call("cognito", "--runtime-posture", "rest", str(saved), str(path), ACCOUNT_SHA, P3C1_READ_BACK)
+            self.assertEqual((code, out), (1, ""))
+            self.assertIn("REJECT POSTURE drift desired_capacity", err)
+            for argv in (("cognito", "--runtime-posture", "night", str(saved), str(path), ACCOUNT_SHA, P3C1_READ_BACK),
+                         ("cognito", "--runtime-posture", str(saved), str(path), ACCOUNT_SHA, P3C1_READ_BACK),
+                         ("cognito", str(saved), str(path), ACCOUNT_SHA, P3C1_READ_BACK, "--runtime-posture", "day"),
+                         ("--runtime-posture", "day", "cognito", str(saved), str(path), ACCOUNT_SHA, P3C1_READ_BACK),
+                         ("verify", "--runtime-posture", "day", str(saved), "a" * 64, "b" * 40),
+                         ("cognito", "--runtime-posture", "day", "--runtime-posture", "day", str(saved), str(path), ACCOUNT_SHA, P3C1_READ_BACK)):
+                self.assertEqual(entry.call(*argv)[0], 2, argv)
+        # Without the option the output is exactly as before: no posture key.
+        with tempfile.TemporaryDirectory() as temporary:
+            plan = cognito_plan()
+            entry.show_plan = plan
+            saved, path = entry.files(temporary, plan)
+            code, out, err = entry.call("cognito", str(saved), str(path), ACCOUNT_SHA, P3C1_READ_BACK)
+            self.assertEqual(code, 0, err)
+            self.assertNotIn("runtime_posture", json.loads(out))
+            code, out, err = entry.call("cognito", "--runtime-posture", "rest", str(saved), str(path), ACCOUNT_SHA, P3C1_READ_BACK)
+            self.assertEqual(code, 0, err)
+            self.assertEqual(json.loads(out).get("runtime_posture"), "rest")
+        # A mode without the read-back argument takes it as well.
+        with tempfile.TemporaryDirectory() as temporary:
+            plan = p3c_plan()
+            plan["resource_drift"].append(posture_drift(plan, POSTURE_SERVICE, 1, 0))
+            entry.show_plan = plan
+            saved, path = entry.files(temporary, plan)
+            self.assertIn("REJECT PG4 unexpected drift", entry.call("p3c", str(saved), str(path), ACCOUNT_SHA)[2])
+            code, out, err = entry.call("p3c", "--runtime-posture", "rest", str(saved), str(path), ACCOUNT_SHA)
+            self.assertEqual(code, 0, err)
+            self.assertEqual(json.loads(out).get("runtime_posture"), "rest")
+        self.assertIn("--runtime-posture day|rest", G.USAGE)
+
 
 class FirstFailureResult(unittest.TextTestResult):
     """Ends a run as soon as result.failures is not empty.
@@ -6137,7 +6384,7 @@ def mutation_runs(source):
         if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name) or call.func.id != "check" or len(call.args) != 2:
             continue
         code = message_code(call.args[1])
-        if code in selected or code in prefixes or (code or "").startswith(("P3A2 ", "P3A3 ", "P3A6 ", "P3C0 ", "P3A7 ", "P3A8 ", "P3C ", "P3R ", "P3C1 ", "P3C2 ", "P3C3 ", "SPOTMIX ", "COGNITO ", "<label> ", "PG4 removed inline")):
+        if code in selected or code in prefixes or (code or "").startswith(("P3A2 ", "P3A3 ", "P3A6 ", "P3C0 ", "P3A7 ", "P3A8 ", "P3C ", "P3R ", "P3C1 ", "P3C2 ", "P3C3 ", "SPOTMIX ", "COGNITO ", "POSTURE ", "<label> ", "PG4 removed inline")):
             chosen.append((call, code))
     lines = source.splitlines(keepends=True)
     runs = []

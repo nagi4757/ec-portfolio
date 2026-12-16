@@ -52,6 +52,11 @@ COMPUTED_UNKNOWN = ADDRESSES["PROVIDER_COMPUTED_UNKNOWN"]
 # P3-a creates the control plane inert whatever the source says: a schedule or
 # rule that the reviewed source itself switched on still fails the gate.
 INERT_TYPES = ("aws_scheduler_schedule", "aws_cloudwatch_event_rule")
+# The two capacities the runtime owns (Terraform ignores them after the create). The state keeps the value of the last
+# apply, so a plan made in the other runtime posture refreshes one or both of them (#161). With --runtime-posture, the
+# gate takes out only that drift, in the one direction the posture names; no other drift, field or value is accepted.
+RUNTIME_OWNED = {"aws_autoscaling_group.ecs_spot": "desired_capacity", "aws_ecs_service.api": "desired_count"}
+RUNTIME_POSTURES = {"day": (0, 1), "rest": (1, 0)}
 DEMO_PATH = "infra/terraform/demo"
 # CloudFront takes a viewer certificate only from ACM in us-east-1 (#107), so the
 # Demo root has one more AWS provider configuration. PG0 accepts it only exactly
@@ -354,7 +359,10 @@ USAGE = ("usage: cold-standby-plan-gate.sh p3a <saved.tfplan> <plan.json> <appro
          "       cold-standby-plan-gate.sh p3c3 <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>\n"
          "       cold-standby-plan-gate.sh spot-mixed <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>\n"
          "       cold-standby-plan-gate.sh cognito <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>\n"
-         "       cold-standby-plan-gate.sh verify <saved.tfplan> <saved-plan-sha256> <source-commit>")
+         "       cold-standby-plan-gate.sh verify <saved.tfplan> <saved-plan-sha256> <source-commit>\n"
+         "Every mode but verify also takes --runtime-posture day|rest right after the mode: the posture the plan was made in.\n"
+         "It accepts the drift of the Spot group's desired_capacity and the API service's desired_count toward it (day 0 -> 1,\n"
+         "rest 1 -> 0) and nothing else; without it, every mode judges exactly as before.")
 
 
 class Rejected(Exception):
@@ -2034,14 +2042,46 @@ def source_commit():
     return commit
 
 
-def gate(saved_value, plan_value, approved_account_sha, mode="p3a", read_back=None):
+def runtime_posture(plan, posture):
+    """The plan without the drift of the two capacities the runtime owns, once each is checked against the posture the
+    plan was made in: at most one entry per address, an update with no unknown, import or move, bound to the refreshed
+    state and to a no-op planned change, exactly that one field, from the other posture's value to this one's. A drift of
+    either address that is anything else is refused here. Every other drift is left in the plan for the mode's own
+    check, which still refuses these two addresses. Without a posture the plan is returned as it is."""
+    if posture is None:
+        return plan
+    check(posture in RUNTIME_POSTURES, "POSTURE unknown")
+    drifts = plan.get("resource_drift", [])
+    check(isinstance(drifts, list), "POSTURE drift shape")
+    owned = [drift for drift in drifts if isinstance(drift, dict) and drift.get("address") in RUNTIME_OWNED]
+    prior = indexed(resources(plan.get("prior_state", {}).get("values", {}).get("root_module", {})), "POSTURE prior")
+    changes = indexed(plan.get("resource_changes", []), "POSTURE changes")
+    for address, field in RUNTIME_OWNED.items():
+        entries = [drift for drift in owned if drift.get("address") == address]
+        check(len(entries) <= 1, "POSTURE drift duplicate")
+        for drift in entries:
+            change = drift.get("change", {})
+            check(change.get("actions") == ["update"] and not change.get("after_unknown") and not change.get("importing") and not drift.get("previous_address"),
+                  "POSTURE drift action/unknown")
+            before, after = change.get("before"), change.get("after")
+            planned = changes.get(address, {}).get("change", {})
+            check(isinstance(before, dict) and isinstance(after, dict) and prior.get(address, {}).get("values") == after and
+                  planned.get("actions") == ["no-op"] and planned.get("before") == planned.get("after") == after, "POSTURE drift refreshed no-op binding")
+            changed = {key for key in set(before) | set(after) if before.get(key) != after.get(key)}
+            check(changed == {field} and (before.get(field), after.get(field)) == RUNTIME_POSTURES[posture], "POSTURE drift " + field)
+    return {**plan, "resource_drift": [drift for drift in drifts if not any(drift is entry for entry in owned)]}
+
+
+def gate(saved_value, plan_value, approved_account_sha, mode="p3a", read_back=None, posture=None):
     saved = regular_file(saved_value, "PG0 saved plan is not a regular file")
     path = regular_file(plan_value, "PG0 plan JSON is not a regular file")
     saved_sha, plan_sha = sha(saved), sha(path)
     commit = source_commit()
-    plan = load(path)
-    check(saved_plan_json(saved) == plan, "PG0 plan JSON is not the saved plan")
-    context = context_from_plan(plan, approved_account_sha)
+    shown = load(path)
+    check(saved_plan_json(saved) == shown, "PG0 plan JSON is not the saved plan")
+    context = context_from_plan(shown, approved_account_sha)
+    # Every mode judges the plan with the posture drift taken out, and only that.
+    plan = runtime_posture(shown, posture)
     if mode == "p3a2":
         result = validate_p3a2(plan)
     elif mode == "p3a3":
@@ -2077,8 +2117,10 @@ def gate(saved_value, plan_value, approved_account_sha, mode="p3a", read_back=No
     check(sha(saved) == saved_sha and sha(path) == plan_sha, "PG0 plan changed during the gate")
     check(source_commit() == commit, "PG0 source changed during the gate")
     result.update(saved_plan_sha256=saved_sha, plan_json_sha256=plan_sha, source_commit=commit,
-                  approved_account_sha256=approved_account_sha, terraform_version=plan["terraform_version"],
+                  approved_account_sha256=approved_account_sha, terraform_version=shown["terraform_version"],
                   next_step="before apply: cold-standby-plan-gate.sh verify <saved.tfplan> <saved_plan_sha256> <source_commit>")
+    if posture is not None:
+        result.update(runtime_posture=posture)
     return result
 
 
@@ -2094,17 +2136,20 @@ def verify(saved_value, saved_sha, commit):
 def main(argv):
     # p3c1, p3c2, p3c3, spot-mixed and cognito alone take a fifth argument: the desired image parameter read back right before the plan.
     read_back_modes = ("p3c1", "p3c2", "p3c3", "spot-mixed", "cognito")
+    posture = None
+    if len(argv) > 3 and argv[1] != "verify" and argv[2] == "--runtime-posture":
+        posture, argv = argv[3], argv[:2] + argv[4:]
     if len(argv) < 2 or argv[1] not in ("p3a", "p3a2", "p3a3", "p3a4", "p3a5", "p3a6", "p3c0", "p3a7", "p3a8", "p3c", "p3r", "p3c1", "p3c2", "p3c3", "spot-mixed", "cognito", "verify") \
-            or len(argv) != (6 if argv[1] in read_back_modes else 5):
+            or len(argv) != (6 if argv[1] in read_back_modes else 5) or posture not in (None, *RUNTIME_POSTURES):
         print(USAGE, file=sys.stderr)
         return 2
     try:
         if argv[1] == "verify":
             result = verify(*argv[2:])
         elif argv[1] in read_back_modes:
-            result = gate(*argv[2:5], mode=argv[1], read_back=argv[5])
+            result = gate(*argv[2:5], mode=argv[1], read_back=argv[5], posture=posture)
         else:
-            result = gate(*argv[2:], mode=argv[1])
+            result = gate(*argv[2:], mode=argv[1], posture=posture)
         print(json.dumps(result, sort_keys=True))
         return 0
     except (Rejected, ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as error:
