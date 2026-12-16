@@ -12,7 +12,7 @@ class UserFactory {
         User(
             id = src.id,
             email = src.email ?: "",
-            passwordHash = src.passwordHash ?: "",
+            passwordHash = src.passwordHash,
             name = src.name ?: "",
             role = src.role?.let { runCatching { UserRole.valueOf(it) }.getOrDefault(UserRole.USER) } ?: UserRole.USER,
             createdAt = src.createdAt?.toInstant()

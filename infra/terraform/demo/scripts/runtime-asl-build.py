@@ -731,6 +731,7 @@ def harden(b):
   b.add('FailbackOwnsOd',{'Type':'Succeed','Comment':'A failback parent may still stop the On-Demand host or restore to it. No lease, no write.','Output':{'outcome':'failback-owns-od'}})
  if b.name=='origin-guard':orphan_cleanup(b)
  if b.name in ['origin-guard','od-standby']:adopt_unheld_od(b)
+ if b.name=='origin-guard':promote_unheld_spot(b)
  if b.name=='day-close':close_ownership(b)
  # Failure ownership. The variables exist from Init, so every failure path can read them.
  if b.name=='origin-guard':s['Init']['Assign']['dispatch']='';s['Init']['Assign']['stableSkip']=''
@@ -885,6 +886,39 @@ def adopt_unheld_od(b):
   tx.append({'ConditionCheck':{'TableName':TABLE,'Key':{'pk':S('ready#${od_instance_id}')},'ConditionExpression':'#id = :od AND readyAt >= :observed AND sha = :sha AND taskDefinition = :td','ExpressionAttributeNames':{'#id':'instanceId'},'ExpressionAttributeValues':{':od':S('${od_instance_id}'),':observed':N('$number($day.odStartedAt.N)'),':sha':S(E('$liveSha')),':td':S(E('$tdArn'))}}})
   # OD_BOOT_DEADLINE bounds the new proof from the adoption, as StartOd does from the start.
   s['AdoptMode']['Assign']={'odBootAt':E('$millis()'),'polls':0,'attempts':0,'odReadinessRechecks':0,'odReadinessLeaseRetries':0}
+
+def promote_unheld_spot(b):
+ # #141. With the address held by no instance, Reconcile asked for a prepare even when the group had a healthy Spot that
+ # could serve: its own promotion (ec-portfolio-spot-eip-promotion.service) runs once after InService and is never retried,
+ # so when it failed the address stayed unheld until a prepare, a manual promotion or day-close, and with the day's starts
+ # spent (PrepareGate) until day-close. Now, just before that prepare, in the prepare window, the one InService and Healthy
+ # Spot of the group, running with the Spot profile, is promoted instead when PromotionPolicy accepts it: its attestation
+ # for the live image and task definition, no interruption, terminating or recent rebalance record, a launch at least 60 s
+ # ago, and the promotion limits (2 in 30 minutes, 6 a day). The policy is evaluated on the same reads before the lease, so
+ # a Spot it refuses keeps the prepare; the promotion then takes the existing path (PromotionPolicy, Bootstrap, the stable
+ # snapshot, StablePromotionPolicy, FenceAssociate with the attestation, the instance record and the promotion count).
+ # Starts are not used. Holding the lease, if the address has meanwhile been taken by another instance (anything but this
+ # Spot), the run releases with no move: the Spot host's own promotion only ever takes it for itself, and then no second
+ # association is made (AssociationNeeded).
+ s=b.s
+ # An interruption notice for a Spot of the group never reaches Reconcile: SignalChoice records it (interruptionAt), which
+ # the policy refuses.
+ healthy="$group.Instances[LifecycleState='InService' and HealthStatus='Healthy']"
+ first=healthy+"[0].InstanceId"
+ spot=f"$instances[InstanceId={first}][0]"
+ eligible=(f"$mode.state.S in ['spot-active','degraded'] and $holder='' and $count({healthy})=1 and {spot}.State.Name='running'"
+           f" and {spot}.InstanceLifecycle='spot' and {spot}.IamInstanceProfile.Arn='${{spot_instance_profile_arn}}' and "+PREPARE_WINDOW)
+ i=next(i for i,c in enumerate(s['Reconcile']['Choices']) if c['Next']=='BootstrapPrepare')
+ s['Reconcile']['Choices'].insert(i,{'Condition':E(eligible),'Next':'UnheldSpot'})
+ b.add('UnheldSpot',{'Type':'Pass','Assign':{'target':E(first)},'Next':'ReadUnheldReady'})
+ b.read('ReadUnheldReady','dynamodb','getItem',{'TableName':TABLE,'Key':{'pk':S(E("'ready#' & $target"))},'ConsistentRead':True},'ReadUnheldRecord',{'ready':E('$exists($states.result.Item) ? $states.result.Item : {}')})
+ b.read('ReadUnheldRecord','dynamodb','getItem',{'TableName':TABLE,'Key':{'pk':S(E("'instance#' & $target"))},'ConsistentRead':True},'ReadUnheldPromotion',{'instanceRecord':E('$exists($states.result.Item) ? $states.result.Item : {}')})
+ b.read('ReadUnheldPromotion','dynamodb','getItem',{'TableName':TABLE,'Key':{'pk':S('promotion')},'ConsistentRead':True},'UnheldSpotPolicy',{'promotion':E('$exists($states.result.Item) ? $states.result.Item : {}')})
+ # The request has no promotion intent yet, so only the Spot terms of the policy can hold; the test keeps the two equal.
+ b.choice('UnheldSpotPolicy',[(s['PromotionPolicy']['Choices'][0]['Condition'][3:-3],'RecoverUnheld')],'BootstrapPrepare')
+ b.add('RecoverUnheld',{'Type':'Pass','Assign':{'request':E("$merge([$request, {'intent':'promote-spot','target':$target,'recovery':'unheld-spot'}])"),'dispatch':'associate'},'Next':'PromotionPolicy'})
+ # After the promote-od recovery (AbortOdMode), which needs another intent, and before the policy.
+ s['StablePromotionPolicy']['Choices'].insert(1,{'Condition':E("$request.recovery='unheld-spot' and $not($holder in ['', $target])"),'Next':'Release'})
 
 def orphan_cleanup(b):
  # A prepare that ended without Failure leaves failover-prep, and Reconcile has no branch for it. See "Orphaned failover-prep"

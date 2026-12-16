@@ -39,7 +39,8 @@ import org.springframework.web.server.ResponseStatusException
 @Validated
 @Tag(name = "User - Refunds")
 @SecurityRequirement(name = OpenApiConfig.BEARER_AUTH_NAME)
-@ApiErrorCodes(ApiErrorCode.UNAUTHORIZED)
+// TOO_MANY_REQUESTS: the per-customer limit on PAY.JP refund retries (ADR-004 B7).
+@ApiErrorCodes(ApiErrorCode.UNAUTHORIZED, ApiErrorCode.TOO_MANY_REQUESTS)
 class RefundUserController(
     private val refundCoordinator: RefundCoordinator
 ) {

@@ -1,0 +1,500 @@
+# PAY.JP on the Demo: activation design (test mode only)
+
+<!-- markdownlint-configure-file { "MD013": { "tables": false } } -->
+
+Status: **design only**. Nothing here has been applied. The Demo keeps the mock
+provider. Every step below needs its own approval: the code changes, each
+Terraform plan and apply, the SSM values, the PAY.JP dashboard, and the first
+run. Live mode and the `prod` profile stay refused.
+
+Read with [ADR-004](adr/ADR-004-payjp-v2-payment-provider.md) (B5 to B7) and the
+local runbook [payjp-local-test-mode.md](payjp-local-test-mode.md). The facts
+below were read from `infra/terraform/demo`, `infra/runtime/demo` and the
+GitHub workflows at main `95ce286` (2026-12-13). No AWS call was made.
+
+## Preconditions
+
+- Merge order (designed 2026-12-13, done 2026-12-16): Cognito #142, #143,
+  #147, #148, #144, #149 (with #164; flags off); then PAY.JP #162, #165, #166,
+  #167, #168; then the #169 fix (#194, cut from main once both #144 and #167
+  were in); then #170 (drain and admin button). Each merged on its own CI run
+  against the latest main. None of it is deployed to the Demo. Next is the
+  activation code of section 1 (Draft PR #179, not merged).
+- The Flyway numbers settled with Cognito: PAY.JP uses V16 to V18, and
+  Cognito's V14 and V15 are on main since 2026-12-16. Flyway refuses a lower
+  version after a higher one has been applied, so the PAY.JP migrations keep
+  V16 (#165), V17 (#166) and V18 (#168) and merge in that order.
+- The local real E2E (E1 to E7) passed on 2026-12-13; it is not repeated here.
+
+## Activation conditions
+
+All must hold before step 1 of section 5. Any one missing is a stop.
+
+- Test mode only: an `sk_test_` secret key and a `pk_test_` public key; the
+  API refuses any other prefix, live mode and the `prod` profile at startup,
+  before any PAY.JP call.
+- The merges above are on main, and the Demo runs a backend built from it.
+- The fallback works before it is needed: the drain switch (#170) is merged,
+  and its behaviour was checked locally (refused before reserving; open orders
+  keep paying, cancelling and refunding).
+- If Cognito is on for the store, the #169 fix (#194) is merged, so the
+  3-D Secure return can sign in again to the same order.
+- #192 is fixed: signing out clears the client secret handed to the payment
+  page and the tab's open order, so the next member in the same tab cannot
+  open them.
+- #193 is resolved: a drain can finish even with flows left at
+  `requires_payment_method` and attempts never sent.
+- No secret enters the Terraform state, a plan or a log (section 2).
+- The night and weekend stop, the Spot / On-Demand failover and the existing
+  deploy approvals (`demo-backend`, `demo-frontend`) are unchanged.
+- An approval for each Terraform plan and apply, the SSM values, the PAY.JP
+  dashboard and the first run, given one at a time.
+
+## What changes and what does not
+
+| Area | Change | Not changed |
+| --- | --- | --- |
+| API code | A Demo test-mode switch (below) | Mock stays the default; live mode and `prod` refused |
+| Store build | Two `VITE_*` values for PAY.JP test mode | The build guard against secret and live keys |
+| SSM | 2 SecureString parameters | Existing parameters |
+| ECS task definition (Spot) | 2 `secrets`, a few `environment` values | Container names, users, host networking |
+| On-Demand standby (host deploy path) | Host role: 2 ARNs; runtime parameters for the non-secret values; the two deploy scripts pass the new variables | The desired / last-known-good image parameters and their owners |
+| Execution role | 2 parameter ARNs added to the existing read policy | No `ssm:*`, no `kms:Decrypt` (`alias/aws/ssm`) |
+| CloudFront (API) | 1 header added to the origin request policy | Behaviors, cache policy, origin-verify header, geo restriction |
+| Origin (nginx) | None | `X-Origin-Verify` check, proxy settings |
+| Security groups | None | Outbound 443 already allows `api.pay.jp` |
+| New AWS services | None | No ALB, NAT Gateway, Lambda or SQS |
+
+## 1. Code changes before activation (one PR, its own review)
+
+- **Demo test-mode switch.** `PayjpProperties.checked` today allows PAY.JP only
+  with the `local` profile. Add an explicit switch for the `demo` profile that
+  still requires mode `test`, `sk_test_` and `pk_test_` keys and the default
+  base URL, and keeps refusing `prod` and any live key. The switch is off by
+  default, so a merged build changes nothing.
+- **Store switch.** The store shows PAY.JP only with
+  `VITE_PAYJP_LOCAL_TEST_ENABLED=true` and a `pk_test_` key. A Demo build needs
+  a switch of its own name, with the same guard: the build still refuses any
+  `VITE_*` value that looks like a secret key or a live public key.
+- **Drain switch** for the fallback in section 6 (#170):
+  `app.payment.payjp.new-checkouts-enabled=false` refuses new PAY.JP checkouts
+  while the provider stays `payjp`, so that payment-status, resume, cancel,
+  refunds, the webhook, the jobs and the admin reconciles keep working for the
+  orders already open.
+- **Admin button** for `POST /api/admin/orders/{orderId}/payment/reconcile`
+  (implemented in #170): "決済状態を再確認" on the order page of a
+  `PAYMENT_PENDING` order. It shows the provider's answer and offers no manual
+  paid or failed decision.
+- **Cognito, if it is on** (#169; fixed by PR #194, cut from main once #144 and
+  #167 were merged; the check with a real User Pool and 3-D Secure is step 8 of
+  section 8 and has not run). Cognito keeps its tokens in memory, so the
+  full-page 3-D Secure round trip, or a reload, comes
+  back signed out. Without the fix the page shows "login required" with a plain
+  link to `/login`, and the sign-in comes back to the home page. The payment
+  itself is safe (the server settles it). With the fix the page says the order
+  is kept and offers a sign-in whose `returnTo` is the payment path alone
+  (`/checkout/payment/{orderId}` or `/return`); after it, the page asks the
+  server for the same order. Only a click starts the sign-in, so a failed
+  sign-in cannot loop. A Cognito 401 while the page is open already ends the
+  session and sends the customer to sign in with the same path.
+
+## 2. Settings delivery
+
+| Setting | Kind | Delivered as |
+| --- | --- | --- |
+| `APP_PAYMENT_PAYJP_SECRETKEY` | secret | SSM SecureString `/ec-portfolio/demo/payjp/secret-key`, task definition `secrets` |
+| `APP_PAYMENT_PAYJP_WEBHOOKTOKEN` | secret | SSM SecureString `/ec-portfolio/demo/payjp/webhook-token`, task definition `secrets` |
+| `APP_PAYMENT_PAYJP_PUBLICKEY` | public (`pk_test_`) | task definition `environment` |
+| `APP_PAYMENT_PROVIDER`, mode, Demo switch | public | task definition `environment` |
+| Store public key and switch | public | GitHub Actions variables on the store build step only |
+
+### Keeping secrets out of the state and the plan
+
+- The parameters follow `auth_jwt_secret`: `type = "SecureString"`,
+  `tier = "Standard"`, `key_id = "alias/aws/ssm"`, and `value_wo` with a
+  `value_wo_version` variable. The two value variables are declared
+  `sensitive = true` and `ephemeral = true`, as `auth_jwt_secret` is. A
+  write-only argument is never stored in the state, and an ephemeral variable
+  is never written to a plan file; the plan shows the argument as write-only.
+- A new value is delivered by raising `value_wo_version`; the value itself is
+  supplied at apply time only, from a local file outside the repository, never
+  on the command line, in a log, or in a workflow.
+- Before the apply, check the reviewed plan for the two resources: `value_wo`
+  only, no `value`, and no `insecure_value`. After it, check that the state
+  holds no value for either (the check reports a count, never the value).
+- The task definition holds parameter ARNs, never values. Its `environment`
+  carries only public values (provider, mode, the Demo switch, the `pk_test_`
+  key and, when used, the drain switch).
+
+### Execution role (least privilege)
+
+- `ecs_task_execution_runtime_secrets` gains exactly the two parameter ARNs,
+  with the action it already has (`ssm:GetParameters`): no wildcard, no
+  `ssm:GetParametersByPath`, no `ssm:*`.
+- No `kms:Decrypt` statement: the parameters use the AWS-managed `aws/ssm`
+  key, as the existing ones do.
+- The task role gets nothing: the application never calls SSM; ECS injects the
+  values at container start.
+- The On-Demand standby host does not run the ECS task. It runs the API
+  through the host deploy path: `deploy-api-from-ssm.sh` reads the desired
+  image SHA (`/ec-portfolio/demo/deploy/desired-image-sha`) and the runtime
+  parameters (`/ec-portfolio/demo/runtime/*`, `runtime_parameters.tf`), and
+  `deploy-api.sh` reads the application secrets with the host role
+  (`ReadDemoApplicationSecrets`) and writes them to the container's env file
+  (`write_runtime_environment`, a fixed list of variables). This path is live:
+  it serves the origin after every failover. So the host role needs the same
+  two ARNs, the non-secret settings need runtime parameters, and both scripts
+  need to pass the new variables. `aws_ecs_task_definition.api` alone does not
+  reach the standby.
+- The Access stack's apply role allows `ssm:PutParameter` on named parameters
+  only. Creating the two parameters needs those ARNs in the Access policy
+  first, as its own change and apply.
+- The webhook token comes from the PAY.JP dashboard (test mode) and is entered
+  only as the ephemeral Terraform variable above. It is never printed,
+  committed or pasted into a report.
+
+### The store's public key
+
+- The store build reads its PAY.JP switch and `pk_test_` key from GitHub
+  Actions **variables** (they are public, so not secrets), set only in the
+  store build step's `env` of the existing frontend workflow. The admin build
+  gets neither.
+- The build guard stays: any `VITE_*` value that looks like a secret key or a
+  live public key fails the build. The published bundle carries the `pk_test_`
+  key and nothing else of PAY.JP.
+- The secret key never reaches the store: it exists only in SSM and in the API
+  container's environment.
+
+## 3. CloudFront and the origin
+
+The API has its own distribution (the API custom domain), with **one default
+behavior** for every path:
+
+- allowed methods include `POST`; cached methods `GET` and `HEAD`;
+- the AWS-managed `CachingDisabled` cache policy, so nothing is cached and
+  every request reaches the origin;
+- the origin request policy `api` forwards a fixed header list (`Accept`,
+  `Authorization`, `Content-Type`, `Idempotency-Key`, `Origin`,
+  `X-Correlation-ID`, the CORS request headers), all cookies and query strings;
+- the origin custom header `X-Origin-Verify`; nginx answers 403 without it.
+
+So `POST /api/webhooks/payjp` already reaches the API through this behavior.
+The only change is adding `X-Payjp-Webhook-Token` to the header list of
+`aws_cloudfront_origin_request_policy.api` (an in-place update). Without it,
+CloudFront drops the header and every delivery gets 401. No new behavior is
+needed.
+
+- The token header is not logged on the way: neither distribution has access
+  logging, nginx logs only the method, the path without its query, the status
+  and timings, and the API never logs the token (an integration test checks
+  the logs and the event table).
+- nginx (`configure-origin.sh`) passes request headers through and strips only
+  `X-Origin-Verify`. Its default body limit (1 MiB) is above the API's 64 KiB,
+  and its 60 s read timeout is above PAY.JP's 10 s.
+- The API answers webhooks with `Cache-Control: no-store`; with
+  `CachingDisabled` nothing is stored at the edge.
+- **Geo restriction.** The distribution allows JP and KR only. PAY.JP does not
+  document where its webhook requests come from. The real-webhook E2E checks
+  that deliveries arrive. If they are refused with 403 by the geo restriction,
+  stop, and decide separately; do not widen it on the spot.
+- `custom_error_response` keeps error TTLs at 0; webhook answers (200, 400, 401,
+  413) are never cached either way.
+
+## 4. Content Security Policy
+
+The store distribution sets no CSP today (no response headers policy, no
+`<meta>`). Adding one is optional hardening, not a requirement for PAY.JP.
+
+- The payments.js reference states: `script-src https://js.pay.jp` and
+  `frame-src https://js.pay.jp`; `https://applepay.cdn-apple.com` in
+  `script-src` only for Apple Pay, which the card-only flow does not use.
+- It does not state `connect-src`, `img-src`, `style-src`, or the origins of
+  the 3-D Secure pages.
+- The 3-D Secure step is a full-page navigation, not a frame.
+- So a CSP starts as `Content-Security-Policy-Report-Only` in a response
+  headers policy on the store behavior, with `'self'`, the API origin and the
+  two stated PAY.JP sources. It is enforced only after a test-mode run shows no
+  report for the payment pages. The admin site needs no PAY.JP source.
+
+## 5. Turning it on (order)
+
+Each numbered step is approved and checked on its own.
+
+1. Merge the PRs (preconditions), and the code changes of section 1, with the
+   switches off. The Demo behaves exactly as today.
+2. Access: allow the two parameter names for the apply role. Plan, review,
+   apply, convergence `No changes`.
+3. Demo, plan A: the two parameters, the execution role ARNs, and the origin
+   request policy header. Expected: 2 to add, 2 to change (the role policy and
+   the origin request policy), 0 to destroy. Stop on anything else.
+4. PAY.JP dashboard (test mode): set the webhook URL
+   `https://<API custom domain>/api/webhooks/payjp` and copy its token into the
+   parameter (step 3's variable).
+5. Demo, plan B: the task definition's `secrets` and `environment` with the
+   switch on, the host role's two ARNs and the standby's runtime parameters.
+   Expected: a new task definition revision and the service update the
+   existing deploy flow already performs, 1 in-place host role policy, and the
+   runtime parameter adds. Stop on anything else. Before this plan is applied,
+   the reviewed deploy scripts are installed on the standby (section 9), so a
+   failover after the apply serves the same setting.
+6. Store build with the two public `VITE_*` values, through the existing
+   frontend workflow and its `demo-frontend` approval.
+7. Real-webhook E2E (section 8).
+
+## 6. Falling back to the mock
+
+Switching `app.payment.provider` back to `mock` removes every PAY.JP bean: the
+payment-status, resume and cancel endpoints, the webhook (404), the jobs and
+the admin payment reconcile. The mock path refuses a PAY.JP attempt, and the
+mock refund path refuses a PAY.JP charge, so no wrong refund or settlement can
+happen. But orders already open on PAY.JP freeze: a customer who paid during
+3-D Secure would stay `PAYMENT_PENDING` until PAY.JP is switched back on.
+
+So the fallback is in two steps (#170):
+
+1. **Drain.** Set `APP_PAYMENT_PAYJP_NEWCHECKOUTSENABLED=false` in the task
+   definition's `environment` and in the standby's runtime parameter (a
+   reviewed plan: a new revision and the parameter, nothing else). A running
+   standby takes the setting only when its container restarts (step 2).
+   - A checkout with a new key gets 503 `NEW_PAYMENTS_SUSPENDED` before
+     anything is reserved; the store says payments are paused. A checkout whose
+     key is stored continues its own order.
+   - Payment-status, resume, cancel, customer and operator refunds, both admin
+     reconciles, the webhook and the jobs keep running. Keep the jobs and the
+     webhook on: they are separate switches (`APP_PAYMENT_PAYJP_JOBS_ENABLED`
+     and the token), and the drain needs both.
+   - While draining, the reconciliation job logs
+     `PAY.JP drain: N payment and M refund attempts are still open` when the
+     counts change. The counts come from the database, so every host reports
+     the same numbers. Each API process logs for itself and knows nothing of
+     other hosts or revisions: its zero line alone does not end the drain.
+2. **Drain complete.** Judge it only after the drained setting serves
+   everywhere, in this order:
+   - **The rollout is finished.** The API service (DAEMON) has one deployment,
+     on the drained task definition revision, with its rollout completed;
+     every running task of the service runs that revision; no task of an older
+     revision is still running or stopping. Read-only checks with
+     `ec-portfolio-plan`: `aws ecs describe-services`, `list-tasks`,
+     `describe-tasks`.
+   - **On every host that can serve.** Two paths deliver the setting:
+     - Spot hosts run the ECS task. A Spot instance started later gets the
+       service's current revision, so it is drained too. The revision and its
+       image are set only by Terraform (`aws_ecs_task_definition.api`,
+       `ecs_api_image_sha`), so a rollback through the same configuration
+       keeps the setting. Nothing may register or pin an older revision while
+       draining.
+     - The On-Demand standby runs the host deploy path, not the task. It reads
+       the drain setting from its runtime parameter when its container starts
+       (`deploy-api-from-ssm.sh`, at boot and at each deployment), so a
+       running standby keeps the old setting until its container is
+       restarted. The standby counts as drained when it is stopped, or when
+       its API container started after the runtime parameter was changed
+       (container start time against the parameter's `LastModifiedDate`). A
+       standby started later by the od-standby workflow reads the parameter at
+       boot and is drained.
+   - **Then the counts.** The latest drain line of every serving task is
+     `PAY.JP drain: no open payment or refund attempt is left`, logged at least
+     one reconcile interval (60 s) after the last task of an older revision
+     stopped. A new task logs its counts at its first run (60 s after start),
+     and any task logs again when the database count changes, so a checkout
+     that an older revision accepted before it stopped shows up here.
+   - Exhausted attempts are included: they stay open until an admin reconcile
+     settles them (section 7).
+3. **Switch.** Only then set the provider back to `mock` and remove the PAY.JP
+   settings in a reviewed plan. Remove the dashboard webhook URL first, so
+   PAY.JP stops delivering to a path that will answer 404.
+
+**Refunds after the switch.** Under the mock, a paid PAY.JP order can no
+longer be refunded. The drain counts do not include these orders: they are
+settled, not open. Their order stays `PENDING` or `PREPARING`, and a refund
+request (customer or admin) is refused before the order is touched: 409
+`REFUND_NOT_ELIGIBLE`, with WARN `Order ... was paid with PAYJP, which is not
+configured; refund refused`. The admin page shows its "cannot be refunded"
+message.
+
+A PAY.JP charge never goes to the mock gateway, which would report a refund
+without returning any money (`RefundRouting`; integration test
+`with PAY_JP not configured, a PAY_JP charge is never refunded through the mock
+gateway`).
+
+So a later refund of such an order needs PAY.JP switched back on, as a
+reviewed plan: provider `payjp` with its settings, new checkouts kept off
+(`APP_PAYMENT_PAYJP_NEWCHECKOUTSENABLED=false`), the jobs on. Refund through the
+admin page, then drain and switch again as above. Before the switch, settle
+the refunds already asked for. The list of paid PAY.JP orders that are still
+refundable comes from a read-only query:
+`SELECT o.id, o.status FROM orders o JOIN payment_attempts a ON a.order_id =
+o.id WHERE a.provider = 'payjp' AND a.status = 'SUCCESS' AND o.status IN
+('PENDING', 'PREPARING')`. How long PAY.JP itself accepts a refund after the
+payment was not checked.
+
+If the mock starts while PAY.JP attempts are still open, the API logs
+`... PAY.JP payment and ... refund attempts are open while the provider is the
+mock` (ERROR) and changes nothing; switch back to `payjp` and drain again.
+
+**Undoing a drain:** set the switch back to `true` (a new revision). No data
+changes in either direction.
+
+In an emergency (PAY.JP unreachable), step 1 alone stops new payments. Never
+skip to step 3 while attempts are open. Elapsed time never fails a payment or
+returns stock; frozen orders are resolved by switching back and reconciling.
+
+## 7. Operating checks
+
+The API logs, in the existing CloudWatch Logs group, carry these lines:
+
+| Line (level) | Meaning | Action |
+| --- | --- | --- |
+| `PAY.JP event ... gave up after 8 attempts` (ERROR) | An event stayed undecided | Admin reconcile of the order (payment or refund) |
+| `PAY.JP event ... used its 8 attempts without finishing` (ERROR) | The last claim's worker died | Same |
+| `Last automatic check of ...` (WARN) | The 12th check starts | None yet |
+| `... is still ... after 12 automatic checks` (ERROR) | Automation is done with the attempt | Admin reconcile of the order |
+| `PAY.JP asked to slow down` (WARN) | PAY.JP answered 429; all limited calls pause | Watch; nothing to undo |
+| `Provider call limit ... reached` (WARN) | Our own budget is used up | Check for a burst or a loop |
+| `PAY.JP drain: ... still open` (INFO) | Draining; open attempts left | Wait; settle exhausted ones by admin reconcile |
+| `PAY.JP drain: no open payment or refund attempt is left` (INFO) | Drain complete | The mock switch may be planned |
+| `... attempts are open while the provider is the mock` (ERROR) | The mock was started too early | Switch back to `payjp` and drain |
+
+- Admin reconcile: payment through the order page's "決済状態を再確認" button
+  (`POST /api/admin/orders/{id}/payment/reconcile`: 200 settled, 202 still
+  open, 402 failed, 404 no PAY.JP payment, 429 limit; the button shows each);
+  refund through the page's refund re-check
+  (`POST /api/admin/orders/{id}/refund/reconcile`).
+- A daily look at these lines during the trial is enough. An alarm (a metric
+  filter on the ERROR lines to the existing alerts topic) is optional and
+  costs about 0.10 USD a month per alarm.
+- After an exhausted payment is settled by the admin reconcile, its automatic
+  check count stays at 12; nothing retries it again.
+
+## 8. Real-webhook E2E runbook
+
+Run only when approved, in test mode, with the official test cards. Stop at
+once on `livemode: true`, any key refusal, a verification mismatch, or a
+delivery refused by CloudFront.
+
+1. **Wrong token.** Send `POST /api/webhooks/payjp` with a dummy token and an
+   empty body: 401. Without the header: 401. With the mock provider: 404.
+2. **Payment with the browser open (E1).** One flow, one payment. The event
+   rows are `DONE`, or skipped because the attempt was already settled. No
+   extra create.
+3. **Payment while the API is stopped.** Start a 3-D Secure payment, stop the
+   API task before the return, finish 3-D Secure, start the API again. PAY.JP
+   retries the delivery (every 3 minutes, at most 3 times), and the
+   reconciliation settles the order within its next checks either way.
+4. **Cancel (E5)** and **full refund (E7)**: the refund events end `DONE`; no
+   second refund request is sent.
+5. **Duplicate delivery.** If the dashboard offers a resend, resend one event:
+   stored once, answered 200.
+6. **Logs and storage.** No key, token, `client_secret` or card number in the
+   API logs, the event table or the browser storage. `sessionStorage` holds
+   only the order id and the checkout key while a payment is open.
+7. **Counts.** Note the API to PAY.JP calls per scenario against ADR-004 B7's
+   estimates.
+8. **Cognito sign-in, 3-D Secure, sign-in again, same order** (only when
+   Cognito is on; needs the User Pool and the #169 fix):
+   1. Sign in with Cognito, check out one item, and complete 3-D Secure with a
+      test card.
+   2. The return page arrives signed out: it shows the sign-in prompt, makes
+      no API call, and its address bar has no PAY.JP query.
+   3. The sign-in link is `/login?returnTo=/checkout/payment/{id}/return`,
+      with nothing else in `returnTo`.
+   4. Sign in. The callback comes back to the same order; the page checks the
+      status and shows the result.
+   5. Afterwards: one order, one attempt, one flow for that checkout (no new
+      create in the API log); `sessionStorage` holds no token.
+   6. Signing in as another member on that link shows "not found" for the
+      order. A cancelled or failed sign-in stays on the sign-in page; nothing
+      redirects by itself.
+9. **Drain** (only if the fallback is rehearsed): with the switch off, a new
+   checkout gets the paused message and no order; an open order still pays or
+   cancels; the job logs the open counts and then zero.
+
+Afterwards, either keep the switch on for the trial or take the fallback of
+section 6. Remove the dashboard webhook URL when the trial ends.
+
+## 9. Expected Terraform change scope
+
+The code for this is in Draft PR #179 (`payjp.tf`, not merged). Its default
+is `off`, so merging it changes nothing on AWS. `payjp_demo_stage` moves
+`off` -> `parameters` -> `on`,
+and each step is its own approved saved plan and apply
+(`infra/terraform/demo/README.md`, "PAY.JP test mode"). Until a step is
+applied, the Demo runs stage `off` with the mock provider.
+
+Demo root (`infra/terraform/demo`):
+
+| File | Change | From stage |
+| --- | --- | --- |
+| `payjp.tf` | `aws_ssm_parameter.payjp_secret_key`, `aws_ssm_parameter.payjp_webhook_token` (SecureString, `alias/aws/ssm`, values write-only) | `parameters` |
+| `payjp.tf` | `aws_ssm_parameter.runtime_payment_provider`, `runtime_payjp_public_key`, `runtime_payjp_new_checkouts_enabled`: the standby's settings | `on` |
+| `variables.tf` | `payjp_demo_stage` (default `off`), `payjp_public_key`, `payjp_new_checkouts_enabled`, the two secrets (`sensitive`, `ephemeral`, used only by `value_wo`) and their versions | none in the plan |
+| `ecs_application.tf` | `ecs_task_execution_runtime_secrets`: the 2 secret ARNs | `parameters` |
+| `cloudfront.tf` | `aws_cloudfront_origin_request_policy.api`: `X-Payjp-Webhook-Token` | `parameters` |
+| `ecs_application.tf` | `ecs_api_environment` +5 (provider, mode, the Demo switch, public key, new-checkout switch) and `ecs_api_secrets` +2: a new task definition revision and the service update | `on` |
+| `iam.tf` | host role: `ec2_runtime_deployment` the 2 secret ARNs, `ec2_deployment_state` the 3 runtime parameter ARNs | `on` |
+
+Every saved plan of a step must pass `scripts/payjp-plan-gate.py`, which
+judges the step from the prior state and `payjp_demo_stage` and refuses
+`off` -> `on` and `on` -> `off` in one plan:
+
+| Step | add / change / destroy |
+| --- | --- |
+| `off` -> `parameters` | 2 / 2 / 0 |
+| `parameters` -> `on` | 4 / 3 / 1 |
+| drain (`payjp_new_checkouts_enabled=false`) and back | 1 / 2 / 1 |
+| `on` -> `parameters` | 1 / 3 / 4 |
+| `parameters` -> `off` | 0 / 2 / 2 |
+
+- Access root (`infra/terraform/access`): the Apply role's grants for the five
+  parameter names, as a customer managed policy because the Apply inline
+  policy has no room left. It takes the last of the 20 managed policy slots
+  the role may have, so it needs its own decision before it is written. Then
+  the Plan role's tag read of the same names. Not part of #179.
+- Workflows: the store build step reads `VITE_PAYJP_DEMO_TEST_ENABLED` and
+  `VITE_PAYJP_PUBLIC_KEY` from the repository variables `PAYJP_DEMO_TEST_ENABLED`
+  and `PAYJP_PUBLIC_KEY`, set only after stage `on`.
+- Runtime scripts: `deploy-api-from-ssm.sh` reads and validates the three
+  runtime parameters; `deploy-api.sh` reads the two secrets with the host role
+  and adds the variables to the env file. No CI job delivers these scripts to
+  the standby; installing them on the host is its own reviewed operation,
+  before stage `on` is applied.
+
+## 10. Cost
+
+| Item | Monthly |
+| --- | --- |
+| 2 SSM Standard SecureString parameters (AWS managed key) | 0 USD |
+| Origin request policy header | 0 USD |
+| Webhook requests through CloudFront (a few per payment) | negligible |
+| Extra log lines | negligible |
+| Valkey, ECS, EC2, RDS | unchanged (existing) |
+| PAY.JP test mode | 0 (no charge) |
+| Optional ERROR alarm | about 0.10 USD each |
+
+The existing cost target is not affected. The jobs make only GET calls, at
+most 20 per 10 seconds, and only while the API runs (weekday daytime).
+
+## 11. Remaining risks
+
+- PAY.JP's own rate limits for v2 are not documented. Our budgets are guesses
+  sized to the Demo. A 429 pauses every limited call; it is not avoided.
+- The webhook sender's location is not documented; the JP/KR geo restriction
+  may refuse deliveries. Recovery then relies on reconciliation alone, which
+  works but is slower (first check 2 to 3 minutes after the payment starts,
+  then 3, 6, 12 ... minutes apart).
+- The webhook token is a static shared secret with no signature or documented
+  rotation. If it leaks, a forged delivery can only prompt a lookup, because
+  every event is confirmed with `GET /v2/events/{id}`; it costs lookup budget.
+- During the nightly and weekend stop, PAY.JP's three retries (about 9 minutes)
+  are lost. Reconciliation finds those payments after the next start.
+- A Valkey outage refuses every limited call (customers see "check later").
+  This is deliberate; it never becomes unlimited calls.
+- Valkey is per host on the Demo (a sidecar persisting nothing). Budgets and
+  PAY.JP's 429 pause are per host and restart from zero on a task restart or a
+  Spot / On-Demand switch; during an overlap of two hosts, up to twice the
+  totals can reach PAY.JP. The database claims keep each item to one worker
+  regardless. Decided on 2026-12-13: no ElastiCache or other shared store for
+  the budget; this risk is accepted, and PAY.JP's own 429 stays the outer
+  limit.
+- After a drain and the switch to the mock, paid PAY.JP orders can be
+  refunded only after PAY.JP is switched back on (section 6).

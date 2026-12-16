@@ -6,8 +6,21 @@ body:
     attributes:
       value: |
         既存の Issue を検索し、同じ事象の場合は既存の Issue に追記してください。
-        この Issue は公開されます。ログや画像に含まれる認証情報（パスワード、トークン、Secret、アクセスキー）、個人情報、AWS アカウント ID やインスタンス ID などの内部識別子はマスキングしてください。環境変数の一覧や Terraform State は添付しないでください。
+        この Issue は公開されます。ログや画像に含まれる認証情報（パスワード、Access Token・Refresh Token・JWT、Cookie とセッション、API の Secret Key、PAY.JP の client_secret、Webhook Token、Idempotency-Key、アクセスキー）、カード番号と CVC、個人情報、AWS アカウント ID やインスタンス ID などの内部識別子はマスキングしてください。環境変数の一覧や Terraform State は添付しないでください。
+        画面で確認できる問題は、文章だけでなく実際の画面のスクリーンショットを添付してください。画像は入力欄に貼り付けると GitHub に添付されます。実際に取得していない画面や実行結果は添付しないでください。
         脆弱性が疑われる場合は、この Issue に詳細を書かず、[SECURITY.md](https://github.com/nagi4757/ec-portfolio/blob/main/SECURITY.md) の手順に従ってください。
+  - type: textarea
+    id: summary
+    attributes:
+      label: 概要
+      description: 何が起きているか、何を求めるかを 1〜3 文で記載してください。
+    validations:
+      required: true
+  - type: textarea
+    id: background
+    attributes:
+      label: 背景・発見経緯
+      description: どの作業や観測で見つけたかを記載してください。
   - type: textarea
     id: observed
     attributes:
@@ -30,8 +43,8 @@ body:
   - type: textarea
     id: evidence
     attributes:
-      label: 根拠・関連リンク
-      description: 公開できる範囲で、マスキング済みの観測結果、関連 Issue・PR・コミット・CI へのリンクを記載してください。
+      label: スクリーンショット・検証エビデンス
+      description: 現在の画面や動作のスクリーンショット、計測値、ログや CI の URL をマスキングしたうえで記載してください。画面のない改善では、図（Mermaid）や比較表でもかまいません。
   - type: textarea
     id: completion
     attributes:
@@ -39,3 +52,8 @@ body:
       description: 解決を判断できる結果を記載してください。解決時は変更内容、検証結果と根拠を追記し、未達の項目は継続して追跡します。
     validations:
       required: true
+  - type: textarea
+    id: related
+    attributes:
+      label: 関連 PR・Issue
+      description: 関連する PR、Issue、コミットを記載してください。
