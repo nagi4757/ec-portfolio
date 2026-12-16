@@ -310,7 +310,7 @@ docs              아키텍처 설계, ADR, 구성도
 
 ### 계획
 
-- 실제 결제 provider adapter 도입. 현재는 mock gateway이며, 같은 idempotency key의 replay 보장이나 provider status lookup 중 하나를 도입 전에 확인해야 합니다
+- 실제 결제 provider adapter 도입. 현재는 mock gateway입니다. PAY.JP API v2 공식 문서로 확인한 결과, 같은 idempotency key의 replay는 24시간까지만 보장되고 결제는 브라우저의 confirm(3D 시큐어 포함)에서 이루어지므로, 기존 charge를 교체하는 대신 Payment Flow의 status lookup에 기반한 2단계 checkout으로 구현할 방침입니다([ADR-004](adr/ADR-004-payjp-v2-payment-provider.md). 방침은 승인됐고, 전제로 하는 API 동작은 test mode에서 확인했습니다. 구현은 단계별 PR로 main에 Merge하는 중이며, provider 기본값은 mock 그대로이고 Demo도 mock gateway 그대로입니다)
 - Valkey 영속화 방침 재검토. 현재 sidecar는 영속화하지 않으므로 host 교체와 야간 정지 시 장바구니 내용이 사라집니다(Demo로서 허용한 제약)
 - EIP가 연결되지 않은 시간의 단축(향후 개선 과제로 보류)
 
@@ -327,6 +327,7 @@ docs              아키텍처 설계, ADR, 구성도
 - [ADR-001](adr/ADR-001-cost-optimized-demo-aws.md) — 초기 단일 EC2 구성에서 ALB / ECS / NAT Gateway를 채택하지 않은 판단(ECS는 이후 EC2 Spot 위에서 채택. 영어)
 - [ADR-002](adr/ADR-002-cognito-authentication.md) — Amazon Cognito 인증 전환 설계(내부 ID 유지, 관리자 권한의 3가지 조건, 토큰 검증과 보관, 회원가입과 계정 복구, 전환과 롤백. 영어)
 - [ADR-003](adr/ADR-003-cognito-account-management.md) — 이메일 주소 변경과 비밀번호 변경 방식의 비교와 권장안(제안 단계, #145. 영어)
+- [ADR-004](adr/ADR-004-payjp-v2-payment-provider.md) — PAY.JP API v2의 멱등성과 status lookup 계약 확인, Payment Flow 기반 결제 설계(방침 승인, test mode 확인 완료. 구현은 단계별로 Merge 중이며 Demo는 mock gateway 그대로. 영어)
 - [Phase 5F-3c boot smoke](phase5f3c-boot-smoke.md) — 기동 시 자동 수렴을 실제 환경에서 확인한 기록(영어)
 - [Cognito rollout](cognito-rollout.md) — Cognito PR의 Merge 순서와 실제 결과, 설정 전달, User Pool 생성 후 Demo E2E 절차(PR Merge는 2026-12-16 완료. AWS 적용, Demo 배포, Demo E2E는 미실시. flag 활성화 전 조건 포함. 영어)
 - [Access Terraform](../infra/terraform/access/README.md) — Terraform Plan / Apply 권한과 guardrail
