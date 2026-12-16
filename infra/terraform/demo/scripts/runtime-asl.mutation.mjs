@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // Offline mutations execute real generated JSONata and the strict fixture's atomic DynamoDB condition interpreter.
 import assert from 'node:assert/strict';
-import {bootingOd,odRunningEvent,proofRequested,failbackChild,failbackInput,odStopRequested,failbackParent,failbackParentInput,readDoc,fixture,transform,evaluate,contract,vars,replay,caughtResponseLossFixture,notReady,readyResult,hostFailure,prepareFixture,prepareInput,sent,afterFirstRead,raceSpot,raceFixture,guardSignal,guardPromote,foreignLease,QUIESCE,orphanFixture,reconcile,awsWrites,crossedClose,failingRun,racingPrepares,closeFixture,closeInput,runClose,closing,lostResponse,handoff,odHeldClose,closeHandoff,handoffDecisions,LEASE_HANDOFF,RDS_START_PENDING,rdsStart,rdsPolls,recoveredPromotion,spotRecovered,readers,readerRun,guardNotice,preparesSent,peerFixture,guardPrepare,lateDuplicate,preparing,withHook,interruptedSpot,odStateEvent,guardHealth,failingRefresh,promoteOdChild,promoteOdInput,staleEniError,accessDeniedError,ec2Cause,SPOT_ENI,unheldOd,unheldOdAt,adoptRun,adoptRequested,failbackReady} from './runtime-asl.test.mjs';
+import {launchDocs,noon1210,failuresOnly,churn,graceFixture,superviseNow,launchRun,odActiveAt,jst,LAUNCH_DAY,scaledIn,resumedSpot,racing,racingTick,raceWhile,unobserved} from './runtime-asl.test.mjs';
+import {bootingOd,odRunningEvent,proofRequested,failbackChild,failbackInput,odStopRequested,failbackParent,failbackParentInput,readDoc,fixture,transform,evaluate,contract,vars,replay,caughtResponseLossFixture,notReady,readyResult,hostFailure,prepareFixture,prepareInput,sent,afterFirstRead,raceSpot,raceFixture,guardSignal,guardPromote,foreignLease,QUIESCE,orphanFixture,reconcile,awsWrites,crossedClose,failingRun,racingPrepares,closeFixture,closeInput,runClose,closing,lostResponse,handoff,odHeldClose,closeHandoff,handoffDecisions,LEASE_HANDOFF,RDS_START_PENDING,rdsStart,rdsPolls,recoveredPromotion,spotRecovered,readers,readerRun,guardNotice,preparesSent,peerFixture,guardPrepare,lateDuplicate,preparing,withHook,interruptedSpot,odStateEvent,guardHealth,failingRefresh,promoteOdChild,promoteOdInput,staleEniError,accessDeniedError,ec2Cause,SPOT_ENI,unheldOd,unheldOdAt,adoptRun,adoptRequested,failbackReady,supersededRefresh,cancelCause} from './runtime-asl.test.mjs';
 const fixed=Date.parse('2026-10-21T09:00:00.000Z'),SPOT='i-00000000000000002';
 const owner='arn:aws:states:ap-northeast-1:111111111111:execution:MOCK:test',token='MOCK-token',until=fixed+8880000;
 const names=['day-open','ready-check','day-close','origin-guard','od-standby'];
@@ -64,7 +65,7 @@ async function behavioral(label,name,factory,input,edit,safety){
 }
 await behavioral('close-duplicate','day-close',()=>{const m=fixture({mode:md('off')});m.store.set('run#day-close#manual-behavior',{pk:{S:'run#day-close#manual-behavior'}});return m},req({rdsStop:'self',parkEip:'od'}),doc=>{const tx=doc.States.CloseMode.Arguments.TransactItems;tx.splice(tx.findIndex(x=>x.ConditionCheck?.Key.pk.S.includes('run#day-close')),1)},async(r,m,mut)=>{assert.equal(m.store.get('mode').state.S,mut?'degraded':'off');assert.equal(m.writes.length>0,mut)});
 await behavioral('failure-hotloop','od-standby',()=>fixture({mode:md(),holder:'',failAt:'SetDesiredSha',midHook:async(st,m)=>{if(st==='MarkDegraded')m.store.get('mode').enabled.BOOL=false}}),req({action:'prepare'}),doc=>{doc.States.MarkDegraded.Catch[0].Next='Failure'},async(r,m,mut)=>assert.equal(r.status,mut?'LIMIT':'FAIL'));
-await behavioral('cooldown-reip','od-standby',()=>fixture({mode:md('od-active'),odState:'running',holder:vars.od_instance_id,desired:1,spots:[SPOT],spotNoPublic:true,day:{pk:{S:'day#2026-10-21'},odDeadline:{N:String(fixed+7200000)},launchWindowStart:{N:String(fixed-1000)},launchCount:{N:'3'},abandonCount:{N:'0'}}}),req({action:'supervise'}),doc=>{doc.States.CooldownReIpGate.Choices[0].Condition='{% true %}'},async(r,m,mut)=>assert.equal(m.writes.some(x=>x.operation==='setDesiredCapacity'),mut));
+await behavioral('cooldown-reip','od-standby',()=>fixture({mode:md('od-active'),odState:'running',holder:vars.od_instance_id,desired:1,spots:[SPOT],spotNoPublic:true,spotLaunchAt:fixed-3600000,day:{pk:{S:'day#2026-10-21'},odDeadline:{N:String(fixed+7200000)},launchWindowStart:{N:String(fixed-1000)},launchCount:{N:'3'},abandonCount:{N:'0'},launchFailures:{N:'3'}}}),req({action:'supervise'}),doc=>{doc.States.CooldownReIpGate.Choices[0].Condition='{% true %}'},async(r,m,mut)=>assert.equal(m.writes.some(x=>x.operation==='setDesiredCapacity'),mut));
 await behavioral('ready-ttl','ready-check',()=>{const stamp=ready(SPOT);stamp.validUntil.N=String(fixed-1);return fixture({mode:md(),spots:[SPOT],desired:1,holder:SPOT,ready:{[SPOT]:stamp}})},req(),doc=>{const st=doc.States.ReadyChoice.Choices[0];st.Condition=st.Condition.replace('$number($ready.validUntil.N)>$millis()','true')},async(r,m,mut)=>assert.equal(r.status,mut?'PASS':'FAIL'));
 await behavioral('holder-event-only','od-standby',()=>{const m=md();m.scope.S='production';delete m.armedUntil;return fixture({mode:m,desired:1,spots:[SPOT],holder:SPOT})},{trigger:'event',scheduledTime:new Date(fixed).toISOString(),event:{id:'MOCK-event-0001',source:'aws.ec2','detail-type':'EC2 Spot Instance Interruption Warning',detail:{'instance-id':'i-99999999999999999'}}},doc=>{doc.States.PrepareGate.Choices[0].Condition='{% true %}'},async(r,m,mut)=>assert.equal(m.writes.some(x=>x.operation==='startInstances'),mut));
 await behavioral('first-inservice-settle','od-standby',()=>fixture({mode:md('od-active'),odState:'running',odPublic:true,holder:vars.od_instance_id,spots:[SPOT],desired:1,day:{pk:{S:'day#2026-10-21'},odDeadline:{N:String(fixed+7200000)},odStartedAt:{N:String(fixed-3600001)},starts:{N:'1'},failbacks:{N:'0'}},instanceRecord:{pk:{S:'instance#'+SPOT},firstInServiceAt:{N:String(fixed-1000)}}}),req({action:'supervise'}),doc=>{const st=doc.States.FailbackIdentity.Choices[0];st.Condition=st.Condition.replace('$millis()-$number($failbackRecord.firstInServiceAt.N)>=900000','true')},async(r,m,mut)=>assert.equal(m.writes.some(x=>x.operation==='startExecution'&&JSON.parse(x.args.Input).intent==='failback'),mut));
@@ -438,5 +439,106 @@ await behavioral('approval-reset-no-write','origin-guard',()=>fixture({mode:md()
   ({guard})=>{for(const[st,d]of[[guard.States.Reconcile.Choices[0],'$tickDay'],[guard.States.OrphanRecheck.Choices[0],'$orphanDay']])swap(st,`$max([$number(${d}.odStartedAt.N), $exists(${d}.adoptedAt.N) ? $number(${d}.adoptedAt.N) : 0])`,`$number(${d}.odStartedAt.N)`)});
  // starts<3: no failback once the day's starts are spent.
  await p0p1('failback-after-starts-spent',async({standby})=>{const m=failbackReady(3);await replay(standby,m,failbackParentInput(),2000);return m.trace.includes('SelectFailback')},({standby})=>swap(standby.States.Supervision.Choices.find(c=>c.Next==='SelectFailback'),' and ($not($exists($day.starts.N)) or $number($day.starts.N)<3)',''));
+}
+// 2026-12-10 (#152, the refresh-superseded tests in runtime-asl.test.mjs). Each guard of the path that only the path has,
+// removed or widened alone, must let a refresh that has to fail end refresh-superseded; the unmutated control keeps it failed.
+// The arming, approval, maintenance, lease, writeUntil and redrive checks of SupersededChoice are repeated by the fenced
+// release, which refuses them on its own, so removing one of them alone still ends Failed and is not a mutant here.
+{
+ const od=vars.od_instance_id;
+ const pb=async(label,make,edit,broken)=>{const run=async doc=>{const m=make();const r=await replay(doc,m,guardHealth(),1500);return {r,m}};
+  assert.equal(broken(await run(readDoc('od-standby'))),false,label+': the control keeps the property');controls++;
+  const doc=readDoc('od-standby');edit(doc.States);assert.equal(broken(await run(doc)),true,label+': the mutant breaks it');killed++;byType['superseded-'+label]=1};
+ const ends=({r,m})=>r.status==='PASS'&&m.trace.at(-1)==='RefreshSuperseded';
+ const swap=(st,from,to)=>{const c=st.Choices[0];assert.ok(c.Condition.includes(from),'mutant text present: '+from);c.Condition=c.Condition.split(from).join(to)};
+ const scripted=reasons=>()=>{const m=supersededRefresh();m.o.failures={RecordHealthFailure:[0,1,2].map(()=>({error:'DynamoDb.TransactionCanceledException',cause:cancelCause(reasons)}))};return m};
+ const sig=f=>`($exists($supersedeRecord.${f}.N) and $number($supersedeRecord.${f}.N)<=$millis() and $millis()-$number($supersedeRecord.${f}.N)<600000)`;
+ const moved=(state,holder)=>()=>supersededRefresh(undefined,x=>{x.store.get('mode').state.S='failover-prep';x.store.set('day#2026-10-21',{pk:{S:'day#2026-10-21'},odStartedAt:{N:String(x.now)},odDeadline:{N:String(x.now+7200000)},starts:{N:'1'}});if(state)x.store.get('mode').state.S=state;if(holder!==undefined)x.o.holder=holder});
+ await pb('classify-any-cancellation',scripted(['None','TransactionConflict','None','None']),s=>{s.ClassifyRefreshConflict.Choices[0].Condition='{% true %}'},ends);
+ await pb('classify-any-reasons',scripted(['ConditionalCheckFailed','ConditionalCheckFailed','None','None']),s=>swap(s.ClassifyRefreshConflict,'\\[None, ConditionalCheckFailed, None, None\\]','\\[[A-Za-z, ]+\\]'),ends);
+ await pb('mode-degraded',moved('degraded'),s=>swap(s.SupersededChoice,"$supersedeMode.state.S in ['failover-prep','od-active']","$supersedeMode.state.S in ['failover-prep','od-active','degraded']"),ends);
+ await pb('no-notice',()=>{const m=supersededRefresh(null);m.store.get('instance#'+raceSpot).asg={S:vars.asg_name};return m},s=>swap(s.SupersededChoice,`(${sig('interruptionAt')} or ${sig('terminatingAt')})`,'true'),ends);
+ await pb('notice-stale',()=>supersededRefresh({at:Date.parse('2026-10-21T09:00:00.000Z')-600000}),s=>swap(s.SupersededChoice,'$millis()-$number($supersedeRecord.interruptionAt.N)<600000','true'),ends);
+ await pb('notice-future',()=>supersededRefresh({at:Date.parse('2026-10-21T09:00:00.000Z')+60000}),s=>swap(s.SupersededChoice,'$number($supersedeRecord.interruptionAt.N)<=$millis()','true'),ends);
+ await pb('record-any-group',()=>{const m=supersededRefresh();m.store.get('instance#'+raceSpot).asg.S='ec-portfolio-demo-other';return m},s=>swap(s.SupersededChoice,"$supersedeRecord.asg.S='"+vars.asg_name+"' and ",''),ends);
+ await pb('holder-any',moved(undefined,'i-0000000000000000f'),s=>swap(s.SupersededChoice,"$supersedeHolder in [$target,'"+od+"']",'true'),ends);
+ await pb('holder-unassociated',moved(undefined,''),s=>swap(s.SupersededChoice,"$supersedeHolder in [$target,'"+od+"']","$supersedeHolder in [$target,'"+od+"','']"),ends);
+ await pb('skips-release',()=>supersededRefresh(),s=>{s.SupersededChoice.Choices[0].Next='RefreshSuperseded'},({m})=>m.store.has('lock#runtime'));
+ await pb('records-the-failure',()=>supersededRefresh(),s=>{s.SupersededChoice.Choices[0].Next='RecordHealthFailure';s.RecordHealthFailure.Arguments.TransactItems[1]=s.ReleaseRefreshSuperseded.Arguments.TransactItems[1]},({m})=>m.store.get('instance#'+raceSpot).healthFailures.N!=='0');
+ await pb('no-retry',()=>supersededRefresh(),s=>{delete s.RecordHealthFailure.Retry},({m})=>m.calls.filter(x=>x.state==='RecordHealthFailure').length!==3);
+}
+// #154: each new condition of the launch loop breaker, mutated in the generated ASL, changes a replayed outcome.
+{
+ const day=m=>m.store.get(LAUNCH_DAY)??{},num=(m,k)=>Number(day(m)[k]?.N);
+ async function lm(label,run,edit,bad){const a=launchDocs();assert.equal(await bad(await run(a)),false,label+' control');controls++;
+  const b=launchDocs();edit(b);assert.equal(await bad(await run(b)),true,label+' mutant');killed++;byType['launch-'+label]=1}
+ const cut=(text,part,to)=>{assert.ok(text.includes(part),part);return text.split(part).join(to)};
+ const tally=(part,to)=>d=>{const a=d.guard.States.LaunchTally.Assign;a.launchTally=cut(a.launchTally,part,to)};
+ const when=(next,part,to='true')=>d=>{const c=d.standby.States.Supervision.Choices.find(x=>x.Next===next);c.Condition=cut(c.Condition,part,to)};
+ const dayUpdate=(d,state)=>d.standby.States[state].Arguments.TransactItems.map(x=>x.Update).find(x=>x?.Key.pk.S==='{% $dayKey %}');
+ const resetWithout=part=>d=>{const u=dayUpdate(d,'ResetCooldown');u.UpdateExpression=cut(u.UpdateExpression,part,'')};
+ const grace=(over={})=>async d=>{const m=graceFixture({inServiceFor:1200000,...over});if(over.record&&'firstInServiceAt' in over.record)delete m.store.get('instance#'+SPOT).firstInServiceAt;await superviseNow(m,d.standby);return m};
+ const kept=m=>m.o.desired===1&&!m.trace.includes('CooldownPath');
+ // The tally (origin-guard LaunchTally).
+ await lm('success-resets',d=>noon1210(d),tally('[$>$since]',''),r=>r.recorded.launchFailures.N!=='0');
+ await lm('failure-keeps-since',d=>failuresOnly(d,{ticks:['12:30:05']}),tally("$failed ? $n($d.launchFailuresSince) : $max([$n($d.launchFailuresSince), $t])","$max([$n($d.launchFailuresSince), $t])"),r=>!scaledIn(r.ticks['12:30:05']));
+ await lm('since-is-latest-success',async d=>{const m=odActiveAt(jst('12:08:00'));await launchRun(m,jst('12:09:03'),true,{doc:d.guard,processedAt:jst('12:09:05')});await launchRun(m,jst('12:09:01'),true,{doc:d.guard,processedAt:jst('12:09:06')});await launchRun(m,jst('12:09:02'),false,{doc:d.guard,processedAt:jst('12:09:07')});return m},
+  tally("$max([$n($d.launchFailuresSince), $t])","$t"),m=>day(m).launchFailures.N!=='0');
+ await lm('window-drops-failures',async d=>{const m=odActiveAt(jst('13:20:00'),{day:{launchWindowStart:{N:String(jst('12:08:40'))},launchCount:{N:'9'},abandonCount:{N:'0'},launchFailures:{N:'2'},launchFailureTimes:{S:jst('12:09:00')+','+jst('12:10:00')}}});await launchRun(m,jst('13:20:00'),false,{doc:d.guard});return m},
+  tally("$current ? $append([], $split($d.launchFailureTimes.S, ',')[$!=''].$number($)) : []","$append([], $split($d.launchFailureTimes.S, ',')[$!=''].$number($))"),m=>day(m).launchFailures.N!=='1');
+ await lm('event-time-cap',async d=>{const m=odActiveAt(jst('12:08:00'));await launchRun(m,jst('12:09:30'),false,{doc:d.guard,processedAt:jst('12:09:00')});return m},tally('$min([$toMillis($request.scheduledTime), $now])','$toMillis($request.scheduledTime)'),m=>num(m,'lastLaunchEventAt')!==jst('12:09:00'));
+ await lm('newest-ten',async d=>{const m=odActiveAt(jst('12:08:00'));for(let i=0;i<12;i++)await launchRun(m,jst('12:09:00')+i*10000,false,{doc:d.guard});return m},tally('$count($times)>10 ? $times[[$count($times)-10..$count($times)-1]] : $times','$times'),m=>day(m).launchFailures.N!=='10');
+ await lm('last-failure-only-on-failure',async d=>{const m=odActiveAt(jst('12:08:00'));for(const t of ['12:08:39','12:09:25'])await launchRun(m,jst(t),false,{doc:d.guard,abandon:true});m.o.spots=[SPOT];await launchRun(m,jst('12:12:00'),true,{doc:d.guard});return m},
+  tally("$failed ? $max([$n($d.lastLaunchFailureAt), $t]) : $n($d.lastLaunchFailureAt)","$max([$n($d.lastLaunchFailureAt), $t])"),m=>num(m,'lastLaunchFailureAt')!==jst('12:09:25'));
+ // A: the cooldown conditions (od-standby Supervision -> CooldownPath).
+ await lm('cooldown-on-failures',d=>failuresOnly(d,{ticks:['12:30:05']}),when('CooldownPath','($exists($day.launchFailures.N) and $number($day.launchFailures.N)>=3)','false'),r=>!scaledIn(r.ticks['12:30:05']));
+ await lm('cooldown-on-abandon',d=>failuresOnly(d,{times:['12:08:39','12:09:25'],ticks:['12:30:05'],abandon:true}),when('CooldownPath','($exists($day.abandonCount.N) and $number($day.abandonCount.N)>=2)','false'),r=>!scaledIn(r.ticks['12:30:05']));
+ await lm('cooldown-on-churn',d=>churn(d),when('CooldownPath','($exists($day.launchSuccesses.N) and $number($day.launchSuccesses.N)>=3)','false'),r=>!scaledIn(r.tick));
+ // B: the readiness grace. Its odDeadline clause is not mutated: BootstrapStop is evaluated first and stops OD at the deadline.
+ await lm('grace',grace({inServiceFor:2999999}),when('CooldownPath','$millis()-$since<3000000','false'),m=>!kept(m));
+ await lm('grace-length',grace({inServiceFor:3000000}),when('CooldownPath','<3000000','<6000000'),m=>kept(m));
+ await lm('grace-candidate-read',grace({inServiceFor:2999999}),d=>{const k=d.standby.States.ReadCandidateRecord.Arguments.Key.pk;k.S="{% 'instance#none' %}"},m=>!kept(m));
+ for(const[label,over,part]of [
+  ['starts',{starts:3},'($not($exists($day.starts.N)) or $number($day.starts.N)<3)'],['failbacks',{failbacks:2},'($not($exists($day.failbacks.N)) or $number($day.failbacks.N)<2)'],
+  ['ban',{day:{failbackBanUntil:{N:String(fixed+1)}}},'($not($exists($day.failbackBanUntil.N)) or $number($day.failbackBanUntil.N)<=$millis())'],
+  ['interruption',{record:{interruptionAt:{N:String(fixed-60000)}}},'$not($exists($candidateRecord.interruptionAt))'],['terminating',{record:{terminatingAt:{N:String(fixed-60000)}}},'$not($exists($candidateRecord.terminatingAt))'],
+  ['rebalance',{record:{rebalanceAt:{N:String(fixed-1800000)}}},'($not($exists($candidateRecord.rebalanceAt.N)) or $millis()-$number($candidateRecord.rebalanceAt.N)>1800000)'],
+  ['hold',{hold:true},'$hold=false'],['21:00',{now:jst('21:00:00')},"$fromMillis($millis(),'[H01]:[m01]','+0900')<'21:00'"],
+  ['spot-profile',{badSpotProfile:true},"$i.IamInstanceProfile.Arn='"+vars.spot_instance_profile_arn+"'"]])
+  await lm('grace-'+label,grace(over),when('CooldownPath',part),m=>!m.trace.includes('CooldownPath'));
+ // C: no resume when a failback is impossible (Supervision -> ResumePath).
+ for(const[label,opts,part]of [['starts',{starts:3},'($not($exists($day.starts.N)) or $number($day.starts.N)<3)'],['failbacks',{failbacks:2},'($not($exists($day.failbacks.N)) or $number($day.failbacks.N)<2)'],
+  ['ban',{day:{failbackBanUntil:{N:String(jst('15:00:00'))}}},'($not($exists($day.failbackBanUntil.N)) or $number($day.failbackBanUntil.N)<=$millis())']])
+  await lm('resume-'+label,d=>failuresOnly(d,{ticks:['12:30:05','13:30:05','14:30:05'],...opts}),when('ResumePath',part),r=>Object.values(r.ticks).some(resumedSpot));
+ // D3: 60 minutes after the last real failure, not after the recording run.
+ await lm('d3',d=>failuresOnly(d,{ticks:['12:30:05','13:30:05'],stepMs:200}),d=>{dayUpdate(d,'RecordCooldown').ExpressionAttributeValues[':until']={N:'{% $string($millis()+3600000) %}'}},r=>!resumedSpot(r.ticks['13:30:05']));
+ // ResetCooldown clears what the new conditions read.
+ const resume=({day:extra={},late}={})=>async d=>{const m=odActiveAt(fixed,{desired:0,day:{cooldownUntil:{N:String(fixed-1)},launchWindowStart:{N:String(fixed-1000)},launchFailures:{N:'5'},launchFailureTimes:{S:'1,2,3,4,5'},launchSuccesses:{N:'3'},...extra}});
+  await superviseNow(m,d.standby,'resume');if(late){await launchRun(m,fixed-30000,false,{doc:d.guard,processedAt:fixed+10000});return m}m.now=fixed+1800000;await superviseNow(m,d.standby,'after-resume');return m};
+ await lm('reset-failures',resume(),resetWithout('launchFailures=:zero, '),m=>m.o.desired===0);
+ await lm('reset-successes',resume({day:{launchFailures:{N:'0'}}}),resetWithout(', launchSuccesses=:zero'),m=>m.o.desired===0);
+ await lm('reset-since',resume({late:true}),resetWithout('launchFailuresSince=:now, '),m=>day(m).launchFailures.N!=='0');
+ // R1/R2: the grace of a Spot no tick has observed yet, and the same condition again on reads under the lease.
+ const since='$exists($candidateRecord.firstInServiceAt.N) ? $number($candidateRecord.firstInServiceAt.N) : $toMillis($i.LaunchTime)';
+ const unseen=launchedFor=>async d=>{const m=unobserved(launchedFor);await superviseNow(m,d.standby);return m};
+ const recheck=(part,to)=>d=>{const c=d.standby.States.CooldownRecheck.Choices[0];c.Condition=cut(c.Condition,part,to)};
+ const cooled=m=>m.trace.includes('CooldownPath');
+ await lm('unobserved-grace',unseen(1200000),when('CooldownPath',since,'$number($candidateRecord.firstInServiceAt.N)'),cooled);
+ await lm('unobserved-no-record',unseen(1200000),when('CooldownPath',' or $not($exists($candidateRecord.pk))',''),cooled);
+ await lm('unobserved-bound',unseen(3000000),when('CooldownPath','$toMillis($i.LaunchTime)','$millis()'),m=>!cooled(m));
+ await lm('observed-first',grace({inServiceFor:2999999}),when('CooldownPath',since,'$toMillis($i.LaunchTime)'),m=>!kept(m));
+ await lm('r1',async d=>{const m=await racing(d);return racingTick(m,d,{between:x=>{x.o.spotNeverReady=false}})},when('CooldownPath',since,'$number($candidateRecord.firstInServiceAt.N)'),x=>x.trace.includes('CooldownPath'));
+ await lm('recheck',d=>raceWhile('tallied',d),d=>{d.standby.States.CooldownRecheck.Choices[0].Condition='{% true %}'},scaledIn);
+ await lm('recheck-day',d=>raceWhile('tallied-interrupted',d),recheck('$coolDay','$day'),scaledIn);
+ await lm('recheck-group',d=>raceWhile('in-service',d),d=>{recheck('$coolGroup','$group')(d);recheck('$coolInstances','$instances')(d)},scaledIn);
+ await lm('recheck-record',d=>raceWhile('interrupted',d),recheck('$coolRecord','$candidateRecord'),x=>!scaledIn(x));
+ await lm('recheck-record-key',d=>raceWhile('interrupted',d),d=>{d.standby.States.ReadCooldownRecord.Arguments.Key.pk.S="{% 'instance#none' %}"},x=>!scaledIn(x));
+ await lm('recheck-hold',d=>raceWhile('hold',d),recheck('$coolHold','$hold'),x=>!scaledIn(x));
+ await lm('recheck-mode',d=>raceWhile('degraded',d),recheck('$coolMode','$mode'),x=>x.s.status!=='PASS');
+ await lm('cooldown-end-lease-day',d=>raceWhile('fourth-failure',d),d=>{const u=dayUpdate(d,'RecordCooldown').ExpressionAttributeValues[':until'];u.N=cut(u.N,'$coolDay','$day')},x=>num(x.m,'cooldownUntil')!==jst('12:30:09')+3600000);
+ await lm('superseded-releases',d=>raceWhile('tallied',d),d=>{d.standby.States.ReleaseCooldownSuperseded={Type:'Pass',Next:'CooldownSuperseded'}},x=>x.m.store.has('lock#runtime'));
+ await lm('superseded-succeeds',d=>raceWhile('tallied',d),d=>{d.standby.States.CooldownRecheck.Default='Failure'},x=>x.s.status!=='PASS');
+ await lm('candidate-read-fails-closed',async d=>{const m=unobserved(1200000);m.o.failAt='ReadCandidateRecord';return superviseNow(m,d.standby)},d=>{d.standby.States.ReadCandidateRecord.Catch[0].Next='ActionChoice'},r=>r.status==='PASS');
+ await lm('cooldown-read-fails-closed',async d=>{const m=await racing(d);m.o.failAt='ReadCooldownRecord';return racingTick(m,d)},d=>{d.standby.States.ReadCooldownRecord.Catch[0].Next='ReleaseCooldownSuperseded'},x=>x.s.status==='PASS');
 }
 console.log('RESULT: ASL MUTATION PASS '+killed+'/'+killed+' killed; unmutated controls='+controls+'; '+JSON.stringify(byType)+'; real AWS calls=0');

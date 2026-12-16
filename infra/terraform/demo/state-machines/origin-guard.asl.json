@@ -3919,7 +3919,7 @@
         },
         "ConsistentRead": true
       },
-      "Next": "RecordLaunchDay",
+      "Next": "LaunchTally",
       "Retry": [
         {
           "ErrorEquals": [
@@ -3942,6 +3942,13 @@
           "Next": "Failure"
         }
       ]
+    },
+    "LaunchTally": {
+      "Type": "Pass",
+      "Assign": {
+        "launchTally": "{% ($d:=$launchDay; $now:=$millis(); $n:=function($a){$exists($a.N) ? $number($a.N) : 0}; $t:=$min([$toMillis($request.scheduledTime), $now]); $current:=$exists($d.launchWindowStart.N) and $number($d.launchWindowStart.N)>$now-3600000; $failed:=$event.\"detail-type\"='EC2 Instance Launch Unsuccessful'; $abandon:=$failed and $contains($lowercase(($exists($event.detail.StatusMessage) ? $string($event.detail.StatusMessage) : '') & ' ' & ($exists($event.detail.Cause) ? $string($event.detail.Cause) : '')),'abandon'); $since:=$failed ? $n($d.launchFailuresSince) : $max([$n($d.launchFailuresSince), $t]); $kept:=$current ? $append([], $split($d.launchFailureTimes.S, ',')[$!=''].$number($)) : []; $times:=$sort($append([], $append($kept, $failed ? [$t] : [])[$>$since])); $newest:=$count($times)>10 ? $times[[$count($times)-10..$count($times)-1]] : $times; {'window':$current ? $number($d.launchWindowStart.N) : $now, 'count':($current ? $n($d.launchCount) : 0)+1, 'abandon':($current ? $n($d.abandonCount) : 0)+($abandon ? 1 : 0), 'failureTimes':$join($append([], $newest.$string($)), ','), 'failures':$count($newest), 'since':$since, 'successes':($current ? $n($d.launchSuccesses) : 0)+($failed ? 0 : 1), 'lastFailure':$failed ? $max([$n($d.lastLaunchFailureAt), $t]) : $n($d.lastLaunchFailureAt), 'lastEvent':$max([$n($d.lastLaunchEventAt), $t])}) %}"
+      },
+      "Next": "RecordLaunchDay"
     },
     "RecordLaunchDay": {
       "Type": "Task",
@@ -4080,19 +4087,37 @@
                   "S": "{% $dayKey %}"
                 }
               },
-              "UpdateExpression": "SET launchWindowStart=:window, launchCount=:count, abandonCount=:abandon, #ttl=:ttl",
+              "UpdateExpression": "SET launchWindowStart=:window, launchCount=:count, abandonCount=:abandon, launchFailures=:failures, launchFailureTimes=:failureTimes, launchFailuresSince=:since, launchSuccesses=:successes, lastLaunchFailureAt=:lastFailure, lastLaunchEventAt=:lastEvent, #ttl=:ttl",
               "ExpressionAttributeNames": {
                 "#ttl": "ttl"
               },
               "ExpressionAttributeValues": {
                 ":window": {
-                  "N": "{% $string($exists($launchDay.launchWindowStart.N) and $number($launchDay.launchWindowStart.N)>$millis()-3600000 ? $number($launchDay.launchWindowStart.N) : $millis()) %}"
+                  "N": "{% $string($launchTally.window) %}"
                 },
                 ":count": {
-                  "N": "{% $string(($exists($launchDay.launchWindowStart.N) and $number($launchDay.launchWindowStart.N)>$millis()-3600000 ? $number($launchDay.launchCount.N) : 0)+1) %}"
+                  "N": "{% $string($launchTally.count) %}"
                 },
                 ":abandon": {
-                  "N": "{% $string(($exists($launchDay.launchWindowStart.N) and $number($launchDay.launchWindowStart.N)>$millis()-3600000 and $exists($launchDay.abandonCount.N) ? $number($launchDay.abandonCount.N) : 0)+($event.\"detail-type\"='EC2 Instance Launch Unsuccessful' and $contains($lowercase(($exists($event.detail.StatusMessage) ? $string($event.detail.StatusMessage) : '') & ' ' & ($exists($event.detail.Cause) ? $string($event.detail.Cause) : '')),'abandon') ? 1 : 0)) %}"
+                  "N": "{% $string($launchTally.abandon) %}"
+                },
+                ":failures": {
+                  "N": "{% $string($launchTally.failures) %}"
+                },
+                ":failureTimes": {
+                  "S": "{% $launchTally.failureTimes %}"
+                },
+                ":since": {
+                  "N": "{% $string($launchTally.since) %}"
+                },
+                ":successes": {
+                  "N": "{% $string($launchTally.successes) %}"
+                },
+                ":lastFailure": {
+                  "N": "{% $string($launchTally.lastFailure) %}"
+                },
+                ":lastEvent": {
+                  "N": "{% $string($launchTally.lastEvent) %}"
                 },
                 ":ttl": {
                   "N": "{% $string($floor($millis()/1000)+172800) %}"
