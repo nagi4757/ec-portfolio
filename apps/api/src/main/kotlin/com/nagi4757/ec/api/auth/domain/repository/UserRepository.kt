@@ -12,5 +12,6 @@ interface UserRepository {
     fun lockForUpdate(id: Long): Boolean
     fun findByEmail(email: String): User?
     fun create(user: User): Long
+    fun updateEmail(id: Long, email: String)
 }
 

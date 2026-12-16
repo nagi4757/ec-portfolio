@@ -52,6 +52,11 @@ COMPUTED_UNKNOWN = ADDRESSES["PROVIDER_COMPUTED_UNKNOWN"]
 # P3-a creates the control plane inert whatever the source says: a schedule or
 # rule that the reviewed source itself switched on still fails the gate.
 INERT_TYPES = ("aws_scheduler_schedule", "aws_cloudwatch_event_rule")
+# The two capacities the runtime owns (Terraform ignores them after the create). The state keeps the value of the last
+# apply, so a plan made in the other runtime posture refreshes one or both of them (#161). With --runtime-posture, the
+# gate takes out only that drift, in the one direction the posture names; no other drift, field or value is accepted.
+RUNTIME_OWNED = {"aws_autoscaling_group.ecs_spot": "desired_capacity", "aws_ecs_service.api": "desired_count"}
+RUNTIME_POSTURES = {"day": (0, 1), "rest": (1, 0)}
 DEMO_PATH = "infra/terraform/demo"
 # CloudFront takes a viewer certificate only from ACM in us-east-1 (#107), so the
 # Demo root has one more AWS provider configuration. PG0 accepts it only exactly
@@ -260,6 +265,36 @@ P3C3_UNTIL = {"before": {":until": {"N": "{% $string($millis()+3600000) %}"}},
               "after": {":until": {"N": "{% $string(($at:=(($exists($coolDay.launchFailures.N) and $number($coolDay.launchFailures.N)>=3) or ($exists($coolDay.abandonCount.N) and $number($coolDay.abandonCount.N)>=2)) ? $coolDay.lastLaunchFailureAt.N : $coolDay.lastLaunchEventAt.N; ($exists($at) and $number($at)>0 ? $number($at) : $millis())+3600000)) %}"}}}
 P3C3_RESET = {"before": {"UpdateExpression": "SET cooldownUntil=:zero, launchCount=:zero, abandonCount=:zero, launchWindowStart=:now", "ExpressionAttributeValues": {":zero": {"N": "0"}, ":now": {"N": "{% $string($millis()) %}"}}},
               "after": {"UpdateExpression": "SET cooldownUntil=:zero, launchCount=:zero, abandonCount=:zero, launchWindowStart=:now, launchFailures=:zero, launchFailureTimes=:none, launchFailuresSince=:now, launchSuccesses=:zero", "ExpressionAttributeValues": {":zero": {"N": "0"}, ":none": {"S": ""}, ":now": {"N": "{% $string($millis()) %}"}}}}
+# #155 Stage 1: the Spot group draws from two instance types in its one subnet. The template stops requesting Spot
+# itself (a group with a MixedInstancesPolicy refuses one that does) and the group's launch_template block becomes a
+# MixedInstancesPolicy on the same template, all Spot. Both update in place on the state P3-c3 left; nothing else.
+# AWS provider 6.62.0 (internal/service/autoscaling/group.go) keeps the group's launch_template Optional + Computed, so
+# the plan carries the refreshed reference unchanged in after and only mixed_instances_policy changes; the update sends
+# LaunchTemplate only when launch_template changes, and the read after it clears launch_template when AWS returns none.
+SPOTMIX_TEMPLATE, SPOTMIX_GROUP, SPOTMIX_OUTPUT = P3A2_TEMPLATE, P3A2_GROUP, P3A2_OUTPUT
+# The template version the group runs today: P3-a2 made it (P3A2_VERSION + 1), and nothing has changed it since.
+SPOTMIX_VERSION = 5
+SPOTMIX_NAME = "ec-portfolio-demo-ecs-spot"
+SPOTMIX_MARKET = [{"market_type": "spot", "spot_options": []}]
+SPOTMIX_TYPES = ["t3a.medium", "t3.medium"]
+SPOTMIX_DISTRIBUTION = {"on_demand_base_capacity": 0, "on_demand_percentage_above_base_capacity": 0, "spot_allocation_strategy": "price-capacity-optimized"}
+SPOTMIX_POLICY = "/mixed_instances_policy/0/"
+SPOTMIX_SPEC = SPOTMIX_POLICY + "launch_template/0/launch_template_specification/0/"
+SPOTMIX_DIST = SPOTMIX_POLICY + "instances_distribution/0/"
+# Settings the source leaves to AWS. The version is always unknown in the plan (the template's next version); each of
+# the others is unknown, null (provider 6.62.0 plans the new nested block with them null, as the saved plan of
+# 2026-12-15 showed), or the one value AWS gives it for this source.
+SPOTMIX_UNKNOWN = SPOTMIX_SPEC + "version"
+SPOTMIX_COMPUTED = {SPOTMIX_DIST + "on_demand_allocation_strategy": "prioritized", SPOTMIX_DIST + "spot_instance_pools": 0,
+                    SPOTMIX_SPEC + "launch_template_name": SPOTMIX_NAME}
+# Optional settings the source does not set: the plan may show them as null, "" or [].
+SPOTMIX_EMPTY = (None, "", [])
+# The plan is made at rest, after day-close. The state P3-c3 left recorded the daytime posture, so the refresh sees the
+# night value of the two capacities the runtime owns: each may drift once, in that one field, from 1 to 0, and nothing
+# else. This mode alone takes them; the shared allow-list and every other mode are unchanged.
+SPOTMIX_SERVICE = "aws_ecs_service.api"
+SPOTMIX_NIGHT = {SPOTMIX_GROUP: "desired_capacity", SPOTMIX_SERVICE: "desired_count"}
+
 # Cognito (Issue #120): the seven creates of the reviewed cognito.tf and its four outputs, on the converged runtime
 # state. The Apply role can create them only inside the reviewed create window of the Access root, so this mode is the
 # gate of that one saved plan. The contract below is every value the plan knows for each create, exactly, so a setting
@@ -322,8 +357,12 @@ USAGE = ("usage: cold-standby-plan-gate.sh p3a <saved.tfplan> <plan.json> <appro
          "       cold-standby-plan-gate.sh p3c1 <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>\n"
          "       cold-standby-plan-gate.sh p3c2 <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>\n"
          "       cold-standby-plan-gate.sh p3c3 <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>\n"
+         "       cold-standby-plan-gate.sh spot-mixed <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>\n"
          "       cold-standby-plan-gate.sh cognito <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>\n"
-         "       cold-standby-plan-gate.sh verify <saved.tfplan> <saved-plan-sha256> <source-commit>")
+         "       cold-standby-plan-gate.sh verify <saved.tfplan> <saved-plan-sha256> <source-commit>\n"
+         "Every mode but verify also takes --runtime-posture day|rest right after the mode: the posture the plan was made in.\n"
+         "It accepts the drift of the Spot group's desired_capacity and the API service's desired_count toward it (day 0 -> 1,\n"
+         "rest 1 -> 0) and nothing else; without it, every mode judges exactly as before.")
 
 
 class Rejected(Exception):
@@ -1719,6 +1758,149 @@ def validate_p3c3(plan, rendered, grants, read_back, ignores=None):
             "scope": "saved-plan gate only; apply still requires separate approval"}
 
 
+def spotmix_leaf(values, path):
+    """The value at a "/a/0/b" path of the planned values, None when any step is missing."""
+    for step in path.strip("/").split("/"):
+        if isinstance(values, list) and step.isdigit() and int(step) < len(values):
+            values = values[int(step)]
+        elif isinstance(values, dict):
+            values = values.get(step)
+        else:
+            return None
+    return values
+
+
+def spotmix_template(managed, prior):
+    """The template: instance_market_options removed and the next version, nothing else."""
+    resource, change = managed[SPOTMIX_TEMPLATE], managed[SPOTMIX_TEMPLATE]["change"]
+    check(change.get("actions") == ["update"] and not change.get("importing") and not resource.get("previous_address"), "SPOTMIX template update in place")
+    before, after = change.get("before"), change.get("after")
+    check(isinstance(before, dict) and before == prior[SPOTMIX_TEMPLATE].get("values") and isinstance(after, dict), "SPOTMIX template not bound to refreshed state")
+    check(unknown_leaves(change.get("after_unknown")) == {"/latest_version"}, "SPOTMIX template unknown")
+    check(p3a2_changed_keys(before, after) == {"instance_market_options", "latest_version"}, "SPOTMIX template changed fields")
+    check(before.get("latest_version") == SPOTMIX_VERSION and after.get("latest_version") is None, "SPOTMIX template version")
+    check(before.get("instance_market_options") == SPOTMIX_MARKET and after.get("instance_market_options") in SPOTMIX_EMPTY, "SPOTMIX template market")
+    check(before.get("name") == SPOTMIX_NAME, "SPOTMIX template identity")
+
+
+def spotmix_group(managed, prior):
+    """The group: the reviewed MixedInstancesPolicy on the same template, nothing else. The refreshed launch_template
+    reference (version 5 of the template) stays in after exactly as it was: the provider keeps it computed and does not
+    send it. Every setting the policy has is read: two types in the source order, all Spot, no max price, no weights."""
+    resource, change = managed[SPOTMIX_GROUP], managed[SPOTMIX_GROUP]["change"]
+    check(change.get("actions") == ["update"] and not change.get("importing") and not resource.get("previous_address"), "SPOTMIX group update in place")
+    before, after = change.get("before"), change.get("after")
+    check(isinstance(before, dict) and before == prior[SPOTMIX_GROUP].get("values") and isinstance(after, dict), "SPOTMIX group not bound to refreshed state")
+    # At rest, and the update keeps it: the runtime owns the capacity, and this plan neither reads nor sets another.
+    check(before.get("desired_capacity") == 0 and after.get("desired_capacity") == 0, "SPOTMIX group desired")
+    check(p3a2_changed_keys(before, after) == {"mixed_instances_policy"}, "SPOTMIX group changed fields")
+    check((before.get("min_size"), before.get("max_size"), before.get("capacity_rebalance"), before.get("instance_refresh")) == (0, 2, False, []), "SPOTMIX group settings")
+    template = before.get("launch_template")
+    check(isinstance(template, list) and len(template) == 1 and isinstance(template[0], dict) and isinstance(template[0].get("id"), str) and template[0]["id"] != ""
+          and template[0] == {"id": template[0]["id"], "name": SPOTMIX_NAME, "version": str(SPOTMIX_VERSION)}
+          and before.get("mixed_instances_policy") in SPOTMIX_EMPTY and after.get("launch_template") == template, "SPOTMIX group template reference")
+    unknown = unknown_leaves(change.get("after_unknown"))
+    check(SPOTMIX_UNKNOWN in unknown and unknown - {SPOTMIX_UNKNOWN} <= set(SPOTMIX_COMPUTED), "SPOTMIX group unknown")
+    for path, value in SPOTMIX_COMPUTED.items():
+        check(path in unknown or spotmix_leaf(after, path) in (None, value), "SPOTMIX group computed " + path)
+    policy = after.get("mixed_instances_policy")
+    check(isinstance(policy, list) and len(policy) == 1 and isinstance(policy[0], dict) and set(policy[0]) == {"instances_distribution", "launch_template"}, "SPOTMIX policy shape")
+    distribution, launch = policy[0]["instances_distribution"], policy[0]["launch_template"]
+    check(isinstance(distribution, list) and len(distribution) == 1 and isinstance(distribution[0], dict)
+          and {key: distribution[0].get(key) for key in SPOTMIX_DISTRIBUTION} == SPOTMIX_DISTRIBUTION, "SPOTMIX distribution")
+    check(distribution[0].get("spot_max_price") in SPOTMIX_EMPTY and set(distribution[0]) <= set(SPOTMIX_DISTRIBUTION) | {"spot_max_price", "on_demand_allocation_strategy", "spot_instance_pools"},
+          "SPOTMIX distribution extras")
+    check(isinstance(launch, list) and len(launch) == 1 and isinstance(launch[0], dict) and set(launch[0]) == {"launch_template_specification", "override"}, "SPOTMIX launch shape")
+    specification = launch[0]["launch_template_specification"]
+    check(isinstance(specification, list) and len(specification) == 1 and isinstance(specification[0], dict)
+          and specification[0].get("launch_template_id") == template[0]["id"] and specification[0].get("version") is None
+          and set(specification[0]) <= {"launch_template_id", "launch_template_name", "version"}, "SPOTMIX template specification")
+    overrides = launch[0]["override"]
+    check(isinstance(overrides, list) and [entry.get("instance_type") if isinstance(entry, dict) else None for entry in overrides] == SPOTMIX_TYPES, "SPOTMIX instance types")
+    check(all(value in SPOTMIX_EMPTY for entry in overrides for key, value in entry.items() if key != "instance_type"), "SPOTMIX override extras")
+
+
+def spotmix_configuration(plan):
+    """The source the plan was made from: the group sets no top-level launch_template (the provider keeps the refreshed
+    one only because it is computed) and no launch configuration, and its one policy names the template by its id and
+    latest version."""
+    configuration = indexed(plan.get("configuration", {}).get("root_module", {}).get("resources", []), "SPOTMIX configuration")
+    expressions = configuration.get(SPOTMIX_GROUP, {}).get("expressions")
+    check(isinstance(expressions, dict) and "launch_template" not in expressions and "launch_configuration" not in expressions,
+          "SPOTMIX configuration launch_template")
+    policy = expressions.get("mixed_instances_policy")
+    launch = policy[0].get("launch_template") if isinstance(policy, list) and len(policy) == 1 and isinstance(policy[0], dict) else None
+    specification = launch[0].get("launch_template_specification") if isinstance(launch, list) and len(launch) == 1 and isinstance(launch[0], dict) else None
+    check(specification == [{"launch_template_id": {"references": [SPOTMIX_TEMPLATE + ".id", SPOTMIX_TEMPLATE]},
+                             "version": {"references": [SPOTMIX_TEMPLATE + ".latest_version", SPOTMIX_TEMPLATE]}}],
+          "SPOTMIX configuration template specification")
+
+
+def spotmix_night(plan, prior_managed):
+    """The plan without the runtime's night drift of the two capacities, once each drift is checked: one entry per
+    address, an update with no unknown, bound to the refreshed state, exactly that one field from 1 to 0. Then the
+    refreshed state at rest beyond the group: the API service DAEMON at 0, the On-Demand host and RDS stopped. Every
+    other drift is left in the plan for the shared check."""
+    drifts = plan.get("resource_drift", [])
+    night = [drift for drift in drifts if isinstance(drift, dict) and drift.get("address") in SPOTMIX_NIGHT] if isinstance(drifts, list) else []
+    for address, field in SPOTMIX_NIGHT.items():
+        entries = [drift for drift in night if drift.get("address") == address]
+        check(len(entries) <= 1, "SPOTMIX night drift duplicate")
+        for drift in entries:
+            change = drift.get("change", {})
+            before, after = change.get("before"), change.get("after")
+            check(change.get("actions") == ["update"] and not change.get("after_unknown") and not change.get("importing") and not drift.get("previous_address"),
+                  "SPOTMIX night drift action/unknown")
+            check(isinstance(before, dict) and isinstance(after, dict) and after == prior_managed[address].get("values"), "SPOTMIX night drift refreshed binding")
+            check({key for key in set(before) | set(after) if before.get(key) != after.get(key)} == {field} and (before.get(field), after.get(field)) == (1, 0),
+                  "SPOTMIX night drift " + field)
+    service = prior_managed[SPOTMIX_SERVICE].get("values", {})
+    check((service.get("scheduling_strategy"), service.get("desired_count")) == ("DAEMON", 0), "SPOTMIX at rest service")
+    check((prior_managed["aws_instance.demo"].get("values", {}).get("instance_state"), prior_managed["aws_db_instance.demo"].get("values", {}).get("status")) == ("stopped", "stopped"),
+          "SPOTMIX at rest hosts")
+    # Malformed drift is left to the shared check, which refuses it.
+    return {**plan, "resource_drift": [drift for drift in drifts if not any(drift is entry for entry in night)]} if night else plan
+
+
+def validate_spot_mixed(plan, rendered, grants, read_back, ignores=None):
+    """0 add / 2 change / 0 destroy on the state P3-c3 left (#155 Stage 1): the Spot template and group update in place
+    to the reviewed MixedInstancesPolicy. The template version output follows the template; every other resource and
+    output no-op. Made at rest: the runtime's night drift of the two capacities is checked and taken out here, and no other
+    drift beyond the allow-list except the desired image parameter written again with the same SHA."""
+    changes, managed, prior, prior_managed = cutover_common(plan, rendered, grants, "SPOTMIX")
+    actions = {address: value.get("change", {}).get("actions") for address, value in managed.items()}
+    changed = {address for address, action in actions.items() if action != ["no-op"]}
+    check(changed == {SPOTMIX_TEMPLATE, SPOTMIX_GROUP}, "SPOTMIX exact updates")
+    check(set(managed) == set(prior_managed), "SPOTMIX all prior resources represented")
+    for address, resource in prior_managed.items():
+        if address in changed:
+            continue
+        change = managed[address]["change"]
+        check(change.get("before") == change.get("after") == resource.get("values"), "SPOTMIX existing changed " + address)
+        check(not change.get("after_unknown") and not managed[address].get("previous_address") and not change.get("importing"), "SPOTMIX existing unknown/moved")
+    p3c_state(prior_managed, rendered, ignores, "SPOTMIX")
+    spotmix_template(managed, prior)
+    spotmix_group(managed, prior)
+    spotmix_configuration(plan)
+    planned_check(plan, managed, "SPOTMIX")
+    outputs = plan.get("output_changes")
+    version = outputs.get(SPOTMIX_OUTPUT) if isinstance(outputs, dict) else None
+    check(isinstance(version, dict) and version.get("actions") == ["update"] and version.get("before") == SPOTMIX_VERSION and version.get("after_unknown") is True, "SPOTMIX version output")
+    check(all(value.get("actions") == ["no-op"] and value.get("before") == value.get("after") and not value.get("after_unknown")
+              for name, value in outputs.items() if name != SPOTMIX_OUTPUT), "SPOTMIX output changed")
+    others = lambda values: {name: value for name, value in values.items() if name != SPOTMIX_OUTPUT}
+    planned_outputs = plan.get("planned_values", {}).get("outputs", {})
+    check(others(planned_outputs) == others(plan.get("prior_state", {}).get("values", {}).get("outputs", {})) and "value" not in planned_outputs.get(SPOTMIX_OUTPUT, {}),
+          "SPOTMIX output snapshot changed")
+    settled = p3c1_desired(spotmix_night(plan, prior_managed), prior_managed, read_back)
+    drift_check(settled)
+    desired = prior_managed[P3C1_DESIRED]["values"]
+    return {"result": "PASS", "mode": "spot-mixed", "creates": 0, "changes": len(changed), "destroys": 0,
+            "instance_types": SPOTMIX_TYPES, "spot_allocation_strategy": SPOTMIX_DISTRIBUTION["spot_allocation_strategy"],
+            "desired_image_sha": desired["value"], "desired_version": desired["version"],
+            "scope": "saved-plan gate only; apply still requires separate approval"}
+
+
 def cognito_planned(owner):
     """Every value the plan knows for each Cognito create; the unknown ones are COGNITO_COMPUTED and COGNITO_REFERENCES.
     The pool: Essentials tier, deletion protection, email as the sign-in name, self sign-up closed, MFA required with
@@ -1860,14 +2042,46 @@ def source_commit():
     return commit
 
 
-def gate(saved_value, plan_value, approved_account_sha, mode="p3a", read_back=None):
+def runtime_posture(plan, posture):
+    """The plan without the drift of the two capacities the runtime owns, once each is checked against the posture the
+    plan was made in: at most one entry per address, an update with no unknown, import or move, bound to the refreshed
+    state and to a no-op planned change, exactly that one field, from the other posture's value to this one's. A drift of
+    either address that is anything else is refused here. Every other drift is left in the plan for the mode's own
+    check, which still refuses these two addresses. Without a posture the plan is returned as it is."""
+    if posture is None:
+        return plan
+    check(posture in RUNTIME_POSTURES, "POSTURE unknown")
+    drifts = plan.get("resource_drift", [])
+    check(isinstance(drifts, list), "POSTURE drift shape")
+    owned = [drift for drift in drifts if isinstance(drift, dict) and drift.get("address") in RUNTIME_OWNED]
+    prior = indexed(resources(plan.get("prior_state", {}).get("values", {}).get("root_module", {})), "POSTURE prior")
+    changes = indexed(plan.get("resource_changes", []), "POSTURE changes")
+    for address, field in RUNTIME_OWNED.items():
+        entries = [drift for drift in owned if drift.get("address") == address]
+        check(len(entries) <= 1, "POSTURE drift duplicate")
+        for drift in entries:
+            change = drift.get("change", {})
+            check(change.get("actions") == ["update"] and not change.get("after_unknown") and not change.get("importing") and not drift.get("previous_address"),
+                  "POSTURE drift action/unknown")
+            before, after = change.get("before"), change.get("after")
+            planned = changes.get(address, {}).get("change", {})
+            check(isinstance(before, dict) and isinstance(after, dict) and prior.get(address, {}).get("values") == after and
+                  planned.get("actions") == ["no-op"] and planned.get("before") == planned.get("after") == after, "POSTURE drift refreshed no-op binding")
+            changed = {key for key in set(before) | set(after) if before.get(key) != after.get(key)}
+            check(changed == {field} and (before.get(field), after.get(field)) == RUNTIME_POSTURES[posture], "POSTURE drift " + field)
+    return {**plan, "resource_drift": [drift for drift in drifts if not any(drift is entry for entry in owned)]}
+
+
+def gate(saved_value, plan_value, approved_account_sha, mode="p3a", read_back=None, posture=None):
     saved = regular_file(saved_value, "PG0 saved plan is not a regular file")
     path = regular_file(plan_value, "PG0 plan JSON is not a regular file")
     saved_sha, plan_sha = sha(saved), sha(path)
     commit = source_commit()
-    plan = load(path)
-    check(saved_plan_json(saved) == plan, "PG0 plan JSON is not the saved plan")
-    context = context_from_plan(plan, approved_account_sha)
+    shown = load(path)
+    check(saved_plan_json(saved) == shown, "PG0 plan JSON is not the saved plan")
+    context = context_from_plan(shown, approved_account_sha)
+    # Every mode judges the plan with the posture drift taken out, and only that.
+    plan = runtime_posture(shown, posture)
     if mode == "p3a2":
         result = validate_p3a2(plan)
     elif mode == "p3a3":
@@ -1894,6 +2108,8 @@ def gate(saved_value, plan_value, approved_account_sha, mode="p3a", read_back=No
         result = validate_p3c2(plan, exporter.export(context), exporter.export_grants(context), read_back)
     elif mode == "p3c3":
         result = validate_p3c3(plan, exporter.export(context), exporter.export_grants(context), read_back)
+    elif mode == "spot-mixed":
+        result = validate_spot_mixed(plan, exporter.export(context), exporter.export_grants(context), read_back)
     elif mode == "cognito":
         result = validate_cognito(plan, exporter.export(context), exporter.export_grants(context), read_back, cognito_contract.real_inputs())
     else:
@@ -1901,8 +2117,10 @@ def gate(saved_value, plan_value, approved_account_sha, mode="p3a", read_back=No
     check(sha(saved) == saved_sha and sha(path) == plan_sha, "PG0 plan changed during the gate")
     check(source_commit() == commit, "PG0 source changed during the gate")
     result.update(saved_plan_sha256=saved_sha, plan_json_sha256=plan_sha, source_commit=commit,
-                  approved_account_sha256=approved_account_sha, terraform_version=plan["terraform_version"],
+                  approved_account_sha256=approved_account_sha, terraform_version=shown["terraform_version"],
                   next_step="before apply: cold-standby-plan-gate.sh verify <saved.tfplan> <saved_plan_sha256> <source_commit>")
+    if posture is not None:
+        result.update(runtime_posture=posture)
     return result
 
 
@@ -1916,19 +2134,22 @@ def verify(saved_value, saved_sha, commit):
 
 
 def main(argv):
-    # p3c1, p3c2, p3c3 and cognito alone take a fifth argument: the desired image parameter read back right before the plan.
-    read_back_modes = ("p3c1", "p3c2", "p3c3", "cognito")
-    if len(argv) < 2 or argv[1] not in ("p3a", "p3a2", "p3a3", "p3a4", "p3a5", "p3a6", "p3c0", "p3a7", "p3a8", "p3c", "p3r", "p3c1", "p3c2", "p3c3", "cognito", "verify") \
-            or len(argv) != (6 if argv[1] in read_back_modes else 5):
+    # p3c1, p3c2, p3c3, spot-mixed and cognito alone take a fifth argument: the desired image parameter read back right before the plan.
+    read_back_modes = ("p3c1", "p3c2", "p3c3", "spot-mixed", "cognito")
+    posture = None
+    if len(argv) > 3 and argv[1] != "verify" and argv[2] == "--runtime-posture":
+        posture, argv = argv[3], argv[:2] + argv[4:]
+    if len(argv) < 2 or argv[1] not in ("p3a", "p3a2", "p3a3", "p3a4", "p3a5", "p3a6", "p3c0", "p3a7", "p3a8", "p3c", "p3r", "p3c1", "p3c2", "p3c3", "spot-mixed", "cognito", "verify") \
+            or len(argv) != (6 if argv[1] in read_back_modes else 5) or posture not in (None, *RUNTIME_POSTURES):
         print(USAGE, file=sys.stderr)
         return 2
     try:
         if argv[1] == "verify":
             result = verify(*argv[2:])
         elif argv[1] in read_back_modes:
-            result = gate(*argv[2:5], mode=argv[1], read_back=argv[5])
+            result = gate(*argv[2:5], mode=argv[1], read_back=argv[5], posture=posture)
         else:
-            result = gate(*argv[2:], mode=argv[1])
+            result = gate(*argv[2:], mode=argv[1], posture=posture)
         print(json.dumps(result, sort_keys=True))
         return 0
     except (Rejected, ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as error:
