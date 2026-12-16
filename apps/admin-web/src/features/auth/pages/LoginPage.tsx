@@ -5,8 +5,16 @@ import { authStore } from '@/lib/authStore'
 import { ApiError } from '@/lib/api'
 import LanguageSwitcher from '@/components/LanguageSwitcher'
 import { useTranslation } from 'react-i18next'
+import CognitoAdminSignIn from '@/features/auth/components/CognitoAdminSignIn'
+import { cognitoSession } from '@/lib/cognitoAuth'
 
+// With Cognito sign-in on, administrators sign in through the Admin app
+// client only (MFA). The legacy form is not offered (ADR-002, P2).
 export default function LoginPage() {
+    return cognitoSession ? <CognitoAdminSignIn session={cognitoSession} /> : <LegacyLoginForm />
+}
+
+function LegacyLoginForm() {
     const navigate = useNavigate()
     const { t } = useTranslation()
     const [email, setEmail] = useState('')
