@@ -80,7 +80,7 @@ Admin の画面はヘッダーのアカウント表示をマスキングして�
 - **ECS on EC2 Spot と Valkey sidecar** — Spot host 上の ECS service で Spring Boot と Valkey を 1 つの task として実行し、ALB・NAT Gateway なしで origin を構成
 - **On-Demand cold standby と自動 failover / failback** — Spot が確保できない・中断される場合は、停止中の On-Demand host を自動で起動し、Elastic IP を付け替えて origin を切り替え。健全な Spot が戻れば Spot へ戻す
 - **Step Functions と DynamoDB による運用自動化** — 起動・監視・切り替え・停止を 5 つの state machine で実装。DynamoDB の lease（token・期限・fencing 付き条件書き込み）で、runtime を変更できる workflow を常に 1 つに限定
-- **build-only CI と Terraform による release** — CI は immutable image の publish まで。API の release は Terraform の image SHA pin で行う。plan gate の mutation test（397 mutant）を 8 shard に分割して並列化し、CI を 260.1 分から 7.9〜9.9 分に短縮（約 96〜97%、実測）
+- **build-only CI と Terraform による release** — CI は immutable image の publish まで。API の release は Terraform の image SHA pin で行う。plan gate の mutation test を 8 shard に分割して並列化し、全 mutant を実行する CI を 260.1 分から 7.9〜9.9 分に短縮（約 96〜97%、2026-12-07 に mutant 397 個で実測）
 
 ## システム構成
 
@@ -188,7 +188,7 @@ EventBridge Scheduler と EventBridge が 5 つの Step Functions workflow を�
 - **初めての本番 Spot 中断（2026-12-08）**: 10:01 の中断警告を受けて On-Demand host を起動し、10:05 に EIP を移して origin とし、11:30〜11:34 に新しい Spot へ戻しました。いずれも手動の操作はありません。EIP がどの host にも関連付いていない時間は、観測で 52 秒以上、推定で約 1.5 分です。利用者側への影響は計測していません。周辺の実行 5 件が `FAILED` で終了して通知し、その修正は同日 18:08 に AWS へ適用し、19:39 の convergence plan は `No changes` でした（[開発状況](#開発状況とロードマップ)）。
 - **2 回目の本番 Spot 中断（2026-12-08 18:08）**: #115 の適用（18:08:22〜18:08:30）の直後、18:08:31 に中断警告を受けました。On-Demand host を起動して 18:11 に EIP を移して origin とし、19:30 の tick から 19:31〜19:32 に新しい Spot へ戻しました。手動の操作はなく、18:00 から convergence plan までの実行はすべて `SUCCEEDED` で終了しました。適用と中断の時刻は重なっていますが、因果関係は確認していません。EIP が関連付いていない時間と利用者側への影響は計測していません。
 - **3 回目の本番 Spot 中断（2026-12-09）**: 09:19:12 の中断警告を受けて On-Demand host を起動し、09:21:50 に EIP を移して origin とし、10:30 の tick から 10:31:41 に新しい Spot へ戻しました（On-Demand host は 10:32:37 に停止）。手動の操作はなく、当日 12:01 までの `origin-guard` / `od-standby` の実行はすべて `SUCCEEDED` で終了しました。後継 Spot の起動は容量不足で 1 回失敗し、7 秒後の再試行で成功しました。EIP が関連付いていない時間は約 35 秒（実測）です。Spot host の draining で API の task が警告の直後に停止したため、API の不在は約 2 分 33 秒（推定）です。failback は EIP の再関連付けだけで切り替えました。外部からの HTTP probe はしておらず、利用者側の実際の停止時間は計測していません（[記録](docs/architecture/aws-demo.md#2026-12-09)）。
-- **4 回目の本番 Spot 中断（2026-12-09 13:21）**: failover の EIP 関連付けが、終了中の Spot host のネットワークインターフェースと重なって 1 回失敗し、再試行されないまま `origin-guard` と `od-standby` が `FAILED` で終了して通知しました。復旧は手動の操作なしで 13:33 に完了しましたが、`degraded` からの復旧経路が readiness 済みの On-Demand host をいったん停止して再起動したため遅れました。EIP が関連付いていない時間は約 9 分（実測）、API の不在は約 12 分（推定）です。修正（確認済みの形式のエラーに限った再試行と、準備済みの On-Demand host の再利用）は review 中で、AWS には未適用です（[#138](https://github.com/nagi4757/ec-portfolio/issues/138)、[記録](docs/architecture/aws-demo.md#2026-12-09)）。
+- **4 回目の本番 Spot 中断（2026-12-09 13:21）**: failover の EIP 関連付けが、終了中の Spot host のネットワークインターフェースと重なって 1 回失敗し、再試行されないまま `origin-guard` と `od-standby` が `FAILED` で終了して通知しました。復旧は手動の操作なしで 13:33 に完了しましたが、`degraded` からの復旧経路が readiness 済みの On-Demand host をいったん停止して再起動したため遅れました。EIP が関連付いていない時間は約 9 分（実測）、API の不在は約 12 分（推定）です。修正（確認済みの形式のエラーに限った再試行と、準備済みの On-Demand host の再利用）は 2026-12-10 に AWS へ適用しました（[#138](https://github.com/nagi4757/ec-portfolio/issues/138)、[記録](docs/architecture/aws-demo.md#2026-12-09)）。
 
 ## CI/CD とセキュリティ
 
@@ -201,7 +201,7 @@ EventBridge Scheduler と EventBridge が 5 つの Step Functions workflow を�
 - **frontend / backend の順序** — 各 Environment の直近の成功記録（Backend は Publish job の成功で、稼働中の API への反映ではありません）と比較し、配信対象に差分がある場合だけ承認を求めます。判定に失敗した場合は Publish と配信を開始しません。Frontend だけの変更は Publish を省略でき、両方に変更がある場合は Publish の成功を待ちます。新しい endpoint を必要とする frontend は、対応する `ecs_api_image_sha` の apply 後に `demo-frontend` の承認を行います。
 - **承認ゲート** — API image の publish は `demo-backend`、frontend のデプロイは `demo-frontend` の GitHub Environment で承認を必要とします。
 - **本番と計測で同じ container 定義** — Spot host のサイズを決めるための計測用 ECS stack は、本番と同じ Terraform の local から container 定義を生成します。
-- **CI の高速化** — runtime の plan gate は 397 個の mutant でテスト自体の検出力を確認しています。mutant ごとに fork して並列に実行し、さらに 8 つの shard に分けて並列の job で実行します。全 shard の結果を集計し、397 個がそれぞれ一度ずつ kill されたことを確認します。mutant の数と検証の強さは変えずに、全 mutation を実行する CI を 260.1 分から 7.9〜9.9 分に短縮しました（約 96〜97%、実測）。gate が読まないと確認できた変更では mutation を省略し、アプリケーションだけの変更は約 3 分です（実測）。
+- **CI の高速化** — runtime の plan gate は mutant でテスト自体の検出力を確認しています（mutant は gate の変更とともに増えます）。mutant ごとに fork して並列に実行し、さらに 8 つの shard に分けて並列の job で実行します。全 shard の結果を集計し、すべての mutant がそれぞれ一度ずつ kill されたことを確認します。mutant を減らさず検証の強さを変えずに、全 mutation を実行する CI を 260.1 分から 7.9〜9.9 分に短縮しました（約 96〜97%、2026-12-07 に当時の 397 個で実測）。gate が読まないと確認できた変更では mutation を省略し、アプリケーションだけの変更は約 3 分です（実測）。さらに、各 mutant をまず記録済みの killer test の単独実行で判定し、それで kill されない mutant だけを suite 全体で判定する方式に変えました。mutant ごとの判定は従来と同じで、比較した 2 つの run でも一致しました。全 mutation を実行する cold standby の経路（最初の cold standby job の開始から最後の終了まで）は 36.4 分から 3.1 分、最も遅い shard は 1974 秒から 166 秒、cold standby の job の runner 使用量は 189.3 分から 17.8 分になりました（2026-12-15、同じ 650 個の mutant で main の push run と PR の run を 1 回ずつ比較した実測）。
 
 | 領域 | 実装 |
 |---|---|
@@ -292,17 +292,21 @@ docs              アーキテクチャ設計、ADR、構成図
 - 計測用 ECS stack の container 定義を本番と共通化（2026-12-08）
 - Store / Admin の日本語・韓国語表示: 2026-12-09 に Demo へ配信し、Store と Admin の各 7 画面で表示言語と異なる文字がないことを実画面で確認（[#117](https://github.com/nagi4757/ec-portfolio/issues/117)）
 - 金額と郵便番号の表示（[#133](https://github.com/nagi4757/ec-portfolio/issues/133)）: 2026-12-09 に Demo へ配信し、Store の商品一覧・詳細、注文履歴・詳細で金額が ja `円` / ko `엔`、注文詳細の郵便番号が ja `〒` / ko `우편번호` で表示されることを実画面で確認。Admin の金額表示はローカルのモック環境でのみ確認
-- plan gate の mutation test の並列化と 8 shard 分割による CI の短縮（260.1 分 → 7.9〜9.9 分、約 96〜97%、実測。mutant 397 個は維持）
+- plan gate の mutation test の並列化と 8 shard 分割による CI の短縮（260.1 分 → 7.9〜9.9 分、約 96〜97%、2026-12-07 に mutant 397 個で実測。mutant は減らしていない）
 
 ### 本番では未確認
 
 - runtime workflow の改善（2026-12-08 適用）: 障害ではないイベントによる `FAILED` と SNS 通知、failback 中の lease 競合、prepare 中の On-Demand host に対する早すぎる recovery を修正。ASL の replay テスト（442 件）と mutation test（1,018 mutant）で確認済みで、本番での効果は通常運用で確認します
 - failback で Spot の end-to-end 確認が失敗した場合の On-Demand host への復帰と、failback を開始した親 workflow が異常終了した場合の On-Demand host の停止（ASL の replay テストのみ）
 - 2026-12-08 の Spot 中断で見つかった不具合の修正（#115、2026-12-08 18:08 に AWS へ適用し、19:39 の convergence plan は `No changes`。18:08 の中断で、重複した prepare と prepare 中の recovery が本番で `SUCCEEDED` で終了したことを確認。そのほかの経路は本番では未確認）: EIP の holder を読む 5 箇所で、関連付いていない EIP を「holder なし」として読み直す。DynamoDB transaction の取り消し（`TransactionConflict`）を 2 回まで再試行する。重複した prepare、prepare 中の recovery、中断通知の直後の health 失敗を、書き込みなしの成功として終了する。ASL の replay テスト（488 件）と mutation test（1,059 mutant）で確認済みです。EIP が関連付いていない時間の短縮は含みません
+- 2026-12-09 13:21 の Spot 中断で見つかった不具合の修正（[#138](https://github.com/nagi4757/ec-portfolio/issues/138)、2026-12-10 10:45 に AWS へ適用し、11:40 の convergence plan は `No changes`）: 終了中の Spot host のネットワークインターフェースと重なった EIP の関連付けを、確認済みの形式のエラーに限って再試行する。`degraded` からの復旧で、準備済みの On-Demand host を停止せずに再利用する。再試行は 2026-12-10 12:05 の中断で本番で動作しました。再利用の経路は本番では未確認です
+- Spot 中断の failover の途中で、中断される Spot host の定期 refresh の失敗の記録が prepare による mode の変更（`failover-prep`）と重なった場合に、`od-standby` を `FAILED` ではなく `refresh-superseded` で終了する修正（[#152](https://github.com/nagi4757/ec-portfolio/issues/152)、2026-12-10 20:40 に AWS へ適用し、21:40 の convergence plan は `No changes`）。本番では未確認です
 
 ### 進行中
 
 - Amazon Cognito による認証: 認証設計の方針を Auth0 から Amazon Cognito に変更し、着手しています。Terraform が Cognito user pool を作成・参照するための IAM 権限の設計と、Demo の Cognito リソース（user pool、Store / Admin の App Client など）の Terraform 定義を main に Merge しました（どちらも AWS には未適用で、user pool は未作成）。Demo の Cognito リソースの定義は、Spot 中断時の復旧不具合の修正（#138）を先に適用するため、一時的に Demo root から外しています（`infra/terraform/demo/deferred/`）。設計は [ADR-002](docs/adr/ADR-002-cognito-authentication.md) にまとめています。API 側の Cognito access token の検証と ID の対応表（`user_identities`）は feature flag（既定 off）の後ろに実装済みで、Demo では無効です（会員登録・メール認証・アカウント復旧の画面は後続）。現在の認証は自前の JWT です
+
+- Spot の調達の多様化（[#155](https://github.com/nagi4757/ec-portfolio/issues/155) Stage 1）: Spot の Auto Scaling group を、同じ subnet（ap-northeast-1a）のまま `t3a.medium` と `t3.medium` の MixedInstancesPolicy（`price-capacity-optimized`、On-Demand 0%）にし、capacity 不足による後継 Spot の launch 失敗を減らします。On-Demand の cold standby は変えません。Terraform の変更と plan gate（`spot-mixed`）を用意しました。AWS には未適用です
 
 ### 計画
 
@@ -312,7 +316,7 @@ docs              アーキテクチャ設計、ADR、構成図
 
 ### 既知の課題
 
-- Spot 中断の failover で、EIP の関連付けが中断された Spot host のネットワークインターフェースの削除と重なると再試行されず、`degraded` からの復旧が準備済みの On-Demand host を停止・再起動します（2026-12-09 13:21 に発生）。修正は review 中で、AWS には未適用です（[#138](https://github.com/nagi4757/ec-portfolio/issues/138)）。
+- Spot 中断後の On-Demand 運用中に、`od-standby` の Spot launch の loop breaker（`CoolSpot`）が、launch に成功した健全な Spot も終了し、Spot への復帰が遅れます。成功した launch も失敗と同じように数え、60 分の cooldown は実際には 90 分になります（2026-12-09 と 2026-12-10 に発生。サービスは On-Demand host で継続し、手動の操作は不要）。修正は review 中で、AWS には未適用です（[#154](https://github.com/nagi4757/ec-portfolio/issues/154)）。
 
 そのほかの未解決の課題は [GitHub Issues](https://github.com/nagi4757/ec-portfolio/issues) で管理しています。
 
