@@ -2955,10 +2955,12 @@ difference is a STOP.
    document with the definition check and without this read.
 4. As `ec-portfolio-plan`: `aws stepfunctions describe-state-machine-for-execution`
    on one recent execution of each of the five state machines returns its
-   definition (not printed in a record; its revision and update date are), and
-   the same call on an execution of a state machine outside the five is still
-   `AccessDeniedException`. The Demo root's saved plans are not affected; no Demo
-   plan is needed for this change.
+   definition (not printed in a record; its revision and update date are). The
+   negative check uses an execution ARN that does not exist, of a state machine
+   name outside the five, so it needs no real execution: the call must be
+   `AccessDeniedException`. `ExecutionDoesNotExist` means the call passed
+   authorization and is a STOP. The Demo root's saved plans are not affected; no
+   Demo plan is needed for this change.
 
 Rollback: the administrator makes the previous version the default again
 (`iam:SetDefaultPolicyVersion`) and deletes nothing; the read-back of step 3 then
