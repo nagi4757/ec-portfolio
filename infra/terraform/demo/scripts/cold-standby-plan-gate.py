@@ -58,6 +58,9 @@ INERT_TYPES = ("aws_scheduler_schedule", "aws_cloudwatch_event_rule")
 RUNTIME_OWNED = {"aws_autoscaling_group.ecs_spot": "desired_capacity", "aws_ecs_service.api": "desired_count"}
 RUNTIME_POSTURES = {"day": (0, 1), "rest": (1, 0)}
 DEMO_PATH = "infra/terraform/demo"
+# The runtime directory the Demo root reads files from (locals.tf spot_runtime_source_directory): the Spot bundle
+# (runtime_artifacts.tf) and the measurement commands (ecs_measurement.tf). A plan depends on it as on the Demo root.
+RUNTIME_PATH = "infra/runtime/demo"
 # CloudFront takes a viewer certificate only from ACM in us-east-1 (#107), so the
 # Demo root has one more AWS provider configuration. PG0 accepts it only exactly
 # as Terraform writes it into the plan, and only for the two ACM resource blocks
@@ -294,6 +297,22 @@ SPOTMIX_EMPTY = (None, "", [])
 # else. This mode alone takes them; the shared allow-list and every other mode are unchanged.
 SPOTMIX_SERVICE = "aws_ecs_service.api"
 SPOTMIX_NIGHT = {SPOTMIX_GROUP: "desired_capacity", SPOTMIX_SERVICE: "desired_count"}
+# #177: a new Spot runtime bundle (configure-origin.sh with the origin Nginx limits). Terraform rebuilds the archive the
+# template's loader pins from the reviewed runtime files, so the bundle object takes the new digest and a new S3 version,
+# the template a new loader and its next version, and the group that version: three updates in place on the state P3-c5
+# left, nothing else. The shapes are those of the real 6C-5c-2 bundle plan (2026-10-07, Terraform 1.16.0) on the group
+# #155 Stage 1 left; a first real plan that differs is a STOP, never a reason to widen this.
+BUNDLE_OBJECT = "aws_s3_object.spot_runtime_bundle"
+BUNDLE_TEMPLATE, BUNDLE_GROUP, BUNDLE_TEMPLATE_OUTPUT = SPOTMIX_TEMPLATE, SPOTMIX_GROUP, SPOTMIX_OUTPUT
+BUNDLE_VERSION_OUTPUT, BUNDLE_DIGEST_OUTPUT = "spot_runtime_bundle_version_id", "spot_runtime_bundle_sha256"
+BUNDLE_OUTPUTS = frozenset({BUNDLE_TEMPLATE_OUTPUT, BUNDLE_VERSION_OUTPUT, BUNDLE_DIGEST_OUTPUT})
+# The template version the group runs once #155 Stage 1 is applied: its apply made the one after SPOTMIX_VERSION.
+BUNDLE_TEMPLATE_VERSION = SPOTMIX_VERSION + 1
+BUNDLE_FIXED = {"key": "runtime/spot-runtime.tar.gz", "source": "./.terraform/ec-portfolio/spot-runtime.tar.gz", "content_type": "application/gzip"}
+# The lines of the loader (templates/ecs-spot-user-data.sh.tftpl) that pin the bundle object it fetches.
+BUNDLE_PINS = {"bucket": "readonly RUNTIME_BUCKET=", "key": "readonly RUNTIME_OBJECT_KEY=",
+               "version_id": "readonly RUNTIME_OBJECT_VERSION_ID=", "source_hash": "readonly RUNTIME_ARCHIVE_SHA256="}
+BUNDLE_SPEC = {"launch_template_id", "launch_template_name", "version"}
 
 # Cognito (Issue #120): the seven creates of the reviewed cognito.tf and its four outputs, on the converged runtime
 # state. The Apply role can create them only inside the reviewed create window of the Access root, so this mode is the
@@ -360,6 +379,7 @@ USAGE = ("usage: cold-standby-plan-gate.sh p3a <saved.tfplan> <plan.json> <appro
          "       cold-standby-plan-gate.sh spot-mixed <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>\n"
          "       cold-standby-plan-gate.sh p3c4 <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>\n"
          "       cold-standby-plan-gate.sh p3c5 <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>\n"
+         "       cold-standby-plan-gate.sh spot-bundle <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>\n"
          "       cold-standby-plan-gate.sh cognito <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>\n"
          "       cold-standby-plan-gate.sh verify <saved.tfplan> <saved-plan-sha256> <source-commit>\n"
          "Every mode but verify also takes --runtime-posture day|rest right after the mode: the posture the plan was made in.\n"
@@ -2093,6 +2113,126 @@ def validate_p3c5(plan, rendered, grants, read_back, ignores=None):
             "scope": "saved-plan gate only; apply still requires separate approval"}
 
 
+def bundle_update(managed, prior, address, unknown):
+    """One of the three: an update in place, bound to the refreshed state, with exactly these unknown leaves."""
+    resource, change = managed[address], managed[address]["change"]
+    check(change.get("actions") == ["update"] and not change.get("importing") and not resource.get("previous_address"), "BUNDLE update in place " + address)
+    before, after = change.get("before"), change.get("after")
+    check(isinstance(before, dict) and before == prior[address].get("values") and isinstance(after, dict), "BUNDLE not bound to refreshed state " + address)
+    check(unknown_leaves(change.get("after_unknown")) == unknown, "BUNDLE unknown " + address)
+    return before, after
+
+
+def bundle_object(managed, prior):
+    """The bundle object: the new archive digest and a new S3 version, on the same bucket and key; nothing else."""
+    before, after = bundle_update(managed, prior, BUNDLE_OBJECT, {"/version_id"})
+    check(p3a2_changed_keys(before, after) == {"source_hash", "version_id"}, "BUNDLE object changed fields")
+    digests = (before.get("source_hash"), after.get("source_hash"))
+    check(all(isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) for value in digests), "BUNDLE object digest")
+    check(isinstance(before.get("version_id"), str) and before["version_id"] not in ("", "null"), "BUNDLE object version")
+    check({key: before.get(key) for key in BUNDLE_FIXED} == BUNDLE_FIXED and isinstance(before.get("bucket"), str) and before["bucket"] != "", "BUNDLE object identity")
+    return before, after
+
+
+def bundle_loader(user_data, bundle):
+    """The loader the template runs today fetches exactly this bundle object: each pin line once, with its value."""
+    try:
+        lines = base64.b64decode(user_data, validate=True).decode().split("\n")
+    except (ValueError, UnicodeDecodeError):
+        lines = None
+    check(lines is not None, "BUNDLE loader encoding")
+    for field, prefix in BUNDLE_PINS.items():
+        check([line for line in lines if line.startswith(prefix)] == [prefix + '"' + bundle[field] + '"'], "BUNDLE loader pin " + field)
+
+
+def bundle_template(managed, prior, bundle):
+    """The template: a new loader and its next version, nothing else. The loader it replaces pinned the bundle object
+    being replaced; the new one is unknown until the new S3 version exists."""
+    before, after = bundle_update(managed, prior, BUNDLE_TEMPLATE, {"/latest_version", "/user_data"})
+    check(p3a2_changed_keys(before, after) == {"latest_version", "user_data"}, "BUNDLE template changed fields")
+    check(before.get("latest_version") == BUNDLE_TEMPLATE_VERSION and before.get("name") == SPOTMIX_NAME and before.get("instance_market_options") in SPOTMIX_EMPTY
+          and isinstance(before.get("id"), str) and before["id"] != "" and isinstance(before.get("user_data"), str), "BUNDLE template identity")
+    bundle_loader(before["user_data"], bundle)
+    return before["id"]
+
+
+def bundle_policy(values):
+    """The group's MixedInstancesPolicy without the template version (a copy)."""
+    policy = json.loads(json.dumps(values["mixed_instances_policy"]))
+    spotmix_leaf({"mixed_instances_policy": policy}, SPOTMIX_SPEC).pop("version", None)
+    return policy
+
+
+def bundle_group(managed, prior, template):
+    """The group: the #155 Stage 1 MixedInstancesPolicy names the template's next version, nothing else changes. The
+    capacity the runtime owns stays as refreshed: this plan neither reads nor sets another."""
+    before, after = bundle_update(managed, prior, BUNDLE_GROUP, {SPOTMIX_UNKNOWN})
+    check(p3a2_changed_keys(before, after) == {"mixed_instances_policy"}, "BUNDLE group changed fields")
+    check(before.get("desired_capacity") in (0, 1), "BUNDLE group desired")
+    check((before.get("min_size"), before.get("max_size"), before.get("capacity_rebalance"), before.get("instance_refresh")) == (0, 2, False, [])
+          and before.get("launch_template") in SPOTMIX_EMPTY, "BUNDLE group settings")
+    distribution, overrides = spotmix_leaf(before, SPOTMIX_DIST), spotmix_leaf(before, SPOTMIX_POLICY + "launch_template/0/override")
+    check(isinstance(distribution, dict) and {key: distribution.get(key) for key in SPOTMIX_DISTRIBUTION} == SPOTMIX_DISTRIBUTION
+          and isinstance(overrides, list) and [entry.get("instance_type") if isinstance(entry, dict) else None for entry in overrides] == SPOTMIX_TYPES, "BUNDLE group policy")
+    old, new = spotmix_leaf(before, SPOTMIX_SPEC), spotmix_leaf(after, SPOTMIX_SPEC)
+    check(isinstance(old, dict) and old == {"launch_template_id": template, "launch_template_name": SPOTMIX_NAME, "version": str(BUNDLE_TEMPLATE_VERSION)},
+          "BUNDLE group template reference")
+    check(isinstance(new, dict) and new.get("version") is None and set(new) <= BUNDLE_SPEC, "BUNDLE group next version")
+    check(bundle_policy(before) == bundle_policy(after), "BUNDLE group policy beyond the version")
+
+
+def bundle_outputs(plan, old, new):
+    """The template version and the bundle version follow their resources (unknown); the bundle digest is the new one,
+    known. Every other output no-op, and its planned value the prior one."""
+    outputs = plan.get("output_changes")
+    check(isinstance(outputs, dict) and BUNDLE_OUTPUTS <= set(outputs), "BUNDLE outputs")
+    template, version, digest = outputs[BUNDLE_TEMPLATE_OUTPUT], outputs[BUNDLE_VERSION_OUTPUT], outputs[BUNDLE_DIGEST_OUTPUT]
+    check(isinstance(template, dict) and template.get("actions") == ["update"] and template.get("before") == BUNDLE_TEMPLATE_VERSION
+          and template.get("after_unknown") is True, "BUNDLE template version output")
+    check(isinstance(version, dict) and version.get("actions") == ["update"] and version.get("before") == old["version_id"]
+          and version.get("after_unknown") is True, "BUNDLE version output")
+    check(isinstance(digest, dict) and digest.get("actions") == ["update"] and (digest.get("before"), digest.get("after")) == (old["source_hash"], new["source_hash"])
+          and digest.get("after_unknown") is False, "BUNDLE digest output")
+    check(all(isinstance(value, dict) and value.get("actions") == ["no-op"] and value.get("before") == value.get("after") and not value.get("after_unknown")
+              for name, value in outputs.items() if name not in BUNDLE_OUTPUTS), "BUNDLE output changed")
+    planned = plan.get("planned_values", {}).get("outputs", {})
+    others = lambda values: {name: value for name, value in values.items() if name not in BUNDLE_OUTPUTS}
+    check(others(planned) == others(plan.get("prior_state", {}).get("values", {}).get("outputs", {})), "BUNDLE output snapshot changed")
+    check(all(name in planned and "value" not in planned[name] for name in (BUNDLE_TEMPLATE_OUTPUT, BUNDLE_VERSION_OUTPUT))
+          and planned.get(BUNDLE_DIGEST_OUTPUT, {}).get("value") == new["source_hash"], "BUNDLE planned outputs")
+
+
+def validate_spot_bundle(plan, rendered, grants, read_back, ignores=None):
+    """0 add / 3 change / 0 destroy on the state P3-c5 left (#177): the Spot runtime bundle object, the template and the
+    group update in place to the rebuilt bundle. Every definition is the reviewed source; every other resource no-op; the
+    three outputs that follow the bundle change, every other output no-op. No drift beyond the allow-list except the
+    desired image parameter written again with the same SHA; the group's own capacity cannot drift (it is updated), so
+    the plan is made in the posture the last apply recorded."""
+    changes, managed, prior, prior_managed = cutover_common(plan, rendered, grants, "BUNDLE")
+    actions = {address: value.get("change", {}).get("actions") for address, value in managed.items()}
+    changed = {address for address, action in actions.items() if action != ["no-op"]}
+    check(changed == {BUNDLE_OBJECT, BUNDLE_TEMPLATE, BUNDLE_GROUP}, "BUNDLE exact updates")
+    check(set(managed) == set(prior_managed), "BUNDLE all prior resources represented")
+    for address, resource in prior_managed.items():
+        if address in changed:
+            continue
+        change = managed[address]["change"]
+        check(change.get("before") == change.get("after") == resource.get("values"), "BUNDLE existing changed " + address)
+        check(not change.get("after_unknown") and not managed[address].get("previous_address") and not change.get("importing"), "BUNDLE existing unknown/moved")
+    p3c_state(prior_managed, rendered, ignores, "BUNDLE")
+    old, new = bundle_object(managed, prior)
+    bundle_group(managed, prior, bundle_template(managed, prior, old))
+    planned_check(plan, managed, "BUNDLE")
+    bundle_outputs(plan, old, new)
+    settled = p3c1_desired(plan, prior_managed, read_back)
+    drift_check(settled)
+    desired = prior_managed[P3C1_DESIRED]["values"]
+    return {"result": "PASS", "mode": "spot-bundle", "creates": 0, "changes": len(changed), "destroys": 0,
+            "bundle_sha256_before": old["source_hash"], "bundle_sha256_after": new["source_hash"], "template_version_before": BUNDLE_TEMPLATE_VERSION,
+            "desired_image_sha": desired["value"], "desired_version": desired["version"],
+            "scope": "saved-plan gate only; apply still requires separate approval; the post-check compares the live bundle with bundle_sha256_after"}
+
+
 def cognito_planned(owner):
     """Every value the plan knows for each Cognito create; the unknown ones are COGNITO_COMPUTED and COGNITO_REFERENCES.
     The pool: Essentials tier, deletion protection, email as the sign-in name, self sign-up closed, MFA required with
@@ -2222,7 +2362,8 @@ def saved_plan_json(saved_plan):
 
 
 def source_commit():
-    """The commit the plan was made from. The Demo root must have no uncommitted change."""
+    """The commit the plan was made from. The Demo root and the runtime directory it reads must have no uncommitted
+    change: tracked, staged or untracked."""
     def git(*arguments):
         result = subprocess.run(["git", "-C", str(exporter.ROOT), *arguments], stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
@@ -2230,7 +2371,7 @@ def source_commit():
         return result.stdout.decode()
     commit = git("rev-parse", "HEAD").strip()
     check(re.fullmatch(r"[0-9a-f]{40}", commit), "PG0 source commit")
-    check(git("status", "--porcelain=v1", "--untracked-files=all", "--", DEMO_PATH) == "", "PG0 uncommitted Demo source")
+    check(git("status", "--porcelain=v1", "--untracked-files=all", "--", DEMO_PATH, RUNTIME_PATH) == "", "PG0 uncommitted Demo source")
     return commit
 
 
@@ -2306,6 +2447,8 @@ def gate(saved_value, plan_value, approved_account_sha, mode="p3a", read_back=No
         result = validate_p3c4(plan, exporter.export(context), exporter.export_grants(context), read_back)
     elif mode == "p3c5":
         result = validate_p3c5(plan, exporter.export(context), exporter.export_grants(context), read_back)
+    elif mode == "spot-bundle":
+        result = validate_spot_bundle(plan, exporter.export(context), exporter.export_grants(context), read_back)
     elif mode == "cognito":
         result = validate_cognito(plan, exporter.export(context), exporter.export_grants(context), read_back, cognito_contract.real_inputs())
     else:
@@ -2330,12 +2473,12 @@ def verify(saved_value, saved_sha, commit):
 
 
 def main(argv):
-    # p3c1 to p3c5, spot-mixed and cognito alone take a fifth argument: the desired image parameter read back right before the plan.
-    read_back_modes = ("p3c1", "p3c2", "p3c3", "p3c4", "p3c5", "spot-mixed", "cognito")
+    # p3c1 to p3c5, spot-mixed, spot-bundle and cognito alone take a fifth argument: the desired image parameter read back right before the plan.
+    read_back_modes = ("p3c1", "p3c2", "p3c3", "p3c4", "p3c5", "spot-mixed", "spot-bundle", "cognito")
     posture = None
     if len(argv) > 3 and argv[1] != "verify" and argv[2] == "--runtime-posture":
         posture, argv = argv[3], argv[:2] + argv[4:]
-    if len(argv) < 2 or argv[1] not in ("p3a", "p3a2", "p3a3", "p3a4", "p3a5", "p3a6", "p3c0", "p3a7", "p3a8", "p3c", "p3r", "p3c1", "p3c2", "p3c3", "p3c4", "p3c5", "spot-mixed", "cognito", "verify") \
+    if len(argv) < 2 or argv[1] not in ("p3a", "p3a2", "p3a3", "p3a4", "p3a5", "p3a6", "p3c0", "p3a7", "p3a8", "p3c", "p3r", "p3c1", "p3c2", "p3c3", "p3c4", "p3c5", "spot-mixed", "spot-bundle", "cognito", "verify") \
             or len(argv) != (6 if argv[1] in read_back_modes else 5) or posture not in (None, *RUNTIME_POSTURES):
         print(USAGE, file=sys.stderr)
         return 2

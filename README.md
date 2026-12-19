@@ -301,18 +301,19 @@ docs              アーキテクチャ設計、ADR、構成図
 - 2026-12-08 の Spot 中断で見つかった不具合の修正（#115、2026-12-08 18:08 に AWS へ適用し、19:39 の convergence plan は `No changes`。18:08 の中断で、重複した prepare と prepare 中の recovery が本番で `SUCCEEDED` で終了したことを確認。そのほかの経路は本番では未確認）: EIP の holder を読む 5 箇所で、関連付いていない EIP を「holder なし」として読み直す。DynamoDB transaction の取り消し（`TransactionConflict`）を 2 回まで再試行する。重複した prepare、prepare 中の recovery、中断通知の直後の health 失敗を、書き込みなしの成功として終了する。ASL の replay テスト（488 件）と mutation test（1,059 mutant）で確認済みです。EIP が関連付いていない時間の短縮は含みません
 - 2026-12-09 13:21 の Spot 中断で見つかった不具合の修正（[#138](https://github.com/nagi4757/ec-portfolio/issues/138)、2026-12-10 10:45 に AWS へ適用し、11:40 の convergence plan は `No changes`）: 終了中の Spot host のネットワークインターフェースと重なった EIP の関連付けを、確認済みの形式のエラーに限って再試行する。`degraded` からの復旧で、準備済みの On-Demand host を停止せずに再利用する。再試行は 2026-12-10 12:05 の中断で本番で動作しました。再利用の経路は本番では未確認です
 - Spot 中断の failover の途中で、中断される Spot host の定期 refresh の失敗の記録が prepare による mode の変更（`failover-prep`）と重なった場合に、`od-standby` を `FAILED` ではなく `refresh-superseded` で終了する修正（[#152](https://github.com/nagi4757/ec-portfolio/issues/152)、2026-12-10 20:40 に AWS へ適用し、21:40 の convergence plan は `No changes`）。本番では未確認です
+- EIP が関連付いていない時間の短縮（#124、P3-c5）: 中断警告か terminate hook が記録され、API の task が止まり、On-Demand host がこの起動で ready になっているときだけ、promote-od の 60 秒の安定化の待機を省く変更（2026-12-16 21:10 に AWS へ適用し、21:40 の convergence plan は `No changes`）。本番の中断では未確認で、短縮の効果は未計測です
 
 ### 進行中
 
 - Amazon Cognito による認証: 認証設計の方針を Auth0 から Amazon Cognito に変更し、着手しています。Terraform が Cognito user pool を作成・参照するための IAM 権限の設計と、Demo の Cognito リソース（user pool、Store / Admin の App Client など）の Terraform 定義を main に Merge しました（どちらも AWS には未適用で、user pool は未作成）。Demo の Cognito リソースの定義は、Spot 中断時の復旧不具合の修正（#138）を先に適用するため、一時的に Demo root から外しています（`infra/terraform/demo/deferred/`）。設計は [ADR-002](docs/adr/ADR-002-cognito-authentication.md) にまとめています。API 側の Cognito access token の検証、ID の対応表（`user_identities`）、会員登録とメールアドレスの同期の API と、Store / Admin の Cognito ログイン（Authorization Code + PKCE、トークンはメモリだけに保持、会員登録・ログイン ID・パスワード再設定の案内、マイページ）は feature flag（既定 off）の後ろに実装し、2026-12-16 に main に Merge しました。Demo にはまだ配布しておらず（配布すると Flyway の V14 / V15 が適用されます）、Demo では無効です。現在の認証は自前の JWT です
 
-- Spot の調達の多様化（[#155](https://github.com/nagi4757/ec-portfolio/issues/155) Stage 1）: Spot の Auto Scaling group を、同じ subnet（ap-northeast-1a）のまま `t3a.medium` と `t3.medium` の MixedInstancesPolicy（`price-capacity-optimized`、On-Demand 0%）にし、capacity 不足による後継 Spot の launch 失敗を減らします。On-Demand の cold standby は変えません。Terraform の変更と plan gate（`spot-mixed`）を用意しました。AWS には未適用です
+- Spot の調達の多様化（[#155](https://github.com/nagi4757/ec-portfolio/issues/155) Stage 1）: Spot の Auto Scaling group を、同じ subnet（ap-northeast-1a）のまま `t3a.medium` と `t3.medium` の MixedInstancesPolicy（`price-capacity-optimized`、On-Demand 0%）にし、capacity 不足による後継 Spot の launch 失敗を減らします。On-Demand の cold standby は変えません。2026-12-15 23:25 に AWS へ適用し、2026-12-16 00:25 の convergence plan は `No changes`。翌朝の day-open の Spot は新しい launch template（version 6）から `t3a.medium` で起動しました。Stage 2（AZ の追加）は未実装です
+- origin の Nginx での viewer ごとの制限（[#121](https://github.com/nagi4757/ec-portfolio/issues/121)）: CloudFront が付けた viewer の address ごとに、API 全体を 10 回/秒（burst 40）と同時 20 本、パスワードでのログインと会員登録をさらに 10 回/分（burst 5）に制限し、超過には API と同じ形式の `429` と `Retry-After` を返します。AWS には未適用で、Spot host には次の runtime bundle の apply（plan gate の mode `spot-bundle`）で、On-Demand host には別の手順で反映します
 
 ### 計画
 
 - PAY.JP test mode の Demo での有効化。PAY.JP API v2 の Payment Flow の status lookup に基づく 2 段階の checkout（全額返金と結果不明の解消、Webhook と自動 reconciliation、新規 checkout の停止を含む）は 2026-12-16 に main に Merge しました。provider の既定は mock で、PAY.JP は開発者マシンの test mode でだけ有効にできます。段階 1〜3 は test mode で実 API の E2E を確認し、Webhook は stub での確認だけです（[ADR-004](docs/adr/ADR-004-payjp-v2-payment-provider.md)、[docs/payjp-local-test-mode.md](docs/payjp-local-test-mode.md)）。Demo は mock gateway のままで、Demo での有効化は未実施です。有効化の前に解決する条件があります（[docs/payjp-demo-activation.md](docs/payjp-demo-activation.md)）
 - Valkey の永続化方針の見直し。現在の sidecar は永続化しないため、host の置き換えと夜間停止でカートの内容は失われます（Demo として許容している制約）
-- EIP が関連付いていない時間の短縮（#124）: 中断警告か terminate hook が記録され、API の task が止まり、On-Demand host がこの起動で ready になっているときだけ、promote-od の 60 秒の安定化の待機を省くコードを用意しています（未適用。plan gate の mode `p3c5` で適用します。先に必要な P3-c4 は 2026-12-16 に適用済みです）
 
 ### 既知の課題
 

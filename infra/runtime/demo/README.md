@@ -951,6 +951,7 @@ AWS CLIのRegionがhostで設定されていない場合のみ、non-secretの`A
 - `Host`、`X-Forwarded-For`、`X-Forwarded-Proto`をupstreamへ渡す
 - `X-Origin-Verify`自体はSpring Bootへ転送しない
 - upstreamは常に`http://127.0.0.1:8080`
+- viewerごとの制限（#121）: CloudFrontが付けた`X-Forwarded-For`の最後のaddressをkeyに、全API pathで10 r/s（burst 40）と同時20、`/api/public/auth/login`と`/api/public/auth/signup`はさらに共有の10 r/min（burst 5）。超過は`429`（APIのerror形式、`TOO_MANY_REQUESTS`、`Retry-After: 10`）。headerのないrequest（hostのsmoke check）は数えない。Spot hostには次のruntime bundleで、On-Demand hostには`configure-origin.sh`の実行で反映する
 
 ### origin scriptsのhostへのverified install
 

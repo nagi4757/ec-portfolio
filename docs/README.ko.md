@@ -301,18 +301,19 @@ docs              아키텍처 설계, ADR, 구성도
 - 2026-12-08 Spot 중단에서 발견된 결함 수정(#115, 2026-12-08 18:08 AWS 적용, 19:39 convergence plan `No changes`. 18:08 중단에서 중복 prepare와 prepare 중 recovery가 운영 환경에서 `SUCCEEDED`로 끝난 것을 확인. 그 밖의 경로는 운영 미확인): EIP holder를 읽는 5곳에서 연결되지 않은 EIP를 "holder 없음"으로 다시 읽음. DynamoDB transaction 취소(`TransactionConflict`)를 2회까지 재시도. 중복 prepare, prepare 중 recovery, 중단 통지 직후의 health 실패를 쓰기 없는 성공으로 종료. ASL replay 테스트(488건)와 mutation test(1,059 mutant)로 확인했습니다. EIP가 연결되지 않은 시간의 단축은 포함하지 않습니다
 - 2026-12-09 13:21 Spot 중단에서 발견된 결함 수정([#138](https://github.com/nagi4757/ec-portfolio/issues/138), 2026-12-10 10:45 AWS 적용, 11:40 convergence plan `No changes`): 종료 중인 Spot host의 네트워크 인터페이스와 겹친 EIP 연결을 확인된 형식의 오류로 한정해 재시도. `degraded`에서의 복구에서 준비된 On-Demand host를 정지하지 않고 재사용. 재시도는 2026-12-10 12:05 중단에서 운영 환경에서 동작했습니다. 재사용 경로는 운영 미확인입니다
 - Spot 중단 failover 도중 중단되는 Spot host의 정기 refresh 실패 기록이 prepare에 의한 mode 변경(`failover-prep`)과 겹쳤을 때 `od-standby`를 `FAILED`가 아닌 `refresh-superseded`로 종료하는 수정([#152](https://github.com/nagi4757/ec-portfolio/issues/152), 2026-12-10 20:40 AWS 적용, 21:40 convergence plan `No changes`). 운영 미확인입니다
+- EIP가 연결되지 않은 시간의 단축(#124, P3-c5): 중단 경고나 terminate hook이 기록되고 API task가 멈췄으며 On-Demand host가 이번 기동으로 ready가 된 경우에만, promote-od의 60초 안정화 대기를 생략하는 변경(2026-12-16 21:10에 AWS에 적용했고, 21:40의 convergence plan은 `No changes`). 운영 중단에서는 미확인이며 단축 효과는 미측정입니다
 
 ### 진행 중
 
 - Amazon Cognito 인증: 인증 설계 방침을 Auth0에서 Amazon Cognito로 바꾸고 착수했습니다. Terraform이 Cognito user pool을 생성·조회하기 위한 IAM 권한 설계와 Demo의 Cognito 리소스(user pool, Store / Admin App Client 등) Terraform 정의를 main에 Merge했습니다(둘 다 AWS 미적용, user pool 미생성). Demo의 Cognito 리소스 정의는 Spot 중단 시 복구 결함 수정(#138)을 먼저 적용하기 위해 일시적으로 Demo root에서 빼 두었습니다(`infra/terraform/demo/deferred/`). 설계는 [ADR-002](adr/ADR-002-cognito-authentication.md)에 정리했습니다. API의 Cognito access token 검증, ID 대응표(`user_identities`), 회원 등록과 이메일 주소 동기화 API와 Store / Admin의 Cognito 로그인(Authorization Code + PKCE, 토큰은 메모리에만 보관, 회원가입·로그인 ID·비밀번호 재설정 안내, 마이페이지)은 feature flag(기본 off) 뒤에 구현해 2026-12-16에 main에 Merge했습니다. Demo에는 아직 배포하지 않았고(배포하면 Flyway V14 / V15가 적용됩니다), Demo에서는 비활성입니다. 현재 인증은 자체 JWT입니다
 
-- Spot 조달 다양화([#155](https://github.com/nagi4757/ec-portfolio/issues/155) Stage 1): Spot Auto Scaling group을 같은 subnet(ap-northeast-1a)에서 `t3a.medium`과 `t3.medium`의 MixedInstancesPolicy(`price-capacity-optimized`, On-Demand 0%)로 바꿔, capacity 부족으로 후속 Spot launch가 실패하는 경우를 줄입니다. On-Demand cold standby는 바꾸지 않습니다. Terraform 변경과 plan gate(`spot-mixed`)를 준비했습니다. AWS에는 미적용입니다
+- Spot 조달 다양화([#155](https://github.com/nagi4757/ec-portfolio/issues/155) Stage 1): Spot Auto Scaling group을 같은 subnet(ap-northeast-1a)에서 `t3a.medium`과 `t3.medium`의 MixedInstancesPolicy(`price-capacity-optimized`, On-Demand 0%)로 바꿔, capacity 부족으로 후속 Spot launch가 실패하는 경우를 줄입니다. On-Demand cold standby는 바꾸지 않습니다. 2026-12-15 23:25에 AWS에 적용했고, 2026-12-16 00:25의 convergence plan은 `No changes`입니다. 다음 날 아침 day-open의 Spot은 새 launch template(version 6)으로 `t3a.medium`에서 기동했습니다. Stage 2(AZ 추가)는 미구현입니다
+- origin Nginx의 viewer별 제한([#121](https://github.com/nagi4757/ec-portfolio/issues/121)): CloudFront가 붙인 viewer address별로 API 전체를 초당 10회(burst 40)와 동시 20개로, 비밀번호 로그인과 회원가입을 추가로 분당 10회(burst 5)로 제한하고, 초과하면 API와 같은 형식의 `429`와 `Retry-After`를 반환합니다. AWS에는 미적용이며, Spot host에는 다음 runtime bundle apply(plan gate mode `spot-bundle`)로, On-Demand host에는 별도 절차로 반영합니다
 
 ### 계획
 
 - Demo에서 PAY.JP test mode 활성화. PAY.JP API v2 Payment Flow의 status lookup에 기반한 2단계 checkout(전액 환불과 결과 불명 해소, webhook과 자동 reconciliation, 신규 checkout 중지 포함)은 2026-12-16에 main에 Merge했습니다. provider 기본값은 mock이며, PAY.JP는 개발자 머신의 test mode에서만 켤 수 있습니다. 1~3단계는 test mode에서 실제 API로 E2E를 확인했고, webhook은 stub으로만 확인했습니다([ADR-004](adr/ADR-004-payjp-v2-payment-provider.md), [docs/payjp-local-test-mode.md](payjp-local-test-mode.md)). Demo는 여전히 mock gateway이며, Demo에서의 활성화는 하지 않았습니다. 활성화 전에 해결할 조건이 있습니다([docs/payjp-demo-activation.md](payjp-demo-activation.md))
 - Valkey 영속화 방침 재검토. 현재 sidecar는 영속화하지 않으므로 host 교체와 야간 정지 시 장바구니 내용이 사라집니다(Demo로서 허용한 제약)
-- EIP가 연결되지 않은 시간의 단축(#124): 중단 경고나 terminate hook이 기록되고 API task가 멈췄으며 On-Demand host가 이번 기동으로 ready가 된 경우에만, promote-od의 60초 안정화 대기를 생략하는 코드를 준비했습니다(미적용. plan gate mode `p3c5`로 적용. 선행 조건인 P3-c4는 2026-12-16에 적용 완료)
 
 ### 알려진 문제
 

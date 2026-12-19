@@ -1195,7 +1195,7 @@ class EntryTests(unittest.TestCase):
             if "rev-parse" in args:
                 commit = self.commits[0] if len(self.commits) == 1 else self.commits.pop(0)
                 return types.SimpleNamespace(returncode=self.git_exit, stdout=(commit + "\n").encode(), stderr=b"")
-            self.assertEqual(args[-2:], ["--", "infra/terraform/demo"])
+            self.assertEqual(args[-3:], ["--", "infra/terraform/demo", "infra/runtime/demo"])
             return types.SimpleNamespace(returncode=self.git_exit, stdout=self.status.encode(), stderr=b"")
         self.assertEqual(args[1:3], ["show", "-json"])
         self.assertFalse(any(key.startswith("AWS_") for key in keywords["env"]))
@@ -1252,6 +1252,10 @@ class EntryTests(unittest.TestCase):
     def test_source_must_be_committed_readable_and_unchanged(self):
         self.status = "?? infra/terraform/demo/extra.tf\n"
         self.assertIn("PG0 uncommitted Demo source", self.gate(PLAN)[2])
+        # The runtime directory the Spot bundle and the measurement commands are read from: untracked, changed, deleted.
+        for status in ("?? infra/runtime/demo/extra.sh\n", " M infra/runtime/demo/promote-origin-eip.sh\n", "D  infra/runtime/demo/imds-guard.sh\n"):
+            self.status = status
+            self.assertIn("PG0 uncommitted Demo source", self.gate(PLAN)[2])
         self.status, self.git_exit = "", 1
         self.assertIn("PG0 Git source state unreadable", self.gate(PLAN)[2])
         self.git_exit, self.commits = 0, ["not-a-commit"]
@@ -2806,6 +2810,7 @@ def suite():
                                unittest.defaultTestLoader.loadTestsFromTestCase(SpotMixedTests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(P3c4Tests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(P3c5Tests),
+                               unittest.defaultTestLoader.loadTestsFromTestCase(SpotBundleTests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(CutoverDriftTests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(CognitoTests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(RuntimePostureTests),
@@ -5697,6 +5702,323 @@ class SpotMixedTests(CutoverCase):
         self.assertIn("cold-standby-plan-gate.sh spot-mixed <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>", G.USAGE)
 
 
+BUNDLE = "aws_s3_object.spot_runtime_bundle"
+BUNDLE_KEY = "runtime/spot-runtime.tar.gz"
+BUNDLE_BUCKET = "ec-portfolio-demo-runtime-artifacts-MOCK"
+BUNDLE_VERSION_ID = "MOCKversionIdBefore177"
+BUNDLE_OLD = hashlib.sha256(b"spot runtime bundle before #177").hexdigest()
+BUNDLE_NEW = hashlib.sha256(b"spot runtime bundle with #177").hexdigest()
+
+
+def bundle_loader_text(bucket=BUNDLE_BUCKET, key=BUNDLE_KEY, version=BUNDLE_VERSION_ID, digest=BUNDLE_OLD, extra=""):
+    """The loader of the template before #177: its pin lines as templates/ecs-spot-user-data.sh.tftpl renders them."""
+    return ("#!/bin/bash\nset -euo pipefail\n"
+            'readonly RUNTIME_BUCKET="%s"\nreadonly RUNTIME_OBJECT_KEY="%s"\nreadonly RUNTIME_OBJECT_VERSION_ID="%s"\nreadonly RUNTIME_ARCHIVE_SHA256="%s"\n'
+            % (bucket, key, version, digest) + extra + 'readonly RUNTIME_DIRECTORY="/opt/ec-portfolio/runtime/demo"\n')
+
+
+def bundle_loader(**values):
+    return base64.b64encode(bundle_loader_text(**values).encode()).decode()
+
+
+def bundle_group_values(arn):
+    """The group as #155 Stage 1 leaves it: the MixedInstancesPolicy on template version 6, with the settings AWS fills."""
+    policy = spot_mixed_policy()
+    policy[0]["instances_distribution"][0].update(on_demand_allocation_strategy="prioritized", spot_instance_pools=0)
+    policy[0]["launch_template"][0]["launch_template_specification"] = [{"launch_template_id": "lt-MOCK", "launch_template_name": "ec-portfolio-demo-ecs-spot", "version": "6"}]
+    return {"name": "ec-portfolio-demo-ecs-spot", "arn": arn, "capacity_rebalance": False, "min_size": 0, "desired_capacity": 0, "max_size": 2,
+            "launch_template": [], "mixed_instances_policy": policy, "instance_refresh": [], "vpc_zone_identifier": ["subnet-MOCK"], "health_check_type": "EC2", "tag": []}
+
+
+def spot_bundle_plan():
+    """#177 on the state P3-c5 left, after #155 Stage 1 (template version 6, the MixedInstancesPolicy): the bundle object,
+    the template and the group update in place, in the shapes the real 6C-5c-2 bundle plan of 2026-10-07 showed (MOCK
+    identifiers); everything else no-op. Made at rest, as the state of the last apply recorded."""
+    plan = p3c5_plan()
+    bind_refreshed(plan, GUARD, after(plan, GUARD))
+    noop(plan, GUARD)
+    bundle = {"bucket": BUNDLE_BUCKET, "key": BUNDLE_KEY, "source": "./.terraform/ec-portfolio/spot-runtime.tar.gz", "content_type": "application/gzip",
+              "source_hash": BUNDLE_OLD, "version_id": BUNDLE_VERSION_ID, "etag": "e72827d4cfe5a78f272bc97c910f782f", "server_side_encryption": "AES256",
+              "storage_class": "STANDARD", "checksum_sha256": "", "metadata": {}, "tags": {"Name": "ec-portfolio-demo-spot-runtime-bundle"}}
+    template = {"id": "lt-MOCK", "name": "ec-portfolio-demo-ecs-spot", "latest_version": 6, "default_version": 1, "instance_type": "t3a.medium",
+                "instance_market_options": [], "user_data": bundle_loader(), "block_device_mappings": []}
+    group = bundle_group_values(after(plan, GROUP)["arn"])
+    for address, values in ((BUNDLE, bundle), (TEMPLATE, template), (GROUP, group)):
+        bind_refreshed(plan, address, values)
+    resource(plan, BUNDLE)["change"].update(actions=["update"], after={**{k: v for k, v in bundle.items() if k != "version_id"}, "source_hash": BUNDLE_NEW},
+                                            after_unknown={"version_id": True, "metadata": {}, "tags": {}})
+    resource(plan, TEMPLATE)["change"].update(actions=["update"], after={k: v for k, v in template.items() if k not in ("latest_version", "user_data")},
+                                              after_unknown={"latest_version": True, "user_data": True, "block_device_mappings": []})
+    planned = copy.deepcopy(group)
+    del planned["mixed_instances_policy"][0]["launch_template"][0]["launch_template_specification"][0]["version"]
+    resource(plan, GROUP)["change"].update(actions=["update"], after=planned, after_unknown={"launch_template": [], "tag": [], "mixed_instances_policy": [
+        {"instances_distribution": [{}], "launch_template": [{"launch_template_specification": [{"version": True}], "override": [{}, {}]}]}]})
+    sensitive = {"before_sensitive": False, "after_sensitive": False}
+    plan["output_changes"].update({
+        "ecs_spot_launch_template_version": {"actions": ["update"], "before": 6, "after_unknown": True, **sensitive},
+        "spot_runtime_bundle_version_id": {"actions": ["update"], "before": BUNDLE_VERSION_ID, "after_unknown": True, **sensitive},
+        "spot_runtime_bundle_sha256": {"actions": ["update"], "before": BUNDLE_OLD, "after": BUNDLE_NEW, "after_unknown": False, **sensitive},
+        "spot_runtime_bundle_object_key": {"actions": ["no-op"], "before": BUNDLE_KEY, "after": BUNDLE_KEY, "after_unknown": False, **sensitive}})
+    plan["prior_state"]["values"]["outputs"].update({
+        "ecs_spot_launch_template_version": {"sensitive": False, "value": 6, "type": "number"},
+        "spot_runtime_bundle_version_id": {"sensitive": False, "value": BUNDLE_VERSION_ID, "type": "string"},
+        # Terraform evaluates this output from the archive it read for the plan: already the new digest (the real 6C-5c-2 plan).
+        "spot_runtime_bundle_sha256": {"sensitive": False, "value": BUNDLE_NEW, "type": "string"},
+        "spot_runtime_bundle_object_key": {"sensitive": False, "value": BUNDLE_KEY, "type": "string"}})
+    bundle_sync(plan)
+    return plan
+
+
+def bundle_sync(plan):
+    """The planned values and outputs: the prior ones, the template and bundle versions unknown, the new digest known."""
+    p3a3_sync(plan)
+    plan["planned_values"]["outputs"].update({"ecs_spot_launch_template_version": {"sensitive": False}, "spot_runtime_bundle_version_id": {"sensitive": False},
+                                              "spot_runtime_bundle_sha256": {"sensitive": False, "type": "string", "value": BUNDLE_NEW}})
+
+
+class SpotBundleTests(CutoverCase):
+    """validate_spot_bundle on the exact 0 / 3 / 0 plan over the state P3-c5 left, after #155 Stage 1 (#177)."""
+
+    def reject(self, mutate, prefix, rendered=None, ignores=None, sync=True, read_back=P3C1_READ_BACK):
+        plan = spot_bundle_plan()
+        mutate(plan)
+        if sync:
+            bundle_sync(plan)
+        self.judge(lambda: G.validate_spot_bundle(plan, rendered or RENDERED_LIVE, GRANTS, read_back, ignores), prefix)
+
+    def passes(self, plan, read_back=P3C1_READ_BACK):
+        """A positive case: a refusal fails the test, so a mutant that refuses the exact plan is killed too."""
+        try:
+            return G.validate_spot_bundle(plan, RENDERED_LIVE, GRANTS, read_back)
+        except G.Rejected as error:
+            self.fail("the exact plan was refused: %s" % error)
+
+    def bound(self, plan, address, **values):
+        """The refreshed state carries the edit, and the plan too wherever the field is not one the update changes (a
+        different state, not a different plan)."""
+        change = self.change(plan, address)
+        kept = {k: v for k, v in values.items() if k in change["after"] and change["before"].get(k) == change["after"][k]}
+        planned, unknown, actions = {**change["after"], **kept}, change["after_unknown"], change["actions"]
+        bind_refreshed(plan, address, {**change["before"], **values})
+        self.change(plan, address).update(after=planned, after_unknown=unknown, actions=actions)
+
+    def spec(self, plan, side):
+        return self.change(plan, GROUP)[side]["mixed_instances_policy"][0]["launch_template"][0]["launch_template_specification"][0]
+
+    def edit_group(self, plan, edit, sides=("before", "after")):
+        """The same edit of the group's policy in the refreshed state and the plan."""
+        values = copy.deepcopy(self.change(plan, GROUP)["before"])
+        edit(values)
+        planned, unknown = copy.deepcopy(self.change(plan, GROUP)["after"]), self.change(plan, GROUP)["after_unknown"]
+        if "after" in sides:
+            edit(planned)
+        if "before" in sides:
+            bind_refreshed(plan, GROUP, values)
+        self.change(plan, GROUP).update(actions=["update"], after=planned, after_unknown=unknown)
+
+    def test_exact_plan_passes_in_the_posture_the_state_recorded(self):
+        plan = spot_bundle_plan()
+        result = self.passes(plan)
+        self.assertEqual({k: result[k] for k in ("result", "mode", "creates", "changes", "destroys", "bundle_sha256_before", "bundle_sha256_after",
+                                                 "template_version_before", "desired_image_sha", "desired_version")},
+                         {"result": "PASS", "mode": "spot-bundle", "creates": 0, "changes": 3, "destroys": 0, "bundle_sha256_before": BUNDLE_OLD,
+                          "bundle_sha256_after": BUNDLE_NEW, "template_version_before": 6, "desired_image_sha": P3C1_SHA, "desired_version": 31})
+        self.assertEqual({r["address"] for r in plan["resource_changes"] if r["change"]["actions"] == ["update"]}, {BUNDLE, TEMPLATE, GROUP})
+        self.assertFalse([r for r in plan["resource_changes"] if r["change"]["actions"] not in (["update"], ["no-op"])])
+        plan["resource_drift"] = [backstop_drift(plan), desired_drift(plan)]
+        self.passes(plan)
+        # Made in daytime after a daytime apply: the group at 1 in the state and on both sides of the update.
+        plan = spot_bundle_plan()
+        posture_refreshed(plan, GROUP, 1)
+        self.assertEqual(self.passes(plan)["mode"], "spot-bundle")
+        # The API service's drift toward the posture is taken out by --runtime-posture (it is a no-op).
+        plan = spot_bundle_plan()
+        plan["resource_drift"] = [posture_drift(plan, SPOTMIX_SERVICE, 1, 0)]
+        self.assertEqual(self.passes(G.runtime_posture(plan, "rest"))["mode"], "spot-bundle")
+
+    def test_the_contract_is_written_out(self):
+        self.assertEqual((G.BUNDLE_OBJECT, G.BUNDLE_TEMPLATE, G.BUNDLE_GROUP, G.BUNDLE_TEMPLATE_OUTPUT, G.BUNDLE_VERSION_OUTPUT, G.BUNDLE_DIGEST_OUTPUT),
+                         (BUNDLE, TEMPLATE, GROUP, "ecs_spot_launch_template_version", "spot_runtime_bundle_version_id", "spot_runtime_bundle_sha256"))
+        self.assertEqual(G.BUNDLE_OUTPUTS, {"ecs_spot_launch_template_version", "spot_runtime_bundle_version_id", "spot_runtime_bundle_sha256"})
+        self.assertEqual(G.BUNDLE_TEMPLATE_VERSION, 6)
+        self.assertEqual(G.BUNDLE_FIXED, {"key": BUNDLE_KEY, "source": "./.terraform/ec-portfolio/spot-runtime.tar.gz", "content_type": "application/gzip"})
+        self.assertEqual(G.BUNDLE_PINS, {"bucket": "readonly RUNTIME_BUCKET=", "key": "readonly RUNTIME_OBJECT_KEY=",
+                                         "version_id": "readonly RUNTIME_OBJECT_VERSION_ID=", "source_hash": "readonly RUNTIME_ARCHIVE_SHA256="})
+        self.assertEqual(G.BUNDLE_SPEC, {"launch_template_id", "launch_template_name", "version"})
+
+    def test_the_source_is_the_contract(self):
+        """The committed source in the files the gate's scope reads: the object key and the group naming the template's
+        latest version with a loader that pins the object's version and the archive digest. The object, the loader
+        template and the outputs are not read here (the scope classes them independent); a source that left this
+        contract there is refused by the gate on the real plan."""
+        demo = ORIGINAL.exporter.DEMO
+        text = lambda name: (demo / name).read_text()
+        self.assertIn('spot_runtime_object_key   = "runtime/spot-runtime.tar.gz"', text("locals.tf"))
+        spot = text("compute_spot.tf")
+        self.assertIn("user_data = base64encode(local.spot_user_data)", spot)
+        self.assertIn("version            = tostring(aws_launch_template.ecs_spot.latest_version)", spot)
+        self.assertIn("runtime_object_version_id = aws_s3_object.spot_runtime_bundle.version_id", spot)
+        self.assertIn("runtime_archive_sha256    = data.archive_file.spot_runtime_bundle.output_sha256", spot)
+
+    def test_the_bundle_object(self):
+        """A new digest and a new S3 version of the same object, nothing else."""
+        update = "BUNDLE update in place " + BUNDLE
+        self.reject(lambda p: self.change(p, BUNDLE).update(actions=["delete", "create"]), update)
+        self.reject(lambda p: self.change(p, BUNDLE).update(importing={"id": "MOCK"}), update)
+        self.reject(lambda p: resource(p, BUNDLE).update(previous_address="aws_s3_object.old"), update)
+        self.reject(lambda p: self.change(p, BUNDLE)["before"].update(etag="0" * 32), "BUNDLE not bound to refreshed state " + BUNDLE)
+        self.reject(lambda p: self.change(p, BUNDLE).update(after=None), "BUNDLE not bound to refreshed state " + BUNDLE)
+        self.reject(lambda p: self.change(p, BUNDLE)["after_unknown"].update(etag=True), "BUNDLE unknown " + BUNDLE)
+        self.reject(lambda p: self.change(p, BUNDLE)["after_unknown"].pop("version_id"), "BUNDLE unknown " + BUNDLE)
+        self.reject(lambda p: self.change(p, BUNDLE)["after"].update(content_type="text/plain"), "BUNDLE object changed fields")
+        self.reject(lambda p: self.change(p, BUNDLE)["after"].update(source_hash=BUNDLE_OLD), "BUNDLE object changed fields")
+        self.reject(lambda p: self.change(p, BUNDLE)["after"].update(source_hash="not-a-digest"), "BUNDLE object digest")
+        self.reject(lambda p: self.change(p, BUNDLE)["after"].update(source_hash=BUNDLE_NEW.upper()), "BUNDLE object digest")
+        self.reject(lambda p: self.bound(p, BUNDLE, source_hash=BUNDLE_OLD[:63]), "BUNDLE object digest")
+        for version in ("", "null"):
+            self.reject(lambda p, v=version: self.bound(p, BUNDLE, version_id=v), "BUNDLE object version")
+        # No S3 version at all: the plan then keeps none either, so it no longer changes one.
+        self.reject(lambda p: self.bound(p, BUNDLE, version_id=None), "BUNDLE object changed fields")
+        for field, value in (("key", "runtime/other.tar.gz"), ("source", "./other.tar.gz"), ("content_type", "application/x-tar"), ("bucket", ""), ("bucket", None)):
+            self.reject(lambda p, f=field, v=value: self.bound(p, BUNDLE, **{f: v}), "BUNDLE object identity")
+
+    def test_the_template_and_the_loader_it_replaces(self):
+        """A new loader and the next version; the loader replaced pinned exactly the object being replaced."""
+        update = "BUNDLE update in place " + TEMPLATE
+        self.reject(lambda p: self.change(p, TEMPLATE).update(actions=["delete", "create"]), update)
+        self.reject(lambda p: self.change(p, TEMPLATE)["before"].update(default_version=2), "BUNDLE not bound to refreshed state " + TEMPLATE)
+        self.reject(lambda p: (self.change(p, TEMPLATE)["after_unknown"].pop("user_data"), self.change(p, TEMPLATE)["after"].update(user_data=bundle_loader(digest=BUNDLE_NEW))),
+                    "BUNDLE unknown " + TEMPLATE)
+        self.reject(lambda p: self.change(p, TEMPLATE)["after"].update(instance_type="t3.medium"), "BUNDLE template changed fields")
+        for field, value in (("latest_version", 5), ("latest_version", 7), ("name", "other"), ("instance_market_options", copy.deepcopy(SPOTMIX_SPOT)),
+                             ("id", ""), ("id", None), ("user_data", 1)):
+            self.reject(lambda p, f=field, v=value: self.bound(p, TEMPLATE, **{f: v}), "BUNDLE template identity")
+        self.reject(lambda p: self.bound(p, TEMPLATE, user_data=None), "BUNDLE template changed fields")
+        loader = lambda **values: lambda p: self.bound(p, TEMPLATE, user_data=bundle_loader(**values))
+        self.reject(loader(version="MOCKversionIdOther"), "BUNDLE loader pin version_id")
+        self.reject(loader(digest=BUNDLE_NEW), "BUNDLE loader pin source_hash")
+        self.reject(loader(bucket="other-bucket"), "BUNDLE loader pin bucket")
+        self.reject(loader(key="runtime/other.tar.gz"), "BUNDLE loader pin key")
+        self.reject(loader(extra='readonly RUNTIME_OBJECT_VERSION_ID="%s"\n' % BUNDLE_VERSION_ID), "BUNDLE loader pin version_id")
+        self.reject(loader(extra='readonly RUNTIME_ARCHIVE_SHA256="%s" # again\n' % BUNDLE_OLD), "BUNDLE loader pin source_hash")
+        without = lambda prefix: lambda p: self.bound(p, TEMPLATE, user_data=base64.b64encode("\n".join(
+            line for line in bundle_loader_text().split("\n") if not line.startswith(prefix)).encode()).decode())
+        self.reject(without("readonly RUNTIME_ARCHIVE_SHA256="), "BUNDLE loader pin source_hash")
+        self.reject(lambda p: self.bound(p, TEMPLATE, user_data="%%not base64%%"), "BUNDLE loader encoding")
+        self.reject(lambda p: self.bound(p, TEMPLATE, user_data="*" + bundle_loader()), "BUNDLE loader encoding")
+        self.reject(lambda p: self.bound(p, TEMPLATE, user_data=base64.b64encode(b"\xff\xfe\xfd").decode()), "BUNDLE loader encoding")
+
+    def test_the_group_names_the_next_version_and_nothing_else(self):
+        update = "BUNDLE update in place " + GROUP
+        self.reject(lambda p: self.change(p, GROUP).update(actions=["delete", "create"]), update)
+        self.reject(lambda p: self.change(p, GROUP)["before"].update(max_size=3), "BUNDLE not bound to refreshed state " + GROUP)
+        self.reject(lambda p: self.change(p, GROUP)["after_unknown"].update(max_size=True), "BUNDLE unknown " + GROUP)
+        self.reject(lambda p: self.change(p, GROUP)["after"].update(max_size=3), "BUNDLE group changed fields")
+        self.reject(lambda p: self.change(p, GROUP)["after"].update(desired_capacity=1), "BUNDLE group changed fields")
+        self.reject(lambda p: self.bound(p, GROUP, desired_capacity=2), "BUNDLE group desired")
+        self.reject(lambda p: self.bound(p, GROUP, desired_capacity=None), "BUNDLE group desired")
+        for field, value in (("min_size", 1), ("max_size", 3), ("capacity_rebalance", True), ("instance_refresh", [{"strategy": "Rolling"}]),
+                             ("launch_template", [{"id": "lt-MOCK", "name": "ec-portfolio-demo-ecs-spot", "version": "6"}])):
+            self.reject(lambda p, f=field, v=value: self.bound(p, GROUP, **{f: v}), "BUNDLE group settings")
+        distribution = lambda **values: lambda v: v["mixed_instances_policy"][0]["instances_distribution"][0].update(values)
+        self.reject(lambda p: self.edit_group(p, distribution(spot_allocation_strategy="lowest-price")), "BUNDLE group policy")
+        self.reject(lambda p: self.edit_group(p, distribution(on_demand_base_capacity=1)), "BUNDLE group policy")
+        self.reject(lambda p: self.edit_group(p, lambda v: v["mixed_instances_policy"][0]["launch_template"][0]["override"].reverse()), "BUNDLE group policy")
+        self.reject(lambda p: self.edit_group(p, lambda v: v["mixed_instances_policy"][0]["launch_template"][0]["override"].pop()), "BUNDLE group policy")
+        spec = lambda **values: lambda v: v["mixed_instances_policy"][0]["launch_template"][0]["launch_template_specification"][0].update(values)
+        self.reject(lambda p: self.edit_group(p, spec(version="5"), sides=("before",)), "BUNDLE group template reference")
+        self.reject(lambda p: self.edit_group(p, spec(launch_template_id="lt-OTHER")), "BUNDLE group template reference")
+        self.reject(lambda p: self.edit_group(p, spec(launch_template_name="other")), "BUNDLE group template reference")
+        self.reject(lambda p: self.edit_group(p, spec(extra="MOCK")), "BUNDLE group template reference")
+        self.reject(lambda p: self.edit_group(p, spec(version="7"), sides=("after",)), "BUNDLE group next version")
+        self.reject(lambda p: self.edit_group(p, spec(version="6"), sides=("after",)), "BUNDLE group changed fields")
+        self.reject(lambda p: self.spec(p, "after").update(launch_template_version="7"), "BUNDLE group next version")
+        self.reject(lambda p: self.edit_group(p, lambda v: v["mixed_instances_policy"][0]["launch_template"][0]["override"][1].update(instance_type="t3.large"), sides=("after",)),
+                    "BUNDLE group policy beyond the version")
+        self.reject(lambda p: self.edit_group(p, distribution(spot_max_price="0.05"), sides=("after",)), "BUNDLE group policy beyond the version")
+
+    def test_the_outputs_follow_the_bundle(self):
+        outputs = lambda name, **values: lambda p: p["output_changes"][name].update(values)
+        self.reject(outputs("ecs_spot_launch_template_version", before=5), "BUNDLE template version output")
+        self.reject(outputs("ecs_spot_launch_template_version", actions=["no-op"]), "BUNDLE template version output")
+        self.reject(outputs("ecs_spot_launch_template_version", after=7, after_unknown=False), "BUNDLE template version output")
+        self.reject(outputs("spot_runtime_bundle_version_id", before="MOCKother"), "BUNDLE version output")
+        self.reject(outputs("spot_runtime_bundle_version_id", actions=["no-op"]), "BUNDLE version output")
+        self.reject(outputs("spot_runtime_bundle_version_id", after="MOCKnew", after_unknown=False), "BUNDLE version output")
+        self.reject(outputs("spot_runtime_bundle_sha256", before=BUNDLE_NEW), "BUNDLE digest output")
+        self.reject(outputs("spot_runtime_bundle_sha256", after=BUNDLE_OLD), "BUNDLE digest output")
+        self.reject(outputs("spot_runtime_bundle_sha256", actions=["no-op"]), "BUNDLE digest output")
+        self.reject(outputs("spot_runtime_bundle_sha256", after_unknown=True), "BUNDLE digest output")
+        self.reject(lambda p: p["output_changes"].pop("spot_runtime_bundle_sha256"), "BUNDLE outputs")
+        self.reject(lambda p: p.update(output_changes=None), "BUNDLE outputs")
+        self.reject(outputs("spot_runtime_bundle_object_key", actions=["update"]), "BUNDLE output changed")
+        self.reject(outputs("spot_runtime_bundle_object_key", after="runtime/other.tar.gz"), "BUNDLE output changed")
+        self.reject(lambda p: p["planned_values"]["outputs"]["spot_runtime_bundle_object_key"].update(value="other"), "BUNDLE output snapshot changed", sync=False)
+        self.reject(lambda p: p["planned_values"]["outputs"]["ecs_spot_launch_template_version"].update(value=7), "BUNDLE planned outputs", sync=False)
+        self.reject(lambda p: p["planned_values"]["outputs"].pop("spot_runtime_bundle_version_id"), "BUNDLE planned outputs", sync=False)
+        self.reject(lambda p: p["planned_values"]["outputs"]["spot_runtime_bundle_sha256"].update(value=BUNDLE_OLD), "BUNDLE planned outputs", sync=False)
+
+    def test_exactly_the_three_on_the_state_p3c5_left(self):
+        for other in (STANDBY, GUARD, SPOTMIX_SERVICE, "aws_instance.demo"):
+            self.reject(lambda p, a=other: self.change(p, a).update(actions=["update"]), "BUNDLE exact updates")
+        for address in (BUNDLE, TEMPLATE, GROUP):
+            self.reject(lambda p, a=address: noop(p, a), "BUNDLE exact updates")
+        self.reject(lambda p: self.change(p, SPOTMIX_SERVICE)["after"].update(MOCK="changed"), "BUNDLE existing changed " + SPOTMIX_SERVICE)
+        self.reject(lambda p: self.change(p, "aws_instance.demo").update(before={"MOCK": "other"}, after={"MOCK": "other"}), "BUNDLE existing changed")
+        self.reject(lambda p: p["resource_changes"].remove(resource(p, "aws_instance.demo")), "BUNDLE all prior resources represented")
+        self.reject(lambda p: self.change(p, SPOTMIX_SERVICE).update(after_unknown={"MOCK": True}), "BUNDLE existing unknown/moved")
+        def planned_other(plan):
+            next(r for r in plan["planned_values"]["root_module"]["resources"] if r["address"] == TEMPLATE)["values"] = {**after(plan, TEMPLATE), "instance_type": "t3.medium"}
+        self.reject(planned_other, "BUNDLE planned value inconsistency", sync=False)
+        self.reject(lambda p: None, "BUNDLE group desired owner", ignores=["[]"])
+        self.reject(lambda p: None, "P3C1 desired read-back", read_back=P3C1_SHA + "@30")
+        self.judge(lambda: G.validate_spot_bundle(p3c5_plan(), RENDERED_LIVE, GRANTS, P3C1_READ_BACK), "BUNDLE machine definition " + GUARD)
+        self.judge(lambda: G.validate_spot_bundle(spot_mixed_plan(), RENDERED_LIVE, GRANTS, P3C1_READ_BACK), "BUNDLE exact updates")
+        self.judge(lambda: G.validate_spot_bundle(p3c_converged(), RENDERED_LIVE, GRANTS, P3C1_READ_BACK), "BUNDLE exact updates")
+        for validate, refusal in ((G.validate_spot_mixed, "SPOTMIX exact updates"), (G.validate_p3c5, "P3C5 exact updates"),
+                                  (G.validate_p3c4, "P3C4 exact updates"), (G.validate_p3c3, "P3C3 exact updates")):
+            self.judge(lambda v=validate: v(spot_bundle_plan(), RENDERED_LIVE, GRANTS, P3C1_READ_BACK), refusal)
+
+    def test_the_group_capacity_cannot_drift_in_this_plan(self):
+        """The group is updated, so its capacity drift is refused with or without a posture: the plan is made in the
+        posture the last apply recorded. An unexpected drift elsewhere is refused as in every mode."""
+        drifted = lambda: (lambda plan: (plan["resource_drift"].append(posture_drift(plan, GROUP, 1, 0)), plan)[1])(spot_bundle_plan())
+        self.judge(lambda: G.validate_spot_bundle(drifted(), RENDERED_LIVE, GRANTS, P3C1_READ_BACK), "PG4 unexpected drift")
+        self.judge(lambda: G.validate_spot_bundle(G.runtime_posture(drifted(), "rest"), RENDERED_LIVE, GRANTS, P3C1_READ_BACK), "POSTURE drift refreshed no-op binding")
+        self.reject(lambda p: p["resource_drift"].append(other_drift(p, "aws_iam_role.ecs_spot")), "PG4 unexpected drift")
+        self.reject(lambda p: p3a7_mirrors(p, (P3A7_ROLE,)), "PG4 unexpected drift")
+
+    def test_entry_point_and_mode_separation(self):
+        entry = EntryTests("test_p3a3_mode_runs_its_own_validation")
+        entry.setUp()
+        with tempfile.TemporaryDirectory() as temporary:
+            plan = spot_bundle_plan()
+            entry.show_plan = plan
+            saved, path = entry.files(temporary, plan)
+            code, out, err = entry.call("spot-bundle", str(saved), str(path), ACCOUNT_SHA, P3C1_READ_BACK)
+            self.assertEqual(code, 0, err)
+            self.assertEqual({k: json.loads(out)[k] for k in ("mode", "creates", "changes", "destroys", "bundle_sha256_after", "desired_version")},
+                             {"mode": "spot-bundle", "creates": 0, "changes": 3, "destroys": 0, "bundle_sha256_after": BUNDLE_NEW, "desired_version": 31})
+            code, out, err = entry.call("spot-bundle", str(saved), str(path), ACCOUNT_SHA, P3C1_SHA + "@30")
+            self.assertEqual(code, 1)
+            self.assertIn("REJECT P3C1 desired read-back", err)
+            self.assertEqual(entry.call("spot-bundle", str(saved), str(path), ACCOUNT_SHA)[0], 2)
+            code, out, err = entry.call("spot-bundle", "--runtime-posture", "rest", str(saved), str(path), ACCOUNT_SHA, P3C1_READ_BACK)
+            self.assertEqual((code, json.loads(out)["runtime_posture"]), (0, "rest"), err)
+            for other, refusal in (("spot-mixed", "REJECT SPOTMIX exact updates"), ("p3c5", "REJECT P3C5 exact updates"), ("cognito", "REJECT COGNITO ")):
+                code, out, err = entry.call(other, str(saved), str(path), ACCOUNT_SHA, P3C1_READ_BACK)
+                self.assertEqual(code, 1, other)
+                self.assertIn(refusal, err)
+        with tempfile.TemporaryDirectory() as temporary:
+            plan = spot_mixed_plan()
+            entry.show_plan = plan
+            saved, path = entry.files(temporary, plan)
+            code, out, err = entry.call("spot-bundle", str(saved), str(path), ACCOUNT_SHA, P3C1_READ_BACK)
+            self.assertEqual(code, 1)
+            self.assertIn("REJECT BUNDLE exact updates", err)
+        self.assertIn("cold-standby-plan-gate.sh spot-bundle <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>", G.USAGE)
+
+
 def bind_refreshed_keep(plan, address):
     """The refreshed state takes the plan's before value, as if AWS had refreshed it so; the plan itself is kept."""
     for r in plan["prior_state"]["values"]["root_module"]["resources"]:
@@ -6491,6 +6813,64 @@ SCOPE_MUTATIONS = [
     ("spot-mixed: the version left known", 'check(SPOTMIX_UNKNOWN in unknown and ', 'check('),
     ("spot-mixed: the group already on a policy", '\n          and before.get("mixed_instances_policy") in SPOTMIX_EMPTY and after.get("launch_template") == template, "SPOTMIX group template reference"',
      '\n          and after.get("launch_template") == template, "SPOTMIX group template reference"'),
+    ("spot-bundle: the mode has no entry", 'elif mode == "spot-bundle":', 'elif mode == "never":'),
+    ("spot-bundle: no read-back taken", '"p3c5", "spot-mixed", "spot-bundle", "cognito")', '"p3c5", "spot-mixed", "cognito")'),
+    ("spot-bundle: the drift check skipped", '    settled = p3c1_desired(plan, prior_managed, read_back)\n    drift_check(settled)\n    desired = prior_managed[P3C1_DESIRED]["values"]\n    return {"result": "PASS", "mode": "spot-bundle"',
+     '    settled = p3c1_desired(plan, prior_managed, read_back)\n    desired = prior_managed[P3C1_DESIRED]["values"]\n    return {"result": "PASS", "mode": "spot-bundle"'),
+    ("spot-bundle: the mode accepts the mirrors", '    drift_check(settled)\n    desired = prior_managed[P3C1_DESIRED]["values"]\n    return {"result": "PASS", "mode": "spot-bundle"',
+     '    drift_check(settled, P3A7_DRIFT_RULES)\n    desired = prior_managed[P3C1_DESIRED]["values"]\n    return {"result": "PASS", "mode": "spot-bundle"'),
+    ("spot-bundle: the desired drift not taken out", '    bundle_outputs(plan, old, new)\n    settled = p3c1_desired(plan, prior_managed, read_back)\n', '    bundle_outputs(plan, old, new)\n    settled = plan\n'),
+    ("spot-bundle: the state P3-c left not read", '    p3c_state(prior_managed, rendered, ignores, "BUNDLE")\n', ''),
+    ("spot-bundle: the planned values not compared", '    planned_check(plan, managed, "BUNDLE")\n', ''),
+    ("spot-bundle: the outputs not read", '    bundle_outputs(plan, old, new)\n', ''),
+    ("spot-bundle: more than the three change", 'check(changed == {BUNDLE_OBJECT, BUNDLE_TEMPLATE, BUNDLE_GROUP}, "BUNDLE exact updates")', 'check(changed >= {BUNDLE_OBJECT, BUNDLE_TEMPLATE, BUNDLE_GROUP}, "BUNDLE exact updates")'),
+    ("spot-bundle: a prior resource left out", 'check(set(managed) == set(prior_managed), "BUNDLE all prior resources represented")', 'check(set(managed) <= set(prior_managed), "BUNDLE all prior resources represented")'),
+    ("spot-bundle: an existing value other than the state", 'check(change.get("before") == change.get("after") == resource.get("values"), "BUNDLE existing changed "',
+     'check(change.get("before") == change.get("after"), "BUNDLE existing changed "'),
+    ("spot-bundle: an existing resource turned unknown", 'check(not change.get("after_unknown") and not managed[address].get("previous_address") and not change.get("importing"), "BUNDLE existing',
+     'check(not managed[address].get("previous_address") and not change.get("importing"), "BUNDLE existing'),
+    ("spot-bundle: an update imported", 'check(change.get("actions") == ["update"] and not change.get("importing") and not resource.get("previous_address"), "BUNDLE update in place "',
+     'check(change.get("actions") == ["update"] and not resource.get("previous_address"), "BUNDLE update in place "'),
+    ("spot-bundle: an update moved", ' and not resource.get("previous_address"), "BUNDLE update in place "', ', "BUNDLE update in place "'),
+    ("spot-bundle: an update bound to the plan only", 'check(isinstance(before, dict) and before == prior[address].get("values") and isinstance(after, dict), "BUNDLE not bound',
+     'check(isinstance(before, dict) and isinstance(after, dict), "BUNDLE not bound'),
+    ("spot-bundle: more unknown leaves", 'check(unknown_leaves(change.get("after_unknown")) == unknown, "BUNDLE unknown "', 'check(unknown_leaves(change.get("after_unknown")) >= unknown, "BUNDLE unknown "'),
+    ("spot-bundle: the object changes more", 'check(p3a2_changed_keys(before, after) == {"source_hash", "version_id"}, "BUNDLE object changed fields")',
+     'check(p3a2_changed_keys(before, after) >= {"source_hash", "version_id"}, "BUNDLE object changed fields")'),
+    ("spot-bundle: the digest before not read", 'for value in digests), "BUNDLE object digest")', 'for value in digests[1:]), "BUNDLE object digest")'),
+    ("spot-bundle: a digest in capitals", 'and re.fullmatch(r"[0-9a-f]{64}", value) for value in digests)', 'and re.fullmatch(r"[0-9a-fA-F]{64}", value) for value in digests)'),
+    ("spot-bundle: the version null", 'and before["version_id"] not in ("", "null"), "BUNDLE object version")', 'and before["version_id"] != "", "BUNDLE object version")'),
+    ("spot-bundle: another object", 'check({key: before.get(key) for key in BUNDLE_FIXED} == BUNDLE_FIXED and isinstance', 'check(isinstance'),
+    ("spot-bundle: no bucket", ' and before["bucket"] != "", "BUNDLE object identity")', ', "BUNDLE object identity")'),
+    ("spot-bundle: loose base64", 'base64.b64decode(user_data, validate=True)', 'base64.b64decode(user_data)'),
+    ("spot-bundle: a pin line anywhere", "check([line for line in lines if line.startswith(prefix)] == [prefix + '\"' + bundle[field] + '\"'], \"BUNDLE loader pin \"",
+     "check(prefix + '\"' + bundle[field] + '\"' in lines, \"BUNDLE loader pin \""),
+    ("spot-bundle: the loader not read", '    bundle_loader(before["user_data"], bundle)\n', ''),
+    ("spot-bundle: the template changes more", 'check(p3a2_changed_keys(before, after) == {"latest_version", "user_data"}, "BUNDLE template changed fields")',
+     'check(p3a2_changed_keys(before, after) >= {"latest_version", "user_data"}, "BUNDLE template changed fields")'),
+    ("spot-bundle: any template version before", 'check(before.get("latest_version") == BUNDLE_TEMPLATE_VERSION and ', 'check('),
+    ("spot-bundle: another template", ' and before.get("name") == SPOTMIX_NAME and ', ' and '),
+    ("spot-bundle: the template requests Spot", ' and before.get("instance_market_options") in SPOTMIX_EMPTY\n', '\n'),
+    ("spot-bundle: no template id", 'and isinstance(before.get("id"), str) and before["id"] != "" and ', 'and isinstance(before.get("id"), str) and '),
+    ("spot-bundle: the group changes more", 'check(p3a2_changed_keys(before, after) == {"mixed_instances_policy"}, "BUNDLE group changed fields")',
+     'check(p3a2_changed_keys(before, after) >= {"mixed_instances_policy"}, "BUNDLE group changed fields")'),
+    ("spot-bundle: any group capacity", 'check(before.get("desired_capacity") in (0, 1), "BUNDLE group desired")', 'check(True, "BUNDLE group desired")'),
+    ("spot-bundle: the group kept on a template", '\n          and before.get("launch_template") in SPOTMIX_EMPTY, "BUNDLE group settings")', ', "BUNDLE group settings")'),
+    ("spot-bundle: another distribution", 'check(isinstance(distribution, dict) and {key: distribution.get(key) for key in SPOTMIX_DISTRIBUTION} == SPOTMIX_DISTRIBUTION\n          and ', 'check('),
+    ("spot-bundle: other types", '\n          and isinstance(overrides, list) and [entry.get("instance_type") if isinstance(entry, dict) else None for entry in overrides] == SPOTMIX_TYPES, "BUNDLE group policy")',
+     ', "BUNDLE group policy")'),
+    ("spot-bundle: the group on another template", 'old == {"launch_template_id": template, "launch_template_name": SPOTMIX_NAME, "version": str(BUNDLE_TEMPLATE_VERSION)}',
+     'old.get("version") == str(BUNDLE_TEMPLATE_VERSION)'),
+    ("spot-bundle: the next version known", 'and new.get("version") is None and set(new) <= BUNDLE_SPEC, "BUNDLE group next version")', 'and set(new) <= BUNDLE_SPEC, "BUNDLE group next version")'),
+    ("spot-bundle: the specification with more", ' and set(new) <= BUNDLE_SPEC, "BUNDLE group next version")', ', "BUNDLE group next version")'),
+    ("spot-bundle: the policy beyond the version not compared", 'check(bundle_policy(before) == bundle_policy(after), "BUNDLE group policy beyond the version")', 'check(True, "BUNDLE group policy beyond the version")'),
+    ("spot-bundle: the template version output not read", ' and template.get("before") == BUNDLE_TEMPLATE_VERSION\n', '\n'),
+    ("spot-bundle: the version output before not read", ' and version.get("before") == old["version_id"]\n', '\n'),
+    ("spot-bundle: the digest output not read", 'and (digest.get("before"), digest.get("after")) == (old["source_hash"], new["source_hash"])\n', '\n'),
+    ("spot-bundle: the digest output unknown", '\n          and digest.get("after_unknown") is False, "BUNDLE digest output")', ', "BUNDLE digest output")'),
+    ("spot-bundle: other outputs change", 'value.get("actions") == ["no-op"] and value.get("before") == value.get("after") and not value.get("after_unknown")\n              for name, value in outputs.items() if name not in BUNDLE_OUTPUTS',
+     'value.get("actions") == ["no-op"]\n              for name, value in outputs.items() if name not in BUNDLE_OUTPUTS'),
+    ("spot-bundle: the planned digest not read", '\n          and planned.get(BUNDLE_DIGEST_OUTPUT, {}).get("value") == new["source_hash"], "BUNDLE planned outputs")', ', "BUNDLE planned outputs")'),
     ("cognito: the mode has no entry", 'elif mode == "cognito":', 'elif mode == "never":'),
     ("cognito: the drift check skipped", '    drift_check(p3c1_desired(plan, prior_managed, read_back))\n', '    p3c1_desired(plan, prior_managed, read_back)\n'),
     ("cognito: the mode accepts the mirrors", 'drift_check(p3c1_desired(plan, prior_managed, read_back))', 'drift_check(p3c1_desired(plan, prior_managed, read_back), P3A7_DRIFT_RULES)'),
@@ -6518,6 +6898,7 @@ SCOPE_MUTATIONS = [
     ("cognito: an existing output may change its value", 'check(value.get("actions") == ["no-op"] and value.get("before") == value.get("after") and not value.get("after_unknown"), "COGNITO existing',
      'check(value.get("actions") == ["no-op"] and not value.get("after_unknown"), "COGNITO existing'),
     ("cognito: an existing output may turn unknown", ' and not value.get("after_unknown"), "COGNITO existing output changed "', ', "COGNITO existing output changed "'),
+    ("PG0: the runtime directory left out of the uncommitted source check", '"--", DEMO_PATH, RUNTIME_PATH) == ""', '"--", DEMO_PATH) == ""'),
 ]
 
 
@@ -6588,6 +6969,7 @@ def posture_modes():
         "p3c3": (p3c3_plan, lambda plan: G.validate_p3c3(plan, RENDERED_LIVE, GRANTS, P3C1_READ_BACK)),
         "p3c4": (p3c4_plan, lambda plan: G.validate_p3c4(plan, RENDERED_LIVE, GRANTS, P3C1_READ_BACK)),
         "p3c5": (p3c5_plan, lambda plan: G.validate_p3c5(plan, RENDERED_LIVE, GRANTS, P3C1_READ_BACK)),
+        "spot-bundle": (spot_bundle_plan, lambda plan: G.validate_spot_bundle(plan, RENDERED_LIVE, GRANTS, P3C1_READ_BACK)),
         "cognito": (cognito_plan, lambda plan: G.validate_cognito(plan, RENDERED_LIVE, GRANTS, P3C1_READ_BACK, COGNITO_INPUTS)),
     }
 
@@ -6957,7 +7339,7 @@ def mutation_runs(source):
         if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name) or call.func.id != "check" or len(call.args) != 2:
             continue
         code = message_code(call.args[1])
-        if code in selected or code in prefixes or (code or "").startswith(("P3A2 ", "P3A3 ", "P3A6 ", "P3C0 ", "P3A7 ", "P3A8 ", "P3C ", "P3R ", "P3C1 ", "P3C2 ", "P3C3 ", "P3C4 ", "P3C5 ", "SPOTMIX ", "COGNITO ", "POSTURE ", "<label> ", "PG4 removed inline")):
+        if code in selected or code in prefixes or (code or "").startswith(("P3A2 ", "P3A3 ", "P3A6 ", "P3C0 ", "P3A7 ", "P3A8 ", "P3C ", "P3R ", "P3C1 ", "P3C2 ", "P3C3 ", "P3C4 ", "P3C5 ", "SPOTMIX ", "BUNDLE ", "COGNITO ", "POSTURE ", "<label> ", "PG4 removed inline")):
             chosen.append((call, code))
     lines = source.splitlines(keepends=True)
     runs = []

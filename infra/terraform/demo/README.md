@@ -999,7 +999,7 @@ The account digest comes from the reviewed baseline, not from the plan. Expected
 - accepts exactly the 25 creates with the values the reviewed source renders to (state machine definitions, IAM and trust documents, SSM content), no replace, delete, import or move, every existing resource and output a no-op, and only the listed drift fields;
 - requires every new schedule and rule to be `DISABLED`, known at plan time;
 - lets AWS provider 6.62.0 leave unknown only the settings it computes and the source does not set, by exact address (`PROVIDER_COMPUTED_UNKNOWN` in `scripts/cold-standby-plan-addresses.json`): logging, tracing, encryption and version description of the five state machines, `inline_policy` of the three roles, point-in-time recovery and global secondary indexes of the table. Each must be unknown as a whole with no planned value; any other unknown of a checked setting, or a planned value that turns one on, is a rejection. The database's `latest_restorable_time` may drift with its `status`, as in the measurement stack plans;
-- requires the Demo source to be committed and unchanged while it runs, and records the commit, the account digest, the Terraform version and the digests of the saved plan and of the plan JSON.
+- requires the Demo source to be committed and unchanged while it runs (the Demo root and `infra/runtime/demo`, which the Spot bundle and the measurement commands are read from; tracked, staged or untracked changes), and records the commit, the account digest, the Terraform version and the digests of the saved plan and of the plan JSON.
 
 `verify` checks, right before the apply, that the saved plan still has the reviewed digest and the checkout is still the reviewed commit with a clean Demo source. Terraform itself refuses a saved plan whose state changed after it was made. Any rejected plan is kept as evidence and not applied. After the apply a convergence plan reports `No changes`, and a read-only check confirms the four new schedules and three rules are `DISABLED`, no state machine has an execution, and the On-Demand host, Elastic IP, database, Spot group and the existing schedules are as before.
 
@@ -1955,7 +1955,9 @@ The saved plan step also sends the two final rendered definitions of the plan (f
 
 A revert and an apply of the two definitions. The previous definitions do not read the new attributes; an item they leave behind is ignored.
 
-## #155 Stage 1: two Spot instance types in the same subnet (code only)
+## #155 Stage 1: two Spot instance types in the same subnet
+
+**Applied on 2026-12-15.** The apply at 23:25 JST (state serial 73 → 74, launch template version 5 → 6, the group on the MixedInstancesPolicy) and the convergence plan at 00:25 on 2026-12-16 (`No changes`). The run's own post-check stopped on the order of the template's tag specifications (the same four tags), and the apply was judged applied from the live template before the convergence. The next day-open's Spot launched at 07:21 from version 6 (`t3a.medium`, Spot) and took the origin address.
 
 The Spot group draws from one capacity pool, `t3a.medium` in ap-northeast-1a. After the interruptions of 2026-12-09 and 12-10 the replacement Spot failed to launch for lack of capacity, three times on 12-09 (13:24) and five times on 12-10 (12:08–12:10), with `There is no Spot capacity available that matches your request.` Stage 1 of [#155](https://github.com/nagi4757/ec-portfolio/issues/155) adds a second pool in the same subnet; Stage 2 (another Availability Zone) is not part of it. Code only: not applied.
 
@@ -2013,13 +2015,12 @@ At rest, after day-close (desired capacity 0, no Spot running): a credentialed s
 
 The gate reads the plan only. The run checks the live runtime right before each step as well, and both must hold: mode `off`, that night's day-close `SUCCEEDED`, the group 0 / 0 / 2 with no instance, no running or pending ECS task, the On-Demand host and RDS stopped, no runtime lock or maintenance, no running workflow. Each step starts in a window clear of the hourly 22:15-06:15 backstop and On-Demand stop actions.
 
-After the apply the state records the at-rest posture, so a later daytime plan of any mode shows the two capacities from 0 to 1 and is refused. Plans that follow are made at rest too, until a design for this is agreed (a separate task).
+After the apply the state recorded the at-rest posture. A later plan in the other posture is accepted only with `--runtime-posture` (#178); P3-c4 was planned that way in daytime and recorded the daytime posture.
 
 ### Not verified
 
-- The plan representation is now from a real plan: the saved plan of 2026-12-15 02:25 JST was refused by the gate as first merged (`SPOTMIX group changed fields`: it expected `launch_template` to become none, and the three settings AWS fills unknown), the run stopped there, and the gate was corrected to that plan. Not verified yet: the refresh after the apply. The provider reads `launch_template` as none when AWS returns no top-level `LaunchTemplate`, so the state is expected to hold the policy only and the convergence plan `No changes`; the apply run checks both.
-- That AWS accepts the update with the Apply role.
-- A launch of either type, `InstanceLifecycle=spot`, readiness and the move of the origin address, on the first day-open after the apply; which type is launched and any launch failure are observed then.
+- The plan representation is now from a real plan: the saved plan of 2026-12-15 02:25 JST was refused by the gate as first merged (`SPOTMIX group changed fields`: it expected `launch_template` to become none, and the three settings AWS fills unknown), the run stopped there, and the gate was corrected to that plan. The refresh after the apply has since been seen: the convergence plan showed `No changes`.
+- A `t3.medium` launch: the first day-open after the apply launched `t3a.medium` (Spot, readiness and the origin address as designed).
 - The JVM performance of `t3.medium` against `t3a.medium` (not measured).
 - A capacity shortage of the whole Availability Zone: both pools are in ap-northeast-1a (Stage 2).
 
@@ -2097,8 +2098,11 @@ A revert and an apply of `origin_guard`. The previous definition never reads the
 
 ## Phase 6C-5c: the conditional skip of `WaitStable` (#124, P3-c5)
 
-**Not applied.** It is applied as P3-c5 with the `p3c5` gate mode below. P3-c4 (#141, which changes `origin_guard`
-too) was applied and converged on 2026-12-16.
+**Applied on 2026-12-16.** The saved plan at 20:40 JST (`PASS p3c5 0/1/0` without `--runtime-posture`,
+`ValidateStateMachineDefinition` OK with no diagnostic), the apply at 21:10 (state serial 75 → 76) and the convergence plan
+at 21:40 (`No changes`). The real definition digest of `origin_guard` moved from `f3231c2c…` to `6eed5983…`; the other four
+machines are unchanged. The tick at 21:30 on the new definition succeeded on the usual path, so the skip has not run in
+production. P3-c4 (#141, which changes `origin_guard` too) was applied before it.
 
 The promote-od child of a prepare waits 60 s (`WaitStable`) after taking the lease. The wait changes one decision only:
 `StablePromotionPolicy`'s recovered branch, which keeps a Spot holder that is healthy again (`AbortOdMode`,
@@ -2195,8 +2199,8 @@ A credentialed saved plan with the Plan role, `p3c5` above, `ValidateStateMachin
 for `p3c4`, `verify` right before the apply, then the apply and a convergence plan (`No changes`). Each step needs its
 own approval. **Order:** after P3-c4 is applied and converged (done on 2026-12-16); a plan of both changes at once is refused
 by every mode. The P3-c4 apply recorded the daytime posture (the group's `desired_capacity` and the service's
-`desired_count` at 1), so a daytime plan takes no `--runtime-posture` and a plan at rest takes `rest` (#178). In AWS the
-stored definition is P3-c4's real rendering (`f3231c2c…`, state serial 75); the digests above are the fixture's.
+`desired_count` at 1), so a daytime plan takes no `--runtime-posture` and a plan at rest takes `rest` (#178). Before the apply
+AWS stored P3-c4's real rendering (`f3231c2c…`, state serial 75); the digests above are the fixture's.
 
 ### Not verified
 
@@ -2208,6 +2212,52 @@ stored definition is P3-c4's real rendering (`f3231c2c…`, state serial 75); th
 ### Rollback
 
 Revert the change and apply the previous definition: the wait is back for every run. Nothing is stored by the skip.
+
+## Runtime bundle update: the Nginx per-viewer limits (#121)
+
+**Not applied.** `configure-origin.sh` is one of the files of the Spot runtime bundle, so the per-viewer limits ([aws-demo.md](../../../docs/architecture/aws-demo.md)) reach a Spot host only through a new bundle: a new S3 object version, a new launch template version whose loader pins it, and the group naming that template version. It is applied with the `spot-bundle` gate mode below, after #155 Stage 1, P3-c4 and P3-c5 are each applied and converged (all three are: the state is serial 76).
+
+### Plan delta
+
+Expected, not from a real plan:
+
+```
+Plan: 0 to add, 3 to change, 0 to destroy.
+```
+
+`aws_s3_object.spot_runtime_bundle` (`source_hash` and a new `version_id`), `aws_launch_template.ecs_spot` (a new version, 6 to 7, with a new loader in `user_data`) and `aws_autoscaling_group.ecs_spot` (the template version its MixedInstancesPolicy names), all in place, and the outputs `ecs_spot_launch_template_version`, `spot_runtime_bundle_version_id` and `spot_runtime_bundle_sha256`. No instance is launched or replaced: the group has no instance refresh. The next Spot the group launches runs the new bundle; a running Spot keeps the one it started with.
+
+### Plan gate (`spot-bundle`)
+
+```bash
+scripts/cold-standby-plan-gate.sh spot-bundle "$PRIVATE_DIR/spot-bundle.tfplan" "$PRIVATE_DIR/spot-bundle.plan.json" <sha256 of the 12-digit account id> <desired image SHA>@<its version>
+scripts/cold-standby-plan-gate.sh verify "$PRIVATE_DIR/spot-bundle.tfplan" <saved_plan_sha256> <source_commit>
+```
+
+The mode accepts only the following plan, and the other modes are unchanged:
+
+- exactly three in-place updates, each bound to the refreshed state, with exactly the unknown values below;
+- the object: only `source_hash` (a new 64-digit hex digest) and `version_id` (unknown) change, on the same bucket, key, source and content type;
+- the template: only `latest_version` and `user_data` change, both unknown (the new loader names the new object version). The stored template is version 6, the one #155 Stage 1 left, without `instance_market_options`, and its loader pins exactly the object being replaced: the bucket, the key, the version ID and the digest, each on one line, once;
+- the group: only the template version of its MixedInstancesPolicy changes, to unknown; it named the template's version 6; the rest of the policy (`t3a.medium` and `t3.medium`, 0% On-Demand, `price-capacity-optimized`), min 0 / max 2, no capacity rebalance and no instance refresh are as #155 Stage 1 left them, and its desired capacity is 0 or 1 as refreshed;
+- the template version and the object version outputs follow their resources (unknown), the digest output is the new digest, and every other output is no-op;
+- every runtime definition is the reviewed source, every other resource is no-op, and no drift beyond the allow-list, with the read-back argument of `p3c1`.
+
+The mode prints the digests before and after (`bundle_sha256_before` / `bundle_sha256_after`). The other modes refuse this plan: `spot-mixed` (two updates, from template version 5), `p3c5` and the earlier modes (one or two definition updates).
+
+### Tests
+
+`scripts/cold-standby-plan-test.py`: 300 tests (290 before). `SpotBundleTests` checks the mode on a synthetic plan in the shapes of the Phase 6C-5c-2 bundle plan, one violation at a time, and reads `locals.tf` and `compute_spot.tf` (the files the gate's scope reads) for the object key and the group's template version and loader pins. The object, the loader template and the outputs are not read by the suite; a source that leaves the contract there is refused by the gate on the real plan. The mode's checks and 45 scope mutants are in the mutation run.
+
+### Apply
+
+In daytime (a weekday, 08:08–21:50 JST, outside the `origin-guard` ticks), like P3-c5: the group's capacity cannot drift in this plan, and the state records the daytime posture of the P3-c5 apply, so the plan takes no `--runtime-posture` and a plan at rest is refused. A credentialed saved plan with the Plan role, `spot-bundle`, `verify` right before the apply, then the apply and a convergence plan (`No changes`), each with its own approval. The running Spot keeps its configuration (no instance refresh); a Spot launched after the apply, the replacement after an interruption or the next day-open's, runs the new bundle. After the apply, the live object version's digest is compared with `bundle_sha256_after`, and the next Spot launch is watched until InService. No IAM change is expected: the Apply role already writes this object and updates the template and the group.
+
+The On-Demand host keeps its Nginx configuration on disk; a bundle does not change it. It gets the limits with `deploy-origin-runtime.sh` and `configure-origin.sh` ([runtime README](../../runtime/demo/README.md)), which need the host running and their own approval. Until then the On-Demand host serves without the limits.
+
+### Rollback
+
+A revert and an apply: a new object version with the previous content and a new template version (forward-only; the previous object versions are kept, see [Bundle rollback](#bundle-rollback)). `spot-bundle` does not accept that plan, because the stored template is then version 7; the rollback plan needs its own reviewed check.
 
 ## Cognito user pool (code only)
 
