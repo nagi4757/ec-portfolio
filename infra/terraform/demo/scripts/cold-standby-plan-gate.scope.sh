@@ -54,6 +54,7 @@ gate_terraform_file() {
     case "$1" in
         runtime_orchestration.tf | runtime_iam.tf | runtime_documents.tf) return 0 ;;
         scheduler.tf | alerts.tf | compute_spot.tf | locals.tf | ecs_application.tf) return 0 ;;
+        ecs_measurement.tf) return 0 ;;
     esac
     return 1
 }
@@ -64,7 +65,7 @@ gate_terraform_file() {
 independent_demo_file() {
     case "$1" in
         cloudfront.tf | compute.tf | database.tf | deployment_state.tf | ecr.tf | ecs.tf) return 0 ;;
-        ecs_measurement.tf | frontend.tf | github_actions_backend_deploy.tf) return 0 ;;
+        frontend.tf | github_actions_backend_deploy.tf) return 0 ;;
         github_actions_frontend_deploy.tf | iam.tf | iam_ecs_measurement.tf | iam_ecs_spot.tf) return 0 ;;
         network.tf | origin.tf | origin_tls_backup.tf | outputs.tf | parameters.tf | providers.tf) return 0 ;;
         runtime_artifacts.tf | runtime_parameters.tf | security.tf | variables.tf | versions.tf) return 0 ;;
