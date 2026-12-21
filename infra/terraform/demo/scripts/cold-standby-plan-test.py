@@ -5710,11 +5710,22 @@ BUNDLE_OLD = hashlib.sha256(b"spot runtime bundle before #177").hexdigest()
 BUNDLE_NEW = hashlib.sha256(b"spot runtime bundle with #177").hexdigest()
 
 
-def bundle_loader_text(bucket=BUNDLE_BUCKET, key=BUNDLE_KEY, version=BUNDLE_VERSION_ID, digest=BUNDLE_OLD, extra=""):
-    """The loader of the template before #177: its pin lines as templates/ecs-spot-user-data.sh.tftpl renders them."""
+MEASURE_TEMPLATE = "aws_launch_template.ecs_spot_measurement[0]"
+MEASURE_GROUP = "aws_autoscaling_group.ecs_spot_measurement[0]"
+MEASURE_NAME = "ec-portfolio-demo-ecs-spot-measure"
+# The cluster, group and hook lines of the production loader and of the measurement one (ecs_measurement.tf).
+PRODUCTION_TARGET = ("ec-portfolio-demo", "ec-portfolio-demo-ecs-spot", "ec-portfolio-demo-ecs-spot-launching")
+MEASURE_TARGET = ("ec-portfolio-demo-measure", MEASURE_NAME, MEASURE_NAME + "-launching")
+
+
+def bundle_loader_text(bucket=BUNDLE_BUCKET, key=BUNDLE_KEY, version=BUNDLE_VERSION_ID, digest=BUNDLE_OLD, extra="", target=PRODUCTION_TARGET, allocation=""):
+    """The loader of the template before #177: its pin, target and Elastic IP lines as templates/ecs-spot-user-data.sh.tftpl
+    renders them."""
     return ("#!/bin/bash\nset -euo pipefail\n"
             'readonly RUNTIME_BUCKET="%s"\nreadonly RUNTIME_OBJECT_KEY="%s"\nreadonly RUNTIME_OBJECT_VERSION_ID="%s"\nreadonly RUNTIME_ARCHIVE_SHA256="%s"\n'
-            % (bucket, key, version, digest) + extra + 'readonly RUNTIME_DIRECTORY="/opt/ec-portfolio/runtime/demo"\n')
+            % (bucket, key, version, digest) +
+            'readonly ECS_CLUSTER_NAME_VALUE="%s"\nreadonly AUTOSCALING_GROUP_NAME="%s"\nreadonly LIFECYCLE_HOOK_NAME="%s"\n' % target +
+            'readonly EIP_ALLOCATION_ID_VALUE="%s"\n' % allocation + extra + 'readonly RUNTIME_DIRECTORY="/opt/ec-portfolio/runtime/demo"\n')
 
 
 def bundle_loader(**values):
@@ -5730,10 +5741,23 @@ def bundle_group_values(arn):
             "launch_template": [], "mixed_instances_policy": policy, "instance_refresh": [], "vpc_zone_identifier": ["subnet-MOCK"], "health_check_type": "EC2", "tag": []}
 
 
+def measure_values(template):
+    """The measurement template and group as the measurement stack left them (template version 1, the group at 0 / 0 / 1):
+    the production template's settings but its own (MOCK identifiers)."""
+    measure = {**template, "id": "lt-MOCKmeasure", "name": MEASURE_NAME, "latest_version": 1, "default_version": 1,
+               "instance_market_options": [{"market_type": "spot", "spot_options": []}], "iam_instance_profile": [{"arn": "", "name": MEASURE_NAME}],
+               "user_data": bundle_loader(target=MEASURE_TARGET)}
+    group = {"name": MEASURE_NAME, "arn": "arn:aws:autoscaling:ap-northeast-1:000000000000:autoScalingGroup:MOCK:autoScalingGroupName/" + MEASURE_NAME,
+             "capacity_rebalance": False, "min_size": 0, "desired_capacity": 0, "max_size": 1, "launch_template": [{"id": "lt-MOCKmeasure", "name": MEASURE_NAME, "version": "1"}],
+             "mixed_instances_policy": [], "instance_refresh": [], "vpc_zone_identifier": ["subnet-MOCK"], "health_check_type": "EC2", "tag": []}
+    return measure, group
+
+
 def spot_bundle_plan():
-    """#177 on the state P3-c5 left, after #155 Stage 1 (template version 6, the MixedInstancesPolicy): the bundle object,
-    the template and the group update in place, in the shapes the real 6C-5c-2 bundle plan of 2026-10-07 showed (MOCK
-    identifiers); everything else no-op. Made at rest, as the state of the last apply recorded."""
+    """#177 on the state P3-c5 left, after #155 Stage 1 (template version 6, the MixedInstancesPolicy), with the measurement
+    stack on: the bundle object, the template and the group update in place, in the shapes the real 6C-5c-2 bundle plan of
+    2026-10-07 showed, and the measurement template and group with them, in the shapes of the first real #177 saved plan
+    (2026-12-21) (MOCK identifiers); everything else no-op. Made at rest, as the state of the last apply recorded."""
     plan = p3c5_plan()
     bind_refreshed(plan, GUARD, after(plan, GUARD))
     noop(plan, GUARD)
@@ -5741,9 +5765,11 @@ def spot_bundle_plan():
               "source_hash": BUNDLE_OLD, "version_id": BUNDLE_VERSION_ID, "etag": "e72827d4cfe5a78f272bc97c910f782f", "server_side_encryption": "AES256",
               "storage_class": "STANDARD", "checksum_sha256": "", "metadata": {}, "tags": {"Name": "ec-portfolio-demo-spot-runtime-bundle"}}
     template = {"id": "lt-MOCK", "name": "ec-portfolio-demo-ecs-spot", "latest_version": 6, "default_version": 1, "instance_type": "t3a.medium",
-                "instance_market_options": [], "user_data": bundle_loader(), "block_device_mappings": []}
+                "instance_market_options": [], "iam_instance_profile": [{"arn": "", "name": "ec-portfolio-demo-ecs-spot"}], "user_data": bundle_loader(),
+                "block_device_mappings": []}
     group = bundle_group_values(after(plan, GROUP)["arn"])
-    for address, values in ((BUNDLE, bundle), (TEMPLATE, template), (GROUP, group)):
+    measure, measure_group = measure_values(template)
+    for address, values in ((BUNDLE, bundle), (TEMPLATE, template), (GROUP, group), (MEASURE_TEMPLATE, measure), (MEASURE_GROUP, measure_group)):
         bind_refreshed(plan, address, values)
     resource(plan, BUNDLE)["change"].update(actions=["update"], after={**{k: v for k, v in bundle.items() if k != "version_id"}, "source_hash": BUNDLE_NEW},
                                             after_unknown={"version_id": True, "metadata": {}, "tags": {}})
@@ -5753,6 +5779,11 @@ def spot_bundle_plan():
     del planned["mixed_instances_policy"][0]["launch_template"][0]["launch_template_specification"][0]["version"]
     resource(plan, GROUP)["change"].update(actions=["update"], after=planned, after_unknown={"launch_template": [], "tag": [], "mixed_instances_policy": [
         {"instances_distribution": [{}], "launch_template": [{"launch_template_specification": [{"version": True}], "override": [{}, {}]}]}]})
+    resource(plan, MEASURE_TEMPLATE)["change"].update(actions=["update"], after={k: v for k, v in measure.items() if k not in ("latest_version", "user_data")},
+                                                      after_unknown={"latest_version": True, "user_data": True, "instance_market_options": [{"spot_options": []}],
+                                                                     "iam_instance_profile": [{}], "block_device_mappings": []})
+    resource(plan, MEASURE_GROUP)["change"].update(actions=["update"], after={**measure_group, "launch_template": [{"id": "lt-MOCKmeasure", "name": MEASURE_NAME}]},
+                                                   after_unknown={"launch_template": [{"version": True}], "mixed_instances_policy": [], "tag": [], "vpc_zone_identifier": [False]})
     sensitive = {"before_sensitive": False, "after_sensitive": False}
     plan["output_changes"].update({
         "ecs_spot_launch_template_version": {"actions": ["update"], "before": 6, "after_unknown": True, **sensitive},
@@ -5777,7 +5808,8 @@ def bundle_sync(plan):
 
 
 class SpotBundleTests(CutoverCase):
-    """validate_spot_bundle on the exact 0 / 3 / 0 plan over the state P3-c5 left, after #155 Stage 1 (#177)."""
+    """validate_spot_bundle on the exact 0 / 5 / 0 plan over the state P3-c5 left, after #155 Stage 1, with the measurement
+    stack on (#177)."""
 
     def reject(self, mutate, prefix, rendered=None, ignores=None, sync=True, read_back=P3C1_READ_BACK):
         plan = spot_bundle_plan()
@@ -5820,10 +5852,11 @@ class SpotBundleTests(CutoverCase):
         plan = spot_bundle_plan()
         result = self.passes(plan)
         self.assertEqual({k: result[k] for k in ("result", "mode", "creates", "changes", "destroys", "bundle_sha256_before", "bundle_sha256_after",
-                                                 "template_version_before", "desired_image_sha", "desired_version")},
-                         {"result": "PASS", "mode": "spot-bundle", "creates": 0, "changes": 3, "destroys": 0, "bundle_sha256_before": BUNDLE_OLD,
-                          "bundle_sha256_after": BUNDLE_NEW, "template_version_before": 6, "desired_image_sha": P3C1_SHA, "desired_version": 31})
-        self.assertEqual({r["address"] for r in plan["resource_changes"] if r["change"]["actions"] == ["update"]}, {BUNDLE, TEMPLATE, GROUP})
+                                                 "template_version_before", "measurement_template_version_before", "desired_image_sha", "desired_version")},
+                         {"result": "PASS", "mode": "spot-bundle", "creates": 0, "changes": 5, "destroys": 0, "bundle_sha256_before": BUNDLE_OLD,
+                          "bundle_sha256_after": BUNDLE_NEW, "template_version_before": 6, "measurement_template_version_before": 1,
+                          "desired_image_sha": P3C1_SHA, "desired_version": 31})
+        self.assertEqual({r["address"] for r in plan["resource_changes"] if r["change"]["actions"] == ["update"]}, {BUNDLE, TEMPLATE, GROUP, MEASURE_TEMPLATE, MEASURE_GROUP})
         self.assertFalse([r for r in plan["resource_changes"] if r["change"]["actions"] not in (["update"], ["no-op"])])
         plan["resource_drift"] = [backstop_drift(plan), desired_drift(plan)]
         self.passes(plan)
@@ -5845,6 +5878,14 @@ class SpotBundleTests(CutoverCase):
         self.assertEqual(G.BUNDLE_PINS, {"bucket": "readonly RUNTIME_BUCKET=", "key": "readonly RUNTIME_OBJECT_KEY=",
                                          "version_id": "readonly RUNTIME_OBJECT_VERSION_ID=", "source_hash": "readonly RUNTIME_ARCHIVE_SHA256="})
         self.assertEqual(G.BUNDLE_SPEC, {"launch_template_id", "launch_template_name", "version"})
+        self.assertEqual((G.BUNDLE_MEASURE_FILE, G.BUNDLE_MEASURE_SWITCH, G.BUNDLE_MEASURE_TEMPLATE, G.BUNDLE_MEASURE_GROUP, G.BUNDLE_MEASURE_NAME),
+                         ("ecs_measurement.tf", "measurement_stack_enabled", MEASURE_TEMPLATE, MEASURE_GROUP, MEASURE_NAME))
+        self.assertEqual(G.BUNDLE_MEASURED, {MEASURE_TEMPLATE, MEASURE_GROUP})
+        self.assertEqual((G.BUNDLE_MEASURE_VERSION, G.BUNDLE_MEASURE_SIZES), (1, (0, 0, 1)))
+        self.assertEqual(G.BUNDLE_MEASURE_OWN, {"arn", "description", "iam_instance_profile", "id", "instance_market_options", "latest_version", "name",
+                                                "tag_specifications", "tags", "tags_all", "user_data"})
+        self.assertEqual(G.BUNDLE_MEASURE_LINES, {"readonly ECS_CLUSTER_NAME_VALUE=": MEASURE_TARGET[0], "readonly AUTOSCALING_GROUP_NAME=": MEASURE_TARGET[1],
+                                                  "readonly LIFECYCLE_HOOK_NAME=": MEASURE_TARGET[2]})
 
     def test_the_source_is_the_contract(self):
         """The committed source in the files the gate's scope reads: the object key and the group naming the template's
@@ -5859,6 +5900,14 @@ class SpotBundleTests(CutoverCase):
         self.assertIn("version            = tostring(aws_launch_template.ecs_spot.latest_version)", spot)
         self.assertIn("runtime_object_version_id = aws_s3_object.spot_runtime_bundle.version_id", spot)
         self.assertIn("runtime_archive_sha256    = data.archive_file.spot_runtime_bundle.output_sha256", spot)
+        # The measurement stack is on and runs the production loader (the same bundle pins) against its own cluster,
+        # group and hook, and its group names its template's latest version.
+        measure = text("ecs_measurement.tf")
+        self.assertEqual(G.bundle_measurement_switch(), True)
+        self.assertIn("measurement_user_data_variables = merge(local.spot_user_data_variables, {", measure)
+        self.assertIn("measurement_user_data = templatefile(local.spot_user_data_template, local.measurement_user_data_variables)", measure)
+        self.assertIn("user_data = base64encode(local.measurement_user_data)", measure)
+        self.assertIn("version = tostring(aws_launch_template.ecs_spot_measurement[0].latest_version)", measure)
 
     def test_the_bundle_object(self):
         """A new digest and a new S3 version of the same object, nothing else."""
@@ -5961,8 +6010,10 @@ class SpotBundleTests(CutoverCase):
     def test_exactly_the_three_on_the_state_p3c5_left(self):
         for other in (STANDBY, GUARD, SPOTMIX_SERVICE, "aws_instance.demo"):
             self.reject(lambda p, a=other: self.change(p, a).update(actions=["update"]), "BUNDLE exact updates")
-        for address in (BUNDLE, TEMPLATE, GROUP):
+        for address in (BUNDLE, TEMPLATE, GROUP, MEASURE_TEMPLATE, MEASURE_GROUP):
             self.reject(lambda p, a=address: noop(p, a), "BUNDLE exact updates")
+        for other in ("aws_iam_instance_profile.ecs_spot_measurement[0]", "aws_ecs_service.measurement[0]", "aws_autoscaling_lifecycle_hook.ecs_spot_measurement_launching[0]"):
+            self.reject(lambda p, a=other: self.change(p, a).update(actions=["update"]), "BUNDLE exact updates")
         self.reject(lambda p: self.change(p, SPOTMIX_SERVICE)["after"].update(MOCK="changed"), "BUNDLE existing changed " + SPOTMIX_SERVICE)
         self.reject(lambda p: self.change(p, "aws_instance.demo").update(before={"MOCK": "other"}, after={"MOCK": "other"}), "BUNDLE existing changed")
         self.reject(lambda p: p["resource_changes"].remove(resource(p, "aws_instance.demo")), "BUNDLE all prior resources represented")
@@ -5978,6 +6029,118 @@ class SpotBundleTests(CutoverCase):
         for validate, refusal in ((G.validate_spot_mixed, "SPOTMIX exact updates"), (G.validate_p3c5, "P3C5 exact updates"),
                                   (G.validate_p3c4, "P3C4 exact updates"), (G.validate_p3c3, "P3C3 exact updates")):
             self.judge(lambda v=validate: v(spot_bundle_plan(), RENDERED_LIVE, GRANTS, P3C1_READ_BACK), refusal)
+
+    def test_the_measurement_template_follows_the_bundle_and_nothing_else(self):
+        """A new loader and its next version, nothing else. Its own settings as the measurement stack left them, every other
+        one the production template's; its loader the production one, the same bundle pins and no Elastic IP, but the
+        cluster, group and hook lines."""
+        update = "BUNDLE update in place " + MEASURE_TEMPLATE
+        self.reject(lambda p: self.change(p, MEASURE_TEMPLATE).update(actions=["delete", "create"]), update)
+        self.reject(lambda p: self.change(p, MEASURE_TEMPLATE).update(importing={"id": "MOCK"}), update)
+        self.reject(lambda p: resource(p, MEASURE_TEMPLATE).update(previous_address="aws_launch_template.old"), update)
+        self.reject(lambda p: self.change(p, MEASURE_TEMPLATE)["before"].update(description="other"), "BUNDLE not bound to refreshed state " + MEASURE_TEMPLATE)
+        self.reject(lambda p: self.change(p, MEASURE_TEMPLATE)["after_unknown"].update(name=True), "BUNDLE unknown " + MEASURE_TEMPLATE)
+        self.reject(lambda p: self.change(p, MEASURE_TEMPLATE)["after_unknown"].pop("user_data"), "BUNDLE unknown " + MEASURE_TEMPLATE)
+        self.reject(lambda p: self.change(p, MEASURE_TEMPLATE)["after"].update(instance_type="t3a.small"), "BUNDLE measurement template changed fields")
+        self.reject(lambda p: self.change(p, MEASURE_TEMPLATE)["after"].update(instance_market_options=[]), "BUNDLE measurement template changed fields")
+        identity = "BUNDLE measurement template identity"
+        for field, value in (("latest_version", 2), ("default_version", 2), ("name", "ec-portfolio-demo-ecs-spot"), ("instance_market_options", []),
+                             ("iam_instance_profile", [{"arn": "", "name": "ec-portfolio-demo-ecs-spot"}]), ("iam_instance_profile", None),
+                             ("id", "lt-MOCK"), ("id", ""), ("user_data", 5)):
+            self.reject(lambda p, f=field, v=value: self.bound(p, MEASURE_TEMPLATE, **{f: v}), identity)
+        # Another version of the measurement template, its default too: not the one the stack left.
+        self.reject(lambda p: self.bound(p, MEASURE_TEMPLATE, latest_version=2, default_version=2), identity)
+        beyond = "BUNDLE measurement template beyond its own settings"
+        self.reject(lambda p: self.bound(p, MEASURE_TEMPLATE, block_device_mappings=[{"MOCK": "other"}]), beyond)
+        # A measurement on another instance type is its own reviewed change, never part of a bundle plan.
+        self.reject(lambda p: self.bound(p, MEASURE_TEMPLATE, instance_type="t3a.small"), beyond)
+        self.reject(lambda p: self.bound(p, TEMPLATE, instance_type="t3.medium"), beyond)
+        target = "BUNDLE measurement loader target"
+        self.reject(lambda p: self.bound(p, MEASURE_TEMPLATE, user_data=bundle_loader()), target)
+        self.reject(lambda p: self.bound(p, MEASURE_TEMPLATE, user_data=bundle_loader(target=MEASURE_TARGET[:2] + ("other",))), target)
+        self.reject(lambda p: self.bound(p, MEASURE_TEMPLATE, user_data=bundle_loader(target=MEASURE_TARGET, extra='readonly LIFECYCLE_HOOK_NAME="x"\n')), target)
+        # The production loader pointed at the measurement cluster, group and hook too.
+        self.reject(lambda p: self.bound(p, TEMPLATE, user_data=bundle_loader(target=MEASURE_TARGET)), target)
+        loader = "BUNDLE measurement loader beyond its target"
+        self.reject(lambda p: self.bound(p, MEASURE_TEMPLATE, user_data=bundle_loader(target=MEASURE_TARGET, extra="readonly EXTRA=1\n")), loader)
+        def differ(plan):
+            self.bound(plan, TEMPLATE, user_data=bundle_loader(extra="readonly EXTRA=1\n"))
+            self.bound(plan, MEASURE_TEMPLATE, user_data=bundle_loader(target=MEASURE_TARGET, extra="readonly EXTRA=2\n"))
+        self.reject(differ, loader)
+        self.reject(lambda p: self.bound(p, MEASURE_TEMPLATE, user_data=bundle_loader(target=MEASURE_TARGET, allocation="eipalloc-MOCK")), loader)
+        def allocated(plan):
+            self.bound(plan, TEMPLATE, user_data=bundle_loader(allocation="eipalloc-MOCK"))
+            self.bound(plan, MEASURE_TEMPLATE, user_data=bundle_loader(target=MEASURE_TARGET, allocation="eipalloc-MOCK"))
+        self.reject(allocated, "BUNDLE measurement loader Elastic IP")
+        for field, value in (("version", "MOCKversionIdOther"), ("digest", BUNDLE_NEW), ("bucket", "other-bucket"), ("key", "runtime/other.tar.gz")):
+            self.reject(lambda p, f=field, v=value: self.bound(p, MEASURE_TEMPLATE, user_data=bundle_loader(target=MEASURE_TARGET, **{f: v})),
+                        "BUNDLE loader pin " + {"version": "version_id", "digest": "source_hash"}.get(field, field))
+        self.reject(lambda p: self.bound(p, MEASURE_TEMPLATE, user_data="not base64!"), "BUNDLE loader encoding")
+        longer = base64.b64encode((bundle_loader_text(target=MEASURE_TARGET) + "\nreadonly EXTRA=1").encode()).decode()
+        self.reject(lambda p: self.bound(p, MEASURE_TEMPLATE, user_data=longer), loader)
+
+    def test_the_measurement_group_names_the_next_version_and_nothing_else(self):
+        """The group of the measurement stack (a plain launch template reference) names its template's next version,
+        nothing else, at the sizes the measurement runs leave."""
+        update = "BUNDLE update in place " + MEASURE_GROUP
+        self.reject(lambda p: self.change(p, MEASURE_GROUP).update(actions=["delete", "create"]), update)
+        self.reject(lambda p: self.change(p, MEASURE_GROUP).update(importing={"id": "MOCK"}), update)
+        self.reject(lambda p: self.change(p, MEASURE_GROUP)["before"].update(max_size=2), "BUNDLE not bound to refreshed state " + MEASURE_GROUP)
+        self.reject(lambda p: self.change(p, MEASURE_GROUP)["after_unknown"].update(desired_capacity=True), "BUNDLE unknown " + MEASURE_GROUP)
+        self.reject(lambda p: self.change(p, MEASURE_GROUP).update(after_unknown={"launch_template": [{}]}), "BUNDLE unknown " + MEASURE_GROUP)
+        self.reject(lambda p: self.change(p, MEASURE_GROUP)["after"].update(max_size=2), "BUNDLE measurement group changed fields")
+        self.reject(lambda p: self.change(p, MEASURE_GROUP)["after"].update(desired_capacity=1), "BUNDLE measurement group changed fields")
+        settings = "BUNDLE measurement group settings"
+        for field, value in (("min_size", 1), ("desired_capacity", 1), ("max_size", 2), ("name", "ec-portfolio-demo-ecs-spot"), ("capacity_rebalance", True),
+                             ("capacity_rebalance", None), ("instance_refresh", [{"strategy": "Rolling"}]), ("mixed_instances_policy", [{"MOCK": "policy"}])):
+            self.reject(lambda p, f=field, v=value: self.bound(p, MEASURE_GROUP, **{f: v}), settings)
+        reference = "BUNDLE measurement group template reference"
+        for value in ([{"id": "lt-MOCKmeasure", "name": MEASURE_NAME, "version": "2"}], [{"id": "lt-MOCK", "name": MEASURE_NAME, "version": "1"}],
+                      [{"id": "lt-MOCKmeasure", "name": MEASURE_NAME, "version": "$Latest"}], []):
+            self.reject(lambda p, v=value: self.bound(p, MEASURE_GROUP, launch_template=v), reference)
+        following = "BUNDLE measurement group next version"
+        for value in ([{"id": "lt-MOCKmeasure", "name": MEASURE_NAME, "version": "2"}], [{"id": "lt-MOCK", "name": MEASURE_NAME}],
+                      [{"id": "lt-MOCKmeasure", "name": "other"}], [{"id": "lt-MOCKmeasure", "name": MEASURE_NAME, "MOCK": 1}],
+                      [{"id": "lt-MOCKmeasure", "name": MEASURE_NAME}] * 2, []):
+            self.reject(lambda p, v=value: self.change(p, MEASURE_GROUP)["after"].update(launch_template=v), following)
+
+    def test_the_measurement_switch_decides_the_contract(self):
+        """On (the reviewed source and the state agree), 0 / 5 / 0; the first contract's 0 / 3 / 0 with the stack on is
+        refused. Off, the shared root contract still refuses a state without the stack. The switch is the literal of
+        the reviewed source."""
+        self.judge(lambda: G.validate_spot_bundle(spot_bundle_plan(), RENDERED_LIVE, GRANTS, P3C1_READ_BACK, measurement=False), "BUNDLE measurement switch vs state")
+        first = spot_bundle_plan()
+        noop(first, MEASURE_TEMPLATE)
+        noop(first, MEASURE_GROUP)
+        bundle_sync(first)
+        self.judge(lambda: G.validate_spot_bundle(first, RENDERED_LIVE, GRANTS, P3C1_READ_BACK), "BUNDLE exact updates")
+        self.judge(lambda: G.validate_spot_bundle(copy.deepcopy(first), RENDERED_LIVE, GRANTS, P3C1_READ_BACK, measurement=False), "BUNDLE measurement switch vs state")
+        off = copy.deepcopy(first)
+        measured = {address for address in G.EXISTING if "measurement" in address}
+        off["resource_changes"] = [r for r in off["resource_changes"] if r["address"] not in measured]
+        off["prior_state"]["values"]["root_module"]["resources"] = [r for r in off["prior_state"]["values"]["root_module"]["resources"] if r["address"] not in measured]
+        off["resource_drift"] = []
+        bundle_sync(off)
+        self.judge(lambda: G.validate_spot_bundle(off, RENDERED_LIVE, GRANTS, P3C1_READ_BACK, measurement=False), "BUNDLE wrong/incomplete root")
+        with tempfile.TemporaryDirectory() as temporary:
+            demo, saved = Path(temporary), G.exporter.DEMO
+            try:
+                G.exporter.DEMO = demo
+                for text, expected in (("locals {\n  measurement_stack_enabled = false\n}\n", False), ("locals {\n  measurement_stack_enabled = true\n}\n", True)):
+                    (demo / "ecs_measurement.tf").write_text(text)
+                    self.assertEqual(G.bundle_measurement_switch(), expected)
+                for text in ("locals {\n  measurement_stack_enabled = var.on\n}\n", "locals {\n  measurement_stack_enabled = \"true\"\n}\n", "locals {\n  other = true\n}\n",
+                             "locals {\n  measurement_stack_enabled = true\n}\nlocals {\n  measurement_stack_enabled = true\n}\n"):
+                    (demo / "ecs_measurement.tf").write_text(text)
+                    self.judge(G.bundle_measurement_switch, "BUNDLE measurement switch")
+                # validate reads the switch of the source it is given: off there refuses the plan of the stack on.
+                (demo / "ecs_measurement.tf").write_text("locals {\n  measurement_stack_enabled = false\n}\n")
+                self.judge(lambda: G.validate_spot_bundle(spot_bundle_plan(), RENDERED_LIVE, GRANTS, P3C1_READ_BACK, ["[desired_capacity]"]),
+                           "BUNDLE measurement switch vs state")
+                (demo / "ecs_measurement.tf").write_text("locals {\n  measurement_stack_enabled = true\n}\n")
+                self.assertEqual(G.validate_spot_bundle(spot_bundle_plan(), RENDERED_LIVE, GRANTS, P3C1_READ_BACK, ["[desired_capacity]"])["changes"], 5)
+            finally:
+                G.exporter.DEMO = saved
 
     def test_the_group_capacity_cannot_drift_in_this_plan(self):
         """The group is updated, so its capacity drift is refused with or without a posture: the plan is made in the
@@ -5998,7 +6161,7 @@ class SpotBundleTests(CutoverCase):
             code, out, err = entry.call("spot-bundle", str(saved), str(path), ACCOUNT_SHA, P3C1_READ_BACK)
             self.assertEqual(code, 0, err)
             self.assertEqual({k: json.loads(out)[k] for k in ("mode", "creates", "changes", "destroys", "bundle_sha256_after", "desired_version")},
-                             {"mode": "spot-bundle", "creates": 0, "changes": 3, "destroys": 0, "bundle_sha256_after": BUNDLE_NEW, "desired_version": 31})
+                             {"mode": "spot-bundle", "creates": 0, "changes": 5, "destroys": 0, "bundle_sha256_after": BUNDLE_NEW, "desired_version": 31})
             code, out, err = entry.call("spot-bundle", str(saved), str(path), ACCOUNT_SHA, P3C1_SHA + "@30")
             self.assertEqual(code, 1)
             self.assertIn("REJECT P3C1 desired read-back", err)
@@ -6823,7 +6986,29 @@ SCOPE_MUTATIONS = [
     ("spot-bundle: the state P3-c left not read", '    p3c_state(prior_managed, rendered, ignores, "BUNDLE")\n', ''),
     ("spot-bundle: the planned values not compared", '    planned_check(plan, managed, "BUNDLE")\n', ''),
     ("spot-bundle: the outputs not read", '    bundle_outputs(plan, old, new)\n', ''),
-    ("spot-bundle: more than the three change", 'check(changed == {BUNDLE_OBJECT, BUNDLE_TEMPLATE, BUNDLE_GROUP}, "BUNDLE exact updates")', 'check(changed >= {BUNDLE_OBJECT, BUNDLE_TEMPLATE, BUNDLE_GROUP}, "BUNDLE exact updates")'),
+    ("spot-bundle: more than the exact updates change", 'check(changed == {BUNDLE_OBJECT, BUNDLE_TEMPLATE, BUNDLE_GROUP} | measured, "BUNDLE exact updates")', 'check(changed >= {BUNDLE_OBJECT, BUNDLE_TEMPLATE, BUNDLE_GROUP} | measured, "BUNDLE exact updates")'),
+    ("spot-bundle: the measurement updates not expected", 'check(changed == {BUNDLE_OBJECT, BUNDLE_TEMPLATE, BUNDLE_GROUP} | measured, "BUNDLE exact updates")', 'check(changed == {BUNDLE_OBJECT, BUNDLE_TEMPLATE, BUNDLE_GROUP}, "BUNDLE exact updates")'),
+    ("spot-bundle: the switch of the source not read", 'BUNDLE_MEASURED if (bundle_measurement_switch() if measurement is None else measurement) else frozenset()', 'BUNDLE_MEASURED if (True if measurement is None else measurement) else frozenset()'),
+    ("spot-bundle: the switch read as on", '    return values == ["true"]\n', '    return True\n'),
+    ("spot-bundle: the switch any one value", 'check(values in (["true"], ["false"]), "BUNDLE measurement switch")', 'check(len(values) == 1, "BUNDLE measurement switch")'),
+    ("spot-bundle: the measurement not judged", '    if measured:\n        bundle_measurement(', '    if False:\n        bundle_measurement('),
+    ("spot-bundle: any measurement template version", 'check(before.get("latest_version") == before.get("default_version") == BUNDLE_MEASURE_VERSION and ', 'check(before.get("latest_version") == before.get("default_version") and '),
+    ("spot-bundle: any measurement default version", 'before.get("latest_version") == before.get("default_version") == BUNDLE_MEASURE_VERSION', 'before.get("latest_version") == BUNDLE_MEASURE_VERSION'),
+    ("spot-bundle: another measurement template", ' and before.get("name") == BUNDLE_MEASURE_NAME\n', '\n'),
+    ("spot-bundle: the measurement template without Spot", '          and before.get("instance_market_options") == SPOTMIX_MARKET and isinstance(before.get("iam_instance_profile"), list)', '          and isinstance(before.get("iam_instance_profile"), list)'),
+    ("spot-bundle: the measurement template on another profile", '\n          and [entry.get("name") if isinstance(entry, dict) else None for entry in before["iam_instance_profile"]] == [BUNDLE_MEASURE_NAME]\n', '\n'),
+    ("spot-bundle: the measurement template is the production one", 'before["id"] not in ("", production["id"])', 'before["id"] != ""'),
+    ("spot-bundle: no measurement template id", 'before["id"] not in ("", production["id"])', 'before["id"] != production["id"]'),
+    ("spot-bundle: the measurement type its own", 'BUNDLE_MEASURE_OWN = frozenset({"arn", ', 'BUNDLE_MEASURE_OWN = frozenset({"instance_type", "block_device_mappings", "arn", '),
+    ("spot-bundle: the production loader on the measurement target", '\n          and all(theirs[prefix] != own[prefix] for prefix in BUNDLE_MEASURE_LINES), "BUNDLE measurement loader target")', ', "BUNDLE measurement loader target")'),
+    ("spot-bundle: the measurement loader longer", 'check(len(lines) == len(production_lines) and all(', 'check(all('),
+    ("spot-bundle: the measurement group sizes", 'check((group.get("min_size"), group.get("desired_capacity"), group.get("max_size")) == BUNDLE_MEASURE_SIZES and ', 'check('),
+    ("spot-bundle: another measurement group", ' and group.get("name") == BUNDLE_MEASURE_NAME\n', '\n'),
+    ("spot-bundle: the measurement group rebalances or refreshes", '\n          and (group.get("capacity_rebalance"), group.get("instance_refresh")) == (False, []) and ', '\n          and '),
+    ("spot-bundle: the measurement group on a policy", ' and group.get("mixed_instances_policy") in SPOTMIX_EMPTY,\n          "BUNDLE measurement group settings")', ',\n          "BUNDLE measurement group settings")'),
+    ("spot-bundle: the measurement group with more references", 'check(isinstance(new, list) and len(new) == 1 and isinstance(new[0], dict) and ', 'check(isinstance(new, list) and isinstance(new[0], dict) and '),
+    ("spot-bundle: the measurement next version known", ' and new[0].get("version") is None\n', '\n'),
+    ("spot-bundle: the measurement reference beyond the version", '\n          and {key: value for key, value in new[0].items() if key != "version"} == {"id": before["id"], "name": BUNDLE_MEASURE_NAME}, "BUNDLE measurement group next version")', ', "BUNDLE measurement group next version")'),
     ("spot-bundle: a prior resource left out", 'check(set(managed) == set(prior_managed), "BUNDLE all prior resources represented")', 'check(set(managed) <= set(prior_managed), "BUNDLE all prior resources represented")'),
     ("spot-bundle: an existing value other than the state", 'check(change.get("before") == change.get("after") == resource.get("values"), "BUNDLE existing changed "',
      'check(change.get("before") == change.get("after"), "BUNDLE existing changed "'),

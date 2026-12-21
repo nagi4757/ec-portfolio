@@ -313,6 +313,28 @@ BUNDLE_FIXED = {"key": "runtime/spot-runtime.tar.gz", "source": "./.terraform/ec
 BUNDLE_PINS = {"bucket": "readonly RUNTIME_BUCKET=", "key": "readonly RUNTIME_OBJECT_KEY=",
                "version_id": "readonly RUNTIME_OBJECT_VERSION_ID=", "source_hash": "readonly RUNTIME_ARCHIVE_SHA256="}
 BUNDLE_SPEC = {"launch_template_id", "launch_template_name", "version"}
+# The measurement stack (ecs_measurement.tf) runs the production loader against its own cluster, group and hook, so its
+# template pins the same bundle object. With the stack on, the bundle also moves that template (a new loader, its next
+# version) and its group (a plain launch template reference, no MixedInstancesPolicy) to that version: 0 / 5 / 0, as the
+# first real #177 saved plan (2026-12-21) showed. The switch is the literal local of the reviewed source, and the state
+# must agree with it. Off, the shared root contract (EXISTING_ADDRESSES) still refuses the state before this mode reads
+# it: turning the stack off is its own reviewed change.
+BUNDLE_MEASURE_FILE, BUNDLE_MEASURE_SWITCH = "ecs_measurement.tf", "measurement_stack_enabled"
+BUNDLE_MEASURE_TEMPLATE = "aws_launch_template.ecs_spot_measurement[0]"
+BUNDLE_MEASURE_GROUP = "aws_autoscaling_group.ecs_spot_measurement[0]"
+BUNDLE_MEASURED = frozenset({BUNDLE_MEASURE_TEMPLATE, BUNDLE_MEASURE_GROUP})
+BUNDLE_MEASURE_NAME = "ec-portfolio-demo-ecs-spot-measure"
+# The measurement template's one version so far, and the group's min / desired / max between measurement runs.
+BUNDLE_MEASURE_VERSION = 1
+BUNDLE_MEASURE_SIZES = (0, 0, 1)
+# The template settings that are the measurement stack's own; every other one (AMI, instance type, network interface,
+# metadata options, credits, root volume) is the production template's.
+BUNDLE_MEASURE_OWN = frozenset({"arn", "description", "iam_instance_profile", "id", "instance_market_options", "latest_version", "name",
+                                "tag_specifications", "tags", "tags_all", "user_data"})
+# The loader lines the measurement stack points at its own cluster, group and hook; every other line, the bundle pins
+# and the empty Elastic IP allocation included, is the production loader's.
+BUNDLE_MEASURE_LINES = {"readonly ECS_CLUSTER_NAME_VALUE=": "ec-portfolio-demo-measure", "readonly AUTOSCALING_GROUP_NAME=": BUNDLE_MEASURE_NAME,
+                        "readonly LIFECYCLE_HOOK_NAME=": BUNDLE_MEASURE_NAME + "-launching"}
 
 # Cognito (Issue #120): the seven creates of the reviewed cognito.tf and its four outputs, on the converged runtime
 # state. The Apply role can create them only inside the reviewed create window of the Access root, so this mode is the
@@ -2134,15 +2156,22 @@ def bundle_object(managed, prior):
     return before, after
 
 
-def bundle_loader(user_data, bundle):
-    """The loader the template runs today fetches exactly this bundle object: each pin line once, with its value."""
+def bundle_lines(user_data):
+    """A template's loader as lines, or None."""
     try:
-        lines = base64.b64decode(user_data, validate=True).decode().split("\n")
+        return base64.b64decode(user_data, validate=True).decode().split("\n")
     except (ValueError, UnicodeDecodeError):
-        lines = None
+        return None
+
+
+def bundle_loader(user_data, bundle):
+    """The loader the template runs today fetches exactly this bundle object: each pin line once, with its value. Returns
+    its lines."""
+    lines = bundle_lines(user_data)
     check(lines is not None, "BUNDLE loader encoding")
     for field, prefix in BUNDLE_PINS.items():
         check([line for line in lines if line.startswith(prefix)] == [prefix + '"' + bundle[field] + '"'], "BUNDLE loader pin " + field)
+    return lines
 
 
 def bundle_template(managed, prior, bundle):
@@ -2181,6 +2210,49 @@ def bundle_group(managed, prior, template):
     check(bundle_policy(before) == bundle_policy(after), "BUNDLE group policy beyond the version")
 
 
+def bundle_measurement_switch():
+    """The measurement switch of the reviewed source: the literal `true` or `false` it is written as, nothing else."""
+    _, blocks = exporter.body((exporter.DEMO / BUNDLE_MEASURE_FILE).read_text())
+    values = [contents[0][BUNDLE_MEASURE_SWITCH] for kind, labels, contents in blocks if kind == "locals" and BUNDLE_MEASURE_SWITCH in contents[0]]
+    check(values in (["true"], ["false"]), "BUNDLE measurement switch")
+    return values == ["true"]
+
+
+def bundle_measurement(managed, prior, production, bundle):
+    """With the stack on: the measurement template takes a new loader and its next version, nothing else. Its settings
+    are the production template's but its own, Spot by its own market options (the production template has none: its
+    group's MixedInstancesPolicy asks for Spot), and its loader is the production one, the same bundle pins and no
+    Elastic IP, but the cluster, group and hook lines. Its group names that version, nothing else, at the sizes the
+    measurement runs leave."""
+    before, after = bundle_update(managed, prior, BUNDLE_MEASURE_TEMPLATE, {"/latest_version", "/user_data"})
+    check(p3a2_changed_keys(before, after) == {"latest_version", "user_data"}, "BUNDLE measurement template changed fields")
+    check(before.get("latest_version") == before.get("default_version") == BUNDLE_MEASURE_VERSION and before.get("name") == BUNDLE_MEASURE_NAME
+          and before.get("instance_market_options") == SPOTMIX_MARKET and isinstance(before.get("iam_instance_profile"), list)
+          and [entry.get("name") if isinstance(entry, dict) else None for entry in before["iam_instance_profile"]] == [BUNDLE_MEASURE_NAME]
+          and isinstance(before.get("id"), str) and before["id"] not in ("", production["id"]) and isinstance(before.get("user_data"), str),
+          "BUNDLE measurement template identity")
+    check({key for key in set(before) | set(production) if before.get(key) != production.get(key)} <= BUNDLE_MEASURE_OWN,
+          "BUNDLE measurement template beyond its own settings")
+    # The production loader was checked by bundle_template before; here it is only the text to compare with.
+    lines, production_lines = bundle_loader(before["user_data"], bundle), bundle_lines(production["user_data"])
+    own, theirs = ({prefix: [line for line in text if line.startswith(prefix)] for prefix in BUNDLE_MEASURE_LINES} for text in (lines, production_lines))
+    check(own == {prefix: [prefix + '"' + value + '"'] for prefix, value in BUNDLE_MEASURE_LINES.items()}
+          and all(theirs[prefix] != own[prefix] for prefix in BUNDLE_MEASURE_LINES), "BUNDLE measurement loader target")
+    check(len(lines) == len(production_lines) and all(line == other or any(line.startswith(prefix) and other.startswith(prefix) for prefix in BUNDLE_MEASURE_LINES)
+                                                      for line, other in zip(lines, production_lines)), "BUNDLE measurement loader beyond its target")
+    check([line for line in lines if line.startswith(P3A2_ALLOCATION_LINE)] == [P3A2_ALLOCATION_LINE + '""'], "BUNDLE measurement loader Elastic IP")
+    group, planned = bundle_update(managed, prior, BUNDLE_MEASURE_GROUP, {"/launch_template/0/version"})
+    check(p3a2_changed_keys(group, planned) == {"launch_template"}, "BUNDLE measurement group changed fields")
+    check((group.get("min_size"), group.get("desired_capacity"), group.get("max_size")) == BUNDLE_MEASURE_SIZES and group.get("name") == BUNDLE_MEASURE_NAME
+          and (group.get("capacity_rebalance"), group.get("instance_refresh")) == (False, []) and group.get("mixed_instances_policy") in SPOTMIX_EMPTY,
+          "BUNDLE measurement group settings")
+    check(group.get("launch_template") == [{"id": before["id"], "name": BUNDLE_MEASURE_NAME, "version": str(BUNDLE_MEASURE_VERSION)}],
+          "BUNDLE measurement group template reference")
+    new = planned.get("launch_template")
+    check(isinstance(new, list) and len(new) == 1 and isinstance(new[0], dict) and new[0].get("version") is None
+          and {key: value for key, value in new[0].items() if key != "version"} == {"id": before["id"], "name": BUNDLE_MEASURE_NAME}, "BUNDLE measurement group next version")
+
+
 def bundle_outputs(plan, old, new):
     """The template version and the bundle version follow their resources (unknown); the bundle digest is the new one,
     known. Every other output no-op, and its planned value the prior one."""
@@ -2202,16 +2274,19 @@ def bundle_outputs(plan, old, new):
           and planned.get(BUNDLE_DIGEST_OUTPUT, {}).get("value") == new["source_hash"], "BUNDLE planned outputs")
 
 
-def validate_spot_bundle(plan, rendered, grants, read_back, ignores=None):
+def validate_spot_bundle(plan, rendered, grants, read_back, ignores=None, measurement=None):
     """0 add / 3 change / 0 destroy on the state P3-c5 left (#177): the Spot runtime bundle object, the template and the
-    group update in place to the rebuilt bundle. Every definition is the reviewed source; every other resource no-op; the
-    three outputs that follow the bundle change, every other output no-op. No drift beyond the allow-list except the
-    desired image parameter written again with the same SHA; the group's own capacity cannot drift (it is updated), so
-    the plan is made in the posture the last apply recorded."""
+    group update in place to the rebuilt bundle; with the measurement stack on, 0 / 5 / 0: its template and group follow
+    the bundle too. `measurement` is the switch of the reviewed source unless a test gives it. Every definition is the
+    reviewed source; every other resource no-op; the three outputs that follow the bundle change, every other output
+    no-op. No drift beyond the allow-list except the desired image parameter written again with the same SHA; the group's
+    own capacity cannot drift (it is updated), so the plan is made in the posture the last apply recorded."""
     changes, managed, prior, prior_managed = cutover_common(plan, rendered, grants, "BUNDLE")
+    measured = BUNDLE_MEASURED if (bundle_measurement_switch() if measurement is None else measurement) else frozenset()
+    check(BUNDLE_MEASURED & set(prior_managed) == measured, "BUNDLE measurement switch vs state")
     actions = {address: value.get("change", {}).get("actions") for address, value in managed.items()}
     changed = {address for address, action in actions.items() if action != ["no-op"]}
-    check(changed == {BUNDLE_OBJECT, BUNDLE_TEMPLATE, BUNDLE_GROUP}, "BUNDLE exact updates")
+    check(changed == {BUNDLE_OBJECT, BUNDLE_TEMPLATE, BUNDLE_GROUP} | measured, "BUNDLE exact updates")
     check(set(managed) == set(prior_managed), "BUNDLE all prior resources represented")
     for address, resource in prior_managed.items():
         if address in changed:
@@ -2222,6 +2297,8 @@ def validate_spot_bundle(plan, rendered, grants, read_back, ignores=None):
     p3c_state(prior_managed, rendered, ignores, "BUNDLE")
     old, new = bundle_object(managed, prior)
     bundle_group(managed, prior, bundle_template(managed, prior, old))
+    if measured:
+        bundle_measurement(managed, prior, prior_managed[BUNDLE_TEMPLATE]["values"], old)
     planned_check(plan, managed, "BUNDLE")
     bundle_outputs(plan, old, new)
     settled = p3c1_desired(plan, prior_managed, read_back)
@@ -2229,6 +2306,7 @@ def validate_spot_bundle(plan, rendered, grants, read_back, ignores=None):
     desired = prior_managed[P3C1_DESIRED]["values"]
     return {"result": "PASS", "mode": "spot-bundle", "creates": 0, "changes": len(changed), "destroys": 0,
             "bundle_sha256_before": old["source_hash"], "bundle_sha256_after": new["source_hash"], "template_version_before": BUNDLE_TEMPLATE_VERSION,
+            "measurement_template_version_before": BUNDLE_MEASURE_VERSION if measured else None,
             "desired_image_sha": desired["value"], "desired_version": desired["version"],
             "scope": "saved-plan gate only; apply still requires separate approval; the post-check compares the live bundle with bundle_sha256_after"}
 
