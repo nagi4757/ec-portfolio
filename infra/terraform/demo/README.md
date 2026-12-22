@@ -2866,12 +2866,16 @@ returns against the built one.
    two host role policies. The standby takes the setting only with a new API
    container: a restart, or a boot with the same image, keeps the old one
    (#196, fixed before this step).
-6. The store build: the repository variables `PAYJP_DEMO_TEST_ENABLED=true`
-   and `PAYJP_PUBLIC_KEY`, read by the "Build Store for production" step only,
-   then the frontend deploy with its `demo-frontend` approval. The store's
-   build guard still refuses a secret or live key. Open (#195): changing the
-   variables alone starts no store release, and the API at stage `on` takes a
-   checkout with a mock payment method; both are fixed before step 5.
+6. The store build: a reviewed PR that sets the two literals of the "Build
+   Store for production" step in `ci.yml` (`VITE_PAYJP_DEMO_TEST_ENABLED:
+   'true'` and the `pk_test_` public key) and the expectation in
+   `apps/store-web/.../payjp/contract.test.ts`. Its push starts the store
+   release, then the frontend deploy with its `demo-frontend` approval
+   (`ci.yml` is a backend release path too, so a Publish wait with no API
+   change comes with it). The store's build guard still refuses a secret or
+   live key. Between step 5 and this deploy, the API refuses the store's mock
+   payment methods with 400 `VALIDATION_FAILED` before anything is reserved
+   (#195): keep the gap short.
 
 ### Drain and back
 
@@ -2879,8 +2883,10 @@ returns against the built one.
   `add 1 / change 2 / destroy 1` (a new revision, the standby's switch, the
   service). New checkouts get 503 `NEW_PAYMENTS_SUSPENDED`; open orders keep
   every other path. Undoing it is the same step with `true`.
-- **Back to the mock**, after the drain is complete (design, section 6): unset
-  the two repository variables and deploy the store first, remove the
+- **Back to the mock**, after the drain is complete (design, section 6): set
+  the two `ci.yml` literals back to `'false'` and `''` and deploy the store
+  first (the drained API answers its mock methods with 503
+  `NEW_PAYMENTS_SUSPENDED`, as before), remove the
   dashboard webhook URL, then `on -> parameters` (gate:
   `add 1 / change 3 / destroy 4`), then `parameters -> off` (gate:
   `add 0 / change 2 / destroy 2`). The gate refuses `off -> on` and

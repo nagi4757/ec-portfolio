@@ -594,11 +594,14 @@ jobs:
         run: npm ci
 
       - name: Build Store for production
-        # PAY.JP test mode only after payjp_demo_stage=on, from two repository
-        # variables (infra/terraform/demo/README.md). Unset: the mock payment.
+        # PAY.JP test mode only after payjp_demo_stage=on, by a reviewed change of
+        # these two literals (#195, infra/terraform/demo/README.md). A change of
+        # this file starts the store release and its demo-frontend approval, which
+        # a repository variable could not. The public key is public; the build
+        # refuses a secret or live key. Off: the mock payment.
         env:
-          VITE_PAYJP_DEMO_TEST_ENABLED: ${{ vars.PAYJP_DEMO_TEST_ENABLED }}
-          VITE_PAYJP_PUBLIC_KEY: ${{ vars.PAYJP_PUBLIC_KEY }}
+          VITE_PAYJP_DEMO_TEST_ENABLED: 'false'
+          VITE_PAYJP_PUBLIC_KEY: ''
         run: npm run build --workspace=store-web
 
       - name: Build Admin for production
