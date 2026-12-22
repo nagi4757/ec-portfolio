@@ -403,6 +403,7 @@ USAGE = ("usage: cold-standby-plan-gate.sh p3a <saved.tfplan> <plan.json> <appro
          "       cold-standby-plan-gate.sh p3c5 <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>\n"
          "       cold-standby-plan-gate.sh spot-bundle <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>\n"
          "       cold-standby-plan-gate.sh p3c6 <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>\n"
+         "       cold-standby-plan-gate.sh p3c7 <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>\n"
          "       cold-standby-plan-gate.sh cognito <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>\n"
          "       cold-standby-plan-gate.sh verify <saved.tfplan> <saved-plan-sha256> <source-commit>\n"
          "Every mode but verify also takes --runtime-posture day|rest right after the mode: the posture the plan was made in.\n"
@@ -2433,6 +2434,135 @@ def validate_p3c6(plan, rendered, grants, read_back, ignores=None):
             "scope": "saved-plan gate only; apply still requires separate approval; bundle_sha256 and bundle_version_id are the ones the bundle apply recorded"}
 
 
+# #204 (2026-12-21): a guard-health prepare (od_standby's, on the Spot holder's second failed refresh) leaves no notice on the
+# holder. While the On-Demand host booted, origin_guard read failover-prep with that Spot still in the group and its ready#
+# from before the failures: RecoverObserved moved the mode back to spot-active and the promote-od child kept the Spot
+# (AbortOdMode). Each revert counted as a promotion, so a third prepare met the 30-minute limit and stayed in failover-prep
+# with the address on the failing Spot. origin_guard now reads instance#.healthFailures at the count od_standby prepares on
+# as the holder going away (Reconcile's branch to PrepareOwnsFailover) and as not recovered (StablePromotionPolicy's branch
+# to AbortOdMode). A run that read the mode after a prepare's FailoverMode and the day before its RecordStart still moved the
+# prepare back once its boot release freed the lease: under the lease origin_guard reads the mode and the day again and takes
+# the branch to PrepareOwnsFailover on them (StablePrepareChoice), ending with no write. Only a promote-spot reads them: the
+# intent is decided before the first read (StableIntentChoice), so a promote-od child and its #124 SkipStable path read
+# nothing more. origin_guard alone changes, by those two conditions, that state's Comment, ReadHolderReady's Next and the five
+# states it now leads through, on the state P3-c6 (#203) left: od_standby is the one P3-c6 applied, judged as an unchanged
+# machine, and every other resource stays as it was.
+P3C7_GUARD = P3C1_GUARD
+P3C7_CHANGED = frozenset({"Reconcile", "StablePromotionPolicy", "PrepareOwnsFailover", "ReadHolderReady"})
+P3C7_ADDED = frozenset({"StableIntentChoice", "ReadStableMode", "ReadStableDay", "StablePrepareChoice", "StablePrepareOwns"})
+P3C7_HEALTH = "($exists($holderRecord.healthFailures.N) and $number($holderRecord.healthFailures.N)>=2)"
+# The branch to PrepareOwnsFailover: the count beside the two notices it read before, inside the same parentheses.
+P3C7_NOTICE = "($exists($holderRecord.interruptionAt.N) or $exists($holderRecord.terminatingAt.N)"
+P3C7_LEAVING = (P3C7_NOTICE + ")", P3C7_NOTICE + " or " + P3C7_HEALTH + ")")
+# The branch to AbortOdMode: the count, negated, as its last clause.
+P3C7_RECOVERED = " and $not(" + P3C7_HEALTH + ") %}"
+P3C7_COMMENT = ("A prepare is replacing a Spot holder that is going away; ",
+                "A prepare is replacing a Spot holder that is going away or failed its refresh twice; ")
+# The re-read under the lease: a Choice before it sends a promote-spot alone there and every other intent on to
+# ReadHolderRecord; each read is ReadHolderRecord's own Task (Resource, Retry, Catch, timeout, consistent read) with another
+# key and variable; the choice after them is the branch to PrepareOwnsFailover on those variables.
+P3C7_READS = (("ReadStableMode", "mode", "stableMode", "ReadStableDay"),
+              ("ReadStableDay", "{% $dayKey %}", "stableDay", "StablePrepareChoice"))
+P3C7_ITEM = "{% $exists($states.result.Item) ? $states.result.Item : {} %}"
+P3C7_STABLE = (("$mode.state.S", "$stableMode.state.S"), ("$tickDay.", "$stableDay."))
+P3C7_STABLE_INTENT = {"Type": "Choice", "Choices": [{"Condition": "{% $request.intent='promote-spot' %}", "Next": "ReadStableMode"}],
+                      "Default": "ReadHolderRecord"}
+P3C7_STABLE_OWNS = {"Type": "Pass", "Comment": "A prepare that started after this run read the day is replacing the Spot holder, which is going "
+                    "away or failed its refresh twice; nothing is recovered to it. No write; the lease is released.", "Next": "Release"}
+
+
+def p3c7_branches(states, name, target):
+    """The choices of `name` that lead to `target`."""
+    return [choice for choice in states[name].get("Choices", []) if isinstance(choice, dict) and choice.get("Next") == target]
+
+
+def p3c7_reviewed(states):
+    """What the gate reads in the new content itself: the count once, beside the notices, in the one branch to
+    PrepareOwnsFailover; once, negated and joined by `and`, as the last clause of the one branch to AbortOdMode; and the
+    re-read under the lease: for a promote-spot alone, ReadHolderRecord's read of the mode and of the day, then that branch on
+    them, ending with no write."""
+    leaving = p3c7_branches(states, "Reconcile", "PrepareOwnsFailover")
+    check(len(leaving) == 1 and isinstance(leaving[0].get("Condition"), str) and leaving[0]["Condition"].count(P3C7_LEAVING[1]) == 1
+          and leaving[0]["Condition"].count(P3C7_HEALTH) == 1, "P3C7 owns failover")
+    recovered = p3c7_branches(states, "StablePromotionPolicy", "AbortOdMode")
+    check(len(recovered) == 1 and isinstance(recovered[0].get("Condition"), str) and recovered[0]["Condition"].endswith(P3C7_RECOVERED)
+          and recovered[0]["Condition"].count(P3C7_HEALTH) == 1, "P3C7 recovered")
+    holder = states["ReadHolderRecord"]
+    reads = []
+    for name, key, variable, after in P3C7_READS:
+        expected = json.loads(json.dumps(holder))
+        expected["Arguments"] = {**expected.get("Arguments", {}), "Key": {"pk": {"S": key}}}
+        expected["Assign"], expected["Next"] = {variable: P3C7_ITEM}, after
+        reads.append(states[name] == expected)
+    check(states["ReadHolderReady"].get("Next") == "StableIntentChoice" and states["StableIntentChoice"] == P3C7_STABLE_INTENT, "P3C7 stable intent")
+    check(all(reads), "P3C7 stable reads")
+    # The branch to PrepareOwnsFailover is pinned by the two checks above and the previous compare below; the choice is
+    # that branch on the variables read under the lease.
+    fresh = leaving[0]["Condition"][len("{% "):]
+    for old, new in P3C7_STABLE:
+        fresh = fresh.replace(old, new)
+    check(states["StablePrepareChoice"] == {"Type": "Choice", "Choices": [{"Condition": "{% " + fresh, "Next": "StablePrepareOwns"}],
+                                            "Default": "ReadHolderRecord"}, "P3C7 stable owns")
+    check(states["StablePrepareOwns"] == P3C7_STABLE_OWNS, "P3C7 stable released")
+
+
+def p3c7_previous(definition):
+    """The definition the reviewed one replaces: the two branches without the count, the Comment as P3-c5 applied it, and
+    no re-read under the lease."""
+    document = json.loads(json.dumps(definition))
+    states = document["States"]
+    leaving = p3c7_branches(states, "Reconcile", "PrepareOwnsFailover")[0]
+    leaving["Condition"] = leaving["Condition"].replace(P3C7_LEAVING[1], P3C7_LEAVING[0])
+    recovered = p3c7_branches(states, "StablePromotionPolicy", "AbortOdMode")[0]
+    recovered["Condition"] = recovered["Condition"].replace(P3C7_RECOVERED, " %}")
+    states["PrepareOwnsFailover"]["Comment"] = states["PrepareOwnsFailover"]["Comment"].replace(P3C7_COMMENT[1], P3C7_COMMENT[0])
+    for name in P3C7_ADDED:
+        del states[name]
+    states["ReadHolderReady"]["Next"] = "ReadHolderRecord"
+    return document
+
+
+def p3c7_definition(old, new):
+    """The definition change itself: the added states exactly, the changed ones exactly, their reviewed content, and nothing
+    else once the reviewed change is taken back."""
+    old_states, new_states = p3c1_states(old, "before"), p3c1_states(new, "after")
+    check(set(old_states) <= set(new_states) and set(new_states) - set(old_states) == P3C7_ADDED, "P3C7 added states")
+    check({name for name in old_states if old_states[name] != new_states[name]} == P3C7_CHANGED, "P3C7 changed states")
+    p3c7_reviewed(new_states)
+    check(p3c7_previous(new) == old, "P3C7 definition changes beyond the reviewed states")
+
+
+def validate_p3c7(plan, rendered, grants, read_back, ignores=None):
+    """0 add / 1 change / 0 destroy on the state P3-c6 left: origin_guard alone updates in place, definition only, from
+    exactly the definition P3-c5 applied (kept by the runtime bundle and P3-c6) to the reviewed source. od_standby must be
+    the one P3-c6 applied. Every other resource and output no-op, and no drift beyond the allow-list except the desired
+    image parameter written again with the same SHA it was read back with."""
+    changes, managed, prior, prior_managed = cutover_common(plan, rendered, grants, "P3C7", updating={P3C7_GUARD})
+    actions = {address: value.get("change", {}).get("actions") for address, value in managed.items()}
+    changed = {address for address, action in actions.items() if action != ["no-op"]}
+    check(changed == {P3C7_GUARD}, "P3C7 exact updates")
+    check(set(managed) == set(prior_managed), "P3C7 all prior resources represented")
+    for address, resource in prior_managed.items():
+        if address in changed:
+            continue
+        change = managed[address]["change"]
+        check(change.get("before") == change.get("after") == resource.get("values"), "P3C7 existing changed " + address)
+        check(not change.get("after_unknown") and not managed[address].get("previous_address") and not change.get("importing"), "P3C7 existing unknown/moved")
+    p3c_state(prior_managed, rendered, ignores, "P3C7")
+    before, after = p3a3_update(managed, prior, P3C7_GUARD, set())
+    check(p3a2_changed_keys(before, after) == {"definition"}, "P3C7 machine changed fields")
+    old, new = strict_json(before["definition"]), strict_json(after["definition"])
+    check(new == strict_json(rendered["resources"][P3C7_GUARD]["definition"]), "P3C7 machine reviewed definition")
+    p3c7_definition(old, new)
+    cutover_tail(plan, managed, "P3C7")
+    settled = p3c1_desired(plan, prior_managed, read_back)
+    drift_check(settled)
+    desired = prior_managed[P3C1_DESIRED]["values"]
+    return {"result": "PASS", "mode": "p3c7", "creates": 0, "changes": len(changed), "destroys": 0,
+            "desired_image_sha": desired["value"], "desired_version": desired["version"],
+            "scope": "saved-plan gate only; apply still requires separate approval"}
+
+
 def cognito_planned(owner):
     """Every value the plan knows for each Cognito create; the unknown ones are COGNITO_COMPUTED and COGNITO_REFERENCES.
     The pool: Essentials tier, deletion protection, email as the sign-in name, self sign-up closed, MFA required with
@@ -2651,6 +2781,8 @@ def gate(saved_value, plan_value, approved_account_sha, mode="p3a", read_back=No
         result = validate_spot_bundle(plan, exporter.export(context), exporter.export_grants(context), read_back)
     elif mode == "p3c6":
         result = validate_p3c6(plan, exporter.export(context), exporter.export_grants(context), read_back)
+    elif mode == "p3c7":
+        result = validate_p3c7(plan, exporter.export(context), exporter.export_grants(context), read_back)
     elif mode == "cognito":
         result = validate_cognito(plan, exporter.export(context), exporter.export_grants(context), read_back, cognito_contract.real_inputs())
     else:
@@ -2675,12 +2807,12 @@ def verify(saved_value, saved_sha, commit):
 
 
 def main(argv):
-    # p3c1 to p3c6, spot-mixed, spot-bundle and cognito alone take a fifth argument: the desired image parameter read back right before the plan.
-    read_back_modes = ("p3c1", "p3c2", "p3c3", "p3c4", "p3c5", "spot-mixed", "spot-bundle", "p3c6", "cognito")
+    # p3c1 to p3c7, spot-mixed, spot-bundle and cognito alone take a fifth argument: the desired image parameter read back right before the plan.
+    read_back_modes = ("p3c1", "p3c2", "p3c3", "p3c4", "p3c5", "spot-mixed", "spot-bundle", "p3c6", "p3c7", "cognito")
     posture = None
     if len(argv) > 3 and argv[1] != "verify" and argv[2] == "--runtime-posture":
         posture, argv = argv[3], argv[:2] + argv[4:]
-    if len(argv) < 2 or argv[1] not in ("p3a", "p3a2", "p3a3", "p3a4", "p3a5", "p3a6", "p3c0", "p3a7", "p3a8", "p3c", "p3r", "p3c1", "p3c2", "p3c3", "p3c4", "p3c5", "spot-mixed", "spot-bundle", "p3c6", "cognito", "verify") \
+    if len(argv) < 2 or argv[1] not in ("p3a", "p3a2", "p3a3", "p3a4", "p3a5", "p3a6", "p3c0", "p3a7", "p3a8", "p3c", "p3r", "p3c1", "p3c2", "p3c3", "p3c4", "p3c5", "spot-mixed", "spot-bundle", "p3c6", "p3c7", "cognito", "verify") \
             or len(argv) != (6 if argv[1] in read_back_modes else 5) or posture not in (None, *RUNTIME_POSTURES):
         print(USAGE, file=sys.stderr)
         return 2

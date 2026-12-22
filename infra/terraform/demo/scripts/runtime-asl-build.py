@@ -31,6 +31,14 @@ TXN_RETRY = [{'ErrorEquals':['DynamoDb.TransactionCanceledException'],'IntervalS
 # A refresh of the Spot holder that fails this soon after its Spot interruption notice was recorded is explained by the notice:
 # the host is going away (two minutes after the notice), and the holder-loss prepare replaces it.
 HOLDER_LEAVING_MS = 600000
+# #204: the Spot holder failed its refresh at least twice since its last passing refresh (instance#.healthFailures, counted
+# by od-standby's RecordHealthFailure; 2 is where its HealthFailureChoice asks for a prepare, RequestHealthFailover). Such a
+# guard-health prepare has no notice on the holder, and no Spot ready# is written while the mode is failover-prep (every
+# Spot attestation runs under a lease its run took in spot-active, or in od-active for a failback), so a holder ready# that
+# is still valid then predates the failures. Only a passing refresh (ResetHealthFailures) sets the count back to 0: a
+# failback, day-open or ready-check attestation leaves it, so a count can outlast a recovery until the next refresh. Read
+# on the holder record of the same run (the snapshot in Reconcile, ReadHolderRecord under the lease).
+HOLDER_HEALTH_FAILED = "($exists($holderRecord.healthFailures.N) and $number($holderRecord.healthFailures.N)>=2)"
 # A caught error's Error or Cause as a string, '' when the output has none: a classifier matches the text, never its absence.
 ERROR_FIELD = lambda k: E(f"$type($states.errorOutput.{k})='string' ? $states.errorOutput.{k} : ''")
 # 2026-12-10 12:05 (#152). A refresh of the Spot holder failed 17 s after its interruption notice, while origin-guard's
@@ -383,6 +391,10 @@ def harden(b):
   b.read('ReadHolderReady','dynamodb','getItem',{'TableName':TABLE,'Key':{'pk':S(E("'ready#' & $holder"))},'ConsistentRead':True},'ReadHolderRecord',{'holderReady':E('$exists($states.result.Item) ? $states.result.Item : {}')})
   b.read('ReadHolderRecord','dynamodb','getItem',{'TableName':TABLE,'Key':{'pk':S(E("'instance#' & $holder"))},'ConsistentRead':True},'StablePromotionPolicy',{'holderRecord':E('$exists($states.result.Item) ? $states.result.Item : {}')})
   recovered="$request.intent='promote-od' and $holder in $group.Instances[LifecycleState='InService' and HealthStatus='Healthy'].InstanceId and $instances[InstanceId=$holder][0].State.Name='running' and $holderReady.instanceId.S=$holder and $holderReady.sha.S=$liveSha and $holderReady.taskDefinition.S=$tdArn and $number($holderReady.validUntil.N)>$millis() and $instances[InstanceId=$holder][0].InstanceLifecycle='spot' and $instances[InstanceId=$holder][0].IamInstanceProfile.Arn='${spot_instance_profile_arn}' and $exists($holderRecord.firstInServiceAt.N) and $millis()-$number($holderRecord.firstInServiceAt.N)>=60000 and $not($exists($holderRecord.interruptionAt)) and $not($exists($holderRecord.terminatingAt)) and ($not($exists($holderRecord.rebalanceAt.N)) or $number($holderRecord.rebalanceAt.N)<$millis()-1800000)"
+  # #204: a holder that failed its refresh twice is not healthy again on a ready# from before the failures. Without this the
+  # child of a guard-health prepare kept the failing Spot (AbortOdMode) and the next failures prepared again, each prepare one
+  # of the day's three On-Demand starts.
+  recovered+=" and $not("+HOLDER_HEALTH_FAILED+")"
   b.choice('StablePromotionPolicy',[(recovered,'AbortOdMode'),(s['PromotionPolicy']['Choices'][0]['Condition'][3:-3],'StableTarget')],'Failure')
   # #124 (STABLE_SKIP): skip the wait on the snapshot before the lease, then confirm on the first snapshot under it.
   s['Dispatch']['Default']='StableSkipChoice'
@@ -712,10 +724,29 @@ def harden(b):
   # the On-Demand host's pending and running notices) reached RecoverObserved, which offers that holder back as promote-spot
   # and PromotionPolicy refuses it (interruptionAt). While the holder is a Spot of the group marked by its interruption notice
   # or terminate hook, and a start recorded today is inside the orphan window, the run ends with no lease and no write.
-  leaving=f"$mode.state.S='failover-prep' and $holder!='' and $holder!={od} and $holder in $group.Instances.InstanceId and ($exists($holderRecord.interruptionAt.N) or $exists($holderRecord.terminatingAt.N)) and $exists($tickDay.odStartedAt.N) and $millis()<$number($tickDay.odStartedAt.N)+{ORPHAN_QUIESCE_MS}"
+  # #204: the same for a holder that failed its refresh twice (HOLDER_HEALTH_FAILED), which a guard-health prepare replaces
+  # with no notice: RecoverObserved moved it back to spot-active on the ready# from before the failures, and each such revert
+  # counted as a promotion, so a third prepare met the 30-minute limit and stayed in failover-prep with the address on the
+  # failing Spot. A prepare with neither (manual) still reaches RecoverObserved.
+  leaving=f"$mode.state.S='failover-prep' and $holder!='' and $holder!={od} and $holder in $group.Instances.InstanceId and ($exists($holderRecord.interruptionAt.N) or $exists($holderRecord.terminatingAt.N) or {HOLDER_HEALTH_FAILED}) and $exists($tickDay.odStartedAt.N) and $millis()<$number($tickDay.odStartedAt.N)+{ORPHAN_QUIESCE_MS}"
   i=next(i for i,c in enumerate(s['Reconcile']['Choices']) if c['Next']=='RecoverObserved')
   s['Reconcile']['Choices'].insert(i,{'Condition':E(leaving),'Next':'PrepareOwnsFailover'})
-  b.add('PrepareOwnsFailover',{'Type':'Succeed','Comment':'A prepare is replacing a Spot holder that is going away; nothing is recovered to it. No lease, no write.','Output':{'outcome':'prepare-owns-failover'}})
+  b.add('PrepareOwnsFailover',{'Type':'Succeed','Comment':'A prepare is replacing a Spot holder that is going away or failed its refresh twice; nothing is recovered to it. No lease, no write.','Output':{'outcome':'prepare-owns-failover'}})
+  # #204: Reconcile reads the mode and the day before the lease. A run that read the mode after a prepare's FailoverMode and
+  # the day before its RecordStart saw no start, reached RecoverObserved, waited for the prepare's lease (BootstrapBusy) and
+  # then moved the mode back to spot-active and stopped the host the prepare had just started; one that read degraded just
+  # before the prepare, or the holder before its notice, did the same or marked the prepare degraded. Under the lease the
+  # mode and the day are read again and the branch above is taken on them (the holder and its record are the snapshot under
+  # the lease): no write, the lease released. Only a promote-spot reads them; the intent is decided first, so every other
+  # intent (a prepare's own promote-od child, its #124 SkipStable path) goes on to ReadHolderRecord with no read added. The
+  # bound and every other branch stay as they were.
+  fresh=leaving.replace("$mode.state.S","$stableMode.state.S").replace("$tickDay.","$stableDay.")
+  b.read('ReadStableMode','dynamodb','getItem',{'TableName':TABLE,'Key':{'pk':S('mode')},'ConsistentRead':True},'ReadStableDay',{'stableMode':E('$exists($states.result.Item) ? $states.result.Item : {}')})
+  b.read('ReadStableDay','dynamodb','getItem',{'TableName':TABLE,'Key':{'pk':S(E('$dayKey'))},'ConsistentRead':True},'StablePrepareChoice',{'stableDay':E('$exists($states.result.Item) ? $states.result.Item : {}')})
+  s['ReadHolderReady']['Next']='StableIntentChoice'
+  b.choice('StableIntentChoice',[("$request.intent='promote-spot'",'ReadStableMode')],'ReadHolderRecord')
+  b.choice('StablePrepareChoice',[(fresh,'StablePrepareOwns')],'ReadHolderRecord')
+  b.add('StablePrepareOwns',{'Type':'Pass','Comment':'A prepare that started after this run read the day is replacing the Spot holder, which is going away or failed its refresh twice; nothing is recovered to it. No write; the lease is released.','Next':'Release'})
  # A failback parent owns the OD from RecordFailback, which stores the parent's writeUntil as failbackUntil: its child moves the
  # address and sets spot-active, then the parent runs the Spot end-to-end smoke and stops the OD (StopOd) or restores to it
  # (RestoreRequest). Until then spot-active with a running OD is not a stray host, and the lease is free between the child's

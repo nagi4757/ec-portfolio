@@ -30,7 +30,8 @@ The target architecture for a real production service is a separate document, [P
 | Runtime automation (five workflows) | Applied. Scheduled production runs since 2026-12-07 |
 | Fixes for the five failed executions of 2026-12-08 (PR #115) | Applied at 18:08 JST on 2026-12-08 (0 added, 3 changed, 0 destroyed). The convergence plan at 19:39 reported `No changes` |
 | Spot runtime bundle with the per-viewer Nginx limits (#121) | Applied on 2026-12-22 at 09:09 JST (0 added, 5 changed, 0 destroyed; state serial 77, production launch template version 7, measurement version 2). The convergence plan at 14:09 reported `No changes`. Spot hosts launched from version 7 bootstrap successfully; the scheduled ready-check after the apply, the On-Demand host's Nginx configuration and the limits' behavior in production are not confirmed or not done |
-| Holder-loss record before `failover-prep` (#203, P3-c6) | Not applied |
+| Holder-loss record before `failover-prep` (#203, P3-c6) | Applied on 2026-12-22 at 15:41 JST (0 added, 1 changed, 0 destroyed; state serial 78). The convergence plan at 15:42 reported `No changes`. On the first interruption after it (16:05) `RecordHolderLoss` succeeded before the mode change and kept the time `origin-guard` had already recorded; `od-standby` making the first record has not happened in production yet |
+| A holder whose refresh failed twice read by `origin-guard` as leaving, not as recovered (#204, P3-c7) | Not applied |
 | Amazon Cognito authentication | In progress: the IAM permissions Terraform needs are designed in a draft pull request. No Cognito resource exists; the API still uses its own JWT. The Demo definition is kept outside the root (`infra/terraform/demo/deferred/`) until the #138 runtime fix is applied |
 
 ## Architecture
@@ -535,8 +536,8 @@ The first three failovers in which the conditional skip of the stabilization wai
 - Measured: differences of the times in the Step Functions history. The promotion skipped the 60 s wait all three times and associated the address once, with no retry.
 - Estimated: the API absence runs from the stop of the old Spot host's API task to the association. No external probe was run, so the outage seen by users is not measured (#185).
 - Not determined: how long the Elastic IP had no association. It was not observed continuously. On 2026-12-22 the association came about 26 s and 27 s before the recorded end of the old Spot host.
-- On 2026-12-21, three `origin-guard` runs that started before the interruption was recorded read the interrupted Spot host as one to recover and ended `FAILED` without a write. The failover was not affected. The fix (#203, P3-c6) is not applied.
-- On 2026-12-22 both interruptions were AWS capacity reclaims. After the second, five replacement launches between 11:50:39 and 11:52:13 failed for lack of Spot capacity in ap-northeast-1a, and the next one (`t3a.medium`) succeeded. The runtime bundle applied that morning is not involved: the launch failures came before an instance existed, and both hosts launched from the new template completed their bootstrap.
+- On 2026-12-21, three `origin-guard` runs that started before the interruption was recorded read the interrupted Spot host as one to recover and ended `FAILED` without a write. The failover was not affected. The fix (#203, P3-c6) was applied on 2026-12-22 at 15:41, after the three failovers above.
+- On 2026-12-22 the interruptions at 10:17 and 11:47 were both AWS capacity reclaims. After the 11:47 one, five replacement launches between 11:50:39 and 11:52:13 failed for lack of Spot capacity in ap-northeast-1a, and the next one (`t3a.medium`) succeeded. The runtime bundle applied that morning is not involved: the launch failures came before an instance existed, and both hosts launched from the new template completed their bootstrap.
 
 ### Verified only offline
 
@@ -545,7 +546,8 @@ The first three failovers in which the conditional skip of the stabilization wai
 - The #115 fixes, applied on 2026-12-08: only the duplicate prepare and the recovery during a prepare have been seen in production (the 18:08 interruption above); the other paths are confirmed by tests only.
 - The #138 fixes, applied on 2026-12-10: the association retry ran in production in the 12:05 interruption of that day; the reuse of the ready On-Demand host is confirmed by tests only.
 - The #152 fix (a holder refresh refused after the prepare moved the mode ends `refresh-superseded`), applied on 2026-12-10 at 20:40: confirmed by tests only.
-- A prepare with no interruption record (a Spot host whose refresh failed twice, or a manual prepare) can be reverted by an `origin-guard` run while the On-Demand host boots. In the replay this can leave the failover incomplete, with the Elastic IP on the failing Spot host until that host ends or `day-close` (#204). It has not been confirmed in production, and P3-c6 does not change it.
+- The #203 fix (`od-standby` records the holder's interruption before it moves the mode), applied on 2026-12-22 at 15:41: on the first interruption after the apply (16:05 that day), `RecordHolderLoss` succeeded before `FailoverMode`, and the `od-standby` run that did the failover ended `SUCCEEDED`. `origin-guard` had recorded the interruption first, so only keeping the existing value is confirmed in production; `od-standby` making the first record is confirmed by replay and tests only. The outage of that interruption was not measured.
+- A prepare with no interruption record (a Spot host whose refresh failed twice, or a manual prepare) can be reverted by an `origin-guard` run while the On-Demand host boots. In the replay this can leave the failover incomplete, with the Elastic IP on the failing Spot host until that host ends or `day-close` (#204). It has not been confirmed in production, and P3-c6 does not change it. The fix for the failed-refresh case (P3-c7) is not applied; a manual prepare on a healthy Spot host is still reverted with it.
 
 ## Future work and design gates
 
