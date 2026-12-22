@@ -15,13 +15,14 @@ What a plan must be:
   - one step of off -> parameters -> on, or back, or the same stage: the prior state must hold exactly the
     parameters of one stage, and the plan may not jump from off to on or back in one apply;
   - the PAY.JP parameters created, kept or deleted exactly as the two stages say, each with its reviewed
-    name, type and key; the secrets write-only (no value in the plan), the standby's settings equal to the
-    variables;
+    name, type and key; the secrets write-only (no value in the plan), the standby's provider mock before on
+    and payjp at on, its other settings equal to the variables;
   - the three role policies changed only in the one statement each extends, by exactly the PAY.JP ARNs of
     the stage, in order, after the ARNs they already name;
   - the API origin request policy changed only by the webhook token header;
   - the API task definition replaced only for the APP_PAYMENT_ environment and the two PAY.JP secrets, the
-    API service updated only for the new task definition;
+    API service updated only for the new task definition, and configured to wait for the standby's settings
+    and grants, so an apply that stops half-way does not turn PAY.JP on for the Spot task alone;
   - nothing else changed, moved or imported, and no drift but the two capacities the runtime owns (#161) and
     what SHARED_DRIFT names, by the rules of cold-standby-plan-gate.py: the next occurrence of the Spot and the
     measurement backstop, the origin address's association, the standby's state and public address, the
@@ -50,27 +51,31 @@ PARAMETERS = {
     # address: (name, type, the first stage it exists in)
     "aws_ssm_parameter.payjp_secret_key[0]": ("/ec-portfolio/demo/payjp/secret-key", "SecureString", "parameters"),
     "aws_ssm_parameter.payjp_webhook_token[0]": ("/ec-portfolio/demo/payjp/webhook-token", "SecureString", "parameters"),
-    "aws_ssm_parameter.runtime_payment_provider[0]": ("/ec-portfolio/demo/runtime/payment-provider", "String", "on"),
+    "aws_ssm_parameter.runtime_payment_provider[0]": ("/ec-portfolio/demo/runtime/payment-provider", "String", "parameters"),
     "aws_ssm_parameter.runtime_payjp_public_key[0]": ("/ec-portfolio/demo/runtime/payjp-public-key", "String", "on"),
     "aws_ssm_parameter.runtime_payjp_new_checkouts_enabled[0]": ("/ec-portfolio/demo/runtime/payjp-new-checkouts-enabled", "String", "on"),
 }
 SECRETS = [address for address, (_, kind, _) in PARAMETERS.items() if kind == "SecureString"]
 RUNTIME = [address for address, (_, kind, _) in PARAMETERS.items() if kind == "String"]
 ALLOWED_PATTERNS = {
-    "aws_ssm_parameter.runtime_payment_provider[0]": "^payjp$",
+    "aws_ssm_parameter.runtime_payment_provider[0]": "^(mock|payjp)$",
     "aws_ssm_parameter.runtime_payjp_public_key[0]": "^pk_test_[A-Za-z0-9]+$",
     "aws_ssm_parameter.runtime_payjp_new_checkouts_enabled[0]": "^(true|false)$",
 }
-# address: (Sid of the statement it extends, the PAY.JP parameters that statement names, the first stage of them)
+# address: (Sid of the statement it extends, the PAY.JP parameters that statement names, the first stage it names
+# them in; a parameter that exists only from a later stage on is named from that stage on)
 POLICIES = {
     "aws_iam_role_policy.ecs_task_execution_runtime_secrets": ("ReadApiRuntimeSecrets", SECRETS, "parameters"),
     "aws_iam_role_policy.ec2_runtime_deployment": ("ReadDemoApplicationSecrets", SECRETS, "on"),
-    "aws_iam_role_policy.ec2_deployment_state": ("ReadDeploymentState", RUNTIME, "on"),
+    "aws_iam_role_policy.ec2_deployment_state": ("ReadDeploymentState", RUNTIME, "parameters"),
 }
 ORIGIN_POLICY = "aws_cloudfront_origin_request_policy.api"
 WEBHOOK_HEADER = "X-Payjp-Webhook-Token"
 TASK = "aws_ecs_task_definition.api"
 SERVICE = "aws_ecs_service.api"
+# What the service waits for in every apply: the standby's grants and settings.
+STANDBY_FIRST = {"aws_iam_role_policy.ec2_runtime_deployment", "aws_iam_role_policy.ec2_deployment_state"} | {
+    address.split("[")[0] for address in RUNTIME}
 TASK_SETTINGS = ["family", "network_mode", "requires_compatibilities", "execution_role_arn", "task_role_arn", "cpu", "memory",
                  "volume", "placement_constraints", "tags", "pid_mode", "ipc_mode", "skip_destroy", "track_latest"]
 PAYMENT_PREFIX = "APP_PAYMENT_"
@@ -145,7 +150,7 @@ def judge_parameter(address, change, before_stage, after_stage, variables):
         check(isinstance(version, int) and not isinstance(version, bool) and version >= 1, "PJ secret version " + address)
         check(after.get("value") is None, "PJ secret value in the plan " + address)
     else:
-        wanted = {"aws_ssm_parameter.runtime_payment_provider[0]": "payjp",
+        wanted = {"aws_ssm_parameter.runtime_payment_provider[0]": "payjp" if after_stage == "on" else "mock",
                   "aws_ssm_parameter.runtime_payjp_public_key[0]": variables["public_key"],
                   "aws_ssm_parameter.runtime_payjp_new_checkouts_enabled[0]": variables["new_checkouts"]}[address]
         check(after.get("value") == wanted and not unknown.get("value"), "PJ runtime value " + address)
@@ -157,9 +162,13 @@ def judge_parameter(address, change, before_stage, after_stage, variables):
     if before == after and not any(unknown.values()):
         check(actions == ["no-op"], "PJ parameter no-op " + address)
         return "no-op"
-    # Kept across the step: only a standby setting may change, and only its value.
+    # Kept across the step: only a standby setting may change, and only its value. With a new value the provider
+    # leaves the version unknown until the apply (ComputedIf in its ssm/parameter.go).
     check(kind == "String" and actions == ["update"], "PJ parameter update " + address)
-    check({key for key in set(before) | set(after) if before.get(key) != after.get(key)} == {"value"}, "PJ parameter fields " + address)
+    unknown_keys = {key for key, value in unknown.items() if value}
+    check(unknown_keys <= {"version"}, "PJ parameter unknown " + address)
+    changed = {key for key in set(before) | set(after) if before.get(key) != after.get(key)} - unknown_keys
+    check(changed == {"value"}, "PJ parameter fields " + address)
     return "update"
 
 
@@ -186,7 +195,7 @@ def judge_policy(address, change, prior, after_stage, arns):
           "PJ policy statement fields " + address)
     payjp = set(arns.values())
     base = [arn for arn in as_list(old.get("Resource")) if arn not in payjp]
-    wanted = base + ([arns[member] for member in members] if at(after_stage, first) else [])
+    wanted = base + [arns[member] for member in members if at(after_stage, first) and at(after_stage, PARAMETERS[member][2])]
     check(as_list(new.get("Resource")) == wanted, "PJ policy resources " + address)
     actions = change["actions"]
     check(actions == (["no-op"] if before_document == after_document else ["update"]), "PJ policy action " + address)
@@ -273,6 +282,12 @@ def judge_task(task_change, service_change, prior, after_stage, variables, arns)
     return "replace"
 
 
+def judge_order(plan):
+    configured = ((plan.get("configuration") or {}).get("root_module") or {}).get("resources", [])
+    waits = {name for entry in configured if entry.get("address") == SERVICE for name in entry.get("depends_on", [])}
+    check(STANDBY_FIRST <= waits, "PJ service order")
+
+
 def judge_drift(plan, read_back):
     shared = []
     for drift in plan.get("resource_drift", []) or []:
@@ -328,6 +343,7 @@ def gate(plan, read_back=None):
         if address not in TOUCHED:
             check(change.get("actions") == ["no-op"], "PJ unexpected change " + address)
     judge_drift(plan, read_back)
+    judge_order(plan)
 
     prefix = None
     for address in POLICIES:

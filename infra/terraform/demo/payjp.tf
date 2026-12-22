@@ -3,10 +3,12 @@
 # payjp_demo_stage moves in reviewed steps, each its own plan and apply:
 #   off        nothing below exists; every list and map elsewhere is unchanged.
 #   parameters the two SecureString parameters, the ECS execution role's grant
-#              for them, and the webhook token header at the API distribution.
+#              for them, the webhook token header at the API distribution, and,
+#              for the On-Demand standby (host deploy path), the payment
+#              provider parameter with the value mock and its read grant.
 #   on         also the API settings: the Spot task's environment and secrets,
-#              and, for the On-Demand standby (host deploy path), the runtime
-#              parameters and the host role's grants.
+#              and, for the standby, the provider payjp, the other two runtime
+#              parameters and the host role's grants for them and the secrets.
 # The values of the secrets are write-only: never in the state or a plan file.
 locals {
   payjp_parameters_enabled = var.payjp_demo_stage != "off"
@@ -26,13 +28,17 @@ locals {
   payjp_webhook_token_arn    = "${local.payjp_parameter_arn_prefix}${local.payjp_webhook_token_name}"
 
   # The ECS execution role reads the secrets from the parameters stage; the
-  # host role reads them, and the standby's settings, only when PAY.JP is on.
+  # host role reads them only when PAY.JP is on. It reads the provider from the
+  # parameters stage, so the standby can tell the mock from a failed read, and
+  # the two PAY.JP settings only when PAY.JP is on.
   payjp_secret_arns      = local.payjp_parameters_enabled ? [local.payjp_secret_key_arn, local.payjp_webhook_token_arn] : []
   payjp_host_secret_arns = local.payjp_enabled ? [local.payjp_secret_key_arn, local.payjp_webhook_token_arn] : []
-  payjp_runtime_parameter_arns = local.payjp_enabled ? [
-    for name in [local.runtime_payment_provider_name, local.runtime_payjp_public_key_name, local.runtime_payjp_new_checkouts_enabled_name] :
-    "${local.payjp_parameter_arn_prefix}${name}"
-  ] : []
+  payjp_runtime_parameter_arns = [
+    for name in concat(
+      local.payjp_parameters_enabled ? [local.runtime_payment_provider_name] : [],
+      local.payjp_enabled ? [local.runtime_payjp_public_key_name, local.runtime_payjp_new_checkouts_enabled_name] : []
+    ) : "${local.payjp_parameter_arn_prefix}${name}"
+  ]
 
   # The Spot task; the standby gets the same settings from the runtime
   # parameters below through deploy-api-from-ssm.sh and deploy-api.sh.
@@ -98,17 +104,17 @@ resource "aws_ssm_parameter" "payjp_webhook_token" {
   }
 }
 
-# The standby's non-secret settings. deploy-api-from-ssm.sh treats a provider
-# parameter it may not read, or that does not exist, as the mock provider.
+# The standby's non-secret settings. The provider is explicit from the parameters
+# stage: mock until PAY.JP is on, and mock again on the way back.
 resource "aws_ssm_parameter" "runtime_payment_provider" {
-  count = local.payjp_enabled ? 1 : 0
+  count = local.payjp_parameters_enabled ? 1 : 0
 
   name            = local.runtime_payment_provider_name
   description     = "Payment provider of the Demo API on the On-Demand standby. Not a secret."
   type            = "String"
   tier            = "Standard"
-  allowed_pattern = "^payjp$"
-  value           = "payjp"
+  allowed_pattern = "^(mock|payjp)$"
+  value           = local.payjp_enabled ? "payjp" : "mock"
 
   tags = {
     Name = "${local.name_prefix}-runtime-payment-provider"

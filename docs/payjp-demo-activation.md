@@ -244,9 +244,10 @@ Each numbered step is approved and checked on its own.
 1. Merge the PRs (preconditions), and the code changes of section 1, with the
    switches off. The Demo behaves exactly as today.
 2. Access: allow the five parameter names, each by its exact ARN: the two
-   SecureStrings of step 3 (`payjp/secret-key`, `payjp/webhook-token`) and the
-   standby's three runtime parameters of step 5 (`runtime/payment-provider`,
-   `runtime/payjp-public-key`, `runtime/payjp-new-checkouts-enabled`).
+   SecureStrings (`payjp/secret-key`, `payjp/webhook-token`) and the standby's
+   provider (`runtime/payment-provider`) of step 3, and the standby's two
+   PAY.JP settings of step 5 (`runtime/payjp-public-key`,
+   `runtime/payjp-new-checkouts-enabled`).
    - Apply role: `ssm:PutParameter`, `ssm:GetParameter`,
      `ssm:AddTagsToResource` and `ssm:ListTagsForResource` on all five.
      `ssm:DeleteParameter` only on `runtime/payjp-public-key` and
@@ -255,17 +256,23 @@ Each numbered step is approved and checked on its own.
      parameter exists. Its other reads of these names are granted already.
 
    Review, apply, convergence `No changes`.
-3. Demo, plan A: the two parameters, the execution role ARNs, and the origin
-   request policy header. Expected: 2 to add, 2 to change (the role policy and
-   the origin request policy), 0 to destroy. Stop on anything else.
+3. Demo, plan A: the two secrets, the execution role ARNs, the origin request
+   policy header, and the standby's provider parameter with the value `mock`
+   and its read grant (#217). Expected: 3 to add, 3 to change (two role
+   policies and the origin request policy), 0 to destroy. Stop on anything
+   else.
 4. PAY.JP dashboard (test mode): set the webhook URL
    `https://<API custom domain>/api/webhooks/payjp` and copy its token into the
    parameter (step 3's variable).
 5. Demo, plan B: the task definition's `secrets` and `environment` with the
-   switch on, the host role's two ARNs and the standby's runtime parameters.
-   Expected: a new task definition revision and the service update the
-   existing deploy flow already performs, 1 in-place host role policy, and the
-   runtime parameter adds. Stop on anything else. Before this plan is applied,
+   switch on, the standby's provider set to `payjp`, its two PAY.JP settings,
+   and the host role's grants for them and the two secrets. Expected: 3 to add
+   (the two settings and a new task definition revision), 4 to change (the
+   provider, two host role policies and the service update the existing deploy
+   flow already performs), 1 to destroy (the old revision). Stop on anything
+   else. The service waits for the standby's settings and grants, so an apply
+   that stops half-way does not turn PAY.JP on for the Spot task alone. Before
+   this plan is applied,
    the reviewed deploy scripts are installed on the standby (section 9), so a
    failover after the apply serves the same setting.
 6. Store build with the two public `VITE_*` values, through the existing
@@ -339,9 +346,10 @@ So the fallback is in two steps (#170):
      It cancels the flow at PAY.JP and records what the flow then says: 200
      `CANCELLED` with the stock returned, or `PAID` if the customer paid first
      (kept as paid; refund it as usual if needed). Nothing is decided by hand.
-3. **Switch.** Only then set the provider back to `mock` and remove the PAY.JP
-   settings in a reviewed plan. Remove the dashboard webhook URL first, so
-   PAY.JP stops delivering to a path that will answer 404.
+3. **Switch.** Only then set the provider back to `mock` on both serving paths
+   and remove the PAY.JP settings in a reviewed plan (`on` -> `parameters`,
+   section 9). Remove the dashboard webhook URL first, so PAY.JP stops
+   delivering to a path that will answer 404.
 
 **Refunds after the switch.** Under the mock, a paid PAY.JP order can no
 longer be refunded. The drain counts do not include these orders: they are
@@ -468,12 +476,15 @@ Demo root (`infra/terraform/demo`):
 | File | Change | From stage |
 | --- | --- | --- |
 | `payjp.tf` | `aws_ssm_parameter.payjp_secret_key`, `aws_ssm_parameter.payjp_webhook_token` (SecureString, `alias/aws/ssm`, values write-only) | `parameters` |
-| `payjp.tf` | `aws_ssm_parameter.runtime_payment_provider`, `runtime_payjp_public_key`, `runtime_payjp_new_checkouts_enabled`: the standby's settings | `on` |
+| `payjp.tf` | `aws_ssm_parameter.runtime_payment_provider`: the standby's provider, `mock` at `parameters` and `payjp` at `on` (#217) | `parameters` |
+| `payjp.tf` | `aws_ssm_parameter.runtime_payjp_public_key`, `runtime_payjp_new_checkouts_enabled`: the standby's PAY.JP settings | `on` |
 | `variables.tf` | `payjp_demo_stage` (default `off`), `payjp_public_key`, `payjp_new_checkouts_enabled`, the two secrets (`sensitive`, `ephemeral`, used only by `value_wo`) and their versions | none in the plan |
 | `ecs_application.tf` | `ecs_task_execution_runtime_secrets`: the 2 secret ARNs | `parameters` |
 | `cloudfront.tf` | `aws_cloudfront_origin_request_policy.api`: `X-Payjp-Webhook-Token` | `parameters` |
 | `ecs_application.tf` | `ecs_api_environment` +5 (provider, mode, the Demo switch, public key, new-checkout switch) and `ecs_api_secrets` +2: a new task definition revision and the service update | `on` |
-| `iam.tf` | host role: `ec2_runtime_deployment` the 2 secret ARNs, `ec2_deployment_state` the 3 runtime parameter ARNs | `on` |
+| `ecs_application.tf` | `aws_ecs_service.api` waits for the standby's parameters and host role policies (`depends_on`) | none in the plan |
+| `iam.tf` | host role: `ec2_deployment_state` the provider parameter ARN | `parameters` |
+| `iam.tf` | host role: `ec2_runtime_deployment` the 2 secret ARNs, `ec2_deployment_state` the 2 PAY.JP setting ARNs | `on` |
 
 Every saved plan of a step must pass `scripts/payjp-plan-gate.py`, which
 judges the step from the prior state and `payjp_demo_stage` and refuses
@@ -481,21 +492,20 @@ judges the step from the prior state and `payjp_demo_stage` and refuses
 
 | Step | add / change / destroy |
 | --- | --- |
-| `off` -> `parameters` | 2 / 2 / 0 |
-| `parameters` -> `on` | 4 / 3 / 1 |
+| `off` -> `parameters` | 3 / 3 / 0 |
+| `parameters` -> `on` | 3 / 4 / 1 |
 | drain (`payjp_new_checkouts_enabled=false`) and back | 1 / 2 / 1 |
-| `on` -> `parameters` | 1 / 3 / 4 |
-| `parameters` -> `off` | 0 / 2 / 2 |
+| `on` -> `parameters` | 1 / 4 / 3 |
+| `parameters` -> `off` | 0 / 3 / 3 |
 
 Going back a stage deletes parameters, and the Apply role may delete only the
 standby's public key and new-checkout switch (#216):
 
-- `on` -> `parameters` ends the fallback to the mock and is within that grant
-  once the provider parameter stays at stage `parameters` as an explicit
-  `mock` (#217). Until then this step also deletes `runtime/payment-provider`
-  and would stop with AccessDenied, so #217 comes before stage `on`.
-- `parameters` -> `off` deletes the two secrets, which the Apply role may not
-  do. It is an administrator's separate operation, approved on its own.
+- `on` -> `parameters` ends the fallback to the mock and is within that grant:
+  it deletes those two and sets `runtime/payment-provider` to `mock` (#217).
+- `parameters` -> `off` deletes the two secrets and `runtime/payment-provider`,
+  which the Apply role may not do. It is an administrator's separate
+  operation, approved on its own.
 
 Outside the Demo root:
 

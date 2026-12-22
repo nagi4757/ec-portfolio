@@ -359,5 +359,12 @@ resource "aws_ecs_service" "api" {
     aws_iam_role_policy.ecs_task_execution_ecr_pull,
     aws_iam_role_policy.ecs_task_execution_runtime_secrets,
     aws_iam_role_policy.ecs_task_execution_logs,
+    # The standby's payment settings and read grants first (payjp.tf): an apply
+    # that stops half-way must not turn PAY.JP on for the Spot task alone.
+    aws_iam_role_policy.ec2_runtime_deployment,
+    aws_iam_role_policy.ec2_deployment_state,
+    aws_ssm_parameter.runtime_payment_provider,
+    aws_ssm_parameter.runtime_payjp_public_key,
+    aws_ssm_parameter.runtime_payjp_new_checkouts_enabled,
   ]
 }

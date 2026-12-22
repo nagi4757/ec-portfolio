@@ -42,6 +42,10 @@ ENVIRONMENT = {"APP_CORS_ALLOWED_ORIGINS": "https://demo.yoonec.dev", "APP_OPENA
                "DB_PORT": "3306", "DB_USERNAME": "ecadmin", "REDIS_HOST": "127.0.0.1", "REDIS_PORT": "6379", "SPRING_PROFILES_ACTIVE": "demo"}
 TASK_ARN = "arn:aws:ecs:ap-northeast-1:000000000000:task-definition/ec-portfolio-demo-api:7"
 STAGES = ["off", "parameters", "on"]
+STANDBY_FIRST = ["aws_iam_role_policy.ec2_runtime_deployment", "aws_iam_role_policy.ec2_deployment_state",
+                 "aws_ssm_parameter.runtime_payment_provider", "aws_ssm_parameter.runtime_payjp_public_key",
+                 "aws_ssm_parameter.runtime_payjp_new_checkouts_enabled"]
+PROVIDER = "aws_ssm_parameter.runtime_payment_provider[0]"
 DATABASE = "aws_db_instance.demo"
 BACKSTOP = "aws_autoscaling_schedule.ecs_spot_backstop"
 MEASUREMENT_BACKSTOP = "aws_autoscaling_schedule.ecs_spot_measurement_backstop[0]"
@@ -94,7 +98,7 @@ def host_secrets_policy(stage):
 def host_state_policy(stage):
     return policy([
         {"Sid": "ReadDeploymentState", "Effect": "Allow", "Action": "ssm:GetParameter",
-         "Resource": DEPLOYMENT_STATE + (RUNTIME_ARNS if stage == "on" else [])},
+         "Resource": DEPLOYMENT_STATE + (RUNTIME_ARNS[:1] if at(stage, "parameters") else []) + (RUNTIME_ARNS[1:] if stage == "on" else [])},
         {"Sid": "RecordLastKnownGoodImage", "Effect": "Allow", "Action": "ssm:PutParameter", "Resource": DEPLOYMENT_STATE[-1]},
     ])
 
@@ -134,13 +138,14 @@ def service():
     return {"id": "MOCK-service", "name": "ec-portfolio-demo-api", "cluster": "MOCK-cluster", "desired_count": 1, "task_definition": TASK_ARN}
 
 
-def parameter(address, public_key=PUBLIC_KEY, new_checkouts="true"):
+def parameter(address, stage, public_key=PUBLIC_KEY, new_checkouts="true"):
     name, kind, _ = G.PARAMETERS[address]
     if kind == "SecureString":
         return {"name": name, "type": kind, "tier": "Standard", "key_id": "alias/aws/ssm", "allowed_pattern": None, "description": "MOCK",
                 "region": "ap-northeast-1", "value_wo": None, "value_wo_version": 1, "overwrite": None,
                 "tags": {"Name": "MOCK"}, "tags_all": {"Name": "MOCK"}}
-    value = {"aws_ssm_parameter.runtime_payment_provider[0]": "payjp", "aws_ssm_parameter.runtime_payjp_public_key[0]": public_key,
+    value = {"aws_ssm_parameter.runtime_payment_provider[0]": "payjp" if stage == "on" else "mock",
+             "aws_ssm_parameter.runtime_payjp_public_key[0]": public_key,
              "aws_ssm_parameter.runtime_payjp_new_checkouts_enabled[0]": new_checkouts}[address]
     return {"name": name, "type": kind, "tier": "Standard", "allowed_pattern": G.ALLOWED_PATTERNS[address], "description": "MOCK",
             "region": "ap-northeast-1", "value": value, "value_wo": None, "value_wo_version": None, "overwrite": None, "insecure_value": None,
@@ -201,7 +206,7 @@ def world(stage, **settings):
     }
     for address, (_, _, first) in G.PARAMETERS.items():
         if at(stage, first):
-            resources[address] = stored(parameter(address, **settings))
+            resources[address] = stored(parameter(address, stage, **settings))
     return resources
 
 
@@ -229,6 +234,9 @@ def build(before, after, public_key=PUBLIC_KEY, new_checkouts=True, before_setti
             actions = ["no-op"]
         else:
             actions = ["update"]
+            if address in G.PARAMETERS:
+                # A new value leaves the version to the apply (ComputedIf in the provider's ssm/parameter.go).
+                new, unknown = {key: value for key, value in new.items() if key != "version"}, {"version": True}
         changes.append({"address": address, "mode": "managed", "type": address.split(".")[0], "name": address.split(".")[1].split("[")[0],
                         "change": {"actions": actions, "before": copy.deepcopy(old), "after": copy.deepcopy(new), "after_unknown": unknown,
                                    "before_sensitive": {}, "after_sensitive": {"value": True, "value_wo": True}}})
@@ -237,6 +245,7 @@ def build(before, after, public_key=PUBLIC_KEY, new_checkouts=True, before_setti
                           "payjp_new_checkouts_enabled": {"value": new_checkouts}, "owner": {"value": "MOCK"}},
             "prior_state": {"format_version": "1.0", "values": {"root_module": {"resources": [resource(a, v) for a, v in sorted(prior.items())]}}},
             "configuration": {"root_module": {"resources": [
+                {"address": G.SERVICE, "mode": "managed", "depends_on": ["aws_iam_role_policy.ecs_task_execution_logs", *STANDBY_FIRST]},
                 {"address": BACKSTOP, "mode": "managed", "expressions": {
                     "recurrence": {"constant_value": "15 0-6,22-23 * * *"}, "time_zone": {"constant_value": "Asia/Tokyo"}}},
                 {"address": MEASUREMENT_BACKSTOP.split("[")[0], "mode": "managed", "expressions": {
@@ -300,7 +309,10 @@ class StepTests(GateCase):
     def test_off_to_parameters(self):
         plan = build("off", "parameters")
         self.assertEqual(self.passes(plan), {"result": "PASS", "from": "off", "to": "parameters", "new_checkouts": None,
-                                             "add": 2, "change": 2, "destroy": 0})
+                                             "add": 3, "change": 3, "destroy": 0})
+        self.assertEqual((change_of(plan, PROVIDER)["actions"], change_of(plan, PROVIDER)["after"]["value"]), (["create"], "mock"))
+        self.assertEqual(statement(change_of(plan, "aws_iam_role_policy.ec2_deployment_state")["after"]["policy"], "ReadDeploymentState")["Resource"],
+                         DEPLOYMENT_STATE + RUNTIME_ARNS[:1])
         after = change_of(plan, "aws_iam_role_policy.ecs_task_execution_runtime_secrets")["after"]["policy"]
         self.assertEqual(statement(after, "ReadApiRuntimeSecrets")["Resource"], [DB, JWT] + SECRET_ARNS)
         self.assertIn("X-Payjp-Webhook-Token", change_of(plan, G.ORIGIN_POLICY)["after"]["headers_config"][0]["headers"][0]["items"])
@@ -308,7 +320,9 @@ class StepTests(GateCase):
     def test_parameters_to_on(self):
         plan = build("parameters", "on")
         self.assertEqual(self.passes(plan), {"result": "PASS", "from": "parameters", "to": "on", "new_checkouts": "true",
-                                             "add": 4, "change": 3, "destroy": 1})
+                                             "add": 3, "change": 4, "destroy": 1})
+        self.assertEqual((change_of(plan, PROVIDER)["actions"], change_of(plan, PROVIDER)["before"]["value"], change_of(plan, PROVIDER)["after"]["value"]),
+                         (["update"], "mock", "payjp"))
         api = next(c for c in json.loads(change_of(plan, G.TASK)["after"]["container_definitions"]) if c["name"] == "api")
         environment = {item["name"]: item["value"] for item in api["environment"]}
         self.assertEqual({k: v for k, v in environment.items() if k.startswith("APP_PAYMENT_")},
@@ -318,12 +332,17 @@ class StepTests(GateCase):
                          DEPLOYMENT_STATE + RUNTIME_ARNS)
 
     def test_on_back_to_parameters(self):
-        self.assertEqual(self.passes(build("on", "parameters")), {"result": "PASS", "from": "on", "to": "parameters", "new_checkouts": None,
-                                                                  "add": 1, "change": 3, "destroy": 4})
+        plan = build("on", "parameters")
+        self.assertEqual(self.passes(plan), {"result": "PASS", "from": "on", "to": "parameters", "new_checkouts": None,
+                                             "add": 1, "change": 4, "destroy": 3})
+        # The standby is told the mock, and only its other two settings are deleted (#216, #217).
+        self.assertEqual((change_of(plan, PROVIDER)["actions"], change_of(plan, PROVIDER)["after"]["value"]), (["update"], "mock"))
+        self.assertEqual([r["address"] for r in plan["resource_changes"] if r["change"]["actions"] == ["delete"]],
+                         ["aws_ssm_parameter.runtime_payjp_new_checkouts_enabled[0]", "aws_ssm_parameter.runtime_payjp_public_key[0]"])
 
     def test_parameters_back_to_off(self):
         self.assertEqual(self.passes(build("parameters", "off")), {"result": "PASS", "from": "parameters", "to": "off", "new_checkouts": None,
-                                                                   "add": 0, "change": 2, "destroy": 2})
+                                                                   "add": 0, "change": 3, "destroy": 3})
 
     def test_drain_and_back(self):
         drain = build("on", "on", new_checkouts=False)
@@ -590,6 +609,22 @@ class RefusalTests(GateCase):
             mutate(change_of(plan, address))
             self.refuses(plan, prefix)
 
+    def test_the_provider_at_parameters(self):
+        for before in ("off", "on"):
+            plan = build(before, "parameters")
+            change_of(plan, PROVIDER)["after"]["value"] = "payjp"
+            self.refuses(plan, "PJ runtime value " + PROVIDER)
+        plan = build("off", "parameters")
+        change_of(plan, PROVIDER)["after"]["allowed_pattern"] = "^payjp$"
+        self.refuses(plan, "PJ runtime pattern " + PROVIDER)
+        # Deleted on the way back, or never created: the standby could not tell the mock from a failed read.
+        plan = build("on", "parameters")
+        change_of(plan, PROVIDER).update(actions=["delete"], after=None, after_unknown={})
+        self.refuses(plan, "PJ parameter shape " + PROVIDER)
+        plan = build("off", "parameters")
+        plan["resource_changes"] = [r for r in plan["resource_changes"] if r["address"] != PROVIDER]
+        self.refuses(plan, "PJ parameter missing " + PROVIDER)
+
     def test_parameter_lifecycle(self):
         plan = build("parameters", "off")
         change_of(plan, "aws_ssm_parameter.payjp_secret_key[0]")["actions"] = ["no-op"]
@@ -613,6 +648,11 @@ class RefusalTests(GateCase):
         change = change_of(plan, "aws_ssm_parameter.runtime_payjp_new_checkouts_enabled[0]")
         change["after"]["description"] = "other"
         self.refuses(plan, "PJ parameter fields")
+        plan = build("parameters", "on")
+        change = change_of(plan, PROVIDER)
+        del change["after"]["arn"]
+        change["after_unknown"]["arn"] = True
+        self.refuses(plan, "PJ parameter unknown")
         plan = build("parameters", "parameters")
         change = change_of(plan, "aws_ssm_parameter.payjp_secret_key[0]")
         change["after"]["value_wo_version"] = 2
@@ -658,6 +698,14 @@ class RefusalTests(GateCase):
         change["after"]["policy"] = host_secrets_policy("on")
         change["actions"] = ["update"]
         self.refuses(plan, "PJ policy resources aws_iam_role_policy.ec2_runtime_deployment")
+        # At parameters it reads the provider and neither of the other two settings.
+        for resources in (DEPLOYMENT_STATE, DEPLOYMENT_STATE + RUNTIME_ARNS):
+            plan = build("off", "parameters")
+            change = change_of(plan, "aws_iam_role_policy.ec2_deployment_state")
+            document = json.loads(change["after"]["policy"])
+            document["Statement"][0]["Resource"] = resources
+            change["after"]["policy"] = json.dumps(document)
+            self.refuses(plan, "PJ policy resources aws_iam_role_policy.ec2_deployment_state")
         plan = build("parameters", "on")
         change = change_of(plan, "aws_iam_role_policy.ec2_deployment_state")
         document = json.loads(change["after"]["policy"])
@@ -783,6 +831,15 @@ class RefusalTests(GateCase):
         plan = build("parameters", "on")
         plan["resource_changes"] = [r for r in plan["resource_changes"] if r["address"] != G.SERVICE]
         self.refuses(plan, "PJ task missing")
+
+    def test_the_service_waits_for_the_standby(self):
+        for name in STANDBY_FIRST:
+            plan = build("parameters", "on")
+            plan["configuration"]["root_module"]["resources"][0]["depends_on"].remove(name)
+            self.refuses(plan, "PJ service order")
+        plan = build("parameters", "on")
+        del plan["configuration"]
+        self.refuses(plan, "PJ service order")
 
     def test_command_line(self):
         with tempfile.TemporaryDirectory() as directory:

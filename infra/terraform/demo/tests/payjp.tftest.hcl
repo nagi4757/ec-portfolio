@@ -169,8 +169,9 @@ run "off_changes_nothing" {
   }
 }
 
-# Parameters: the two SecureStrings, the execution role's grant, the webhook header. The API is unchanged.
-run "parameters_store_the_secrets_only" {
+# Parameters: the two SecureStrings, the execution role's grant, the webhook header, and the standby's provider,
+# an explicit mock its host role may read. The API is unchanged.
+run "parameters_store_the_secrets_and_the_mock" {
   command = apply
 
   variables {
@@ -189,8 +190,13 @@ run "parameters_store_the_secrets_only" {
     error_message = "The PAY.JP parameters must have the reviewed names."
   }
   assert {
-    condition     = length(aws_ssm_parameter.runtime_payment_provider) + length(aws_ssm_parameter.runtime_payjp_public_key) + length(aws_ssm_parameter.runtime_payjp_new_checkouts_enabled) == 0
-    error_message = "Parameters must not configure the standby yet."
+    condition     = length(aws_ssm_parameter.runtime_payjp_public_key) + length(aws_ssm_parameter.runtime_payjp_new_checkouts_enabled) == 0
+    error_message = "Parameters must not give the standby a PAY.JP setting yet."
+  }
+  assert {
+    condition = ([aws_ssm_parameter.runtime_payment_provider[0].name, aws_ssm_parameter.runtime_payment_provider[0].type, aws_ssm_parameter.runtime_payment_provider[0].value,
+    aws_ssm_parameter.runtime_payment_provider[0].allowed_pattern] == ["/ec-portfolio/demo/runtime/payment-provider", "String", "mock", "^(mock|payjp)$"])
+    error_message = "Parameters must tell the standby the mock provider."
   }
   assert {
     condition     = toset(one(one(aws_cloudfront_origin_request_policy.api.headers_config).headers).items) == toset(concat(var.expected_headers, ["X-Payjp-Webhook-Token"]))
@@ -207,8 +213,12 @@ run "parameters_store_the_secrets_only" {
     error_message = "The execution role keeps its one action."
   }
   assert {
-    condition     = length(one([for statement in jsondecode(aws_iam_role_policy.ec2_runtime_deployment.policy).Statement : statement if statement.Sid == "ReadDemoApplicationSecrets"]).Resource) == 2 && length(one([for statement in jsondecode(aws_iam_role_policy.ec2_deployment_state.policy).Statement : statement if statement.Sid == "ReadDeploymentState"]).Resource) == 7
-    error_message = "Parameters must not grant the host role anything new."
+    condition     = length(one([for statement in jsondecode(aws_iam_role_policy.ec2_runtime_deployment.policy).Statement : statement if statement.Sid == "ReadDemoApplicationSecrets"]).Resource) == 2
+    error_message = "Parameters must not let the host role read a PAY.JP secret."
+  }
+  assert {
+    condition     = slice(one([for statement in jsondecode(aws_iam_role_policy.ec2_deployment_state.policy).Statement : statement if statement.Sid == "ReadDeploymentState"]).Resource, 7, 8) == slice(var.runtime_arns, 0, 1) && length(one([for statement in jsondecode(aws_iam_role_policy.ec2_deployment_state.policy).Statement : statement if statement.Sid == "ReadDeploymentState"]).Resource) == 8
+    error_message = "Parameters must let the host role read the provider parameter and nothing else new."
   }
   assert {
     condition = ([for item in one([for container in jsondecode(aws_ecs_task_definition.api.container_definitions) : container if container.name == "api"]).environment : item.name] == var.expected_environment &&
@@ -288,6 +298,34 @@ run "drain_turns_new_checkouts_off" {
     condition = (one([for item in one([for container in jsondecode(aws_ecs_task_definition.api.container_definitions) : container if container.name == "api"]).environment : item.value if item.name == "APP_PAYMENT_PAYJP_NEWCHECKOUTSENABLED"]) == "false" &&
     aws_ssm_parameter.runtime_payjp_new_checkouts_enabled[0].value == "false")
     error_message = "The drain must turn new checkouts off on the task and the standby."
+  }
+}
+
+# Back to parameters: the standby is told the mock again, and its two PAY.JP settings and their grants are gone.
+run "back_to_parameters_returns_the_standby_to_the_mock" {
+  command = apply
+
+  variables {
+    payjp_demo_stage    = "parameters"
+    payjp_secret_key    = "sk_test_MOCK0000000000000000"
+    payjp_webhook_token = "MOCK-webhook-token-0000"
+  }
+
+  assert {
+    condition     = aws_ssm_parameter.runtime_payment_provider[0].value == "mock"
+    error_message = "Going back must set the standby's provider to mock, not delete it."
+  }
+  assert {
+    condition     = length(aws_ssm_parameter.runtime_payjp_public_key) + length(aws_ssm_parameter.runtime_payjp_new_checkouts_enabled) == 0
+    error_message = "Going back must delete the standby's two PAY.JP settings."
+  }
+  assert {
+    condition     = length(one([for statement in jsondecode(aws_iam_role_policy.ec2_runtime_deployment.policy).Statement : statement if statement.Sid == "ReadDemoApplicationSecrets"]).Resource) == 2 && length(one([for statement in jsondecode(aws_iam_role_policy.ec2_deployment_state.policy).Statement : statement if statement.Sid == "ReadDeploymentState"]).Resource) == 8
+    error_message = "Going back must leave the host role only the provider parameter."
+  }
+  assert {
+    condition     = [for item in one([for container in jsondecode(aws_ecs_task_definition.api.container_definitions) : container if container.name == "api"]).environment : item.name] == var.expected_environment
+    error_message = "Going back must return the task to the mock provider."
   }
 }
 

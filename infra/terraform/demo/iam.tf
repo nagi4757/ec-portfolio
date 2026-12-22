@@ -99,7 +99,8 @@ resource "aws_iam_role_policy" "ec2_deployment_state" {
         # deploy-api-from-ssm.sh reads the last known good image on the already
         # converged path to decide whether the rollback reference still has to
         # be reconciled, so it needs read access alongside the write below.
-        # The PAY.JP runtime parameters exist only while PAY.JP test mode is on (payjp.tf).
+        # The payment provider while payjp_demo_stage is not off, the two PAY.JP
+        # settings only while it is on (payjp.tf).
         Resource = concat([
           aws_ssm_parameter.runtime_db_host.arn,
           aws_ssm_parameter.runtime_db_port.arn,
