@@ -86,6 +86,26 @@ case "${1-} ${2-}" in
             */runtime/db-name) printf '%s\n' "${MOCK_DB_NAME-}" ;;
             */runtime/db-username) printf '%s\n' "${MOCK_DB_USERNAME-}" ;;
             */runtime/cors-allowed-origins) printf '%s\n' "${MOCK_CORS-}" ;;
+            */runtime/payment-provider)
+                # While PAY.JP is off the host role has no grant for it.
+                case "${MOCK_PAYMENT_PROVIDER-denied}" in
+                    denied)
+                        printf 'An error occurred (AccessDeniedException) when calling the GetParameter operation: not authorized\n' >&2
+                        exit 254
+                        ;;
+                    missing)
+                        printf 'An error occurred (ParameterNotFound) when calling the GetParameter operation:\n' >&2
+                        exit 254
+                        ;;
+                    throttled)
+                        printf 'An error occurred (ThrottlingException) when calling the GetParameter operation: Rate exceeded\n' >&2
+                        exit 254
+                        ;;
+                    *) printf '%s\n' "$MOCK_PAYMENT_PROVIDER" ;;
+                esac
+                ;;
+            */runtime/payjp-public-key) printf '%s\n' "${MOCK_PAYJP_PUBLIC_KEY-}" ;;
+            */runtime/payjp-new-checkouts-enabled) printf '%s\n' "${MOCK_PAYJP_NEW_CHECKOUTS-}" ;;
             *)
                 printf 'unexpected parameter: %s\n' "$parameter_name" >&2
                 exit 64
@@ -166,6 +186,9 @@ printf '%s\n' "deploy-api $*" >>"$MOCK_CALL_LOG"
     printf 'APP_CORS_ALLOWED_ORIGINS=%s\n' "${APP_CORS_ALLOWED_ORIGINS-}"
     printf 'DB_PASSWORD_PRESENT=%s\n' "${DB_PASSWORD+yes}"
     printf 'APP_AUTH_JWT_SECRET_PRESENT=%s\n' "${APP_AUTH_JWT_SECRET+yes}"
+    printf 'PAYMENT_PROVIDER=%s\n' "${PAYMENT_PROVIDER-unset}"
+    printf 'PAYJP_PUBLIC_KEY=%s\n' "${PAYJP_PUBLIC_KEY-unset}"
+    printf 'PAYJP_NEW_CHECKOUTS_ENABLED=%s\n' "${PAYJP_NEW_CHECKOUTS_ENABLED-unset}"
 } >"$DEPLOY_ENV_LOG"
 exit "${MOCK_DEPLOY_STATUS:-0}"
 MOCK
@@ -519,10 +542,11 @@ wrapper_parameter_path() {
     printf '%s' "$value"
 }
 
-# Every parameter the wrapper reads, resolved from its read_required_parameter calls.
+# Every parameter the wrapper reads, resolved from its read_required_parameter
+# and read_optional_parameter calls.
 wrapper_read_paths="$(
-    grep -oE 'read_required_parameter "\$[A-Z_]+"' "$WRAPPER_SCRIPT" |
-        sed -e 's/read_required_parameter "\$//' -e 's/"$//' | sort -u |
+    grep -oE 'read_(required|optional)_parameter "\$[A-Z_]+"' "$WRAPPER_SCRIPT" |
+        sed -E -e 's/read_(required|optional)_parameter "\$//' -e 's/"$//' | sort -u |
         while read -r variable_name; do
             wrapper_parameter_path "$variable_name"
             printf '\n'
@@ -547,13 +571,38 @@ iam_statement_paths() {
         /resource "aws_iam_role_policy" "ec2_deployment_state"/ { inside_policy = 1 }
         inside_policy && $0 ~ "Sid[[:space:]]*=[[:space:]]*\"" sid "\"" { inside_statement = 1; next }
         inside_statement && /^      \},/ { exit }
-        inside_statement && /aws_ssm_parameter\./ { print }
-    ' "$IAM_FILE" |
-        grep -oE 'aws_ssm_parameter\.[a-z_]+' | sed 's/aws_ssm_parameter\.//' | sort -u |
-        while read -r resource_name; do
-            terraform_parameter_path "$resource_name"
-            printf '\n'
-        done | sort -u
+        inside_statement && /aws_ssm_parameter\.|local\.payjp_runtime_parameter_arns/ { print }
+    ' "$IAM_FILE" >"$work_directory/statement-$statement_sid.tf"
+
+    {
+        grep -oE 'aws_ssm_parameter\.[a-z_]+' "$work_directory/statement-$statement_sid.tf" |
+            sed 's/aws_ssm_parameter\.//' | sort -u |
+            while read -r resource_name; do
+                terraform_parameter_path "$resource_name"
+                printf '\n'
+            done
+        if grep -q 'local\.payjp_runtime_parameter_arns' "$work_directory/statement-$statement_sid.tf"; then
+            payjp_runtime_parameter_paths
+        fi
+    } | sort -u
+}
+
+# The paths behind local.payjp_runtime_parameter_arns in payjp.tf: the names its
+# list is built from, each resolved from its own local.
+payjp_runtime_parameter_paths() {
+    local payjp_file="$TERRAFORM_DIRECTORY/payjp.tf" local_name expression
+
+    awk '
+        /^  payjp_runtime_parameter_arns = / { inside = 1 }
+        inside { print }
+        inside && /\] : \[\]$/ { exit }
+    ' "$payjp_file" | grep -oE 'local\.runtime_[a-z_]+_name' | sed 's/local\.//' |
+        while read -r local_name; do
+            expression="$(sed -n "s/^  ${local_name}[[:space:]]*=[[:space:]]*\"\(.*\)\"$/\1/p" "$payjp_file")"
+            [[ -n "$expression" ]] || fail "No PAY.JP runtime parameter local named: $local_name"
+            printf '%s\n' "$expression" |
+                sed -e 's|${local.runtime_parameter_prefix}|/ec-portfolio/demo/runtime|'
+        done
 }
 
 iam_read_paths="$(iam_statement_paths "ReadDeploymentState")"
@@ -594,6 +643,53 @@ for forbidden in "last_known_good" "last-known-good" "GetParameter" "PutParamete
     "StartInstances" "ListCommands" "CancelCommand" "GetDocument" "DescribeDocument"; do
     assert_absent "$runtime_policy_document" "$forbidden" \
         "The GitHub runtime deploy policy must not grant: $forbidden"
+done
+
+# --- PAY.JP test mode (docs/payjp-demo-activation.md) ------------------------
+# Off, the host role has no grant for the provider parameter: the mock is kept,
+# and the deployment script gets empty PAY.JP values.
+for absent in denied missing; do
+    output="$(run_wrapper MOCK_PAYMENT_PROVIDER="$absent" 2>&1)" || fail "PAY.JP off ($absent) must deploy as before."
+    assert_contains "$output" "PAY.JP is not configured for the Demo" "PAY.JP off ($absent) must be reported."
+    deploy_env="$(cat "$work_directory/deploy-env.log")"
+    assert_contains "$deploy_env" "PAYMENT_PROVIDER=
+" "PAY.JP off ($absent) passes an empty provider."
+    assert_contains "$deploy_env" "PAYJP_PUBLIC_KEY=
+" "PAY.JP off ($absent) passes no public key."
+    calls="$(cat "$work_directory/calls.log")"
+    assert_absent "$calls" "payjp-public-key" "PAY.JP off ($absent) reads no other PAY.JP parameter."
+done
+
+# On: the provider, the public key and the switch reach the deployment script.
+output="$(run_wrapper MOCK_PAYMENT_PROVIDER=payjp MOCK_PAYJP_PUBLIC_KEY=pk_test_0123456789abcdef \
+    MOCK_PAYJP_NEW_CHECKOUTS=false 2>&1)" || fail "PAY.JP on must deploy."
+assert_contains "$output" "PAY.JP test mode is on for the Demo (new checkouts: false)" "PAY.JP on must be reported."
+deploy_env="$(cat "$work_directory/deploy-env.log")"
+assert_contains "$deploy_env" "PAYMENT_PROVIDER=payjp" "The provider must be passed."
+assert_contains "$deploy_env" "PAYJP_PUBLIC_KEY=pk_test_0123456789abcdef" "The public key must be passed."
+assert_contains "$deploy_env" "PAYJP_NEW_CHECKOUTS_ENABLED=false" "The new-checkout switch must be passed."
+calls="$(cat "$work_directory/calls.log")"
+assert_absent "$calls" "--with-decryption" "The wrapper must never decrypt a SecureString, PAY.JP on."
+assert_absent "$calls" "payjp/secret-key" "The wrapper must never read the PAY.JP secret key."
+assert_absent "$calls" "payjp/webhook-token" "The wrapper must never read the PAY.JP webhook token."
+
+# Anything else stops before the deployment, and never prints a key.
+for case_values in \
+    "throttled|pk_test_0123456789abcdef|true|Unable to read /ec-portfolio/demo/runtime/payment-provider" \
+    "stripe|pk_test_0123456789abcdef|true|must be payjp when it exists" \
+    "payjp|pk_live_0123456789abcdef|true|The PAY.JP public key does not match" \
+    "payjp|sk_test_0123456789abcdef|true|The PAY.JP public key does not match" \
+    "payjp||true|payjp-public-key returned no value" \
+    "payjp|pk_test_0123456789abcdef|yes|The PAY.JP new-checkout switch does not match" \
+    "payjp|pk_test_0123456789abcdef||payjp-new-checkouts-enabled returned no value"; do
+    IFS='|' read -r provider public_key switch expected <<<"$case_values"
+    output="$(run_wrapper MOCK_PAYMENT_PROVIDER="$provider" MOCK_PAYJP_PUBLIC_KEY="$public_key" \
+        MOCK_PAYJP_NEW_CHECKOUTS="$switch" 2>&1)" && fail "PAY.JP $provider/$switch must stop the run."
+    assert_contains "$output" "$expected" "PAY.JP $provider/$switch must name the problem."
+    [[ -z "$public_key" ]] || assert_absent "$output" "$public_key" "A refused key must not be printed."
+    calls="$(cat "$work_directory/calls.log")"
+    assert_absent "$calls" "deploy-api" "A refused PAY.JP setting must not deploy."
+    assert_absent "$calls" "put-parameter" "A refused PAY.JP setting must not record a release."
 done
 
 printf '[deploy-from-ssm-test] PASS\n'

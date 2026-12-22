@@ -17,6 +17,11 @@ data class PayjpProperties(
     val mode: String = TEST_MODE,
     /** The explicit switch for PAY.JP test mode on a developer machine (local profile only). */
     val localTestEnabled: Boolean = false,
+    /**
+     * The explicit switch for PAY.JP test mode on the Demo (demo profile only). Terraform's
+     * payjp_demo_stage=on sets it with the other settings, on the Spot task and the standby.
+     */
+    val demoTestEnabled: Boolean = false,
     val baseUrl: String = API_BASE_URL,
     val connectTimeout: Duration = Duration.ofSeconds(3),
     val readTimeout: Duration = Duration.ofSeconds(10),
@@ -37,7 +42,7 @@ data class PayjpProperties(
 ) {
     /** Never prints a key or the webhook token. */
     override fun toString(): String =
-        "PayjpProperties(mode=$mode, localTestEnabled=$localTestEnabled, baseUrl=$baseUrl, " +
+        "PayjpProperties(mode=$mode, localTestEnabled=$localTestEnabled, demoTestEnabled=$demoTestEnabled, baseUrl=$baseUrl, " +
             "connectTimeout=$connectTimeout, readTimeout=$readTimeout, " +
             "webhookToken=${if (webhookToken.isBlank()) "unset" else "set"}, newCheckoutsEnabled=$newCheckoutsEnabled, " +
             "limits=$limits, jobs=$jobs)"
@@ -96,7 +101,9 @@ data class PayjpProperties(
      * Refuses a configuration that could reach live mode, a key that does not belong
      * to test mode, and any environment PAY.JP is not enabled for yet (ADR-004):
      *
-     * - never with the `demo` or `prod` profile;
+     * - never with the `prod` profile;
+     * - with the `demo` profile only with `demo-test-enabled=true`, no local or test
+     *   profile beside it, a test public key, and the real API address;
      * - in tests (`test`, `integration-test`), with any base URL, so a stub can answer;
      * - otherwise only with the `local` profile, `local-test-enabled=true`, a test
      *   public key, and the real API address.
@@ -111,8 +118,15 @@ data class PayjpProperties(
         check(TEST_SECRET_KEY.matches(secretKey)) {
             "app.payment.payjp.secret-key must be a PAY.JP test secret key (sk_test_...)"
         }
-        check(activeProfiles.none { it in DEPLOYED_PROFILES }) {
-            "app.payment.payjp: PAY.JP is not enabled for the ${DEPLOYED_PROFILES.joinToString(" or ")} profile (ADR-004)"
+        check(PROD_PROFILE !in activeProfiles) {
+            "app.payment.payjp: PAY.JP is not enabled for the $PROD_PROFILE profile (ADR-004)"
+        }
+        if (DEMO_PROFILE in activeProfiles) {
+            check(demoTestEnabled && activeProfiles.none { it == LOCAL_PROFILE || it in TEST_PROFILES }) {
+                "app.payment.payjp: PAY.JP is not enabled for the $DEMO_PROFILE profile without " +
+                    "app.payment.payjp.demo-test-enabled=true and no local or test profile (ADR-004)"
+            }
+            return checkedRealTestApi()
         }
         if (activeProfiles.any { it in TEST_PROFILES }) return this
 
@@ -120,6 +134,11 @@ data class PayjpProperties(
             "app.payment.payjp: outside tests, PAY.JP test mode runs only with the '$LOCAL_PROFILE' profile " +
                 "and app.payment.payjp.local-test-enabled=true"
         }
+        return checkedRealTestApi()
+    }
+
+    /** A developer machine and the Demo call the real test-mode API with both test keys. */
+    private fun checkedRealTestApi(): PayjpProperties {
         check(TEST_PUBLIC_KEY.matches(publicKey)) {
             "app.payment.payjp.public-key must be a PAY.JP test public key (pk_test_...)"
         }
@@ -178,7 +197,8 @@ data class PayjpProperties(
         const val TEST_MODE = "test"
         const val API_BASE_URL = "https://api.pay.jp"
         private const val LOCAL_PROFILE = "local"
-        private val DEPLOYED_PROFILES = listOf("demo", "prod")
+        private const val DEMO_PROFILE = "demo"
+        private const val PROD_PROFILE = "prod"
         private val TEST_PROFILES = setOf("test", "integration-test")
         private val TEST_SECRET_KEY = Regex("^sk_test_[A-Za-z0-9]+$")
         private val TEST_PUBLIC_KEY = Regex("^pk_test_[A-Za-z0-9]+$")

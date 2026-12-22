@@ -64,7 +64,7 @@ locals {
   # 127.0.0.1:8080 and on 127.0.0.1:6379, and no IPv6 listener on either.
   # SERVER_ADDRESS binds Spring Boot's only listener (actuator shares
   # server.port); preferIPv4Stack keeps the JVM from opening an IPv6 socket.
-  ecs_api_environment = {
+  ecs_api_environment = merge({
     APP_CORS_ALLOWED_ORIGINS = join(",", local.runtime_cors_allowed_origins)
     APP_OPENAPI_ENABLED      = "false"
     DB_HOST                  = aws_db_instance.demo.address
@@ -76,15 +76,15 @@ locals {
     REDIS_PORT               = "6379"
     SERVER_ADDRESS           = "127.0.0.1"
     SPRING_PROFILES_ACTIVE   = "demo"
-  }
+  }, local.ecs_api_payjp_environment)
 
   # Secrets are references, never values: the task definition and the state
   # hold the parameter ARNs, and the ECS agent reads the values with the task
   # execution role when it starts the container.
-  ecs_api_secrets = {
+  ecs_api_secrets = merge({
     APP_AUTH_JWT_SECRET = aws_ssm_parameter.auth_jwt_secret.arn
     DB_PASSWORD         = aws_ssm_parameter.db_master_password.arn
-  }
+  }, local.ecs_api_payjp_secrets)
 }
 
 resource "aws_cloudwatch_log_group" "ecs_api" {
@@ -168,10 +168,11 @@ resource "aws_iam_role_policy" "ecs_task_execution_runtime_secrets" {
         Sid    = "ReadApiRuntimeSecrets"
         Effect = "Allow"
         Action = "ssm:GetParameters"
-        Resource = [
+        # The PAY.JP parameters exist only while payjp_demo_stage is not off (payjp.tf).
+        Resource = concat([
           aws_ssm_parameter.db_master_password.arn,
           aws_ssm_parameter.auth_jwt_secret.arn,
-        ]
+        ], local.payjp_secret_arns)
       },
     ]
   })

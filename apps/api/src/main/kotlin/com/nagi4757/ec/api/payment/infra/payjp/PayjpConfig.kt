@@ -15,11 +15,12 @@ import org.springframework.web.client.RestClient
  * Binds the PAY.JP payment-flow client only when `app.payment.provider=payjp`. Every
  * profile in this repository sets `mock`, so nothing here is active unless asked for.
  *
- * Until the production settings are delivered (ADR-004 B6), PAY.JP is enabled only
- * where that is safe: in tests, and in test mode on a developer machine with the
- * `local` profile and an explicit switch ([PayjpProperties.checked]). The `demo` and
- * `prod` profiles refuse to start with it. No PaymentGateway is bound for this
- * provider; the PaymentGatewayPresenceCheck requires this client instead.
+ * PAY.JP runs in test mode only, where that is safe ([PayjpProperties.checked]): in
+ * tests, on a developer machine with the `local` profile and an explicit switch, and on
+ * the Demo with the `demo` profile and its own explicit switch, which Terraform sets only
+ * at `payjp_demo_stage=on`. The `prod` profile refuses to start with it. No
+ * PaymentGateway is bound for this provider; the PaymentGatewayPresenceCheck requires
+ * this client instead.
  *
  * Every lookup the client sends counts against one budget shared by all API tasks
  * ([LookupBudgetedPaymentFlowProvider]).

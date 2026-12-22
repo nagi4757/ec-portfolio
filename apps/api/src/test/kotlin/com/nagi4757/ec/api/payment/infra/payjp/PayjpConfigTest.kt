@@ -12,7 +12,8 @@ import org.springframework.data.redis.core.StringRedisTemplate
 
 /**
  * The PAY.JP client exists only when asked for, only with test keys, and outside
- * tests only on a developer machine that switched it on explicitly (ADR-004).
+ * tests only on a developer machine or the Demo that switched it on explicitly,
+ * never in prod (ADR-004).
  */
 class PayjpConfigTest {
     // The call limiter's Valkey template; never reached by these tests.
@@ -75,16 +76,81 @@ class PayjpConfigTest {
     }
 
     @Test
-    fun `refuses demo and prod, even with the local profile, the switch and a test profile`() {
+    fun `refuses prod, even with both switches, the demo profile or a test profile`() {
         listOf(
-            listOf("demo"),
             listOf("prod"),
-            listOf("local", "demo"),
+            listOf("demo", "prod"),
+            listOf("local", "prod"),
             listOf("integration-test", "prod")
         ).forEach { profiles ->
-            runner.withProfiles(*profiles.toTypedArray()).withPropertyValues(*LOCAL.toTypedArray()).run { context ->
-                assertRefused(context, "not enabled for the demo or prod profile")
+            runner.withProfiles(*profiles.toTypedArray()).withPropertyValues(*(DEMO + SWITCH).toTypedArray()).run { context ->
+                assertRefused(context, "not enabled for the prod profile")
             }
+        }
+    }
+
+    @Test
+    fun `binds the client on the Demo only with the demo profile, its switch and both test keys`() {
+        runner.withProfiles("demo").withPropertyValues(*DEMO.toTypedArray()).run { context ->
+            assertThat(context).hasSingleBean(PaymentFlowProvider::class.java)
+            assertThat(context.getBean(PaymentFlowProvider::class.java).liveMode).isFalse()
+        }
+    }
+
+    @Test
+    fun `the Demo settings bind from the environment variables Terraform and the standby write`() {
+        // payjp.tf (the Spot task) and deploy-api.sh (the On-Demand standby) set these names.
+        val environment = mapOf(
+            "APP_PAYMENT_PROVIDER" to "payjp",
+            "APP_PAYMENT_PAYJP_MODE" to "test",
+            "APP_PAYMENT_PAYJP_DEMOTESTENABLED" to "true",
+            "APP_PAYMENT_PAYJP_PUBLICKEY" to TEST_PUBLIC_KEY,
+            "APP_PAYMENT_PAYJP_NEWCHECKOUTSENABLED" to "false",
+            "APP_PAYMENT_PAYJP_SECRETKEY" to TEST_KEY,
+            "APP_PAYMENT_PAYJP_WEBHOOKTOKEN" to WEBHOOK_TOKEN
+        )
+        runner.withProfiles("demo")
+            .withInitializer {
+                it.environment.propertySources.addFirst(
+                    SystemEnvironmentPropertySource(StandardEnvironment.SYSTEM_ENVIRONMENT_PROPERTY_SOURCE_NAME, environment)
+                )
+            }
+            .run { context ->
+                assertThat(context).hasSingleBean(PaymentFlowProvider::class.java)
+                val properties = context.getBean(PayjpProperties::class.java)
+                assertThat(properties.demoTestEnabled).isTrue()
+                assertThat(properties.newCheckoutsEnabled).isFalse()
+                assertThat(properties.webhookToken).isEqualTo(WEBHOOK_TOKEN)
+            }
+    }
+
+    @Test
+    fun `refuses the Demo without every demo condition`() {
+        val refused = mapOf(
+            "no demo switch" to (listOf("demo") to DEMO - DEMO_SWITCH),
+            "demo switch false" to (listOf("demo") to DEMO - DEMO_SWITCH + "app.payment.payjp.demo-test-enabled=false"),
+            "only the local switch" to (listOf("demo") to DEMO - DEMO_SWITCH + SWITCH),
+            "the local profile beside it" to (listOf("local", "demo") to DEMO + SWITCH),
+            "a test profile beside it" to (listOf("integration-test", "demo") to DEMO),
+            "no public key" to (listOf("demo") to DEMO - PUBLIC),
+            "live public key" to (listOf("demo") to DEMO - PUBLIC + "app.payment.payjp.public-key=$LIVE_PUBLIC_KEY"),
+            "live secret key" to (listOf("demo") to DEMO - TEST_SECRET + "app.payment.payjp.secret-key=$LIVE_KEY"),
+            "live mode" to (listOf("demo") to DEMO + "app.payment.payjp.mode=live"),
+            "a stub address" to (listOf("demo") to DEMO + "app.payment.payjp.base-url=http://localhost:9")
+        )
+        refused.forEach { (case, setup) ->
+            val (profiles, properties) = setup
+            runner.withProfiles(*profiles.toTypedArray()).withPropertyValues(*properties.toTypedArray()).run { context ->
+                assertThat(context).describedAs(case).hasFailed()
+                assertRefused(context, "app.payment.payjp")
+            }
+        }
+    }
+
+    @Test
+    fun `the demo switch does not enable a developer machine`() {
+        runner.withProfiles("local").withPropertyValues(*DEMO.toTypedArray()).run { context ->
+            assertRefused(context, "runs only with the 'local' profile")
         }
     }
 
@@ -188,6 +254,9 @@ class PayjpConfigTest {
         const val WEBHOOK_TOKEN = "whtok_" + "configtestdummy0001"
         const val SWITCH = "app.payment.payjp.local-test-enabled=true"
         const val PUBLIC = "app.payment.payjp.public-key=$TEST_PUBLIC_KEY"
-        val LOCAL = listOf("app.payment.provider=payjp", "app.payment.payjp.secret-key=$TEST_KEY", SWITCH, PUBLIC)
+        const val TEST_SECRET = "app.payment.payjp.secret-key=$TEST_KEY"
+        const val DEMO_SWITCH = "app.payment.payjp.demo-test-enabled=true"
+        val LOCAL = listOf("app.payment.provider=payjp", TEST_SECRET, SWITCH, PUBLIC)
+        val DEMO = listOf("app.payment.provider=payjp", TEST_SECRET, DEMO_SWITCH, PUBLIC)
     }
 }

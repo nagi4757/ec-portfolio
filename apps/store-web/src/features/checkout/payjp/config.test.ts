@@ -18,9 +18,20 @@ describe('PAY.JP in the store', () => {
             .toEqual({ publicKey: TEST_PUBLIC_KEY })
     })
 
+    it('is on in the Demo build with the demo switch and a test public key', () => {
+        expect(payjpConfig({ VITE_PAYJP_DEMO_TEST_ENABLED: 'true', VITE_PAYJP_PUBLIC_KEY: TEST_PUBLIC_KEY }))
+            .toEqual({ publicKey: TEST_PUBLIC_KEY })
+        // The repository variables unset: the workflow passes empty strings.
+        expect(payjpConfig({ VITE_PAYJP_DEMO_TEST_ENABLED: '', VITE_PAYJP_PUBLIC_KEY: '' })).toBeNull()
+        expect(payjpConfig({ VITE_PAYJP_DEMO_TEST_ENABLED: 'true', VITE_PAYJP_PUBLIC_KEY: '' })).toBeNull()
+        expect(payjpConfig({ VITE_PAYJP_DEMO_TEST_ENABLED: 'TRUE', VITE_PAYJP_PUBLIC_KEY: TEST_PUBLIC_KEY })).toBeNull()
+        expect(payjpConfig({ VITE_PAYJP_DEMO_TEST_ENABLED: 'false', VITE_PAYJP_PUBLIC_KEY: TEST_PUBLIC_KEY })).toBeNull()
+    })
+
     it('never runs with a live key or a secret key', () => {
         for (const key of [LIVE_PUBLIC_KEY, TEST_SECRET_KEY, LIVE_SECRET_KEY, 'pk_test_', 'pk_test_x y']) {
             expect(payjpConfig({ VITE_PAYJP_LOCAL_TEST_ENABLED: 'true', VITE_PAYJP_PUBLIC_KEY: key })).toBeNull()
+            expect(payjpConfig({ VITE_PAYJP_DEMO_TEST_ENABLED: 'true', VITE_PAYJP_PUBLIC_KEY: key })).toBeNull()
         }
     })
 })
