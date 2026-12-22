@@ -372,6 +372,20 @@ await behavioral('approval-reset-no-write','origin-guard',()=>fixture({mode:md()
  await pb('owns-failover-no-notice','origin-guard',inRun(()=>peerFixture(fixed-2000),odStateEvent),d=>swap(owns(d),/ and \(\$exists\(\$holderRecord\.interruptionAt\.N\) or \$exists\(\$holderRecord\.terminatingAt\.N\)\)/,''),ownsEnded);
  // BootstrapOrphan comes first and takes every start past the window; the window keeps the choice right in any position.
  await pb('owns-failover-first-without-window','origin-guard',inRun(()=>interruptedSpot(peerFixture(fixed-QUIESCE)),odStateEvent),d=>{const c=owns(d);swap(c,/ and \$millis\(\)<\$number\(\$tickDay\.odStartedAt\.N\)\+4800000/,'');const cs=d.States.Reconcile.Choices;cs.splice(cs.indexOf(c),1);cs.unshift(c)},ownsEnded);
+ // 2026-12-21 (N1): the od-standby event run records the holder's notice before it moves the mode. Each part, removed or
+ // widened alone, must change a replay: a tick in the boot wait (lease free, valid ready, no rebalanceAt), the record's
+ // kept value and field, and the refusal path it shares with FailoverMode.
+ const lossChoice=d=>d.States.PathChoice.Choices.find(c=>c.Next==='RecordHolderLoss'),lossRecord=d=>d.States.RecordHolderLoss.Arguments.TransactItems.find(x=>x.Update?.Key.pk.S.includes('instance#')).Update;
+ const lossEvent=m=>guardSignal(m,'EC2 Spot Instance Interruption Warning'),holderRecord=m=>m.store.get('instance#'+raceSpot)??{};
+ const holderTerminate=m=>({trigger:'event',scheduledTime:new Date(m.now).toISOString(),event:{id:'MOCK-terminate',source:'aws.autoscaling','detail-type':'EC2 Instance-terminate Lifecycle Action',detail:{AutoScalingGroupName:vars.asg_name,EC2InstanceId:raceSpot}}});
+ const lossRun=(input=lossEvent,edit=()=>{})=>inRun(()=>{const m=raceFixture([notReady(),readyResult()],{PollBoot:async x=>{await replay(readDoc('origin-guard'),x,{trigger:'scheduler',scheduledTime:new Date(x.now).toISOString()},1500,'guard-tick')},ReadOdPromotion:async x=>{x.o.spotState='shutting-down';await guardPromote(x)}},{holder:raceSpot});edit(m);return m},input);
+ await pb('holder-loss-unrecorded','od-standby',lossRun(),d=>{const cs=d.States.PathChoice.Choices;cs.splice(cs.indexOf(lossChoice(d)),1)},async({m},mut)=>assert.equal(m.store.get('mode').state.S,mut?'spot-active':'od-active'));
+ await pb('holder-loss-any-prepare','od-standby',lossRun(()=>guardPrepare()),d=>{lossChoice(d).Condition="{% $path='prepare' %}"},async({m},mut)=>assert.equal(!!holderRecord(m).terminatingAt,mut));
+ await pb('holder-loss-overwrites','od-standby',lossRun(lossEvent,m=>interruptedSpot(m,{at:fixed-25000})),d=>{lossRecord(d).UpdateExpression='SET #signal = :now'},async({m},mut)=>assert.equal(holderRecord(m).interruptionAt.N===String(fixed-25000),!mut));
+ await pb('holder-loss-one-field','od-standby',lossRun(holderTerminate),d=>{lossRecord(d).ExpressionAttributeNames['#signal']='interruptionAt'},async({m},mut)=>assert.equal(!!holderRecord(m).interruptionAt,mut));
+ const duplicate=(extra={})=>inRun(()=>withHook(raceFixture([readyResult()],{},{holder:raceSpot,...extra}),async(s,x)=>{if(s==='Bootstrap'&&!x.attempt&&!x.moved){x.moved=true;preparing(x,x.now);interruptedSpot(x,{at:x.now-100})}}),lossEvent);
+ await pb('holder-loss-refusal-fails','od-standby',duplicate(),d=>{d.States.RecordHolderLoss.Catch[0].Next='Failure'},async({m},mut)=>assert.equal(m.trace.includes('PrepareOwnedByPeer'),!mut));
+ await pb('holder-loss-catches-every-error','od-standby',duplicate({failAt:'RecordHolderLoss',error:'DynamoDb.InternalServerError'}),d=>{d.States.RecordHolderLoss.Catch[0].ErrorEquals=['States.ALL']},peerEnded);
  // A refresh failing after the holder's notice.
  const leaving=d=>d.States.HealthFailureChoice.Choices.find(c=>c.Next==='ReleaseHolderLeaving'),leavingEnded=async({m},mut)=>assert.equal(m.trace.at(-1)==='HolderLeaving',mut);
  await pb('holder-leaving-stale','od-standby',inRun(()=>failingRefresh({at:fixed-600000}),guardHealth),d=>swap(leaving(d),/ and \$millis\(\)-\$number\(\$healthRecord\.interruptionAt\.N\)<600000/,''),leavingEnded);

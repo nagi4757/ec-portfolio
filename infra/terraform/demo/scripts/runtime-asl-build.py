@@ -771,6 +771,18 @@ def harden(b):
   b.choice('PeerPrepareChoice',[(peer('$peerMode','$peerDay'),'ReleasePeerPrepare')],'Failure')
   b.release('ReleasePeerPrepare','PrepareOwnedByPeer')
   b.add('PrepareOwnedByPeer',{'Type':'Succeed','Comment':'Another prepare owns this failover and can still write. No write; a lease taken is released.','Output':{'outcome':'prepare-owned-by-peer'}})
+  # 2026-12-21 (N1): this run moved the mode to failover-prep on the holder's interruption notice it received itself,
+  # while origin-guard's run for the same notice waited for the lease (WaitLease) before RecordSignal. For 21 s an
+  # origin-guard tick or event saw failover-prep with no notice on the holder, missed PrepareOwnsFailover and offered the
+  # leaving holder back at RecoverObserved; with its ready still valid and no rebalanceAt (refused only by those on
+  # 12-21) that run moves the mode to spot-active and stops the prepared OD. On its own holder-loss event this run
+  # records the notice first, then moves the mode, so failover-prep is never read without it. A notice already recorded
+  # is kept (if_not_exists). A manual prepare is unchanged: guard-signal records its notice before its request,
+  # guard-health has none by design. Rebalance never prepares (EventIgnored). Refused like FailoverMode (peer check).
+  loss="$path='prepare' and $request.trigger='event' and ("+HOLDER_LOSS_EVENT+")"
+  s['PathChoice']['Choices'].append({'Condition':E(loss),'Next':'RecordHolderLoss'})
+  b.control('RecordHolderLoss',{'Update':{'TableName':TABLE,'Key':{'pk':S(E("'instance#' & $holder"))},'UpdateExpression':'SET #signal = if_not_exists(#signal, :now)','ExpressionAttributeNames':{'#signal':E("$event.source='aws.ec2' ? 'interruptionAt' : 'terminatingAt'")},'ExpressionAttributeValues':{':now':N('$millis()')}}},'FailoverMode',['spot-active','degraded'])
+  s['RecordHolderLoss']['Catch']=copy.deepcopy(s['FailoverMode']['Catch'])
  if b.name=='origin-guard':
   # day-close holds the lease from its scale-in to the address parking, so a Spot notice for the hosts it is terminating
   # could only wait at BootstrapBusy and fail. The close owns those hosts; nothing reads their records again. Not in off:

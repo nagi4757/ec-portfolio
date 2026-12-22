@@ -1022,6 +1022,7 @@ No state machine is started by hand and no rehearsal runs after this apply. The 
   - Measured on 2026-12-15 with the same 650 mutants, one run each (main `666356e` push run 49362998238, PR #191 run 49455535766): the same 650 mutant IDs, none missing or duplicated, every per-mutant verdict identical; slowest shard 1974 → 166 s; cold standby path (first cold standby job start → last end) 36.4 → 3.1 min; runner time of the cold standby jobs 189.3 → 17.8 min.
   - On 2026-12-19 (main `9454114`, dispatch run 50454615490) 177 of the 827 mutants had no record, because the changes after the 2026-12-15 recording (P3-c4, P3-c5, the runtime posture and `spot-bundle`) added mutants without recording them: the eight shards reported 650 mutants killed by their recorded killer alone and 177 by the whole suite, and the cold standby path took 28.2 min again. The killers were recorded again for all 827 mutants (locally, the same runner: 827 killed, 650 records unchanged, none missing); a full local run with the new record killed all 827 by their recorded killer alone. Measured on 2026-12-21 with the new record (#201, one run each: PR run 50705364786 and main `8b5b36b` push run 50707434122): all 827 killed by their recorded killer alone, none by the whole suite; cold standby path 4.2 and 4.1 min; slowest shard 3.8 and 3.5 min.
   - #200 (the `spot-bundle` measurement contract) adds 35 mutants and records them in the same change: 861 records, the 827 above less the old record of one renamed scope mutation plus the 35 new ones. The times above are for the 827.
+  - #203 (P3-c6) adds 63 mutants (17 checks, 46 scope) and records them in the same change: 924 records, the 861 above unchanged and none missing. A full local run with the new record killed all 924 by their recorded killer alone.
   - `scripts/cold-standby-plan-gate.scope.sh` skips the mutants for a change whose every path is known not to be read by the gate or its suite. The Demo files it skips are listed one by one, so a new Demo file is unknown. Gate paths, unknown paths, schedules and manual runs run all of them. `scope.test.sh` checks the scope's gate list against what the exporter, the gate and the suite read (`scope.references.py`).
 
 ### Open points
@@ -2249,7 +2250,7 @@ The mode accepts only the following plan, and the other modes are unchanged:
 - the template version and the object version outputs follow their resources (unknown), the digest output is the new digest, and every other output is no-op;
 - every runtime definition is the reviewed source, every other resource is no-op, and no drift beyond the allow-list, with the read-back argument of `p3c1`.
 
-The mode prints the digests before and after (`bundle_sha256_before` / `bundle_sha256_after`). The other modes refuse this plan: `spot-mixed` (two updates, from template version 5), `p3c5` and the earlier modes (one or two definition updates).
+The mode prints the digests before and after (`bundle_sha256_before` / `bundle_sha256_after`). The other modes refuse this plan: `spot-mixed` (two updates, from template version 5), `p3c6`, `p3c5` and the earlier modes (one or two definition updates).
 
 ### Tests
 
@@ -2264,6 +2265,122 @@ The On-Demand host keeps its Nginx configuration on disk; a bundle does not chan
 ### Rollback
 
 A revert and an apply: a new object version with the previous content and a new template version (forward-only; the previous object versions are kept, see [Bundle rollback](#bundle-rollback)). `spot-bundle` does not accept that plan, because the stored template is then version 7; the rollback plan needs its own reviewed check.
+
+## Phase 6C-5c P3-c6: the holder-loss record before the mode moves (#203)
+
+**Not applied.** Applied after the runtime bundle above, never in the same apply.
+
+On 2026-12-21, od-standby's event run moved the mode to `failover-prep` on the holder's interruption warning at 11:46:45.777 JST.
+origin-guard's run for the same warning waited for the lease (`WaitLease`) and recorded `interruptionAt` only at 11:47:07.171.
+In those 21.4 s, three origin-guard event runs (the API task stop and the On-Demand host's pending and running notices) found
+`failover-prep` with no notice on the holder, missed `PrepareOwnsFailover`, went to `RecoverObserved` and failed at
+`PromotionPolicy` with no lease and no write; each `FAILED` reached the alert topic (`runtime_orchestration_failed`). The
+failover itself completed: the address moved to the On-Demand host at 11:48:15.9 through `SkipStable` (P3-c5). That day
+`PromotionPolicy` refused only because the Spot's `ready#` had expired and a `rebalanceAt` was recorded. With a valid `ready#`
+and no `rebalanceAt`, the replay shows such a run taking the lease in the boot wait, moving the mode back to `spot-active` and
+asking for a stop of the On-Demand host being prepared.
+
+### The change (`runtime-asl-build.py`, od-standby)
+
+A new last choice of `PathChoice`: a prepare from an event (`$request.trigger='event'`) that is the holder's interruption
+warning or its terminate hook in the group (the `HOLDER_LOSS_EVENT` that `PrepareGate` already reads) goes to
+`RecordHolderLoss`, then `FailoverMode`. `RecordHolderLoss` is `FailoverMode`'s fenced transaction (no maintenance, mode
+`spot-active` or `degraded`, this run's lease) with the mode only checked, not moved, and one more item:
+`SET #signal = if_not_exists(#signal, :now)` on `instance#<holder>`, `interruptionAt` for the warning and `terminatingAt` for
+the hook. A time already recorded is kept. Its `Catch` is `FailoverMode`'s: a refusal goes to the peer check, any other error
+to `Failure`. Manual prepares (manual, guard-signal, guard-health) and ignored events are unchanged. origin-guard's
+`RecordSignal` still sets its own time unconditionally, so once it records, the value is its time, as before.
+
+### Residual races (replay, before and after)
+
+- Between `RecordHolderLoss` and `FailoverMode` (the lease held): origin-guard's tick ends `Done`, its ECS and reconcile runs
+  wait for the lease and refresh the holder. A warning or hook run waits, records and, on its snapshot of `spot-active`,
+  sends a guard-signal prepare that od-standby ends `PrepareOwnedByPeer` with no write (as at 11:47:07 on 12-21; unchanged).
+- Between `FailoverMode` and `RecordStart` (111 ms on 12-21, no `odStartedAt` yet): a reconcile run (a tick, an ECS or On-Demand
+  state notice, a manual reconcile) still fails at `PromotionPolicy` with no lease and no write, and reaches the alert topic.
+  Before the change the same run could take the lease after `ReleaseBoot` and revert the prepare. `PrepareOwnsFailover` keeps
+  its `odStartedAt` condition: the window is closed by refusal (fail-closed), not by relaxing it.
+- A duplicate delivery of the warning or the hook ends `Failed` at `PrepareGate` inside that window and `PrepareOwnedByPeer`
+  after it, with no write; the first recorded time is kept.
+- `RecordHolderLoss` committed and `FailoverMode` failed: the notice stays, the mode stays `spot-active`, nothing starts, and
+  origin-guard's run for the same warning prepares; the failover completes. A first refresh failure in that state ends
+  `HolderLeaving` instead of `Failure`, and a second still asks for a prepare.
+- After the failover, the old holder's warning or hook ends `EventIgnored`; a late guard-signal prepare ends `Failed` at
+  `PrepareGate` with no write (unchanged).
+- `SkipStable` and holder leaving read od-standby's time until origin-guard records its own. If origin-guard never records
+  (its 120 s lease budget runs out), their 10-minute windows start up to that lease wait earlier. Their other conditions are
+  unchanged.
+
+Not changed here, the same before and after: a prepare with no notice on the holder (manual, guard-health) is moved back to
+`spot-active` by an origin-guard reconcile run in its boot wait while the Spot is healthy, in service and ready (replay only; [#204](https://github.com/nagi4757/ec-portfolio/issues/204)).
+
+### Tests
+
+- `runtime-asl.test.mjs` (block `3b-2`, 19 cases; 732 tests, 713 on main): the 12-21 order, H1 at `PollBoot` and
+  `ReadSsmOnline`, the 111 ms window, the record's order, field and kept time, the prepares that record nothing, and its
+  refusals and errors. On the definitions of main, 11 of the 19 fail and 8 (unchanged behaviour) pass.
+- `runtime-asl.mutation.mjs`: 6 behaviour mutants and 8 fence mutants of the new transaction, all killed; 1216/1216 (1202 on main).
+- `cold-standby-plan-test.py`: 316 tests (303 on main): `P3c6Tests` (13) and the earlier transitions judged on the source
+  without this change (`without_holder_loss`, anchor `HOLDER_LOSS_REVIEWED`). The mutation run gains 63 mutants (17 checks,
+  46 scope): 924/924 killed (486 checks, 438 scope). Their killers are recorded in this change (#190): 924 records, the 861 of
+  main unchanged; with the new record all 924 are killed by their recorded killer alone.
+- `runtime-iam.test.py`: passes with no IAM change: od-standby already writes `instance#` in the same fenced transaction
+  (`RecordHealthFailure`).
+
+### Plan delta
+
+Expected, not from a real plan:
+
+```
+Plan: 0 to add, 1 to change, 0 to destroy.
+```
+
+`aws_sfn_state_machine.runtime["od_standby"]`, in place, in `definition` only. The other four machines, the outputs, IAM, the
+schedules, the groups, the launch templates and the bundle object are no-op.
+
+### Plan gate (`p3c6`)
+
+```bash
+scripts/cold-standby-plan-gate.sh p3c6 "$PRIVATE_DIR/p3c6.tfplan" "$PRIVATE_DIR/p3c6.plan.json" <sha256 of the 12-digit account id> <desired image SHA>@<its version>
+scripts/cold-standby-plan-gate.sh verify "$PRIVATE_DIR/p3c6.tfplan" <saved_plan_sha256> <source_commit>
+```
+
+The mode accepts only the following plan, and the other modes are unchanged:
+
+- exactly one in-place update, `aws_sfn_state_machine.runtime["od_standby"]`, in `definition` only;
+- the new definition is the reviewed source, with `RecordHolderLoss` added and `PathChoice` changed, nothing else;
+- the stored definition is the one P3-c3 left: the reviewed source without `RecordHolderLoss` and its `PathChoice` choice;
+- the new content, as the gate itself reads it: the one branch, last, is `PrepareGate`'s holder-loss condition behind
+  `$path='prepare'` and `$request.trigger='event'`; `RecordHolderLoss` is `FailoverMode`'s task (type, resource, retry, catch,
+  timeout) leading to `FailoverMode`; its items are the maintenance check, `FailoverMode`'s mode condition as a check with no
+  write, the lease labelled `RecordHolderLoss`, and the holder record with `if_not_exists` on the one field the event names;
+- the state the bundle left: the production template at version 7 named by the group, the measurement template at version 2
+  named by its group (measurement stack on), and both loaders pinning the same object; the state P3-c left for the other
+  machines; every other resource and output no-op, and no drift beyond the allow-list, with the read-back argument of `p3c1`.
+
+The mode prints `bundle_sha256` and `bundle_version_id`, which the apply kit compares with the bundle apply's pins. The tests
+pin the digests of the fixture rendering: the stored definition is P3-c3's (`3f81c4e5…`), the new one this change's
+(`b4c9df88…`). The other modes refuse this plan: `spot-bundle`, `p3c5` and `p3c4` (the
+od_standby definition), `p3c3` and `p3c1` (one update), `p3c2` (added states), `cognito`. `p3c6` refuses the bundle plan.
+
+### Apply
+
+**Order:** after the runtime bundle is applied and converged. Expected pins, to be filled in from the bundle apply: state
+serial 77, production template version 7, measurement template version 2, bundle digest `156f3dac…`, the object's version ID
+and the state lineage. In daytime like P3-c5 and the bundle, without `--runtime-posture`. A credentialed saved plan with the
+Plan role, `p3c6`, `ValidateStateMachineDefinition` on the final definition, `verify` right before the apply, then the apply and
+a convergence plan (`No changes`), each with its own approval. An execution already running keeps the definition it started
+with; the next od-standby execution uses the new one.
+
+### Not verified
+
+- The record on a real interruption (only the 12-21 order is replayed).
+- A real plan: the stored definition AWS holds is P3-c3's real rendering; the digests above are of the fixture rendering.
+
+### Rollback
+
+Revert the change and apply the previous definition (a plan `p3c6` does not accept; it needs its own reviewed check). A time
+recorded by `RecordHolderLoss` stays on the record; origin-guard writes the same field.
 
 ## Cognito user pool (code only)
 
