@@ -2300,8 +2300,10 @@ A revert and an apply: a new object version with the previous content and a new 
 ## Phase 6C-5c P3-c6: the holder-loss record before the mode moves (#203)
 
 **Applied on 2026-12-22 at 15:41 JST** (main `fb75630`; 0 added, 1 changed, 0 destroyed; state serial 77 to 78), after the runtime
-bundle above. The convergence plan at 15:42 reported `No changes`. The two interruptions of that day (10:17 and 11:47) came before
-the apply and did not hit the race: origin-guard's record came before `FailoverMode`, and no execution failed.
+bundle above. The convergence plan at 15:42 reported `No changes`. The interruptions at 10:17 and 11:47 that day came before the
+apply and did not hit the race: origin-guard's record came before `FailoverMode`, and no execution failed. On the first one after
+the apply (16:05), `RecordHolderLoss` succeeded before `FailoverMode`, and the od-standby run that did the failover ended `SUCCEEDED`.
+A duplicate prepare of that interruption ended `FAILED` with no write (#214; P3-c7 does not solve it).
 
 On 2026-12-21, od-standby's event run moved the mode to `failover-prep` on the holder's interruption warning at 11:46:45.777 JST.
 origin-guard's run for the same warning waited for the lease (`WaitLease`) and recorded `interruptionAt` only at 11:47:07.171.
@@ -2420,7 +2422,8 @@ Result (2026-12-22, JST):
 
 ### Not verified
 
-- The record on a real interruption (only the 12-21 order is replayed; none has been observed since the apply).
+- od-standby making the first record on a real interruption (the 12-21 order): replayed only. At 16:05 on 12-22 origin-guard had
+  recorded first, so only keeping its value is confirmed. The outage of that interruption was not measured.
 
 ### Rollback
 
