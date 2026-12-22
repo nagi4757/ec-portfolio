@@ -469,7 +469,9 @@ Flyway runs at application start, so a new image applies its migrations to the p
 - `desired-image-sha` is **not** updated, which also blocks the Phase 5F-3 boot-time convergence path, not only this workflow;
 - the job fails with the changed migration files and the manual release procedure.
 
-An unreadable, malformed, or unknown `last-known-good-image-sha` also fails closed. A warning that still deploys is explicitly not an acceptable substitute. Only after the gate passes does `record-desired` write `desired-image-sha` and reset `pending-migration-image-sha` to `none`; a passing gate means there is no migration delta against the running image, so clearing the marker is safe.
+An unreadable, malformed, or unknown `last-known-good-image-sha` also fails closed. A warning that still deploys is explicitly not an acceptable substitute. The guard never overwrites a marker: it reads `pending-migration-image-sha` again right before recording and stops if it is not `none`.
+
+Since Phase 6C-5c D3 nothing runs `record-desired`, so the marker is cleared by the Publish job itself (#197). `release-scope` reads the marker with the two convergence parameters. When it is not `none`, the release is complete only if the release commit's Terraform pin (`ecs_api_image_sha`), `desired-image-sha` (od-standby) and `last-known-good-image-sha` (the On-Demand host) all name it; otherwise the job stops before anything is published or recorded. For a complete release `clear-pending` runs whether or not the API changed (the push that pins the release changes Terraform only), before `ensure-image` and the guard: it decides again from fresh reads, requires the image in ECR, writes `none` and reads it back. It needs no permission beyond the role's existing `GetParameter` and `PutParameter` on the marker.
 
 ### Planned resources and gates
 
