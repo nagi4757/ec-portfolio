@@ -1,9 +1,9 @@
 /**
  * PAY.JP in the store runs in test mode only (ADR-004): it is on only when the build
  * is given an explicit switch and a PAY.JP test public key. A developer machine sets
- * the local switch; the Demo build sets the demo switch from two repository variables
- * once the API has PAY.JP on (payjp_demo_stage=on). Unset, the build keeps the mock
- * payment.
+ * the local switch; the Demo build sets the demo switch and the key from two reviewed
+ * literals in ci.yml, changed once the API has PAY.JP on (payjp_demo_stage=on, #195).
+ * Without both, the build keeps the mock payment.
  *
  * Only the public key ever reaches the browser. The secret key stays on the server;
  * vite.config.ts refuses a build whose public environment looks like a secret key.

@@ -127,7 +127,7 @@ All must hold before step 1 of section 5. Any one missing is a stop.
 | `APP_PAYMENT_PAYJP_WEBHOOKTOKEN` | secret | SSM SecureString `/ec-portfolio/demo/payjp/webhook-token`, task definition `secrets` |
 | `APP_PAYMENT_PAYJP_PUBLICKEY` | public (`pk_test_`) | task definition `environment` |
 | `APP_PAYMENT_PROVIDER`, mode, Demo switch | public | task definition `environment` |
-| Store public key and switch | public | GitHub Actions variables on the store build step only |
+| Store public key and switch | public | two reviewed literals in `ci.yml`, on the store build step only (#195) |
 
 ### Keeping secrets out of the state and the plan
 
@@ -176,10 +176,10 @@ All must hold before step 1 of section 5. Any one missing is a stop.
 
 ### The store's public key
 
-- The store build reads its PAY.JP switch and `pk_test_` key from GitHub
-  Actions **variables** (they are public, so not secrets), set only in the
-  store build step's `env` of the existing frontend workflow. The admin build
-  gets neither.
+- The store build takes its PAY.JP switch and `pk_test_` key from two literals
+  in `ci.yml` (they are public, so not secrets), set only in the store build
+  step's `env` and changed by a reviewed PR, which starts the store release
+  (#195). The admin build gets neither.
 - The build guard stays: any `VITE_*` value that looks like a secret key or a
   live public key fails the build. The published bundle carries the `pk_test_`
   key and nothing else of PAY.JP.
@@ -243,8 +243,18 @@ Each numbered step is approved and checked on its own.
 
 1. Merge the PRs (preconditions), and the code changes of section 1, with the
    switches off. The Demo behaves exactly as today.
-2. Access: allow the two parameter names for the apply role. Plan, review,
-   apply, convergence `No changes`.
+2. Access: allow the five parameter names, each by its exact ARN: the two
+   SecureStrings of step 3 (`payjp/secret-key`, `payjp/webhook-token`) and the
+   standby's three runtime parameters of step 5 (`runtime/payment-provider`,
+   `runtime/payjp-public-key`, `runtime/payjp-new-checkouts-enabled`).
+   - Apply role: `ssm:PutParameter`, `ssm:GetParameter`,
+     `ssm:AddTagsToResource`, `ssm:ListTagsForResource`, and
+     `ssm:DeleteParameter`: going back a stage deletes what the stage created
+     (section 6).
+   - Plan role: `ssm:ListTagsForResource`, which every refresh makes once a
+     parameter exists. Its other reads of these names are granted already.
+
+   Review, apply, convergence `No changes`.
 3. Demo, plan A: the two parameters, the execution role ARNs, and the origin
    request policy header. Expected: 2 to add, 2 to change (the role policy and
    the origin request policy), 0 to destroy. Stop on anything else.
