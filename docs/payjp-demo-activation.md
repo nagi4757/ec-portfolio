@@ -90,8 +90,9 @@ All must hold before step 1 of section 5. Any one missing is a stop.
   `VITE_PAYJP_LOCAL_TEST_ENABLED=true` and a `pk_test_` key. The Demo build has
   a switch of its own name, `VITE_PAYJP_DEMO_TEST_ENABLED`, with the same guard:
   the build still refuses any `VITE_*` value that looks like a secret key or a
-  live public key. How the switch reaches a Demo build is still open: a
-  repository variable change alone starts no store release (#195).
+  live public key. The switch reaches a Demo build as two reviewed literals in
+  the store build step of `ci.yml`; changing them is a change of that file,
+  so its push starts the store release (#195).
 - **Drain switch** for the fallback in section 6 (#170):
   `app.payment.payjp.new-checkouts-enabled=false` refuses new PAY.JP checkouts
   while the provider stays `payjp`, so that payment-status, resume, cancel,
@@ -466,10 +467,11 @@ judges the step from the prior state and `payjp_demo_stage` and refuses
   policy has no room left. It takes the last of the 20 managed policy slots
   the role may have, so it needs its own decision before it is written. Then
   the Plan role's tag read of the same names. Not part of #179.
-- Workflows: the store build step reads `VITE_PAYJP_DEMO_TEST_ENABLED` and
-  `VITE_PAYJP_PUBLIC_KEY` from the repository variables `PAYJP_DEMO_TEST_ENABLED`
-  and `PAYJP_PUBLIC_KEY`, set only after stage `on`. Changing them alone starts
-  no store release (#195).
+- Workflows: the store build step sets `VITE_PAYJP_DEMO_TEST_ENABLED` and
+  `VITE_PAYJP_PUBLIC_KEY` as literals in `ci.yml` (`'false'` and `''`), changed
+  in a reviewed PR only after stage `on`. A change of `ci.yml` starts the store
+  release, and the backend release as well (a Publish wait with no API change)
+  (#195).
 - Runtime scripts: `deploy-api-from-ssm.sh` reads and validates the three
   runtime parameters; `deploy-api.sh` reads the two secrets with the host role
   and adds the variables to the env file. No CI job delivers these scripts to

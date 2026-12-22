@@ -326,6 +326,45 @@ class CheckoutOrchestrationIntegrationTest @Autowired constructor(
     }
 
     @Test
+    fun `a new key for the PAY_JP method is refused before T1, and the same key pays once the method is a mock one`() {
+        val userId = uniqueUserId()
+        val productId = newProduct(stock = 10)
+        cartRepository.increment(userId, productId, 3)
+        val key = "method-${UUID.randomUUID()}"
+
+        // The store was built for PAY.JP; this API runs the mock (#195).
+        val refused = assertThrows<ApplicationException> {
+            checkoutCoordinator.checkout(command(userId, "payjp", key))
+        }
+        assertThat(refused.errorCode).isEqualTo(ApiErrorCode.VALIDATION_FAILED)
+        assertThat(refused.errorCode.status.value()).isEqualTo(400)
+        assertThat(attemptCountFor(key)).isZero()
+        assertThat(orderCountFor(userId)).isZero()
+        assertThat(productRepository.findById(productId)?.stockQuantity).isEqualTo(10)
+        assertThat(cartRepository.findAll(userId)).containsExactly(CartItem(productId, 3))
+
+        // Nothing was stored under the key, so it is free for the right method.
+        val paid = checkoutCoordinator.checkout(command(userId, "mock:success", key))
+        assertThat(paid.outcome).isEqualTo(CheckoutOutcome.PAID)
+
+        cleanup(userId, productId)
+    }
+
+    @Test
+    fun `an unknown mock method still reaches the gateway and fails as before`() {
+        val userId = uniqueUserId()
+        val productId = newProduct(stock = 10)
+        cartRepository.increment(userId, productId, 3)
+
+        val result = checkoutCoordinator.checkout(command(userId, "mock:unknown"))
+
+        assertThat(result.outcome).isEqualTo(CheckoutOutcome.FAILED)
+        assertThat(productRepository.findById(productId)?.stockQuantity).isEqualTo(10)
+
+        cleanup(userId, productId)
+    }
+
+    @Test
     fun `reusing a key with a different request is refused`() {
         val userId = uniqueUserId()
         val productId = newProduct(stock = 10)

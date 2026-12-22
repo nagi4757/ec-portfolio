@@ -1,6 +1,7 @@
 package com.nagi4757.ec.api.checkout.application
 
 import com.nagi4757.ec.api.common.error.PaymentIdempotencyConflictException
+import com.nagi4757.ec.api.common.error.PaymentMethodProviderMismatchException
 import com.nagi4757.ec.api.order.domain.model.Order
 import com.nagi4757.ec.api.payment.application.ChargePaymentRequest
 import com.nagi4757.ec.api.payment.application.ChargePaymentResult
@@ -69,6 +70,12 @@ class CheckoutCoordinator(
         val existing = paymentAttemptRepository.findByIdempotencyKey(command.idempotencyKey)
         if (existing != null) {
             return resume(command, existing)
+        }
+        // A new key for the PAY.JP method: the store was built for PAY.JP, and this API
+        // runs the mock. Refused before T1, so nothing is reserved. Other unknown
+        // methods keep reaching the gateway, which answers FAILED.
+        if (command.paymentMethodId == PAYJP_PAYMENT_METHOD_ID) {
+            throw PaymentMethodProviderMismatchException()
         }
 
         val outcome = try {

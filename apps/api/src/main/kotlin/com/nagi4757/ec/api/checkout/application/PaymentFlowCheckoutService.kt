@@ -3,6 +3,7 @@ package com.nagi4757.ec.api.checkout.application
 import com.nagi4757.ec.api.common.error.ApiErrorCode
 import com.nagi4757.ec.api.common.error.NewPaymentsSuspendedException
 import com.nagi4757.ec.api.common.error.PaymentIdempotencyConflictException
+import com.nagi4757.ec.api.common.error.PaymentMethodProviderMismatchException
 import com.nagi4757.ec.api.common.error.ResourceNotFoundException
 import com.nagi4757.ec.api.common.error.TooManyRequestsException
 import com.nagi4757.ec.api.order.domain.model.Order
@@ -83,14 +84,19 @@ class PaymentFlowCheckoutService(
     /**
      * A checkout whose key is new reserves an order; one whose key is stored continues
      * that attempt. While PAY.JP drains ([PayjpProperties.newCheckoutsEnabled] off), a
-     * new key is refused before anything is reserved, and a stored key continues as
-     * before: its order already exists.
+     * new key is refused, whatever its method, so a store already switched back to
+     * the mock still says that payments are paused. Otherwise a new key must name
+     * [PAYJP_PAYMENT_METHOD_ID]: a store built for the mock payment would open a
+     * PAY.JP payment for a mock method. Both refusals come before anything is
+     * reserved; a stored key continues as before, bound to its method by the request
+     * fingerprint.
      */
     fun start(command: CheckoutCommand): PaymentFlowCheckout {
         admitCustomer(command.userId)
         val attempt = paymentAttemptRepository.findByIdempotencyKey(command.idempotencyKey)
             ?: run {
                 if (!properties.newCheckoutsEnabled) throw NewPaymentsSuspendedException()
+                if (command.paymentMethodId != PAYJP_PAYMENT_METHOD_ID) throw PaymentMethodProviderMismatchException()
                 reserveOrAdopt(command)
             }
         val order = settlement.ownedOrder(command, attempt)
