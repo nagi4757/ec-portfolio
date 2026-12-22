@@ -15,7 +15,7 @@ resource "aws_cloudfront_origin_request_policy" "api" {
     header_behavior = "whitelist"
 
     headers {
-      items = [
+      items = concat([
         "Accept",
         "Access-Control-Request-Headers",
         "Access-Control-Request-Method",
@@ -24,7 +24,8 @@ resource "aws_cloudfront_origin_request_policy" "api" {
         "Idempotency-Key",
         "Origin",
         "X-Correlation-ID",
-      ]
+        # PAY.JP's webhook token, only while PAY.JP test mode has its parameters (payjp.tf).
+      ], local.payjp_parameters_enabled ? ["X-Payjp-Webhook-Token"] : [])
     }
   }
 

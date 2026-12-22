@@ -95,6 +95,89 @@ variable "auth_jwt_secret_version" {
   }
 }
 
+# PAY.JP test mode on the Demo (docs/payjp-demo-activation.md). Off by default:
+# nothing PAY.JP exists and the plan of a merged build has no change. Live mode is
+# never accepted: only sk_test_ and pk_test_ keys pass the validations below.
+variable "payjp_demo_stage" {
+  description = "PAY.JP test mode on the Demo: off (default, the mock provider), parameters (the two SecureString parameters, the ECS execution role's read grant and the webhook header at CloudFront), or on (also the API settings on the Spot task and on the On-Demand standby)."
+  type        = string
+  default     = "off"
+
+  validation {
+    condition     = contains(["off", "parameters", "on"], var.payjp_demo_stage)
+    error_message = "payjp_demo_stage must be off, parameters or on."
+  }
+}
+
+variable "payjp_public_key" {
+  description = "PAY.JP test public key (pk_test_) given to the API when payjp_demo_stage is on. Public; never a live key."
+  type        = string
+  default     = ""
+
+  validation {
+    condition     = var.payjp_public_key == "" ? var.payjp_demo_stage != "on" : can(regex("^pk_test_[A-Za-z0-9]+$", var.payjp_public_key))
+    error_message = "payjp_public_key must be a PAY.JP test public key (pk_test_), and is required when payjp_demo_stage is on."
+  }
+}
+
+variable "payjp_new_checkouts_enabled" {
+  description = "Off drains PAY.JP: new checkouts are refused while open orders keep every other path. Used only when payjp_demo_stage is on."
+  type        = bool
+  default     = true
+}
+
+variable "payjp_secret_key" {
+  description = "Ephemeral PAY.JP test secret key (sk_test_), supplied from a protected local source for an approved plan or apply while payjp_demo_stage is not off. Never commit, print or output this value."
+  type        = string
+  default     = null
+  nullable    = true
+  sensitive   = true
+  ephemeral   = true
+
+  validation {
+    condition     = var.payjp_demo_stage == "off" ? var.payjp_secret_key == null : can(regex("^sk_test_[A-Za-z0-9]+$", var.payjp_secret_key))
+    error_message = "payjp_secret_key must be a PAY.JP test secret key while payjp_demo_stage is not off, and unset while it is off."
+  }
+}
+
+variable "payjp_secret_key_version" {
+  description = "Non-secret version of the PAY.JP secret key write-only argument. Increment only with a new key."
+  type        = number
+  default     = 1
+
+  validation {
+    condition     = var.payjp_secret_key_version >= 1 && floor(var.payjp_secret_key_version) == var.payjp_secret_key_version
+    error_message = "payjp_secret_key_version must be a positive integer."
+  }
+}
+
+variable "payjp_webhook_token" {
+  description = "Ephemeral PAY.JP webhook token (test mode, from the PAY.JP dashboard), supplied from a protected local source while payjp_demo_stage is not off. Never commit, print or output this value."
+  type        = string
+  default     = null
+  nullable    = true
+  sensitive   = true
+  ephemeral   = true
+
+  validation {
+    condition = var.payjp_demo_stage == "off" ? var.payjp_webhook_token == null : (
+      can(regex("^[^[:space:]]{16,}$", var.payjp_webhook_token)) && !can(regex("^(sk|pk)_", var.payjp_webhook_token))
+    )
+    error_message = "payjp_webhook_token must be the webhook token (at least 16 characters, no API key) while payjp_demo_stage is not off, and unset while it is off."
+  }
+}
+
+variable "payjp_webhook_token_version" {
+  description = "Non-secret version of the PAY.JP webhook token write-only argument. Increment only with a new token."
+  type        = number
+  default     = 1
+
+  validation {
+    condition     = var.payjp_webhook_token_version >= 1 && floor(var.payjp_webhook_token_version) == var.payjp_webhook_token_version
+    error_message = "payjp_webhook_token_version must be a positive integer."
+  }
+}
+
 variable "route53_public_hosted_zone_id" {
   description = "ID of the existing public Route 53 hosted zone for yoonec.dev. Supply this at runtime and never hardcode an account-specific value."
   type        = string

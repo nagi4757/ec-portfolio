@@ -1,8 +1,10 @@
 # PAY.JP test mode on a local machine
 
-The store can pay with PAY.JP (ADR-004) **only on a developer machine, in test mode**.
-Every other environment uses the mock provider, and the demo and production profiles
-refuse to start with PAY.JP. The server decides every payment by asking PAY.JP
+This document covers PAY.JP (ADR-004) **on a developer machine, in test mode**. PAY.JP
+runs in test mode only: the production profile refuses to start with it, and the demo
+profile accepts it only through the reviewed Demo stages (`payjp_demo_stage`,
+`docs/payjp-demo-activation.md`). Those stages are implemented but not applied, so the
+Demo still uses the mock provider. The server decides every payment by asking PAY.JP
 for the flow. Webhooks and the automatic reconciliation (step 4) only trigger
 those same lookups; no webhook reaches a developer machine (see
 [Webhooks and automatic reconciliation](#webhooks-and-automatic-reconciliation)).
@@ -24,8 +26,9 @@ start unless all of the following hold (`PayjpProperties.checked`):
 | `app.payment.payjp.public-key` | `pk_test_` followed by letters and digits |
 | `app.payment.payjp.base-url` | `https://api.pay.jp` (the default) |
 
-- A live key, live mode, or a `demo` / `prod` profile always stops startup, whatever
-  else is set. The test profiles (`test`, `integration-test`) may use a stub URL.
+- A live key, live mode, or a `prod` profile always stops startup, whatever else is
+  set; so does a `demo` profile beside `local`. The test profiles (`test`,
+  `integration-test`) may use a stub URL.
 - The error messages never include a key.
 - With `payjp`, the API has no `PaymentGateway`: the mock checkout endpoint refuses to
   run, and a mock charge is not refunded through PAY.JP.
@@ -43,8 +46,10 @@ store keeps the demo (mock) payment methods.
 - Every `VITE_*` value is built into the browser bundle. `vite.config.ts` refuses to
   build when a `VITE_*` value looks like a secret key (`sk_test_` / `sk_live_`) or a
   live public key (`pk_live_`). It names the variable, never the value.
-- The GitHub Actions workflows set no `VITE_PAYJP_*` variable, so the demo build never
-  shows PAY.JP (`src/features/checkout/payjp/contract.test.ts`).
+- The GitHub Actions workflows never set `VITE_PAYJP_LOCAL_TEST_ENABLED`. The Demo build
+  takes only `VITE_PAYJP_DEMO_TEST_ENABLED` and `VITE_PAYJP_PUBLIC_KEY`, from two
+  repository variables, in the store build step alone
+  (`src/features/checkout/payjp/contract.test.ts`); unset, it keeps the mock payment.
 
 ## Keys
 

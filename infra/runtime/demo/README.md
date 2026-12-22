@@ -90,12 +90,29 @@ sudo --preserve-env=IMAGE_REF,DB_HOST,DB_PORT,DB_NAME,DB_USERNAME,APP_CORS_ALLOW
 
 `IMAGE_REF`が空、`:latest`、full ECR referenceではない、または40文字のlowercase Git SHA tagではない場合、deployは開始前に失敗します。image buildやECR pushはこのbundleの責務ではありません。
 
+### PAY.JP test mode（`payjp_demo_stage=on` の時だけ）
+
+PAY.JP を使う時だけ、次の 3 つも渡します。`deploy-api-from-ssm.sh` は runtime parameter から読みます（Terraform の `payjp.tf`）。
+
+| 変数 | 内容 |
+| --- | --- |
+| `PAYMENT_PROVIDER` | 空（mock provider）または `payjp` |
+| `PAYJP_PUBLIC_KEY` | `pk_test_` の public key。`payjp` の時だけ必須 |
+| `PAYJP_NEW_CHECKOUTS_ENABLED` | `true` または `false`（drain）。`payjp` の時だけ必須 |
+
+- `/ec-portfolio/demo/runtime/payment-provider` が存在しない（`ParameterNotFound`）、または host role に読む権限がない（`AccessDeniedException`）時は、PAY.JP は設定されていないものとして mock provider のまま deploy します（log: `PAY.JP is not configured for the Demo; the API keeps the mock provider.`）。それ以外の読み取り失敗（throttling など）は fail-closed で deploy しません。
+- 値が `payjp` の時は、public key と switch の 2 つが必須で、形式（`pk_test_`、`true|false`）が違えば deploy しません。live key は受け付けません。
+- standby の API container は、作成時の設定を持ち続けます。container の再起動や、同じ image での boot では runtime parameter を読み直しません。収束の判定が image だけを比べるためです（#196、PAY.JP の有効化前に修正）。drain や戻しの後は、container の作成時刻と parameter の `LastModifiedDate` で反映を確認します。
+
 ## Secret boundary
 
 secretはcommand argumentやcaller environmentでは受け取りません。EC2 instance roleを使い、hostのAWS CLIが次のSecureStringを`--with-decryption`で取得します。
 
 - `/ec-portfolio/demo/db/master-password`
 - `/ec-portfolio/demo/app/auth-jwt-secret`
+- `PAYMENT_PROVIDER=payjp` の時だけ: `/ec-portfolio/demo/payjp/secret-key`（`sk_test_` 以外は拒否）と `/ec-portfolio/demo/payjp/webhook-token`（16 文字以上、空白なし、API key ではないこと）
+
+PAY.JP の 2 つの値は env file に `APP_PAYMENT_PAYJP_SECRETKEY` と `APP_PAYMENT_PAYJP_WEBHOOKTOKEN` として書き、mode は常に `test`、`APP_PAYMENT_PAYJP_DEMOTESTENABLED=true` です。拒否の message は parameter の名前だけを示し、値を出力しません（`deploy-api-payjp.test.sh`）。
 
 値はstdout/stderrへ出力せず、`/run`配下のroot-only一時ファイルを通じてDockerに渡し、script終了時に削除します。API containerへ渡すのはapplication環境変数だけです。AWS credential、`~/.aws`、Docker socket、IMDS access、AWS SDKをcontainerへ渡したりmountしたりしません。
 

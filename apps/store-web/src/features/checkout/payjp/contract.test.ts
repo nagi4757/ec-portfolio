@@ -53,11 +53,29 @@ describe('the client secret and the card stay out of reach', () => {
 })
 
 describe('the demo build', () => {
-    it('never switches PAY.JP on', () => {
+    // payjp_demo_stage=on comes first; the two repository variables then switch the
+    // store on (infra/terraform/demo/README.md). Unset, both are empty: the mock payment.
+    const STORE_BUILD_SETTINGS = [
+        'VITE_PAYJP_DEMO_TEST_ENABLED: ${{ vars.PAYJP_DEMO_TEST_ENABLED }}',
+        'VITE_PAYJP_PUBLIC_KEY: ${{ vars.PAYJP_PUBLIC_KEY }}',
+    ]
+
+    it('switches PAY.JP on only from the two repository variables, never from a literal or a secret', () => {
         const workflows = join(REPOSITORY_ROOT, '.github', 'workflows')
-        for (const name of readdirSync(workflows)) {
-            expect(readFileSync(join(workflows, name), 'utf8'), name).not.toContain('VITE_PAYJP')
-        }
+        const lines = readdirSync(workflows).flatMap((name) =>
+            readFileSync(join(workflows, name), 'utf8').split('\n')
+                .filter((line) => line.includes('PAYJP'))
+                .map((line) => `${name}: ${line.trim()}`))
+        expect(lines).toEqual(STORE_BUILD_SETTINGS.map((setting) => `ci.yml: ${setting}`))
+    })
+
+    it('gives them to the Store build step alone', () => {
+        const workflow = readFileSync(join(REPOSITORY_ROOT, '.github', 'workflows', 'ci.yml'), 'utf8')
+        const steps = workflow.split(/\n(?=\s+- name: )/)
+        const withPayjp = steps.filter((step) => step.includes('PAYJP'))
+        expect(withPayjp).toHaveLength(1)
+        expect(withPayjp[0].trim().split('\n')[0]).toBe('- name: Build Store for production')
+        expect(withPayjp[0]).toContain('run: npm run build --workspace=store-web')
     })
 })
 
