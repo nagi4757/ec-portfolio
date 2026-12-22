@@ -47,9 +47,10 @@ store keeps the demo (mock) payment methods.
   build when a `VITE_*` value looks like a secret key (`sk_test_` / `sk_live_`) or a
   live public key (`pk_live_`). It names the variable, never the value.
 - The GitHub Actions workflows never set `VITE_PAYJP_LOCAL_TEST_ENABLED`. The Demo build
-  takes only `VITE_PAYJP_DEMO_TEST_ENABLED` and `VITE_PAYJP_PUBLIC_KEY`, from two
-  repository variables, in the store build step alone
-  (`src/features/checkout/payjp/contract.test.ts`); unset, it keeps the mock payment.
+  takes only `VITE_PAYJP_DEMO_TEST_ENABLED` and `VITE_PAYJP_PUBLIC_KEY`, two reviewed
+  literals in `ci.yml`, in the store build step alone
+  (`src/features/checkout/payjp/contract.test.ts`); at `'false'` and `''` it keeps the
+  mock payment.
 
 ## Keys
 
