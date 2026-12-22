@@ -103,6 +103,7 @@
       "associate_public_ip_address"
     ],
     "aws_db_instance.demo": [
+      "engine_version_actual",
       "latest_restorable_time",
       "status"
     ],
@@ -142,6 +143,12 @@
     "aws_iam_role.ecs_task_execution_measurement[0]": {
       "observed_inline_policy": "aws_iam_role_policy.ecs_task_execution_measurement[0]",
       "policy_name": "measurement-task-execution"
+    }
+  },
+  "DATABASE_DRIFT_RULES": {
+    "aws_db_instance.demo": {
+      "patch_upgrade": "engine_version_actual",
+      "family": "10.11"
     }
   },
   "CUTOVER_DRIFT_RULES": {

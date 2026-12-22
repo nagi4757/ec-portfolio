@@ -154,7 +154,7 @@ Steps 6 and 8 are what keep the guard meaningful. Leaving it lifted turns it bac
 
 - The DB subnet group contains only `private_db["a"]` and `private_db["b"]`. The public app subnet is excluded.
 - MariaDB uses `db.t4g.micro`, Single-AZ, private IPv4, and only the existing RDS security group. The RDS Graviton architecture is independent of the EC2 `linux/amd64` container contract.
-- `engine_version = "10.11"`, `auto_minor_version_upgrade = true`, and `allow_major_version_upgrade = false` keep the 10.11 family while allowing RDS-managed security/maintenance patch upgrades. AWS currently lists supported 10.11 patches, including 10.11.18. The version prefix avoids pinning an aging patch; `engine_version_actual` must be reviewed on future plans and major upgrades remain prohibited.
+- `engine_version = "10.11"`, `auto_minor_version_upgrade = true`, and `allow_major_version_upgrade = false` keep the 10.11 family while allowing RDS-managed security/maintenance patch upgrades. AWS currently lists supported 10.11 patches, including 10.11.18. The version prefix avoids pinning an aging patch; `engine_version_actual` must be reviewed on future plans and major upgrades remain prohibited. The cold standby plan gate accepts a drift of it only toward a higher patch of 10.11 ("Plan gate: the database's patch version" below).
 - Storage is encrypted 20 GiB gp3. Storage autoscaling, provisioned IOPS/throughput, Multi-AZ, replicas, Proxy, Performance Insights, Enhanced Monitoring, and DB log exports are not configured.
 - Automated backup retention is one day. The plan assumes normal automated backups remain within the RDS backup allowance, but excess automated backup or snapshot storage can cost extra. Long-lived manual snapshots are not created; a destructive migration requires a separate snapshot retention and cost review.
 - Deletion protection is enabled. Decommissioning requires explicit PO approval, a reviewed change disabling deletion protection, and a separate destroy review. `skip_final_snapshot = true` avoids an automatic long-lived final-snapshot cost for this disposable Demo database; therefore an approved decommission does not provide a final recovery point unless a separately approved manual snapshot is created first. `prevent_destroy` is intentionally not used.
@@ -1025,6 +1025,7 @@ No state machine is started by hand and no rehearsal runs after this apply. The 
   - #203 (P3-c6) adds 63 mutants (17 checks, 46 scope) and records them in the same change: 924 records, the 861 above unchanged and none missing. A full local run with the new record killed all 924 by their recorded killer alone.
   - #204 (P3-c7) adds 57 mutants (15 checks, 42 scope) and records them in the same change: 981 records, the 924 above unchanged and none missing. A full local run with the new record killed all 981 by their recorded killer alone.
   - #208 (P3-c9) adds 56 mutants (17 checks, 39 scope) and records them in the same change: 1037 records, the 981 above unchanged and none missing. A full local run with the new record killed all 1037 by their recorded killer alone.
+  - #213 (the database's patch version) adds 11 mutants (1 check, 10 scope) and records them in the same change: 1048 records, the 1037 above unchanged and none missing. The local run that recorded them killed all 1048: the 1037 by their recorded killer alone, the 11 new ones by the whole suite.
   - `scripts/cold-standby-plan-gate.scope.sh` skips the mutants for a change whose every path is known not to be read by the gate or its suite. The Demo files it skips are listed one by one, so a new Demo file is unknown. Gate paths, unknown paths, schedules and manual runs run all of them. `scope.test.sh` checks the scope's gate list against what the exporter, the gate and the suite read (`scope.references.py`).
 
 ### Open points
@@ -2957,6 +2958,20 @@ Before the mode judges the plan, the gate takes out the drift of those two capac
 Without the option, every mode judges exactly as before, and its output is unchanged. With it, the output records `runtime_posture`. The posture is what the operator states about the moment of the plan; the gate checks only that the drift matches it, not the time of day or the state of the hosts, which each mode checks where it needs them. `spot-mixed` (#155 Stage 1) is made at rest and takes out the night drift of the same two capacities itself, so it judges its plan without the option; with `rest`, the posture refuses the group's drift, because that plan updates the group.
 
 Tests (`scripts/cold-standby-plan-test.py`, 265 tests, 255 on main): in each of the 15 modes other than `spot-mixed`, a plan refreshed in a posture with no drift is judged as before, and the same plan with the drift of an apply in the other posture is judged exactly the same with the matching posture, refused without one (`PG4 unexpected drift` where the plan otherwise passes) and refused with the other one; the Cognito daytime plan after an apply at rest (the case of #161); each refused value, field, shape and binding; the command line. Mutants: each of the 6 `POSTURE` checks, and 12 for the direction, the values, the field, the binding, the order in the gate, the output and the command line: 18/18 killed.
+
+## Plan gate: the database's patch version (#213)
+
+RDS raises the database's patch version by itself (`auto_minor_version_upgrade = true`), or an operator does ahead of it. `engine_version = "10.11"` then stays as it is in the state and AWS provider 6.62 refreshes only the computed `engine_version_actual`, which no mode accepted: every later plan would have been refused with `PG4 unexpected drift fields`, also one that has nothing to do with the database ([#213](https://github.com/nagi4757/ec-portfolio/issues/213)).
+
+Every mode now accepts that drift of `aws_db_instance.demo` under one rule (`DATABASE_DRIFT_RULES` in `scripts/cold-standby-plan-addresses.json`):
+
+- both values are `10.11.<number>` and the second number is the higher one, compared as a number (10.11.9 → 10.11.10 is higher). An equal or lower patch, another family on either side, a missing value or any other text is refused (`PG4 database patch upgrade`).
+- `status` and `latest_restorable_time` may drift with it or alone, as before. Any other field of the database is refused, `engine_version` included (`PG4 unexpected drift fields`).
+- as for every drift of the allow-list, it is an update bound to the refreshed state, and the planned change of the database is a no-op.
+
+The gate changes no plan and upgrades nothing; the next apply stores the new version with every other refreshed value. That a real upgrade moves only this field was read in the provider's source, not observed: if another field moves with it, the gate refuses the plan and the field is reviewed then.
+
+Tests: `DatabasePatchTests` in `scripts/cold-standby-plan-test.py` (6 tests), with `p3c9` and `cognito` as the modes still ahead. Mutants: the check, and 10 for the rule, the direction, the number, the family on each side and the shape of the version.
 
 ## Local validation
 
