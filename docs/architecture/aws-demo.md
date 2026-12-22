@@ -196,6 +196,24 @@ A DynamoDB table holds the only runtime state:
 3. **On-Demand active.** Once verified, the Elastic IP moves to the On-Demand host (`od-active`).
 4. **Failback.** One hour later, if one Spot host is healthy, the workflow verifies it, moves the Elastic IP back and stops the On-Demand host (`failback`, then `spot-active`). If the Spot end-to-end check fails, it returns to the On-Demand host.
 
+#### Measuring a failover
+
+After an interruption, two times are measured from records that already exist. All reads are read-only and use the plan role.
+
+| Time | Record |
+|---|---|
+| Interruption warning (seconds) | `event.time` in the input of the `od-standby` execution |
+| API task of the old Spot host stopped | "has stopped 1 running tasks" in the events of the ECS service |
+| Start, readiness and promotion of the On-Demand host | `StartOd`, `OdReadinessRead` and `PromoteOd` in the history of `od-standby` |
+| Elastic IP associated | the end of `Associate` in the history of the `origin-guard` execution that `PromoteOd` started |
+| Old Spot host ended (seconds) | `StateTransitionReason` of the instance |
+
+- **API absence** = Elastic IP associated − API task stopped.
+- **Elastic IP without an association** = Elastic IP associated − old Spot host ended. A negative result means that the address moved from a host that was still running, and none was seen without an association. This is not a continuous observation, so the moment of the move itself is unknown. If the end of the old host is missing, the `describeAddresses` reads before the move give a range; if there is none either, the value is recorded as not determined.
+- Read within about one hour: after that, EC2 no longer returns the ended instance. Read the histories with their execution data, because the inputs and the results are part of it.
+- The differences compare the clocks of several AWS services. They are not the outage a user sees, which needs an external probe (#185).
+- Record each failover in the [operations record](#operations-record). Four failovers since P3-c5 were measured this way.
+
 ### Fail-closed behavior
 
 - When the input, the arming or the snapshot taken before a change is not what the workflow expects, it ends `Failed` without writing anything.
