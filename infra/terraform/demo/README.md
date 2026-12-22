@@ -1198,7 +1198,7 @@ It makes no EC2, EIP or `StartInstances` call, and no attestation is read or wri
 | State past the quiet time | Result |
 | --- | --- |
 | EIP on OD | not cleared; the existing proof path runs, OD is not stopped |
-| EIP on Spot, OD running | `degraded`, then only stopping OD is asked; the EIP stays. |
+| EIP on Spot, OD running | `degraded`, then only stopping OD is asked; the EIP stays. With that Spot still `InService` nothing is asked: each tick ends `FAILED` and OD keeps running (#206, "Operator recovery" below) |
 | EIP on Spot, OD stopped | `degraded`, nothing starts |
 | no EIP holder, OD running or stopped | `degraded`, then stop and prepare, within the daily limit |
 | a live lease, of a dead or live run | nothing; the run fails in `BootstrapBusy` and a later tick retries |
@@ -2524,7 +2524,8 @@ day), the lease, the fences and the orphan bound are unchanged.
     `PromotionPolicy` (the On-Demand host's `ready#` of this boot expired);
   - only with an operator's separate approval (manual `StartExecution`s, not run here): after the orphan bound, an od-standby
     stop and then a prepare (one more of the day's three starts, in the prepare window, with the limit free) completes the
-    failover; before it, a stop only stops the On-Demand host. A manual change of the mode record is no designed path.
+    failover; before it, a stop only stops the On-Demand host. A manual change of the mode record is no designed path. The steps are
+    in "Operator recovery of a failover stopped by the promotion limit" below.
   The guard cannot tell a booting prepare from one that ended before the orphan bound, since no record marks a prepare's end.
 - `RecoverObserved` from `degraded`, a notice prepare and the day's start limit (`PrepareGate`): unchanged.
 
@@ -2810,8 +2811,8 @@ hours, with the workflows idle.
 
 ### Tests
 
-- `runtime-asl.test.mjs`: 916 tests (844 with #208); 72 new. On the definitions before this change 53 fail and the rest, the
-  pinned behaviour included, pass. `upgrading` moved from the
+- `runtime-asl.test.mjs`: 935 tests (844 with #208); 91 new, of which 19 are the recovery procedure below. On the definitions before
+  this change 53 fail and the rest, the recovery procedure and the pinned behaviour included, pass. `upgrading` moved from the
   statuses that fail at once to the ones that are waited for.
 - `runtime-asl.mutation.mjs`: 30 new mutants, all killed; 1296/1296 (1266 with #208).
 - `runtime-schedule.test.py --mutation` and `runtime-iam.test.py` pass. No IAM change: both roles already update `instance#*` and read the
@@ -2844,6 +2845,52 @@ that mode is added. The states it has to require:
 ### Rollback
 
 Revert the change and apply the previous definitions (its own reviewed check). The change adds no attribute.
+
+## Operator recovery of a failover stopped by the promotion limit (#206)
+
+A prepare whose promote-od child is refused by the limit of two promotions in 30 minutes does not complete. The mode stays
+`failover-prep`, the On-Demand host runs and the Elastic IP stays on the failing Spot. No workflow completes it after the limit frees.
+80 minutes after the start, the next origin-guard run marks it `degraded` (no alert), and then each tick ends `FAILED` (alert).
+
+It ends without an operator when the Spot leaves (origin-guard adopts the running On-Demand host) or at `day-close` (22:00). To
+recover earlier, an operator runs the two executions below. **Each needs its own approval**: a start of `od-standby` by hand is not
+part of the scheduled operation. Confirmed by replay only, not on AWS. The mode item is never edited by hand.
+
+**1. Check, read-only.** Go on only when all of these hold.
+
+| Check | Required | Otherwise |
+| --- | --- | --- |
+| `mode.state` | `degraded` | in `failover-prep`, wait for the first tick after 80 minutes, or, with its own approval, run `origin-guard` once then (`{"trigger":"manual","scheduledTime":"manual-<new value>","intent":"reconcile"}`). A prepare before that changes nothing |
+| Elastic IP holder | the failing Spot | **the On-Demand host: do not run the stop. It does not check the address and stops the serving host.** No holder: origin-guard adopts the host by itself |
+| `ready#<Spot>.validUntil` | in the past | valid: the Spot is healthy again and origin-guard returns to `spot-active` |
+| `promotion.times` in the last 30 minutes, `dayMoves` | fewer than 2, fewer than 6 | the prepare is refused at the promotion again and has spent a start |
+| `day#<date>.starts` | fewer than 3 | no prepare is possible today; `day-close` ends the day |
+| Time (JST) | weekday, 07:00 to 21:40 | refused. A failover stuck after about 20:00 leaves no time for the stop and the prepare: leave it to `day-close` |
+| Database, `standby-hold` | `available`, absent | refused |
+| Running executions | none of the runtime machines | wait for it to end |
+
+**2. Stop the On-Demand host** (`od-standby`). The prepare needs it stopped. Wait for `SUCCEEDED` and the host `stopped`. When it is already
+stopped, skip this step.
+
+```json
+{"trigger":"manual","scheduledTime":"manual-<new value>","action":"stop"}
+```
+
+**3. Prepare again** (`od-standby`), naming the Spot that holds the address. It uses one start and one promotion of the day. The input has
+exactly these four fields: another one, such as `reason`, is refused as `BadInput`.
+
+```json
+{"trigger":"manual","scheduledTime":"manual-<another new value>","action":"prepare","expectedHolder":"<the Spot holding the address>"}
+```
+
+**4. Confirm.** The execution `SUCCEEDED`, the mode `od-active`, the Elastic IP on the On-Demand host, no `lock#runtime`, and the public API
+healthy.
+
+- A tick (every 30 minutes) between steps 2 and 3 ends `FAILED` with one alert and writes nothing. It does not block step 3.
+- Start step 3 soon after the check: only it reads the holder and the `ready#` again. A refusal there changes no mode, start or host.
+- When step 3 fails after it started the host, do not repeat it: read the state again from step 1.
+- The procedure takes at least 80 minutes. When the Spot leaves in that time, the running On-Demand host is adopted only after them.
+- `stuckFailoverTests` in `runtime-asl.test.mjs` replays the procedure, each unmet condition and the ends without an operator.
 
 ## Cognito user pool (code only)
 
