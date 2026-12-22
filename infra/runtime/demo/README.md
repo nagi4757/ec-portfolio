@@ -90,9 +90,9 @@ sudo --preserve-env=IMAGE_REF,DB_HOST,DB_PORT,DB_NAME,DB_USERNAME,APP_CORS_ALLOW
 
 `IMAGE_REF`が空、`:latest`、full ECR referenceではない、または40文字のlowercase Git SHA tagではない場合、deployは開始前に失敗します。image buildやECR pushはこのbundleの責務ではありません。
 
-### PAY.JP test mode（`payjp_demo_stage=on` の時だけ）
+### PAY.JP test mode（`payjp_demo_stage`）
 
-PAY.JP を使う時だけ、次の 3 つも渡します。`deploy-api-from-ssm.sh` は runtime parameter から読みます（Terraform の `payjp.tf`）。
+決済 provider の設定として、次の 3 つも渡します。`deploy-api-from-ssm.sh` は runtime parameter から読みます（Terraform の `payjp.tf`）。後の 2 つは `payjp` の時だけ読みます。
 
 | 変数 | 内容 |
 | --- | --- |
@@ -100,10 +100,11 @@ PAY.JP を使う時だけ、次の 3 つも渡します。`deploy-api-from-ssm.s
 | `PAYJP_PUBLIC_KEY` | `pk_test_` の public key。`payjp` の時だけ必須 |
 | `PAYJP_NEW_CHECKOUTS_ENABLED` | `true` または `false`（drain）。`payjp` の時だけ必須 |
 
-- `/ec-portfolio/demo/runtime/payment-provider` が存在しない（`ParameterNotFound`）、または host role に読む権限がない（`AccessDeniedException`）時は、PAY.JP は設定されていないものとして mock provider のまま deploy します（log: `PAY.JP is not configured for the Demo; the API keeps the mock provider.`）。それ以外の読み取り失敗（throttling など）は fail-closed で deploy しません。
-- 値が `mock` の時も mock provider のまま deploy します（log: `The Demo uses the mock payment provider.`）。`deploy-api.sh` に渡す値は、設定されていない時と同じ空です。`mock` と `payjp` 以外の値では deploy しません。
+- `/ec-portfolio/demo/runtime/payment-provider` は必須です。値は `mock` か `payjp` で、`mock` の時は mock provider のまま deploy します（log: `The Demo uses the mock payment provider.`、`deploy-api.sh` に渡す値は空）。
+- 存在しない（`ParameterNotFound`）、読む権限がない（`AccessDeniedException`）、throttling、`mock` と `payjp` 以外の値は、どれも fail-closed で止まります（#217）。mock とみなすと、権限を失っただけで PAY.JP の standby を mock で作り直し、成功と報告してしまうためです。API container と last known good は変わらず、収束が失敗するので od-readiness もその standby を受け付けません。
+- **この script は、Terraform の段階 `parameters` を適用し、収束 plan が `No changes` になった後にだけ standby へ導入します。** それより前は parameter も読む権限もないため、すべての収束が止まり、failover もできません。`parameters` から `off` に戻す時は、適用の前に、置き換える前の script へ戻します（`infra/terraform/demo/README.md` の「PAY.JP test mode」）。
 - 値が `payjp` の時は、public key と switch の 2 つが必須で、形式（`pk_test_`、`true|false`）が違えば deploy しません。live key は受け付けません。
-- standby の API container は、作成時の設定を持ち続けます。container の再起動や、同じ image での boot では runtime parameter を読み直しません。収束の判定が image だけを比べるためです（#196、PAY.JP の有効化前に修正）。drain や戻しの後は、container の作成時刻と parameter の `LastModifiedDate` で反映を確認します。
+- standby は、同じ image でも設定が変われば API container を作り直します（#196）。詳しくは「設定 digest による収束判定」を参照してください。
 
 ## Secret boundary
 
@@ -145,6 +146,22 @@ host port、public port、volumeは使用しません。`restart=unless-stopped`
 
 candidate検証後にだけ既存APIを停止します。最終APIの起動またはreadinessが失敗した場合、失敗containerを削除し、退避した旧containerを元の名前に戻して起動します。成功後は旧containerを削除します。より古いimageへ戻す手動rollbackも、同じscriptへ承認済みの過去Git SHA `IMAGE_REF`を渡して行います。
 
+### 設定 digest による収束判定（#196）
+
+env file は secret を含まない行（`public_runtime_environment`: profile、DB の host / port / name / username、Valkey、CORS、OpenAPI、PAY.JP の provider / mode / public key / 新規決済 switch）と、secret の行（`secret_runtime_environment`: DB password、JWT secret、PAY.JP secret key、webhook token）に分かれています。前者の SHA-256 を candidate と最終 API container の label `ec-portfolio.config-digest` に付けます。secret は digest に含めないため、label から secret は分からず、secret だけの rotation では standby を作り直しません。
+
+`deploy-api-from-ssm.sh` は、desired image の解決後に runtime parameter を読み、`deploy-api.sh --print-config-digest` で現在の設定の digest を得てから収束を判定します。このモードは同じ入力検証だけを行い、AWS・Docker を呼ばず、root も不要です。
+
+| 状態 | 動作 |
+| --- | --- |
+| image も digest も一致し、running かつ ready | no-op（last known good の reconcile は従来どおり） |
+| image は一致し、digest が違う | 同じ image で再 deploy（candidate 検証 → 置き換え、失敗時は旧 container を復元し last known good は変えない） |
+| image は一致し、label がない（#196 以前の container）・形式が違う | 同上。導入後の最初の収束で一度だけ作り直す |
+| image も digest も一致し、停止中または not ready | 従来どおり fail-closed（再 deploy しない） |
+| runtime parameter が読めない、digest が計算できない | fail-closed。container を見る前に止まる（#196 以前は image が一致すれば読まずに no-op） |
+
+新しい非 secret の設定（Cognito の設定など）は `public_runtime_environment` に加えます。そうすれば、その変更も同じ image の standby に届きます。`deploy-api-payjp.test.sh` は env file がこの 2 つの関数だけから書かれること、secret の key が 4 つだけであることを確認します。
+
 ### signal終了時のrollback（Phase 5F-3b-0）
 
 上記の rollback は EXIT trap の中にあり、終了 status が 0 以外のときだけ実行されます。bash は trap されていない SIGTERM で終了するときも EXIT trap を実行しますが、そこで観測される status は `0` です。そのため signal handler が無いと、**rollback がちょうど必要な場面で飛ばされます**。
@@ -185,6 +202,8 @@ CONVERGED_READINESS_INTERVAL_SECONDS=5
 ```
 
 CIから実行するwrapperにはこの環境変数を注入しません。したがってwrapper defaultの`3回 / 2秒`は変わらず、boot時だけ`36回 / 5秒`になります。同時deploymentを待たずに失敗させる既存のnon-blocking `flock`も維持します。
+
+boot 時の収束も設定 digest を比べます（#196）。停止中に設定が変わった standby は、起動時に同じ image で一度 deploy してから ready になります。その分、通常の deploy（candidate 検証と置き換え）1 回分の時間がかかります。`TimeoutStartSec=20min` と od-readiness の「この boot で収束が成功したこと」の確認は変わりません。
 
 ### timeout / signal contract
 

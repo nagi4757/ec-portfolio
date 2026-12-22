@@ -32,8 +32,18 @@ readonly READINESS_CURL_MAX_TIME_SECONDS=3
 # configured budget too.
 readonly API_STOP_GRACE_SECONDS=30
 
+# The label holding the SHA-256 of the container's non-secret settings
+# (public_runtime_environment). deploy-api-from-ssm.sh compares it with the
+# digest of the settings it is about to deploy, so a settings change at the
+# same image SHA is deployed instead of being taken for converged (#196).
+readonly CONFIG_DIGEST_LABEL="ec-portfolio.config-digest"
+# Prints that digest for the settings in the environment and exits: no AWS or
+# Docker call, no secret read, no root needed.
+readonly PRINT_CONFIG_DIGEST_OPTION="--print-config-digest"
+
 runtime_directory=""
 runtime_environment_file=""
+config_digest=""
 db_password_value=""
 jwt_secret_value=""
 payjp_secret_key_value=""
@@ -150,15 +160,13 @@ validate_payment_inputs() {
         fail "PAYJP_NEW_CHECKOUTS_ENABLED must be true or false."
 }
 
-validate_inputs() {
+# The non-secret settings, shared by a deployment and the digest-only mode, so
+# the digest is always taken over settings a deployment would accept.
+validate_configuration_inputs() {
     local variable_name
     local db_port_number
-    local image_pattern
 
-    (( $# == 0 )) || fail "Secrets and deployment values must be provided through the documented environment variables."
-    (( EUID == 0 )) || fail "Run as root with sudo --preserve-env for the required non-secret inputs."
-
-    for variable_name in IMAGE_REF DB_HOST DB_PORT DB_NAME DB_USERNAME APP_CORS_ALLOWED_ORIGINS; do
+    for variable_name in DB_HOST DB_PORT DB_NAME DB_USERNAME APP_CORS_ALLOWED_ORIGINS; do
         require_environment "$variable_name"
         validate_env_file_value "$variable_name" "${!variable_name}"
     done
@@ -168,6 +176,17 @@ validate_inputs() {
     [[ "$DB_PORT" =~ ^[0-9]{1,5}$ ]] || fail "DB_PORT must be a numeric TCP port."
     db_port_number=$((10#$DB_PORT))
     (( db_port_number >= 1 && db_port_number <= 65535 )) || fail "DB_PORT must be between 1 and 65535."
+}
+
+validate_inputs() {
+    local image_pattern
+
+    (( $# == 0 )) || fail "Secrets and deployment values must be provided through the documented environment variables."
+    (( EUID == 0 )) || fail "Run as root with sudo --preserve-env for the required non-secret inputs."
+
+    require_environment IMAGE_REF
+    validate_env_file_value IMAGE_REF "$IMAGE_REF"
+    validate_configuration_inputs
 
     image_pattern='^([0-9]{12}[.]dkr[.]ecr[.]([a-z0-9-]+)[.]amazonaws[.]com)/ec-portfolio-demo-api:([0-9a-f]{40})$'
     [[ "$IMAGE_REF" != *:latest ]] || fail "IMAGE_REF must never use the latest tag."
@@ -183,7 +202,7 @@ validate_prerequisites() {
     local command_name
     local network_contract
 
-    for command_name in aws curl docker grep mktemp rm; do
+    for command_name in aws curl docker grep mktemp rm sha256sum; do
         require_command "$command_name"
     done
 
@@ -348,17 +367,63 @@ load_payjp_secrets() {
         fail "The PAY.JP webhook token parameter does not hold a usable webhook token."
 }
 
-# The env file lines of PAY.JP test mode, or nothing for the mock provider.
-payjp_runtime_environment() {
+# The non-secret env file lines of PAY.JP test mode, or nothing for the mock
+# provider.
+payjp_public_runtime_environment() {
     [[ "${PAYMENT_PROVIDER-}" == "payjp" ]] || return 0
     printf '%s\n' \
         'APP_PAYMENT_PROVIDER=payjp' \
         'APP_PAYMENT_PAYJP_MODE=test' \
         'APP_PAYMENT_PAYJP_DEMOTESTENABLED=true' \
         "APP_PAYMENT_PAYJP_PUBLICKEY=$PAYJP_PUBLIC_KEY" \
-        "APP_PAYMENT_PAYJP_NEWCHECKOUTSENABLED=$PAYJP_NEW_CHECKOUTS_ENABLED" \
+        "APP_PAYMENT_PAYJP_NEWCHECKOUTSENABLED=$PAYJP_NEW_CHECKOUTS_ENABLED"
+}
+
+# The two PAY.JP secrets as env file lines, or nothing for the mock provider.
+payjp_secret_runtime_environment() {
+    [[ "${PAYMENT_PROVIDER-}" == "payjp" ]] || return 0
+    printf '%s\n' \
         "APP_PAYMENT_PAYJP_SECRETKEY=$payjp_secret_key_value" \
         "APP_PAYMENT_PAYJP_WEBHOOKTOKEN=$payjp_webhook_token_value"
+}
+
+# Every env file line that holds no secret. Their digest labels the container
+# (CONFIG_DIGEST_LABEL), so a setting added here is one whose change redeploys
+# the standby at the same image. A new setting that is not a secret belongs
+# here, not in secret_runtime_environment.
+public_runtime_environment() {
+    printf '%s\n' \
+        'SPRING_PROFILES_ACTIVE=demo' \
+        "DB_HOST=$DB_HOST" \
+        "DB_PORT=$DB_PORT" \
+        "DB_NAME=$DB_NAME" \
+        "DB_USERNAME=$DB_USERNAME" \
+        'REDIS_HOST=valkey' \
+        'REDIS_PORT=6379' \
+        "APP_CORS_ALLOWED_ORIGINS=$APP_CORS_ALLOWED_ORIGINS" \
+        'APP_OPENAPI_ENABLED=false'
+    payjp_public_runtime_environment
+}
+
+# The env file lines that hold a secret. They are never part of the digest, so
+# the label carries nothing derived from a secret, and a rotated secret alone
+# does not redeploy the standby.
+secret_runtime_environment() {
+    printf '%s\n' \
+        "DB_PASSWORD=$db_password_value" \
+        "APP_AUTH_JWT_SECRET=$jwt_secret_value"
+    payjp_secret_runtime_environment
+}
+
+# The SHA-256 of the non-secret settings, as 64 lowercase hex characters.
+compute_config_digest() {
+    local digest
+
+    digest="$(public_runtime_environment | sha256sum)" ||
+        fail "Unable to compute the configuration digest."
+    digest="${digest%% *}"
+    [[ "$digest" =~ ^[0-9a-f]{64}$ ]] || fail "The configuration digest is malformed."
+    printf '%s' "$digest"
 }
 
 write_runtime_environment() {
@@ -366,19 +431,11 @@ write_runtime_environment() {
     runtime_directory="$(mktemp -d /run/ec-portfolio-demo-deploy.XXXXXX)"
     runtime_environment_file="$runtime_directory/api-runtime.env"
 
-    printf '%s\n' \
-        'SPRING_PROFILES_ACTIVE=demo' \
-        "DB_HOST=$DB_HOST" \
-        "DB_PORT=$DB_PORT" \
-        "DB_NAME=$DB_NAME" \
-        "DB_USERNAME=$DB_USERNAME" \
-        "DB_PASSWORD=$db_password_value" \
-        'REDIS_HOST=valkey' \
-        'REDIS_PORT=6379' \
-        "APP_AUTH_JWT_SECRET=$jwt_secret_value" \
-        "APP_CORS_ALLOWED_ORIGINS=$APP_CORS_ALLOWED_ORIGINS" \
-        'APP_OPENAPI_ENABLED=false' >"$runtime_environment_file"
-    payjp_runtime_environment >>"$runtime_environment_file"
+    {
+        public_runtime_environment
+        secret_runtime_environment
+    } >"$runtime_environment_file"
+    config_digest="$(compute_config_digest)"
 }
 
 readiness_response_is_up() {
@@ -436,6 +493,7 @@ run_api_candidate() {
         --env-file "$runtime_environment_file" \
         --label ec-portfolio.runtime=demo \
         --label ec-portfolio.role=api-candidate \
+        --label "$CONFIG_DIGEST_LABEL=$config_digest" \
         "$IMAGE_REF" >/dev/null
 
     if ! wait_for_candidate_readiness; then
@@ -464,6 +522,7 @@ replace_api_container() {
         --env-file "$runtime_environment_file" \
         --label ec-portfolio.runtime=demo \
         --label ec-portfolio.role=api \
+        --label "$CONFIG_DIGEST_LABEL=$config_digest" \
         "$IMAGE_REF" >/dev/null
 
     if ! wait_for_host_readiness; then
@@ -477,7 +536,22 @@ replace_api_container() {
     replacement_started="false"
 }
 
+# The digest-only mode. The traps are cleared first: there is nothing to clean up,
+# and cleanup() would otherwise call Docker on the way out.
+print_config_digest() {
+    trap - EXIT TERM INT
+    require_command sha256sum
+    validate_configuration_inputs
+    compute_config_digest
+    printf '\n'
+}
+
 main() {
+    if (( $# == 1 )) && [[ "$1" == "$PRINT_CONFIG_DIGEST_OPTION" ]]; then
+        print_config_digest
+        return 0
+    fi
+
     validate_inputs "$@"
     validate_prerequisites
     login_and_pull_api_image

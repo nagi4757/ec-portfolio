@@ -2856,13 +2856,18 @@ returns against the built one.
    on all five; delete only on `payjp-public-key` and
    `payjp-new-checkouts-enabled` (see "Drain and back"). Then the Plan role's
    tag read of the same names.
-2. Install the reviewed `deploy-api-from-ssm.sh` and `deploy-api.sh` on the
-   On-Demand standby (no CI job delivers them), so a failover after step 5
-   serves the same setting.
-3. `payjp_demo_stage=parameters`. `payjp-plan-gate.py` must PASS with
+2. `payjp_demo_stage=parameters`. `payjp-plan-gate.py` must PASS with
    `add 3 / change 3 / destroy 0`.
+3. Install the reviewed `deploy-api-from-ssm.sh` and `deploy-api.sh` on the
+   On-Demand standby (no CI job delivers them), so a failover after step 5
+   serves the same setting. **Only after step 2 is applied and its convergence
+   plan shows `No changes`**: they stop when they cannot read
+   `payment-provider` (#217), so installed earlier they stop every convergence
+   of the standby, and it can take no failover. Keep the scripts they replace
+   for the way back to `off`. Then check one convergence: it logs `The Demo
+   uses the mock payment provider.` and succeeds.
 4. PAY.JP dashboard (test mode): the webhook URL
-   `https://api.yoonec.dev/api/webhooks/payjp`; its token goes into step 3's
+   `https://api.yoonec.dev/api/webhooks/payjp`; its token goes into step 2's
    variable (raise `payjp_webhook_token_version` when it changes).
 5. `payjp_demo_stage=on` with `payjp_public_key`. The gate must PASS with
    `add 3 / change 4 / destroy 1`: the standby's two PAY.JP settings and a new
@@ -2870,8 +2875,9 @@ returns against the built one.
    two host role policies and the service changed. The service waits for the
    standby's parameters and policies (`depends_on`), so an apply that stops
    half-way does not turn PAY.JP on for the Spot task alone. The standby takes
-   the setting only with a new API container: a restart, or a boot with the
-   same image, keeps the old one (#196, fixed before this step).
+   the setting at its next convergence: `deploy-api-from-ssm.sh` compares the
+   settings digest of its API container and replaces the container at the same
+   image when it differs (#196).
 6. The store build: a reviewed PR that sets the two literals of the "Build
    Store for production" step in `ci.yml` (`VITE_PAYJP_DEMO_TEST_ENABLED:
    'true'` and the `pk_test_` public key) and the expectation in
@@ -2903,7 +2909,8 @@ returns against the built one.
     it deletes those two and sets `payment-provider` to `mock` (#217).
   - `parameters -> off` deletes the two secrets and `payment-provider`, which
     the Apply role may not do. It is an administrator's separate operation,
-    approved on its own.
+    approved on its own. Before its apply, the standby gets back the scripts it
+    had before step 3: the current ones stop without `payment-provider`.
 
 ### Checks
 
@@ -2946,18 +2953,20 @@ returns against the built one.
   provider-local plan of the same arguments). The first real plan of each step
   goes through the gate before anything is applied; a refusal is a stop, not
   an edit to the gate.
-- The standby reads "no provider parameter" and "no permission to read it"
-  as the mock provider, so that stage `off` needs no new grant. If the host
-  role lost that grant while PAY.JP is on, a standby would serve the mock and
-  log that PAY.JP is not configured; check that line after a failover.
+- The standby never takes an unreadable `payment-provider` for the mock (#217):
+  with the parameter missing, the grant lost or the read throttled, its
+  convergence fails, its API container and the last known good image stay as
+  they are, and od-readiness refuses it. The cost: if the Spot host is gone at
+  that moment, the Demo is down until the parameter or the grant is back,
+  instead of serving the mock.
 - The delete limit of step 1 is not a guard against a wrong plan: a refused
   delete stops the apply after other changes of the same plan may already be
   made. The gate and the reviewed stage are.
-- From step 3 on, every plan and apply of this root needs the applied
+- From step 2 on, every plan and apply of this root needs the applied
   `payjp_demo_stage` and the two secrets, not only the PAY.JP steps: the cold
   standby, bundle and convergence plans too. The secret variables refuse to be
   unset while the stage is not `off`, and a plan left at the default `off`
-  deletes what the stage created. Update every local wrapper before step 3.
+  deletes what the stage created. Update every local wrapper before step 2.
 
 ## Local validation
 

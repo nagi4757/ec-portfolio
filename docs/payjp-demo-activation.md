@@ -45,9 +45,11 @@ All must hold before step 1 of section 5. Any one missing is a stop.
   open them.
 - #193 is resolved: a drain can finish even with flows left at
   `requires_payment_method` and attempts never sent.
-- #196 is fixed: the On-Demand standby replaces its API container when the
-  runtime settings differ, not only when the image does, so a failover serves
-  the current stage and drain setting.
+- #196 and #217 are fixed: the On-Demand standby replaces its API container
+  when the runtime settings differ, not only when the image does, so a failover
+  serves the current stage and drain setting; and it stops when it cannot read
+  the payment provider, instead of taking that for the mock. The fixed scripts
+  are installed in step 4 of section 5, never earlier.
 - #195 is fixed: the store's PAY.JP switch reaches a Demo build through a
   reviewed change that starts the store release, and the API refuses a
   checkout whose payment method does not match the provider before it
@@ -246,7 +248,7 @@ Each numbered step is approved and checked on its own.
 2. Access: allow the five parameter names, each by its exact ARN: the two
    SecureStrings (`payjp/secret-key`, `payjp/webhook-token`) and the standby's
    provider (`runtime/payment-provider`) of step 3, and the standby's two
-   PAY.JP settings of step 5 (`runtime/payjp-public-key`,
+   PAY.JP settings of step 6 (`runtime/payjp-public-key`,
    `runtime/payjp-new-checkouts-enabled`).
    - Apply role: `ssm:PutParameter`, `ssm:GetParameter`,
      `ssm:AddTagsToResource` and `ssm:ListTagsForResource` on all five.
@@ -261,23 +263,28 @@ Each numbered step is approved and checked on its own.
    and its read grant (#217). Expected: 3 to add, 3 to change (two role
    policies and the origin request policy), 0 to destroy. Stop on anything
    else.
-4. PAY.JP dashboard (test mode): set the webhook URL
+4. Standby scripts: install the reviewed `deploy-api-from-ssm.sh` and
+   `deploy-api.sh` on the On-Demand standby (section 9), only after step 3 is
+   applied and its convergence plan shows `No changes`. They need the provider
+   parameter and its read grant: installed earlier, they stop every convergence
+   of the standby, and it can take no failover. Keep the scripts they replace
+   (section 9, going back to `off`). Then check one convergence: it logs `The
+   Demo uses the mock payment provider.` and succeeds.
+5. PAY.JP dashboard (test mode): set the webhook URL
    `https://<API custom domain>/api/webhooks/payjp` and copy its token into the
    parameter (step 3's variable).
-5. Demo, plan B: the task definition's `secrets` and `environment` with the
+6. Demo, plan B, only after step 4, so a failover after the apply serves the
+   same setting: the task definition's `secrets` and `environment` with the
    switch on, the standby's provider set to `payjp`, its two PAY.JP settings,
    and the host role's grants for them and the two secrets. Expected: 3 to add
    (the two settings and a new task definition revision), 4 to change (the
    provider, two host role policies and the service update the existing deploy
    flow already performs), 1 to destroy (the old revision). Stop on anything
    else. The service waits for the standby's settings and grants, so an apply
-   that stops half-way does not turn PAY.JP on for the Spot task alone. Before
-   this plan is applied,
-   the reviewed deploy scripts are installed on the standby (section 9), so a
-   failover after the apply serves the same setting.
-6. Store build with the two public `VITE_*` values, through the existing
+   that stops half-way does not turn PAY.JP on for the Spot task alone.
+7. Store build with the two public `VITE_*` values, through the existing
    frontend workflow and its `demo-frontend` approval.
-7. Real-webhook E2E (section 8).
+8. Real-webhook E2E (section 8).
 
 ## 6. Falling back to the mock
 
@@ -293,7 +300,9 @@ So the fallback is in two steps (#170):
 1. **Drain.** Set `APP_PAYMENT_PAYJP_NEWCHECKOUTSENABLED=false` in the task
    definition's `environment` and in the standby's runtime parameter (a
    reviewed plan: a new revision and the parameter, nothing else). The
-   standby takes the setting only with a new API container (step 2, #196).
+   standby takes the setting at its next convergence: the boot convergence
+   or a deployment run compares the settings digest of its API container and
+   replaces the container when it differs (#196).
    - A checkout with a new key gets 503 `NEW_PAYMENTS_SUSPENDED` before
      anything is reserved; the store says payments are paused. A checkout whose
      key is stored continues its own order.
@@ -322,14 +331,15 @@ So the fallback is in two steps (#170):
        keeps the setting. Nothing may register or pin an older revision while
        draining.
      - The On-Demand standby runs the host deploy path, not the task. Its API
-       container keeps the environment it was created with: a restart, or a
-       boot with the same image, does not read the runtime parameters again,
-       because `deploy-api-from-ssm.sh` compares the image only (#196, to be
-       fixed before activation). The standby counts as drained when its API
-       container was created after the runtime parameter was changed
-       (container creation time against the parameter's `LastModifiedDate`).
-       A stopped standby whose container is older serves the old setting
-       whenever it starts.
+       container carries the digest of the settings it was created with
+       (label `ec-portfolio.config-digest`, #196). `deploy-api-from-ssm.sh`
+       reads the runtime parameters at every convergence, boot included, and
+       replaces a container whose digest differs, so a stopped standby takes
+       the drained setting when it starts, before od-readiness accepts it.
+       The standby counts as drained when its API container was created after
+       the runtime parameter was changed (container creation time against the
+       parameter's `LastModifiedDate`), or, while it is stopped, at its next
+       boot convergence.
    - **Then the counts.** The latest drain line of every serving task is
      `PAY.JP drain: no open payment or refund attempt is left`, logged at least
      one reconcile interval (60 s) after the last task of an older revision
@@ -505,7 +515,9 @@ standby's public key and new-checkout switch (#216):
   it deletes those two and sets `runtime/payment-provider` to `mock` (#217).
 - `parameters` -> `off` deletes the two secrets and `runtime/payment-provider`,
   which the Apply role may not do. It is an administrator's separate
-  operation, approved on its own.
+  operation, approved on its own. Before its apply, the standby gets back the
+  scripts it had before step 4 of section 5: the current ones stop without the
+  provider parameter.
 
 Outside the Demo root:
 
@@ -520,11 +532,15 @@ Outside the Demo root:
   in a reviewed PR only after stage `on`. A change of `ci.yml` starts the store
   release, and the backend release as well (a Publish wait with no API change)
   (#195).
-- Runtime scripts: `deploy-api-from-ssm.sh` reads and validates the three
-  runtime parameters; `deploy-api.sh` reads the two secrets with the host role
-  and adds the variables to the env file. No CI job delivers these scripts to
-  the standby; installing them on the host is its own reviewed operation,
-  before stage `on` is applied.
+- Runtime scripts: `deploy-api-from-ssm.sh` reads and validates the runtime
+  parameters; `deploy-api.sh` reads the two secrets with the host role and adds
+  the variables to the env file. A provider that is missing, that the host role
+  may not read, or that is neither `mock` nor `payjp` stops the run: the API
+  container and the last known good image stay as they are, and od-readiness
+  refuses the standby (#217). No CI job delivers these scripts to the standby;
+  installing them on the host is its own reviewed operation, after stage
+  `parameters` is applied and converged and before stage `on` (section 5,
+  step 4).
 
 ## 10. Cost
 
