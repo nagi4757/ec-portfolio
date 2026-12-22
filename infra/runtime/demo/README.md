@@ -101,6 +101,7 @@ PAY.JP を使う時だけ、次の 3 つも渡します。`deploy-api-from-ssm.s
 | `PAYJP_NEW_CHECKOUTS_ENABLED` | `true` または `false`（drain）。`payjp` の時だけ必須 |
 
 - `/ec-portfolio/demo/runtime/payment-provider` が存在しない（`ParameterNotFound`）、または host role に読む権限がない（`AccessDeniedException`）時は、PAY.JP は設定されていないものとして mock provider のまま deploy します（log: `PAY.JP is not configured for the Demo; the API keeps the mock provider.`）。それ以外の読み取り失敗（throttling など）は fail-closed で deploy しません。
+- 値が `mock` の時も mock provider のまま deploy します（log: `The Demo uses the mock payment provider.`）。`deploy-api.sh` に渡す値は、設定されていない時と同じ空です。`mock` と `payjp` 以外の値では deploy しません。
 - 値が `payjp` の時は、public key と switch の 2 つが必須で、形式（`pk_test_`、`true|false`）が違えば deploy しません。live key は受け付けません。
 - standby の API container は、作成時の設定を持ち続けます。container の再起動や、同じ image での boot では runtime parameter を読み直しません。収束の判定が image だけを比べるためです（#196、PAY.JP の有効化前に修正）。drain や戻しの後は、container の作成時刻と parameter の `LastModifiedDate` で反映を確認します。
 

@@ -660,6 +660,21 @@ for absent in denied missing; do
     assert_absent "$calls" "payjp-public-key" "PAY.JP off ($absent) reads no other PAY.JP parameter."
 done
 
+# An explicit mock deploys as off does: the deployment script gets the same
+# empty values, and no other PAY.JP parameter is read.
+output="$(run_wrapper MOCK_PAYMENT_PROVIDER=mock 2>&1)" || fail "The provider mock must deploy."
+assert_contains "$output" "The Demo uses the mock payment provider." "The provider mock must be reported."
+assert_absent "$output" "PAY.JP is not configured" "The provider mock is a setting, not a missing one."
+deploy_env="$(cat "$work_directory/deploy-env.log")"
+assert_contains "$deploy_env" "PAYMENT_PROVIDER=
+" "The provider mock passes an empty provider."
+assert_contains "$deploy_env" "PAYJP_PUBLIC_KEY=
+" "The provider mock passes no public key."
+calls="$(cat "$work_directory/calls.log")"
+assert_absent "$calls" "payjp-" "The provider mock reads no other PAY.JP parameter."
+assert_count "$calls" "deploy-api" 1 "The provider mock must deploy once."
+assert_count "$calls" "put-parameter" 1 "The provider mock must record the release once."
+
 # On: the provider, the public key and the switch reach the deployment script.
 output="$(run_wrapper MOCK_PAYMENT_PROVIDER=payjp MOCK_PAYJP_PUBLIC_KEY=pk_test_0123456789abcdef \
     MOCK_PAYJP_NEW_CHECKOUTS=false 2>&1)" || fail "PAY.JP on must deploy."
@@ -676,7 +691,9 @@ assert_absent "$calls" "payjp/webhook-token" "The wrapper must never read the PA
 # Anything else stops before the deployment, and never prints a key.
 for case_values in \
     "throttled|pk_test_0123456789abcdef|true|Unable to read /ec-portfolio/demo/runtime/payment-provider" \
-    "stripe|pk_test_0123456789abcdef|true|must be payjp when it exists" \
+    "stripe|pk_test_0123456789abcdef|true|must be mock or payjp when it exists" \
+    "MOCK|pk_test_0123456789abcdef|true|must be mock or payjp when it exists" \
+    "mock payjp|pk_test_0123456789abcdef|true|must be mock or payjp when it exists" \
     "payjp|pk_live_0123456789abcdef|true|The PAY.JP public key does not match" \
     "payjp|sk_test_0123456789abcdef|true|The PAY.JP public key does not match" \
     "payjp||true|payjp-public-key returned no value" \
