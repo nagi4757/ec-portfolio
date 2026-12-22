@@ -2848,10 +2848,14 @@ returns against the built one.
 
 ### Steps, each approved and applied on its own
 
-1. Access: the Apply role's grants for the five parameter names. The Apply
-   inline policy has no room, so this is a customer managed policy, the 20th
-   of the 20 the "Managed policies per role" quota allows (see "Remaining
-   limits" below). Then the Plan role's tag read of the same names.
+1. Access (#216): the Apply role's grants for the five parameter names, as a
+   new version of its existing customer managed policy
+   `ECPortfolioTerraformApplyPhase5F2a`, written by an administrator. The
+   inline policy has no room, and a new policy would take the last of the 20
+   the "Managed policies per role" quota allows. Create, read, update and tag
+   on all five; delete only on `payjp-public-key` and
+   `payjp-new-checkouts-enabled` (see "Drain and back"). Then the Plan role's
+   tag read of the same names.
 2. Install the reviewed `deploy-api-from-ssm.sh` and `deploy-api.sh` on the
    On-Demand standby (no CI job delivers them), so a failover after step 5
    serves the same setting.
@@ -2891,6 +2895,14 @@ returns against the built one.
   `add 1 / change 3 / destroy 4`), then `parameters -> off` (gate:
   `add 0 / change 2 / destroy 2`). The gate refuses `off -> on` and
   `on -> off` in one plan.
+- **Who may delete**: the Apply role may delete only the standby's public key
+  and new-checkout switch (#216).
+  - `on -> parameters` ends the fallback to the mock and is within that grant
+    once `payment-provider` stays at stage `parameters` as an explicit `mock`
+    (#217). Until then this step also deletes `payment-provider` and would
+    stop with AccessDenied, so #217 comes before stage `on`.
+  - `parameters -> off` deletes the two secrets, which the Apply role may not
+    do. It is an administrator's separate operation, approved on its own.
 
 ### Checks
 
@@ -2922,8 +2934,9 @@ returns against the built one.
   as the mock provider, so that stage `off` needs no new grant. If the host
   role lost that grant while PAY.JP is on, a standby would serve the mock and
   log that PAY.JP is not configured; check that line after a failover.
-- Step 1 takes the last customer managed policy slot of the Apply role. It
-  needs its own decision before the Access change is written.
+- The delete limit of step 1 is not a guard against a wrong plan: a refused
+  delete stops the apply after other changes of the same plan may already be
+  made. The gate and the reviewed stage are.
 - From step 3 on, every plan and apply of this root needs the applied
   `payjp_demo_stage` and the two secrets, not only the PAY.JP steps: the cold
   standby, bundle and convergence plans too. The secret variables refuse to be
