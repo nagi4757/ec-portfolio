@@ -1026,6 +1026,7 @@ No state machine is started by hand and no rehearsal runs after this apply. The 
   - #204 (P3-c7) adds 57 mutants (15 checks, 42 scope) and records them in the same change: 981 records, the 924 above unchanged and none missing. A full local run with the new record killed all 981 by their recorded killer alone.
   - #208 (P3-c9) adds 56 mutants (17 checks, 39 scope) and records them in the same change: 1037 records, the 981 above unchanged and none missing. A full local run with the new record killed all 1037 by their recorded killer alone.
   - #213 (the database's patch version) adds 11 mutants (1 check, 10 scope) and records them in the same change: 1048 records, the 1037 above unchanged and none missing. The local run that recorded them killed all 1048: the 1037 by their recorded killer alone, the 11 new ones by the whole suite.
+  - P3-c8 (#205, #213, #214, #220, #222) adds 76 mutants (20 checks, 56 scope) and records them in the same change: 1124 records, the 1048 above unchanged and none missing.
   - `scripts/cold-standby-plan-gate.scope.sh` skips the mutants for a change whose every path is known not to be read by the gate or its suite. The Demo files it skips are listed one by one, so a new Demo file is unknown. Gate paths, unknown paths, schedules and manual runs run all of them. `scope.test.sh` checks the scope's gate list against what the exporter, the gate and the suite read (`scope.references.py`).
 
 ### Open points
@@ -2762,7 +2763,7 @@ no record. An operator's input with `expectedHolder` is accepted by the previous
 ## Phase 6C-5c P3-c8: failure counts, a duplicate prepare, a database upgrade and the stops of the On-Demand host (#205, #214, #213, #220, #222)
 
 **Not applied.** After P3-c9 (#208) is applied and converged. Five changes of `day-open` and `od-standby` in one apply,
-because they change the same two definitions. The plan gate has no mode for this change yet (below).
+because they change the same two definitions. The plan gate mode is `p3c8` (below).
 
 ### The change (`runtime-asl-build.py`)
 
@@ -2855,15 +2856,53 @@ Plan: 0 to add, 2 to change, 0 to destroy.
 
 `aws_sfn_state_machine.runtime["day_open"]` and `["od_standby"]`, in place, in `definition` only.
 
-### Plan gate
+### Plan gate (`p3c8`)
 
-No mode accepts this plan yet. A `p3c8` mode, on the state P3-c9 leaves, is a separate change and is needed before a saved plan.
-`cold-standby-plan-test.py` pins the reviewed definitions, so its cases for `day_open` and `od_standby` fail on this change until
-that mode is added. The states it has to require:
+```bash
+scripts/cold-standby-plan-gate.sh p3c8 "$PRIVATE_DIR/p3c8.tfplan" "$PRIVATE_DIR/p3c8.plan.json" <sha256 of the 12-digit account id> <desired image SHA>@<its version>
+scripts/cold-standby-plan-gate.sh verify "$PRIVATE_DIR/p3c8.tfplan" <saved_plan_sha256> <source_commit>
+```
 
-- `day_open`: `RdsAvailable`, `AttestSpot` and `RefreshReadyAttest` changed;
-- `od_standby`: `ReadGateMode`, `GatePeerChoice`, `ReadStopMode` and `StopModeChoice` added; `PrepareGate`, `AttestFailback`, `ActionChoice`, `PathChoice` and
-  `PlannedHolderChoice` changed.
+The mode accepts only the following plan, and the other modes are unchanged:
+
+- exactly two in-place updates, `aws_sfn_state_machine.runtime["day_open"]` and `["od_standby"]`, each in `definition` only; one of them
+  alone is refused;
+- each new definition is the reviewed source. `day_open`: `AttestSpot`, `RdsAvailable` and `RefreshReadyAttest` changed, nothing added.
+  `od_standby`: exactly `ReadGateMode`, `GatePeerChoice`, `ReadStopMode` and `StopModeChoice` added, and `ActionChoice`, `AttestFailback`, `PathChoice`, `PlannedHolderChoice`
+  and `PrepareGate` changed. No state removed;
+- each stored definition is the one P3-c9 left: the reviewed source with those changes undone. `day_open` is the definition every step
+  since P3-c1 kept. A plan that would apply P3-c9 and this change together is refused;
+- the new content, as the gate itself reads it: each Spot attestation is the `ready#` of its target and then the reset of that instance's
+  count in the same table; the five database statuses inside the bounds that were there; the new branch of `PrepareGate` is its last one
+  and equals the peer branch for the two modes before a prepare; `ReadGateMode` and `ReadStopMode` equal `ReadPeerMode` but for the
+  variable and the next state, and `GatePeerChoice` equals `PeerPrepareChoice` but for the variables; the stop input, the branches of
+  `PathChoice` to a stop and to the address read in their order (the supervision's stop first), the modes in which a requested stop goes
+  on, ends or is refused, and the choice on the second address read, written out in the gate, with the On-Demand host `PrepareGate` names;
+- the other three machines are the reviewed ones already; every other resource and output no-op, and no drift beyond the allow-list,
+  with the read-back argument of `p3c1`.
+
+The tests pin the digests of the fixture rendering: the stored definitions `c4dc6e6e…` (`day_open`) and P3-c9's `8144664e…` (`od_standby`),
+the new ones `d1f8ff49…` and `8a97dab9…`. `p3c9` reads states this change edits, so its own cases are judged on the source before this
+change, and `p3c9` refuses a plan made from a source that has it.
+
+`cold-standby-plan-test.py`: 360 tests (346 with the patch rule of #213; 14 new in `P3c8Tests`). Gate mutation: 1124 mutants (1048 with it), 539 checks
+and 585 scope, all killed.
+
+Drift, judged by the shared rules (`drift_check` and `p3c1_desired`); the mode adds none of its own:
+
+| Address and fields | `p3c8` |
+| --- | --- |
+| Spot and measurement backstops `start_time` | accepted: the next occurrence only |
+| `aws_eip.ec2_origin` association, `aws_instance.demo` state and public address | accepted: the listed fields only |
+| `aws_db_instance.demo` `status`, `latest_restorable_time` | accepted |
+| `aws_ssm_parameter.deploy_desired_image_sha` `version` (#183) | accepted: the same SHA written again, read back right before the plan |
+| Spot group `desired_capacity`, `aws_ecs_service.api` `desired_count` | refused without `--runtime-posture`: the plan is made in daytime with the Spot serving |
+| `aws_db_instance.demo` `engine_version_actual` | accepted: a higher patch of 10.11 only ("Plan gate: the database's patch version" below), so the upgrade may come before or after this apply |
+| Measurement group, template and roles, null to empty or the first `inline_policy` | cannot appear: the applies since then stored them |
+| A role's `inline_policy`, the alert topic's `policy` after a grant changed | cannot appear: the step before this one (P3-c9) changes a definition only. After a step that changes a role's policy (the PAY.JP stages) it would appear, and this mode refuses it |
+
+A change of another state of these machines, or of another machine, needs the lists, the content checks and the anchors of this mode
+changed with it: the mode accepts exactly the states above.
 
 ### Not verified
 
@@ -3137,7 +3176,7 @@ Every mode now accepts that drift of `aws_db_instance.demo` under one rule (`DAT
 
 The gate changes no plan and upgrades nothing; the next apply stores the new version with every other refreshed value. That a real upgrade moves only this field was read in the provider's source, not observed: if another field moves with it, the gate refuses the plan and the field is reviewed then.
 
-Tests: `DatabasePatchTests` in `scripts/cold-standby-plan-test.py` (6 tests), with `p3c9` and `cognito` as the modes still ahead. Mutants: the check, and 10 for the rule, the direction, the number, the family on each side and the shape of the version.
+Tests: `DatabasePatchTests` in `scripts/cold-standby-plan-test.py` (6 tests), with `p3c9`, `p3c8` and `cognito` as the modes still ahead. Mutants: the check, and 10 for the rule, the direction, the number, the family on each side and the shape of the version.
 
 ## Local validation
 
