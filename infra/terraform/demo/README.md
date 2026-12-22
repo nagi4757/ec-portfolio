@@ -1024,6 +1024,7 @@ No state machine is started by hand and no rehearsal runs after this apply. The 
   - #200 (the `spot-bundle` measurement contract) adds 35 mutants and records them in the same change: 861 records, the 827 above less the old record of one renamed scope mutation plus the 35 new ones. The times above are for the 827.
   - #203 (P3-c6) adds 63 mutants (17 checks, 46 scope) and records them in the same change: 924 records, the 861 above unchanged and none missing. A full local run with the new record killed all 924 by their recorded killer alone.
   - #204 (P3-c7) adds 57 mutants (15 checks, 42 scope) and records them in the same change: 981 records, the 924 above unchanged and none missing. A full local run with the new record killed all 981 by their recorded killer alone.
+  - #208 (P3-c9) adds 56 mutants (17 checks, 39 scope) and records them in the same change: 1037 records, the 981 above unchanged and none missing. A full local run with the new record killed all 1037 by their recorded killer alone.
   - `scripts/cold-standby-plan-gate.scope.sh` skips the mutants for a change whose every path is known not to be read by the gate or its suite. The Demo files it skips are listed one by one, so a new Demo file is unknown. Gate paths, unknown paths, schedules and manual runs run all of them. `scope.test.sh` checks the scope's gate list against what the exporter, the gate and the suite read (`scope.references.py`).
 
 ### Open points
@@ -2432,7 +2433,8 @@ recorded by `RecordHolderLoss` stays on the record; origin-guard writes the same
 
 ## Phase 6C-5c P3-c7: the holder's failed refreshes read by origin-guard (#204)
 
-**Not applied to AWS.** P3-c6 (#203) goes first and was applied and converged on 2026-12-22; this change has its own apply.
+**Applied on 2026-12-22 at 20:11 JST** (0 added, 1 changed, 0 destroyed; state serial 78 to 79), after P3-c6 above. The
+convergence plan at 20:12 reported `No changes`. How a real guard-health prepare behaves is not confirmed in production.
 
 od-standby asks for a prepare when its refresh of the Spot holder fails twice (`HealthFailureChoice`,
 `instance#<holder>.healthFailures >= 2`, then `RequestHealthFailover`: a `manual` trigger with reason `health-failed-twice`).
@@ -2555,8 +2557,10 @@ the prepare's timing).
   or state): 328 test cases pass; the mutation run kills all 981 mutants (57 for this change, 15 checks and
   42 scope; plan gate 501/501, first-refresh scope 480/480); the killers are recorded again (#190): 981
   records, the 924 earlier ones unchanged and none missing, and with the new record all 981 are killed by their recorded
-  killer alone. CI has not run them for this change yet.
-- `runtime-iam.test.py`: PASS in the same run (offline source contract; the runtime roles' calls as with #203). origin-guard
+  killer alone. CI ran them on PR #212 (run 51018743592) and on main `0dd3d61` (run 51026322349): 328 test cases pass, 981/981
+  mutants are killed, all by their recorded killer alone, and the ASL mutation run above kills 1231/1231.
+- `runtime-iam.test.py`: PASS in the same local run and in both CI runs (offline source contract; the runtime roles' calls as with
+  #203). origin-guard
   already reads `instance#`, `mode` and `day#` (the `Reconcile` snapshot, `ReadHolderRecord`, `ReadMode`, `ReadTickDay`): no IAM
   change.
 
@@ -2608,16 +2612,150 @@ before the plan. In daytime like P3-c5, without `--runtime-posture`. A credentia
 `ValidateStateMachineDefinition` on the final definition, `verify` right before the apply, then the apply and a convergence
 plan (`No changes`), each with its own approval. An execution already running keeps the definition it started with.
 
+Result (2026-12-22, JST):
+
+| Step | Time | Result |
+|---|---|---|
+| Apply | 20:09:57-20:11:02 | 0 added, 1 changed, 0 destroyed; state serial 79 |
+| Convergence plan | 20:11:25-20:12:26 | `No changes` |
+
 ### Not verified
 
 - A real guard-health prepare, the `FailoverMode` to `RecordStart` window and a notice recorded after a run's first reads
-  (replay only), and a real plan.
-- The suite, the gate mutation run, its killer record and `runtime-iam.test.py` in CI (run locally only, above).
+  (replay only).
 
 ### Rollback
 
 Revert the change and apply the previous definition (a plan `p3c7` does not accept; it needs its own reviewed check). The change
 writes nothing.
+
+## Phase 6C-5c P3-c9: a refresh and an operator's prepare on a healthy Spot (#208)
+
+**Not applied.** Applied after P3-c7 (#204, applied and converged on 2026-12-22), never in the same apply, and before the P3-c8
+change (#205, #206) in spite of its number.
+
+An operator's prepare on a healthy Spot is a planned switch to the On-Demand host. While the On-Demand host boots,
+origin-guard moves the mode back to `spot-active` if the Spot's `ready#` is valid (`RecoverObserved`, or the promote-od child's
+`AbortOdMode`): by design, a healthy holder needs no failover. The prepare then ends `FAILED` after it used one of the day's
+three starts and wrote the desired image SHA. A check before the start that the `ready#` has lapsed does not close this:
+
+- **a refresh that waits for the lease.** `RefreshSpotPath` is chosen in `spot-active`, but `Bootstrap`,
+  `FenceRefreshSpotSmoke` and `RefreshSpotAttest` accepted all seven modes. A refresh in `BootstrapBusy` (up to 120 s) takes the
+  lease the prepare releases for the boot, and writes a new 10-minute `ready#` in `failover-prep`;
+- **a refresh that finishes first**, between that check and the prepare's `FailoverMode`.
+
+Replay only; whether it occurred in production is unconfirmed. On the definitions with #204, all 16 replayed orders of a refresh
+and an operator's prepare end `FAILED` after the mode, the day's start, the desired SHA and the On-Demand start were written.
+
+### The change (`runtime-asl-build.py`, od-standby)
+
+- **F1.** `FenceRefreshSpotSmoke` and `RefreshSpotAttest` accept `spot-active` only, as `ResetHealthFailures` did. A refusal
+  of the fence by its mode check alone goes to `ClassifyRefreshFence` and then to the #152 reads (`ReadSupersedeMode`), so a refresh
+  overtaken by a holder-loss failover still ends `refresh-superseded`. Any other refusal is `Failure`, as before.
+- **F2, the input.** `ActionChoice` accepts a prepare in three forms and ends every other one in `BadInput`, before the lease:
+
+  | Form | Fields |
+  | --- | --- |
+  | event | `trigger: event`; `action` absent or `prepare` |
+  | automatic | `trigger: manual`, `action: prepare`, no `expectedHolder`, and one of the three child starts: `guard-signal` from `Prepare`, `health-failed-twice` from `RequestHealthFailover`, `open-missed` from `OpenMissed`, each with the `scheduledTime` its parent makes (`manual-<execution ARN>-<state>`) |
+  | operator | exactly `trigger: manual`, `scheduledTime`, `action: prepare`, `expectedHolder`; `expectedHolder` equals the holder this run reads, or `none` when the address has none |
+
+  Before, a prepare with no `action`, with any `reason`, or from the scheduler was accepted. No definition or schedule sends one.
+- **F2, under the lease.** For an operator's prepare on a Spot, `ReadPlannedHolder` reads the address again and `PlannedHolderChoice`
+  compares it. `PlannedFailoverMode` is `FailoverMode` with one more item in the same transaction: a `ConditionCheck` that
+  `ready#<expectedHolder>` exists, names that instance and has `validUntil` before now. A refusal ends `FAILED` with the lease released:
+  no mode, day, desired SHA or On-Demand change. The run record stays, so a new attempt needs a new `scheduledTime`.
+- `expectedHolder` `none`, or the On-Demand host's id, is an operator's recovery (no healthy Spot serves) and goes to `FailoverMode` as before.
+
+```json
+{"trigger":"manual","scheduledTime":"manual-<new value>","action":"prepare","expectedHolder":"<the Spot holding the address>"}
+```
+
+### Safety review (replay, before and after)
+
+The same 16 orders (a refresh before, during and after the prepare's `Bootstrap`; no other run, a tick, an ECS stop, the On-Demand
+host running), with the real definitions of both machines:
+
+| Order | With #204 | With this change |
+| --- | --- | --- |
+| the prepare moves the mode first (8) | the refresh writes `ready#`; the prepare ends `FAILED` after its writes | the refresh ends `FAILED` at its first fence, no `ready#`; the prepare ends `od-active` |
+| the refresh finishes first (8) | the prepare ends `FAILED` after its writes | the prepare is refused in `PlannedFailoverMode`, nothing moved |
+
+- The automatic prepares take the same states, writes and result as before, in every case replayed: an interruption event,
+  `guard-signal`, `health-failed-twice`, `open-missed`.
+- **An expected alert.** A refresh refused by F1 while the holder has no interruption warning or terminate hook ends `FAILED` and
+  alerts once. Before, it wrote the `ready#` that moved the prepare back.
+- A refused transaction is tried again twice within seconds, as every fenced write: a `ready#` that lapses in those seconds
+  passes, which is correct.
+- **Not covered: day-open.** `AttestSpot` and `RefreshReadyAttest` of day-open still write a Spot's `ready#` in any mode. An operator's
+  prepare is not started while a day-open runs.
+- An operator who writes a child's `scheduledTime` by hand passes as an automatic prepare. The form guards against mistakes, not
+  against someone who may start executions.
+- Only the operator form is new. The parents already send the automatic forms, so no other machine changes and an execution that is running keeps its definition.
+
+### Tests
+
+- `runtime-asl.test.mjs`: 844 tests (763 with #204). New: the input matrix (a missing or mistyped field, an unknown reason, a wrong
+  state in `scheduledTime`, an extra field, `none` with a holder, a holder that is not the expected one), the real inputs of every
+  parent, `ready#` missing, of another instance, mistyped, and at one millisecond on each side of its bound, a holder replaced before the
+  lease, a failing read, the peer path, both refusal points of a refresh with and without a notice, and the race orders. The mock compares
+  DynamoDB values with their type.
+- `runtime-asl.mutation.mjs`: 35 new mutants, all killed; 1266/1266 (1231 with #204).
+- `cold-standby-plan-test.py`: 340 tests (328 with #204; 12 new in `P3c9Tests`). Gate mutation: 1037/1037 killed (981 with #204), 518 checks
+  and 519 scope. `runtime-iam.test.py` passes. These are local runs with a provider-free `terraform console`; no plan was made. CI
+  runs the same suites on the pull request and on main.
+- No IAM change: `CheckRuntimeFence` already allows `ConditionCheckItem` on `ready#*`. The reads are ones od-standby already makes.
+
+### Plan delta
+
+Expected, not from a real plan:
+
+```
+Plan: 0 to add, 1 to change, 0 to destroy.
+```
+
+`aws_sfn_state_machine.runtime["od_standby"]`, in place, in `definition` only. The other four machines, the outputs, IAM, the
+schedules, the groups, the launch templates and the bundle object are no-op.
+
+### Plan gate (`p3c9`)
+
+```bash
+scripts/cold-standby-plan-gate.sh p3c9 "$PRIVATE_DIR/p3c9.tfplan" "$PRIVATE_DIR/p3c9.plan.json" <sha256 of the 12-digit account id> <desired image SHA>@<its version>
+scripts/cold-standby-plan-gate.sh verify "$PRIVATE_DIR/p3c9.tfplan" <saved_plan_sha256> <source_commit>
+```
+
+The mode accepts only the following plan, and the other modes are unchanged:
+
+- exactly one in-place update, `aws_sfn_state_machine.runtime["od_standby"]`, in `definition` only;
+- the new definition is the reviewed source, with exactly `ClassifyRefreshFence`, `ReadPlannedHolder`, `PlannedHolderChoice` and
+  `PlannedFailoverMode` added, none removed, and `ActionChoice`, `FenceRefreshSpotSmoke`, `PathChoice` and `RefreshSpotAttest` changed;
+- the stored definition is the one P3-c6 applied and P3-c7 kept: the reviewed source with those changes undone;
+- the new content, as the gate itself reads it: the mode check of the two refresh writes equals `ResetHealthFailures`'; the input
+  condition, written out in the gate; one branch to `ReadPlannedHolder`; and `PlannedFailoverMode` equals `FailoverMode` but for its label and
+  the `ready#` check;
+- origin_guard is the definition P3-c7 applied; every other resource and output no-op, and no drift beyond the allow-list,
+  with the read-back argument of `p3c1`.
+
+The tests pin the digests of the fixture rendering: the stored definition is P3-c6's (`b4c9df88…`), the new one this change's
+(`8144664e…`).
+
+### Apply
+
+**Order:** runtime bundle, P3-c6 (#203), P3-c7 (#204), then this change, each converged. The first three were applied and converged
+on 2026-12-22 and left state serial 79. `p3c6` and `p3c7` refuse a plan made from a source that has this change. In daytime like
+P3-c7, without `--runtime-posture`. A credentialed saved plan with the Plan role, `p3c9`, `ValidateStateMachineDefinition` on the
+final definition, `verify` right before the apply, then the apply and a convergence plan (`No changes`), each with its own
+approval. No operator's prepare is started between the merge and the convergence.
+
+### Not verified
+
+- A real refresh refused by F1, a real operator's prepare with this input, and a real plan.
+- DynamoDB's own answer for a `validUntil` of another type (the mock refuses it).
+
+### Rollback
+
+Revert the change and apply the previous definition (a plan `p3c9` does not accept; it needs its own reviewed check). The change adds
+no record. An operator's input with `expectedHolder` is accepted by the previous definition too, without its check.
 
 ## Cognito user pool (code only)
 

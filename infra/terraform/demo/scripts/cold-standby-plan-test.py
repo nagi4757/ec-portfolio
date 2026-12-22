@@ -1203,7 +1203,7 @@ class EntryTests(unittest.TestCase):
 
     def call(self, *argv, demo=None):
         """Every mode before the cutover is judged against the source it was planned from, where the new schedules
-        and rules are DISABLED; p3c, p3c1 to p3c7 and cognito against today's. demo= runs the gate on another source tree instead."""
+        and rules are DISABLED; p3c, p3c1 to p3c7, p3c9 and cognito against today's. demo= runs the gate on another source tree instead."""
         stdout, stderr = io.StringIO(), io.StringIO()
         live_export = G.exporter.export
         with contextlib.ExitStack() as stack:
@@ -1212,7 +1212,7 @@ class EntryTests(unittest.TestCase):
             stack.enter_context(mock.patch.object(sys, "stderr", stderr))
             if demo is not None:
                 stack.enter_context(mock.patch.object(G.exporter, "DEMO", demo))
-            elif argv[:1] not in (("p3c",), ("p3c1",), ("p3c2",), ("p3c3",), ("p3c4",), ("p3c5",), ("p3c6",), ("p3c7",), ("cognito",)):
+            elif argv[:1] not in (("p3c",), ("p3c1",), ("p3c2",), ("p3c3",), ("p3c4",), ("p3c5",), ("p3c6",), ("p3c7",), ("p3c9",), ("cognito",)):
                 stack.enter_context(mock.patch.object(G.exporter, "export", side_effect=lambda *a, **k: inert(live_export(*a, **k))))
             code = G.main(["cold-standby-plan-gate.py", *argv])
         return code, stdout.getvalue(), stderr.getvalue()
@@ -2813,6 +2813,7 @@ def suite():
                                unittest.defaultTestLoader.loadTestsFromTestCase(SpotBundleTests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(P3c6Tests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(P3c7Tests),
+                               unittest.defaultTestLoader.loadTestsFromTestCase(P3c9Tests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(CutoverDriftTests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(CognitoTests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(RuntimePostureTests),
@@ -3872,6 +3873,45 @@ def without_health_failures(address, definition):
     return json.dumps(document)
 
 
+# The next change after #204 (P3-c9): on od_standby alone, the refresh's smoke and proof fenced on spot-active with the
+# #152 path for a refusal of that fence, and an operator's prepare: its input, the address read again under the lease and
+# the Spot's lapsed ready# in the transaction that moves the mode. The definition P3-c7 kept is the reviewed source without
+# them, undone here (written out, not read from the gate) and anchored to HOLDER_LOSS_REVIEWED. p3c9 is the mode of its own
+# (P3c9Tests).
+OPERATOR_PREPARE_REVIEWED = {STANDBY: "8144664eb207806ae8fd73d27023d50b98204fdec7bd5ecbf4e17751a57eee51"}
+OPERATOR_PREPARE_STATES = ("ClassifyRefreshFence", "ReadPlannedHolder", "PlannedHolderChoice", "PlannedFailoverMode")
+OPERATOR_PREPARE_MODES = ("off", "spot-active", "failover-prep", "od-active", "failback", "day-close", "degraded")
+OPERATOR_PREPARE_FENCED = ("FenceRefreshSpotSmoke", "RefreshSpotAttest")
+
+
+def transaction_mode(state):
+    """The mode check of a state's transaction."""
+    return next(item["ConditionCheck"] for item in state["Arguments"]["TransactItems"] if item.get("ConditionCheck", {}).get("Key") == {"pk": {"S": "mode"}})
+
+
+def without_operator_prepare(address, definition):
+    """The definition P3-c7 kept: the reviewed source without the P3-c9 states, fences, input and branch (od_standby only)."""
+    document = json.loads(definition)
+    if address == STANDBY:
+        states = document["States"]
+        for name in OPERATOR_PREPARE_STATES:
+            del states[name]
+        for name in OPERATOR_PREPARE_FENCED:
+            fence = transaction_mode(states[name])
+            assert fence["ConditionExpression"].count("#state IN (:s0)") == 1 and fence["ExpressionAttributeValues"][":s0"] == {"S": "spot-active"}, name
+            fence["ConditionExpression"] = fence["ConditionExpression"].replace("(:s0)", "(" + ", ".join(":s%d" % i for i in range(7)) + ")")
+            fence["ExpressionAttributeValues"].update({":s%d" % i: {"S": mode} for i, mode in enumerate(OPERATOR_PREPARE_MODES)})
+        assert [entry["Next"] for entry in states["FenceRefreshSpotSmoke"]["Catch"]] == ["ClassifyRefreshFence", "Failure"]
+        states["FenceRefreshSpotSmoke"]["Catch"].pop(0)
+        action = states["ActionChoice"]
+        assert ([choice["Next"] for choice in action["Choices"]], action["Default"]) == (["BootstrapStop", "Supervision", "PrepareGate"], "BadInput"), action
+        action["Choices"][2]["Condition"], action["Default"] = "{% $not($exists($request.action)) or $request.action='prepare' %}", "Failed"
+        path = states["PathChoice"]
+        assert [choice["Next"] for choice in path["Choices"]].count("ReadPlannedHolder") == 1, path
+        path["Choices"] = [choice for choice in path["Choices"] if choice["Next"] != "ReadPlannedHolder"]
+    return json.dumps(document)
+
+
 def p3c1_stored(address, edit=None, source=None):
     """What the P3-c state holds before P3-c1: the reviewed source (or `source`) without the adoption states and branches,
     without the Ec2.Ec2Exception catch, and with the orphan quiet time from the start alone; then any further edit."""
@@ -3994,7 +4034,7 @@ class P3c1Tests(CutoverCase):
     def test_the_transition_is_from_main_to_the_reviewed_source(self):
         for address in (GUARD, STANDBY):
             applied = without_superseded(address, without_launch_breaker(address, without_unheld_spot(address, without_stable_skip(address, without_holder_loss(
-                address, without_health_failures(address, RENDERED_LIVE["resources"][address]["definition"]))))))
+                address, without_health_failures(address, without_operator_prepare(address, RENDERED_LIVE["resources"][address]["definition"])))))))
             self.assertEqual(canonical_digest(p3c1_stored(address, source=applied)), P3C1_MAIN[address], address)
             self.assertEqual(canonical_digest(applied), P3C1_REVIEWED[address], address)
             # The gate undoes exactly this change.
@@ -4007,11 +4047,15 @@ class P3c1Tests(CutoverCase):
         from the definition P3-c4 left by exactly its states and edits; #203 then changes od_standby alone, from the
         definition P3-c3 applied (kept by P3-c4, P3-c5 and the runtime bundle) by exactly its state and branch; #204 then
         changes origin_guard alone, from the definition P3-c5 applied (kept by the runtime bundle and P3-c6) by exactly its
-        two clauses and Comment."""
+        two clauses and Comment; P3-c9 then changes od_standby alone, from the definition P3-c6 applied (kept by P3-c7) by
+        exactly its states."""
         live = RENDERED_LIVE["resources"]
         self.assertEqual(canonical_digest(live[GUARD]["definition"]), HEALTH_FAILURES_REVIEWED[GUARD])
-        p3c6_left = {address: without_health_failures(address, live[address]["definition"]) for address in (GUARD, STANDBY)}
-        self.assertEqual(p3c6_left[STANDBY], json.dumps(json.loads(live[STANDBY]["definition"])))
+        self.assertEqual(canonical_digest(live[STANDBY]["definition"]), OPERATOR_PREPARE_REVIEWED[STANDBY])
+        p3c7_left = {address: without_operator_prepare(address, live[address]["definition"]) for address in (GUARD, STANDBY)}
+        self.assertEqual(p3c7_left[GUARD], json.dumps(json.loads(live[GUARD]["definition"])))
+        p3c6_left = {address: without_health_failures(address, p3c7_left[address]) for address in (GUARD, STANDBY)}
+        self.assertEqual(p3c6_left[STANDBY], p3c7_left[STANDBY])
         self.assertEqual(canonical_digest(p3c6_left[STANDBY]), HOLDER_LOSS_REVIEWED[STANDBY])
         bundle_left = {address: without_holder_loss(address, p3c6_left[address]) for address in (GUARD, STANDBY)}
         self.assertEqual(bundle_left[GUARD], p3c6_left[GUARD])
@@ -4395,9 +4439,9 @@ class P3c2Tests(CutoverCase):
     def test_the_transition_is_from_p3c1_to_the_reviewed_source(self):
         """Before: the definition P3-c1 applied. After: the reviewed one. The gate undoes exactly this change."""
         change = resource(p3c2_plan(), STANDBY)["change"]
-        # Judged on the source without #154 and #203, which leave the #152 transition as it was.
-        self.assertEqual(canonical_digest(without_launch_breaker(STANDBY, without_holder_loss(STANDBY, change["before"]["definition"]))), P3C1_REVIEWED[STANDBY])
-        self.assertEqual(canonical_digest(without_launch_breaker(STANDBY, without_holder_loss(STANDBY, change["after"]["definition"]))), SUPERSEDED_REVIEWED[STANDBY])
+        # Judged on the source without #154, #203 and P3-c9, which leave the #152 transition as it was.
+        self.assertEqual(canonical_digest(without_launch_breaker(STANDBY, without_holder_loss(STANDBY, without_operator_prepare(STANDBY, change["before"]["definition"])))), P3C1_REVIEWED[STANDBY])
+        self.assertEqual(canonical_digest(without_launch_breaker(STANDBY, without_holder_loss(STANDBY, without_operator_prepare(STANDBY, change["after"]["definition"])))), SUPERSEDED_REVIEWED[STANDBY])
         live = RENDERED_LIVE["resources"][STANDBY]["definition"]
         self.assertEqual(G.p3c2_previous(json.loads(live)), json.loads(without_superseded(STANDBY, live)))
         # Written out, not read from the gate.
@@ -4634,12 +4678,12 @@ class P3c3Tests(CutoverCase):
         plan = p3c3_plan()
         for address, main in ((GUARD, P3C1_REVIEWED[GUARD]), (STANDBY, SUPERSEDED_REVIEWED[STANDBY])):
             change = resource(plan, address)["change"]
-            # The source also carries #141, #124 and #204 (origin_guard) and #203 (od_standby), the next transitions:
-            # P3c4Tests, P3c5Tests, P3c6Tests and P3c7Tests.
+            # The source also carries #141, #124 and #204 (origin_guard) and #203 and P3-c9 (od_standby), the next
+            # transitions: P3c4Tests, P3c5Tests, P3c6Tests, P3c7Tests and P3c9Tests.
             self.assertEqual(canonical_digest(without_unheld_spot(address, without_stable_skip(address, without_holder_loss(address, without_health_failures(
-                address, change["before"]["definition"]))))), main, address)
+                address, without_operator_prepare(address, change["before"]["definition"])))))), main, address)
             self.assertEqual(canonical_digest(without_unheld_spot(address, without_stable_skip(address, without_holder_loss(address, without_health_failures(
-                address, change["after"]["definition"]))))), LAUNCH_BREAKER_REVIEWED[address], address)
+                address, without_operator_prepare(address, change["after"]["definition"])))))), LAUNCH_BREAKER_REVIEWED[address], address)
             live = RENDERED_LIVE["resources"][address]["definition"]
             self.assertEqual(G.p3c3_previous(address, json.loads(live)), json.loads(without_launch_breaker(address, live)), address)
         # Written out, not read from the gate.
@@ -6344,8 +6388,9 @@ class P3c6Tests(CutoverCase):
         """Before: the definition P3-c3 applied, which P3-c4, P3-c5 and the runtime bundle kept. After: the reviewed one.
         The gate undoes exactly this change."""
         change = resource(p3c6_plan(), STANDBY)["change"]
-        self.assertEqual(canonical_digest(change["before"]["definition"]), LAUNCH_BREAKER_REVIEWED[STANDBY])
-        self.assertEqual(canonical_digest(change["after"]["definition"]), HOLDER_LOSS_REVIEWED[STANDBY])
+        # The source also carries P3-c9, the next transition of od_standby: P3c9Tests.
+        self.assertEqual(canonical_digest(without_operator_prepare(STANDBY, change["before"]["definition"])), LAUNCH_BREAKER_REVIEWED[STANDBY])
+        self.assertEqual(canonical_digest(without_operator_prepare(STANDBY, change["after"]["definition"])), HOLDER_LOSS_REVIEWED[STANDBY])
         live = RENDERED_LIVE["resources"][STANDBY]["definition"]
         self.assertEqual(G.p3c6_previous(json.loads(live)), json.loads(without_holder_loss(STANDBY, live)))
         # Written out, not read from the gate.
@@ -6803,6 +6848,276 @@ class P3c7Tests(CutoverCase):
 
     def test_the_cli_takes_the_read_back(self):
         self.assertIn("cold-standby-plan-gate.sh p3c7 <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>", G.USAGE)
+
+
+def p3c9_plan(rendered=None, stored=None):
+    """P3-c9 on the state P3-c7 left (the runtime bundle's state, od_standby as P3-c6 applied it, origin_guard as P3-c7
+    applied it): od_standby alone updates, from the definition P3-c7 kept (or `stored`) to the reviewed source (or
+    `rendered`), in place and definition only; everything else no-op. The image parameters and the running task definition
+    are those of p3c1_plan."""
+    plan = p3c6_bundled()
+    live = RENDERED_LIVE["resources"][STANDBY]["definition"]
+    values = {**after(plan, STANDBY), "definition": without_operator_prepare(STANDBY, live) if stored is None else stored}
+    bind_refreshed(plan, STANDBY, values)
+    resource(plan, STANDBY)["change"].update(actions=["update"], after={**values, "definition": (rendered or RENDERED_LIVE)["resources"][STANDBY]["definition"]}, after_unknown={})
+    p3a3_sync(plan)
+    return plan
+
+
+def p3c9_stored(edit):
+    """The definition P3-c7 kept, then an edit of its states."""
+    document = json.loads(without_operator_prepare(STANDBY, RENDERED_LIVE["resources"][STANDBY]["definition"]))
+    edit(document["States"])
+    return json.dumps(document)
+
+
+def p3c9_rendered(edit):
+    """The reviewed source with an edit of the new od_standby."""
+    rendered = copy.deepcopy(RENDERED_LIVE)
+    document = json.loads(rendered["resources"][STANDBY]["definition"])
+    edit(document["States"])
+    rendered["resources"][STANDBY]["definition"] = json.dumps(document)
+    return rendered
+
+
+class P3c9Tests(CutoverCase):
+    """validate_p3c9 on the exact 0 / 1 / 0 plan over the state P3-c7 left."""
+
+    def reject(self, mutate, prefix, rendered=None, stored=None, ignores=None, sync=True, read_back=P3C1_READ_BACK):
+        plan = p3c9_plan(rendered, stored)
+        mutate(plan)
+        if sync:
+            p3a3_sync(plan)
+        self.judge(lambda: G.validate_p3c9(plan, rendered or RENDERED_LIVE, GRANTS, read_back, ignores), prefix)
+
+    def passes(self, plan, read_back=P3C1_READ_BACK):
+        """A positive case: a refusal fails the test, so a mutant that refuses the exact plan is killed too."""
+        try:
+            return G.validate_p3c9(plan, RENDERED_LIVE, GRANTS, read_back)
+        except G.Rejected as error:
+            self.fail("the exact plan was refused: %s" % error)
+
+    def test_exact_plan_passes_with_and_without_allowed_drift(self):
+        plan = p3c9_plan()
+        result = self.passes(plan)
+        self.assertEqual({k: result[k] for k in ("result", "mode", "creates", "changes", "destroys", "desired_image_sha", "desired_version")},
+                         {"result": "PASS", "mode": "p3c9", "creates": 0, "changes": 1, "destroys": 0, "desired_image_sha": P3C1_SHA, "desired_version": 31})
+        actions = [r["change"]["actions"] for r in plan["resource_changes"]]
+        self.assertEqual((actions.count(["update"]), sum(a not in (["update"], ["no-op"]) for a in actions)), (1, 0))
+        plan["resource_drift"] = [backstop_drift(plan), desired_drift(plan)]
+        self.passes(plan)
+
+    def test_the_transition_is_from_p3c7_to_the_reviewed_source(self):
+        """Before: the definition P3-c6 applied and P3-c7 kept. After: the reviewed one. The gate undoes exactly this change."""
+        change = resource(p3c9_plan(), STANDBY)["change"]
+        self.assertEqual(canonical_digest(change["before"]["definition"]), HOLDER_LOSS_REVIEWED[STANDBY])
+        self.assertEqual(canonical_digest(change["after"]["definition"]), OPERATOR_PREPARE_REVIEWED[STANDBY])
+        live = RENDERED_LIVE["resources"][STANDBY]["definition"]
+        self.assertEqual(G.p3c9_previous(json.loads(live)), json.loads(without_operator_prepare(STANDBY, live)))
+        # Written out, not read from the gate.
+        self.assertEqual((G.P3C9_STANDBY, G.P3C9_ADDED), (STANDBY, frozenset(OPERATOR_PREPARE_STATES)))
+        self.assertEqual(G.P3C9_CHANGED, frozenset({"ActionChoice", "FenceRefreshSpotSmoke", "PathChoice", "RefreshSpotAttest"}))
+        self.assertEqual(G.P3C9_FENCED, OPERATOR_PREPARE_FENCED)
+        self.assertEqual(G.P3C9_PROOF["ConditionExpression"], "instanceId = :expected AND validUntil < :now")
+        # The three automatic prepares of the input are the ones the reviewed machines start, by reason and state.
+        starts = set()
+        for address in (OPEN, GUARD, STANDBY, CLOSE):
+            for name, state in json.loads(RENDERED_LIVE["resources"][address]["definition"])["States"].items():
+                if state.get("Resource", "").endswith(":startExecution") and '"action":"prepare"' in state["Arguments"]["Input"]:
+                    starts.add((re.search('"reason":"([^"]+)"', state["Arguments"]["Input"])[1], name))
+        self.assertEqual(starts, {("guard-signal", "Prepare"), ("health-failed-twice", "RequestHealthFailover"), ("open-missed", "OpenMissed")})
+        self.assertEqual(set(re.findall(r"\$request\.reason='([^']+)' and \$contains\(\$request\.scheduledTime, /\^manual-arn:[^/]*-([A-Za-z]+)\$/\)", G.P3C9_PREPARE)), starts)
+
+    def test_every_mode_stays_exact(self):
+        self.judge(lambda: G.validate_p3c9(p3c_converged(), RENDERED_LIVE, GRANTS, P3C1_READ_BACK), "P3C9 exact updates")
+        self.judge(lambda: G.validate_p3c9(spot_bundle_plan(), RENDERED_LIVE, GRANTS, P3C1_READ_BACK), "P3C9 exact updates")
+        self.judge(lambda: G.validate_p3c9(p3c7_plan(), RENDERED_LIVE, GRANTS, P3C1_READ_BACK), "P3C9 machine definition " + GUARD)
+        self.judge(lambda: G.validate_p3c9(p3c6_plan(), RENDERED_LIVE, GRANTS, P3C1_READ_BACK), "P3C9 added states")
+        self.judge(lambda: G.validate_p3c7(p3c9_plan(), RENDERED_LIVE, GRANTS, P3C1_READ_BACK), "P3C7 machine definition " + STANDBY)
+        self.judge(lambda: G.validate_p3c6(p3c9_plan(), RENDERED_LIVE, GRANTS, P3C1_READ_BACK), "P3C6 added states")
+        self.judge(lambda: G.validate_spot_bundle(p3c9_plan(), RENDERED_LIVE, GRANTS, P3C1_READ_BACK), "BUNDLE machine definition " + STANDBY)
+
+    def test_anything_else_changing_rejects(self):
+        for other in (OPEN, GUARD, CLOSE, "aws_iam_role_policy.runtime_orchestrator", GROUP, TEMPLATE, BUNDLE, MEASURE_TEMPLATE, "aws_instance.demo",
+                      "aws_eip.ec2_origin", DESIRED, LAST_GOOD):
+            self.reject(lambda p, a=other: self.change(p, a).update(actions=["update"]), "P3C9 exact updates")
+        self.reject(lambda p: self.change(p, STANDBY).update(actions=["no-op"]), "P3C9 exact updates")
+        self.reject(lambda p: self.change(p, STANDBY).update(actions=["delete", "create"]), "P3A3 update action " + STANDBY)
+        self.reject(lambda p: p["resource_changes"].remove(resource(p, "aws_instance.demo")), "P3C9 all prior resources represented")
+        self.reject(lambda p: self.change(p, OPEN)["after"].update(definition="{}"), "P3C9 existing changed " + OPEN)
+        self.reject(lambda p: self.change(p, OPEN).update(after_unknown={"definition": True}), "P3C9 existing unknown/moved")
+        self.reject(lambda p: self.change(p, "aws_instance.demo").update(before={"MOCK": "other"}, after={"MOCK": "other"}), "P3C9 existing changed")
+        self.reject(lambda p: resource(p, "aws_instance.demo").update(previous_address="aws_instance.old"), "P3C9 existing unknown/moved")
+        self.reject(lambda p: self.change(p, "aws_instance.demo").update(importing={"id": "i-0123456789abcdef0"}), "P3C9 existing unknown/moved")
+        self.reject(lambda p: self.change(p, STANDBY)["after"].update(name="another"), "P3C9 machine changed fields")
+
+    def test_the_reviewed_definition_is_required(self):
+        unreviewed = json.loads(RENDERED_LIVE["resources"][STANDBY]["definition"])
+        unreviewed["States"]["Release"]["Comment"] = "unreviewed"
+        self.reject(lambda p: self.change(p, STANDBY)["after"].update(definition=json.dumps(unreviewed)), "P3C9 machine reviewed definition")
+
+    def test_the_stored_definition_is_the_one_p3c7_kept(self):
+        live = json.loads(RENDERED_LIVE["resources"][STANDBY]["definition"])["States"]
+        def kept(states):
+            states["RefreshSpotAttest"] = live["RefreshSpotAttest"]
+        self.reject(lambda p: None, "P3C9 changed states", stored=p3c9_stored(kept))
+        def extra(states):
+            states["Retired"] = {"Type": "Succeed"}
+        self.reject(lambda p: None, "P3C9 added states", stored=p3c9_stored(extra))
+        def other_timeout(states):
+            states["Release"]["TimeoutSeconds"] = 99
+        self.reject(lambda p: None, "P3C9 changed states", stored=p3c9_stored(other_timeout))
+        def other_modes(states):
+            transaction_mode(states["RefreshSpotAttest"])["ExpressionAttributeValues"][":s6"] = {"S": "retired"}
+        self.reject(lambda p: None, "P3C9 definition changes beyond the reviewed states", stored=p3c9_stored(other_modes))
+        def other_default(states):
+            states["PathChoice"]["Default"] = "Failure"
+        self.reject(lambda p: None, "P3C9 definition changes beyond the reviewed states", stored=p3c9_stored(other_default))
+        def already_read(states):
+            states["ReadPlannedHolder"] = live["ReadPlannedHolder"]
+        self.reject(lambda p: None, "P3C9 added states", stored=p3c9_stored(already_read))
+        # The od_standby the runtime bundle left (before #203) is not this transition's start.
+        self.reject(lambda p: None, "P3C9 added states", stored=without_holder_loss(STANDBY, p3c9_stored(lambda states: None)))
+        # Already applied: nothing to change.
+        self.reject(lambda p: None, "P3C9 machine changed fields", stored=RENDERED_LIVE["resources"][STANDBY]["definition"])
+
+    def test_the_new_content_is_read_by_the_gate(self):
+        def state(name, edit):
+            return lambda states: edit(states[name])
+        def fence(name, edit):
+            return lambda states: edit(transaction_mode(states[name]))
+        def two_modes(check):
+            check["ConditionExpression"] = check["ConditionExpression"].replace("(:s0)", "(:s0, :s1)")
+            check["ExpressionAttributeValues"][":s1"] = {"S": "failover-prep"}
+        def swap(name, old, new, index=0):
+            def edit(states):
+                choice = states[name]["Choices"][index]
+                assert choice["Condition"].count(old) == 1, old
+                choice["Condition"] = choice["Condition"].replace(old, new)
+            return edit
+        def planned(edit):
+            return lambda states: edit(next(choice for choice in states["PathChoice"]["Choices"] if choice["Next"] == "ReadPlannedHolder"))
+        def proof(edit):
+            return lambda states: edit(states["PlannedFailoverMode"]["Arguments"]["TransactItems"])
+        def every_fence(edit):
+            def change(states):
+                for name in (*OPERATOR_PREPARE_FENCED, "ResetHealthFailures"):
+                    edit(transaction_mode(states[name]))
+            return change
+        cases = [
+            ("P3C9 refresh fence", fence("FenceRefreshSpotSmoke", two_modes)),
+            ("P3C9 refresh fence", fence("RefreshSpotAttest", two_modes)),
+            ("P3C9 refresh fence", fence("RefreshSpotAttest", lambda check: check["ExpressionAttributeValues"].update({":s0": {"S": "failover-prep"}}))),
+            ("P3C9 changed states", every_fence(two_modes)),
+            ("P3C9 mode check RefreshSpotAttest", state("RefreshSpotAttest", lambda s: s["Arguments"]["TransactItems"].remove(next(i for i in s["Arguments"]["TransactItems"] if i.get("ConditionCheck", {}).get("Key") == {"pk": {"S": "mode"}})))),
+            ("P3C9 refresh fence catch", state("FenceRefreshSpotSmoke", lambda s: s["Catch"].pop(0))),
+            ("P3C9 refresh fence catch", state("FenceRefreshSpotSmoke", lambda s: s["Catch"][0].update(ErrorEquals=["States.ALL"]))),
+            ("P3C9 refresh fence catch", state("FenceRefreshSpotSmoke", lambda s: s["Catch"][0].update(Next="ClassifyRefreshConflict"))),
+            ("P3C9 refresh fence classified", state("ClassifyRefreshFence", lambda s: s["Choices"][0].update(Condition="{% true %}"))),
+            ("P3C9 refresh fence classified", swap("ClassifyRefreshFence", "[None, ConditionalCheckFailed, None\\]", "[None, ConditionalCheckFailed, None, None\\]")),
+            ("P3C9 refresh fence classified", state("ClassifyRefreshFence", lambda s: s.update(Default="ReadSupersedeMode"))),
+            ("P3C9 prepare input", state("ActionChoice", lambda s: s.update(Default="PrepareGate"))),
+            ("P3C9 prepare input", state("ActionChoice", lambda s: s.update(Default="Failed"))),
+            ("P3C9 prepare input", swap("ActionChoice", " and $count($keys($request))=4", "", 2)),
+            ("P3C9 prepare input", swap("ActionChoice", "($holder='' ? 'none' : $holder)", "$request.expectedHolder", 2)),
+            ("P3C9 prepare input", swap("ActionChoice", " and $not($exists($request.expectedHolder))", "", 2)),
+            ("P3C9 prepare input", swap("ActionChoice", "-OpenMissed$/", "$/", 2)),
+            ("P3C9 planned branch", planned(lambda choice: choice.update(Condition="{% false %}"))),
+            ("P3C9 planned branch", planned(lambda choice: choice.update(Condition=choice["Condition"].replace("['none',", "['none','i-0123456789abcdef0',")))),
+            ("P3C9 planned branch", planned(lambda choice: choice.update(Next="PlannedFailoverMode"))),
+            ("P3C9 planned holder", state("ReadPlannedHolder", lambda s: s.update(Assign={"plannedHolder": "{% $holder %}"}))),
+            ("P3C9 planned holder", state("ReadPlannedHolder", lambda s: s.update(Next="PlannedFailoverMode"))),
+            ("P3C9 planned holder", state("ReadPlannedHolder", lambda s: s["Catch"][0].update(Next="PlannedFailoverMode"))),
+            ("P3C9 planned holder", state("PlannedHolderChoice", lambda s: s["Choices"][0].update(Condition="{% true %}"))),
+            ("P3C9 planned holder", state("PlannedHolderChoice", lambda s: s.update(Default="PlannedFailoverMode"))),
+            ("P3C9 planned failover", proof(lambda items: items.pop())),
+            ("P3C9 planned failover", proof(lambda items: items[-1]["ConditionCheck"].update(ConditionExpression="instanceId = :expected AND validUntil <= :now"))),
+            ("P3C9 planned failover", proof(lambda items: items[-1]["ConditionCheck"].update(ConditionExpression="attribute_not_exists(pk) OR validUntil < :now"))),
+            ("P3C9 planned failover", proof(lambda items: items[-1]["ConditionCheck"]["Key"]["pk"].update(S="{% 'ready#' & $target %}"))),
+            ("P3C9 planned failover", proof(lambda items: items[1]["Update"]["ExpressionAttributeValues"].update({":s0": {"S": "failback"}}))),
+            ("P3C9 planned failover", state("PlannedFailoverMode", lambda s: s.pop("Assign"))),
+            ("P3C9 planned failover", state("PlannedFailoverMode", lambda s: s["Catch"][0].update(Next="RecordStart"))),
+            ("P3C9 added states", lambda states: states.__setitem__("Retired", {"Type": "Succeed"})),
+            ("P3C9 added states", lambda states: states.pop("PlannedHolderChoice")),
+            ("P3C9 added states", lambda states: states.pop("BadInput")),
+        ]
+        for prefix, change in cases:
+            self.reject(lambda p: None, prefix, rendered=p3c9_rendered(change))
+        # A count that already accepted another mode before this change is no reference for the two fences.
+        self.reject(lambda p: None, "P3C9 refresh fence", rendered=p3c9_rendered(every_fence(two_modes)), stored=p3c9_stored(fence("ResetHealthFailures", two_modes)))
+
+    def test_the_state_p3c7_left_is_required(self):
+        # origin_guard is the one P3-c7 applied: before it, this transition is not the next one.
+        self.reject(lambda p: bind_definition(p, GUARD, without_health_failures(GUARD, RENDERED_LIVE["resources"][GUARD]["definition"])),
+                    "P3C9 machine definition " + GUARD)
+        for address, today in LEGACY_TODAY.items():
+            self.reject(lambda p, a=address, t=today: bind_refreshed(p, a, {**after(p, a), "state": t[0], "schedule_expression": t[1]}), "P3C9 legacy schedule " + address)
+        for address in G.P3C_NEW:
+            self.reject(lambda p, a=address: bind_refreshed(p, a, {**after(p, a), "state": "DISABLED"}), "P3C9 schedule/rule not ENABLED " + address)
+        def no_backstop(plan):
+            plan["resource_changes"].remove(resource(plan, BACKSTOP))
+            plan["prior_state"]["values"]["root_module"]["resources"].remove(prior_entry(plan, BACKSTOP))
+        self.reject(no_backstop, "P3C9 backstop missing")
+        self.reject(lambda p: None, "P3C9 group desired owner", ignores=["[desired_capacity]", "[min_size]"])
+        for address in (OPEN, GUARD, CLOSE):
+            definition = json.loads(RENDERED_LIVE["resources"][address]["definition"])
+            definition["Comment"] = "another revision"
+            self.reject(lambda p, a=address, d=json.dumps(definition): bind_definition(p, a, d), "P3C9 machine definition " + address)
+
+    def test_machine_update_shape(self):
+        self.reject(lambda p: self.change(p, STANDBY).update(after_unknown={"definition": True}), "P3A3 update unknown " + STANDBY)
+        self.reject(lambda p: resource(p, STANDBY).update(previous_address='aws_sfn_state_machine.runtime["old"]'), "P3A3 update import/move " + STANDBY)
+        self.reject(lambda p: self.change(p, STANDBY).update(before={**self.change(p, STANDBY)["before"], "name": "stale"}), "P3A3 update not bound to refreshed state " + STANDBY)
+
+    def test_planned_values_outputs_and_drift(self):
+        def planned_missing(plan):
+            plan["planned_values"]["root_module"]["resources"] = [r for r in plan["planned_values"]["root_module"]["resources"] if r["address"] != "aws_instance.demo"]
+        self.reject(planned_missing, "P3C9 planned resource coverage", sync=False)
+        def planned_other(plan):
+            next(r for r in plan["planned_values"]["root_module"]["resources"] if r["address"] == STANDBY)["values"] = {**after(plan, STANDBY), "definition": "{}"}
+        self.reject(planned_other, "P3C9 planned value inconsistency", sync=False)
+        def output_changed(plan):
+            plan["output_changes"]["aws_region"] = {"actions": ["update"], "before": "ap-northeast-1", "after": "us-east-1", "after_unknown": False}
+        self.reject(output_changed, "P3C9 output changed")
+        def output_snapshot(plan):
+            plan["planned_values"].setdefault("outputs", {})["extra"] = {"sensitive": False, "value": "x"}
+        self.reject(output_snapshot, "P3C9 output snapshot changed", sync=False)
+        self.reject(lambda p: p["resource_drift"].append(other_drift(p, LAST_GOOD)), "PG4 unexpected drift")
+        self.reject(lambda p: p3a7_mirrors(p, (P3A7_ROLE,)), "PG4 unexpected drift")
+        self.reject(lambda p: p["resource_drift"].append(desired_drift(p, after={"value": "0" * 40})), "P3C1 desired drift")
+        self.reject(lambda p: p["resource_drift"].append(desired_drift(p)), "P3C1 desired read-back", read_back=P3C1_SHA + "@30")
+        self.reject(lambda p: bind_refreshed(p, LAST_GOOD, {**after(p, LAST_GOOD), "value": "0" * 40}), "P3C1 desired image")
+
+    def test_entry_point_and_mode_separation(self):
+        entry = EntryTests("test_p3a3_mode_runs_its_own_validation")
+        entry.setUp()
+        with tempfile.TemporaryDirectory() as temporary:
+            plan = p3c9_plan()
+            entry.show_plan = plan
+            saved, path = entry.files(temporary, plan)
+            code, out, err = entry.call("p3c9", str(saved), str(path), ACCOUNT_SHA, P3C1_READ_BACK)
+            self.assertEqual(code, 0, err)
+            self.assertEqual({k: json.loads(out)[k] for k in ("mode", "creates", "changes", "destroys", "desired_image_sha", "desired_version")},
+                             {"mode": "p3c9", "creates": 0, "changes": 1, "destroys": 0, "desired_image_sha": P3C1_SHA, "desired_version": 31})
+            code, out, err = entry.call("p3c9", str(saved), str(path), ACCOUNT_SHA, P3C1_SHA + "@30")
+            self.assertEqual(code, 1)
+            self.assertIn("REJECT P3C1 desired read-back", err)
+            self.assertEqual(entry.call("p3c9", str(saved), str(path), ACCOUNT_SHA)[0], 2)
+            for other, refusal in (("p3c7", "REJECT P3C7 machine definition " + STANDBY), ("p3c6", "REJECT P3C6 added states")):
+                code, out, err = entry.call(other, str(saved), str(path), ACCOUNT_SHA, P3C1_READ_BACK)
+                self.assertEqual(code, 1, other)
+                self.assertIn(refusal, err)
+        with tempfile.TemporaryDirectory() as temporary:
+            plan = p3c7_plan()
+            entry.show_plan = plan
+            saved, path = entry.files(temporary, plan)
+            code, out, err = entry.call("p3c9", str(saved), str(path), ACCOUNT_SHA, P3C1_READ_BACK)
+            self.assertEqual(code, 1)
+            self.assertIn("REJECT P3C9 machine definition " + GUARD, err)
+
+    def test_the_cli_takes_the_read_back(self):
+        self.assertIn("cold-standby-plan-gate.sh p3c9 <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>", G.USAGE)
+
 
 
 def bind_refreshed_keep(plan, address):
@@ -7347,7 +7662,7 @@ SCOPE_MUTATIONS = [
     ("p3c5: the previous keeps the dispatch edge", '    states["Dispatch"]["Default"] = "WaitStable"\n    states["ReadHolderRecord"]', '    states["ReadHolderRecord"]'),
     ("p3c5: the previous keeps the variable", '    del states["Init"]["Assign"]["stableSkip"]\n', ''),
     ("p3c6: the mode has no entry", 'elif mode == "p3c6":', 'elif mode == "never":'),
-    ("p3c6: no read-back taken", '"spot-bundle", "p3c6", "p3c7", "cognito")', '"spot-bundle", "p3c7", "cognito")'),
+    ("p3c6: no read-back taken", '"spot-bundle", "p3c6", "p3c7", "p3c9", "cognito")', '"spot-bundle", "p3c7", "p3c9", "cognito")'),
     ("p3c6: od_standby judged as an unchanged machine", 'grants, "P3C6", updating={P3C6_STANDBY})', 'grants, "P3C6")'),
     ("p3c6: more than od_standby changes", 'check(changed == {P3C6_STANDBY}, "P3C6 exact updates")', 'check(P3C6_STANDBY in changed, "P3C6 exact updates")'),
     ("p3c6: a prior resource left out", 'check(set(managed) == set(prior_managed), "P3C6 all prior resources represented")', 'check(set(managed) <= set(prior_managed), "P3C6 all prior resources represented")'),
@@ -7395,7 +7710,7 @@ SCOPE_MUTATIONS = [
     ("p3c6: the measurement group not read", '\n              and prior_managed[BUNDLE_MEASURE_GROUP].get("values", {}).get("launch_template")\n              == [{"id": measure.get("id"), "name": BUNDLE_MEASURE_NAME, "version": str(P3C6_MEASURE_VERSION)}]', ''),
     ("p3c6: the measurement loader not read", '        bundle_loader(measure["user_data"], bundle)\n', ''),
     ("p3c7: the mode has no entry", 'elif mode == "p3c7":', 'elif mode == "never":'),
-    ("p3c7: no read-back taken", '"p3c6", "p3c7", "cognito")', '"p3c6", "cognito")'),
+    ("p3c7: no read-back taken", '"p3c6", "p3c7", "p3c9", "cognito")', '"p3c6", "p3c9", "cognito")'),
     ("p3c7: origin_guard judged as an unchanged machine", 'grants, "P3C7", updating={P3C7_GUARD})', 'grants, "P3C7")'),
     ("p3c7: more than origin_guard changes", 'check(changed == {P3C7_GUARD}, "P3C7 exact updates")', 'check(P3C7_GUARD in changed, "P3C7 exact updates")'),
     ("p3c7: a prior resource left out", 'check(set(managed) == set(prior_managed), "P3C7 all prior resources represented")', 'check(set(managed) <= set(prior_managed), "P3C7 all prior resources represented")'),
@@ -7439,6 +7754,46 @@ SCOPE_MUTATIONS = [
     ("p3c7: the previous keeps the comment", '    states["PrepareOwnsFailover"]["Comment"] = states["PrepareOwnsFailover"]["Comment"].replace(P3C7_COMMENT[1], P3C7_COMMENT[0])\n', ''),
     ("p3c7: a lower count accepted", 'P3C7_HEALTH = "($exists($holderRecord.healthFailures.N) and $number($holderRecord.healthFailures.N)>=2)"',
      'P3C7_HEALTH = "($exists($holderRecord.healthFailures.N) and $number($holderRecord.healthFailures.N)>=1)"'),
+    ("p3c9: the mode has no entry", 'elif mode == "p3c9":', 'elif mode == "never":'),
+    ("p3c9: no read-back taken", '"p3c7", "p3c9", "cognito")', '"p3c7", "cognito")'),
+    ("p3c9: od_standby judged as an unchanged machine", 'grants, "P3C9", updating={P3C9_STANDBY})', 'grants, "P3C9")'),
+    ("p3c9: more than od_standby changes", 'check(changed == {P3C9_STANDBY}, "P3C9 exact updates")', 'check(P3C9_STANDBY in changed, "P3C9 exact updates")'),
+    ("p3c9: a prior resource left out", 'check(set(managed) == set(prior_managed), "P3C9 all prior resources represented")', 'check(set(managed) <= set(prior_managed), "P3C9 all prior resources represented")'),
+    ("p3c9: an existing value other than the state", 'check(change.get("before") == change.get("after") == resource.get("values"), "P3C9 existing changed "', 'check(change.get("before") == change.get("after"), "P3C9 existing changed "'),
+    ("p3c9: an existing resource turned unknown", 'check(not change.get("after_unknown") and not managed[address].get("previous_address") and not change.get("importing"), "P3C9 existing', 'check(not managed[address].get("previous_address") and not change.get("importing"), "P3C9 existing'),
+    ("p3c9: an existing resource moved", 'and not managed[address].get("previous_address") and not change.get("importing"), "P3C9 existing', 'and not change.get("importing"), "P3C9 existing'),
+    ("p3c9: an existing resource imported", ' and not change.get("importing"), "P3C9 existing unknown/moved"', ', "P3C9 existing unknown/moved"'),
+    ("p3c9: the state P3-c left not read", '    p3c_state(prior_managed, rendered, ignores, "P3C9")\n', ''),
+    ("p3c9: fields beside the definition", 'check(p3a2_changed_keys(before, after) == {"definition"}, "P3C9 machine changed fields")', 'check("definition" in p3a2_changed_keys(before, after), "P3C9 machine changed fields")'),
+    ("p3c9: the source not compared", 'check(new == strict_json(rendered["resources"][P3C9_STANDBY]["definition"]), "P3C9 machine reviewed definition")', 'check(True, "P3C9 machine reviewed definition")'),
+    ("p3c9: states added allowed", 'set(new_states) - set(old_states) == P3C9_ADDED and', 'set(new_states) - set(old_states) >= P3C9_ADDED and'),
+    ("p3c9: the new states not required", 'set(new_states) - set(old_states) == P3C9_ADDED and', 'set(new_states) - set(old_states) <= P3C9_ADDED and'),
+    ("p3c9: states removed allowed", '== P3C9_ADDED and set(old_states) <= set(new_states), "P3C9 added states")', '== P3C9_ADDED, "P3C9 added states")'),
+    ("p3c9: other states changed", 'if old_states[name] != new_states[name]} == P3C9_CHANGED, "P3C9 changed states")', 'if old_states[name] != new_states[name]} <= P3C9_CHANGED, "P3C9 changed states")'),
+    ("p3c9: the new content not read", '    p3c9_reviewed(new_states)\n', ''),
+    ("p3c9: the previous not compared", 'check(p3c9_previous(new) == old, "P3C9 definition changes beyond the reviewed states")', 'check(True, "P3C9 definition changes beyond the reviewed states")'),
+    ("p3c9: the tail not checked", '    cutover_tail(plan, managed, "P3C9")\n', ''),
+    ("p3c9: the desired drift not taken out", '    cutover_tail(plan, managed, "P3C9")\n    settled = p3c1_desired(plan, prior_managed, read_back)\n', '    cutover_tail(plan, managed, "P3C9")\n    settled = plan\n'),
+    ("p3c9: the drift check skipped", '    cutover_tail(plan, managed, "P3C9")\n    settled = p3c1_desired(plan, prior_managed, read_back)\n    drift_check(settled)\n',
+     '    cutover_tail(plan, managed, "P3C9")\n    settled = p3c1_desired(plan, prior_managed, read_back)\n'),
+    ("p3c9: the fence on any mode", 'check("#state IN (:s0)" in fence.get("ConditionExpression", "") and fence.get("ExpressionAttributeValues", {}).get(":s0") == {"S": "spot-active"}\n          and all(', 'check(all('),
+    ("p3c9: one fence compared", 'P3C9_FENCED = ("FenceRefreshSpotSmoke", "RefreshSpotAttest")', 'P3C9_FENCED = ("FenceRefreshSpotSmoke",)'),
+    ("p3c9: the fences not compared", ' == {"S": "spot-active"}\n          and all(p3c9_mode(states, name) == fence for name in P3C9_FENCED), "P3C9 refresh fence")', ' == {"S": "spot-active"}, "P3C9 refresh fence")'),
+    ("p3c9: the fence catch not compared", 'check(states["FenceRefreshSpotSmoke"].get("Catch") == caught, "P3C9 refresh fence catch")', 'check(True, "P3C9 refresh fence catch")'),
+    ("p3c9: the classifier not compared", 'check(states["ClassifyRefreshFence"] == {"Type": "Choice"', 'check(True or states["ClassifyRefreshFence"] == {"Type": "Choice"'),
+    ("p3c9: the classifier takes four items", '    classified = P3C2_CLASSIFIED.replace("[None, ConditionalCheckFailed, None, None\\\\]", "[None, ConditionalCheckFailed, None\\\\]")\n', '    classified = P3C2_CLASSIFIED\n'),
+    ("p3c9: the prepare input not compared", 'check(states["ActionChoice"] == P3C9_ACTION, "P3C9 prepare input")', 'check(True, "P3C9 prepare input")'),
+    ("p3c9: another default of the input", '"Next": "PrepareGate"}], "Default": "BadInput"}', '"Next": "PrepareGate"}], "Default": "Failed"}'),
+    ("p3c9: the planned branch not compared", 'check(len(host) == 1 and p3c9_planned(states) == [{**P3C9_PLANNED, "Condition": P3C9_PLANNED["Condition"].replace("<host>", host[0])}], "P3C9 planned branch")', 'check(len(host) == 1, "P3C9 planned branch")'),
+    ("p3c9: the planned read not compared", 'check(states["ReadPlannedHolder"] == read and states["PlannedHolderChoice"] == P3C9_HOLDER, "P3C9 planned holder")', 'check(states["PlannedHolderChoice"] == P3C9_HOLDER, "P3C9 planned holder")'),
+    ("p3c9: the planned choice not compared", 'check(states["ReadPlannedHolder"] == read and states["PlannedHolderChoice"] == P3C9_HOLDER, "P3C9 planned holder")', 'check(states["ReadPlannedHolder"] == read, "P3C9 planned holder")'),
+    ("p3c9: the planned failover not compared", 'check(states["PlannedFailoverMode"] == failover, "P3C9 planned failover")', 'check(True, "P3C9 planned failover")'),
+    ("p3c9: the proof on this millisecond", '"instanceId = :expected AND validUntil < :now"', '"instanceId = :expected AND validUntil <= :now"'),
+    ("p3c9: the previous keeps the fences", '        fence.clear()\n        fence.update(json.loads(json.dumps(every)))\n', ''),
+    ("p3c9: the previous keeps the fence catch", '    states["FenceRefreshSpotSmoke"]["Catch"] = states["FenceRefreshSpotSmoke"]["Catch"][1:]\n', ''),
+    ("p3c9: the previous keeps the input", '    states["ActionChoice"] = json.loads(json.dumps(P3C9_ACTION_BEFORE))\n', ''),
+    ("p3c9: the previous keeps the branch", '    states["PathChoice"]["Choices"] = [choice for choice in states["PathChoice"]["Choices"] if choice.get("Next") != "ReadPlannedHolder"]\n', ''),
+    ("p3c9: the previous keeps the states", '    for name in P3C9_ADDED:\n        del states[name]\n', ''),
     ("p3c4: the mode has no entry", 'elif mode == "p3c4":', 'elif mode == "never":'),
     ("p3c4: origin_guard judged as an unchanged machine", 'grants, "P3C4", updating={P3C4_GUARD})', 'grants, "P3C4")'),
     ("p3c4: the drift check skipped", '    cutover_tail(plan, managed, "P3C4")\n    settled = p3c1_desired(plan, prior_managed, read_back)\n    drift_check(settled)\n',
@@ -7693,7 +8048,7 @@ SCOPE_MUTATIONS = [
     ("spot-mixed: the group already on a policy", '\n          and before.get("mixed_instances_policy") in SPOTMIX_EMPTY and after.get("launch_template") == template, "SPOTMIX group template reference"',
      '\n          and after.get("launch_template") == template, "SPOTMIX group template reference"'),
     ("spot-bundle: the mode has no entry", 'elif mode == "spot-bundle":', 'elif mode == "never":'),
-    ("spot-bundle: no read-back taken", '"p3c5", "spot-mixed", "spot-bundle", "p3c6", "p3c7", "cognito")', '"p3c5", "spot-mixed", "p3c6", "p3c7", "cognito")'),
+    ("spot-bundle: no read-back taken", '"p3c5", "spot-mixed", "spot-bundle", "p3c6", "p3c7", "p3c9", "cognito")', '"p3c5", "spot-mixed", "p3c6", "p3c7", "p3c9", "cognito")'),
     ("spot-bundle: the drift check skipped", '    settled = p3c1_desired(plan, prior_managed, read_back)\n    drift_check(settled)\n    desired = prior_managed[P3C1_DESIRED]["values"]\n    return {"result": "PASS", "mode": "spot-bundle"',
      '    settled = p3c1_desired(plan, prior_managed, read_back)\n    desired = prior_managed[P3C1_DESIRED]["values"]\n    return {"result": "PASS", "mode": "spot-bundle"'),
     ("spot-bundle: the mode accepts the mirrors", '    drift_check(settled)\n    desired = prior_managed[P3C1_DESIRED]["values"]\n    return {"result": "PASS", "mode": "spot-bundle"',
@@ -8242,7 +8597,7 @@ def mutation_runs(source):
         if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name) or call.func.id != "check" or len(call.args) != 2:
             continue
         code = message_code(call.args[1])
-        if code in selected or code in prefixes or (code or "").startswith(("P3A2 ", "P3A3 ", "P3A6 ", "P3C0 ", "P3A7 ", "P3A8 ", "P3C ", "P3R ", "P3C1 ", "P3C2 ", "P3C3 ", "P3C4 ", "P3C5 ", "P3C6 ", "P3C7 ", "SPOTMIX ", "BUNDLE ", "COGNITO ", "POSTURE ", "<label> ", "PG4 removed inline")):
+        if code in selected or code in prefixes or (code or "").startswith(("P3A2 ", "P3A3 ", "P3A6 ", "P3C0 ", "P3A7 ", "P3A8 ", "P3C ", "P3R ", "P3C1 ", "P3C2 ", "P3C3 ", "P3C4 ", "P3C5 ", "P3C6 ", "P3C7 ", "P3C9 ", "SPOTMIX ", "BUNDLE ", "COGNITO ", "POSTURE ", "<label> ", "PG4 removed inline")):
             chosen.append((call, code))
     lines = source.splitlines(keepends=True)
     runs = []
