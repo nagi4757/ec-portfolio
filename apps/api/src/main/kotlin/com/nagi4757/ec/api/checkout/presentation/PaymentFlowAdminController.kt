@@ -16,10 +16,12 @@ import org.springframework.web.bind.annotation.RestController
 
 /**
  * The operator's way to settle a PAY.JP payment the automatic reconciliation gave up
- * on (ADR-004 B5). Present only with `app.payment.provider=payjp`; admin only.
+ * on (ADR-004 B5), and to close one the customer left open (ADR-004 B1, #193).
+ * Present only with `app.payment.provider=payjp`; admin only.
  *
- * It looks up the order's flow and decides as the customer's status call does. It
- * never creates or cancels a flow and never returns a client secret.
+ * The check looks up the order's flow and decides as the customer's status call does;
+ * the close ends the checkout as the customer's cancel does. Neither creates a flow
+ * or returns a client secret.
  */
 @RestController
 @RequestMapping("/api/admin/orders/{orderId}/payment")
@@ -39,4 +41,16 @@ class PaymentFlowAdminController(
     @ApiErrorCodes(ApiErrorCode.PAYMENT_FAILED, ApiErrorCode.TOO_MANY_REQUESTS)
     fun reconcile(@PathVariable orderId: Long): ResponseEntity<CheckoutResponse> =
         paymentFlowCheckout.reconcileForOperator(orderId).toResponseEntity(PaymentFlowCall.STATUS)
+
+    @PostMapping("/cancel")
+    @Operation(
+        summary = "Close this order's PAY.JP payment left open",
+        description = "For a flow the customer left unpaid, or an attempt never sent, so that a drain can " +
+            "finish (ADR-004 B1). As the customer's cancel: the flow is cancelled at the provider and decided " +
+            "by its final state: 200 CANCELLED with the stock returned, 200 PAID if the payment completed " +
+            "first, 202 if it cannot be decided yet."
+    )
+    @ApiErrorCodes(ApiErrorCode.TOO_MANY_REQUESTS)
+    fun cancel(@PathVariable orderId: Long): ResponseEntity<CheckoutResponse> =
+        paymentFlowCheckout.closeForOperator(orderId).toResponseEntity(PaymentFlowCall.CANCEL)
 }
