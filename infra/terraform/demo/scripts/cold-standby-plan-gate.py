@@ -407,6 +407,10 @@ USAGE = ("usage: cold-standby-plan-gate.sh p3a <saved.tfplan> <plan.json> <appro
          "       cold-standby-plan-gate.sh p3c9 <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>\n"
          "       cold-standby-plan-gate.sh p3c8 <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>\n"
          "       cold-standby-plan-gate.sh cognito <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>\n"
+         "       cold-standby-plan-gate.sh api-release <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version> <pending-migration-image-sha>@<pending-version>\n"
+         "       cold-standby-plan-gate.sh api-converged <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version> <pending-migration-image-sha|none>@<pending-version>\n"
+         "       cold-standby-plan-gate.sh api-rollback <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version> <pending-migration-image-sha>@<pending-version>\n"
+         "       cold-standby-plan-gate.sh api-settle <saved-refresh-only.tfplan> <plan.json> <approved-account-sha256> <previous-image-sha> <desired-image-sha>@<desired-version> <last-known-good-image-sha>@<last-known-good-version> none@<pending-version>\n"
          "       cold-standby-plan-gate.sh verify <saved.tfplan> <saved-plan-sha256> <source-commit>\n"
          "Every mode but verify also takes --runtime-posture day|rest right after the mode: the posture the plan was made in.\n"
          "It accepts the drift of the Spot group's desired_capacity and the API service's desired_count toward it (day 0 -> 1,\n"
@@ -2972,6 +2976,329 @@ def validate_cognito(plan, rendered, grants, read_back, source, ignores=None):
             "scope": "saved-plan gate only; apply still requires separate approval"}
 
 
+# Backend release (an API image): the pin PR moves local.ecs_api_image_sha, so the plan replaces the API and the
+# measurement task definitions (container_definitions, the api image tag alone) and updates their two DAEMON services
+# (task_definition alone): 2 add / 2 change / 2 destroy on the state P3-c left, nothing else. The shapes are those AWS
+# provider 6.62.0 / Terraform 1.16.0 gave for both task definitions in the real saved plan of 2026-12-07; a first real
+# plan that differs is a STOP, never a reason to widen this. The order the apply replaces them in is not part of the
+# contract (that apply created the new revisions first and left one old revision registered): the post-check reads it.
+API_TASKS = {"aws_ecs_task_definition.api": "aws_ecs_service.api", "aws_ecs_task_definition.measurement[0]": "aws_ecs_service.measurement[0]"}
+API_ACTIONS = {**{task: ["delete", "create"] for task in API_TASKS}, **{service: ["update"] for service in API_TASKS.values()}}
+API_PENDING = "aws_ssm_parameter.deploy_pending_migration_image_sha"
+API_SHA = re.compile(r"[0-9a-f]{40}")
+API_READ_BACK = re.compile(r"([0-9a-f]{40}|none)@([1-9][0-9]{0,9})")
+# The pin line publish-api-image.sh reads too (#197): exactly one in ecs_application.tf.
+API_PIN = re.compile(r'^  ecs_api_image_sha = "([0-9a-f]{40})"$', re.M)
+API_TASK_AFTER = frozenset({"container_definitions", "cpu", "ephemeral_storage", "execution_role_arn", "family", "ipc_mode", "memory", "network_mode",
+                            "pid_mode", "placement_constraints", "proxy_configuration", "region", "requires_compatibilities", "runtime_platform",
+                            "skip_destroy", "tags", "tags_all", "task_role_arn", "track_latest", "volume"})
+API_TASK_COMPUTED = frozenset({"arn", "arn_without_revision", "enable_fault_injection", "id", "revision"})
+API_TASK_UNKNOWN = {"arn": True, "arn_without_revision": True, "enable_fault_injection": True, "ephemeral_storage": [], "id": True,
+                    "placement_constraints": [], "proxy_configuration": [], "requires_compatibilities": [False], "revision": True,
+                    "runtime_platform": [], "tags": {}, "tags_all": {}, "volume": []}
+# AWS returns "" where the configuration leaves these unset; the planned replacement has null.
+API_TASK_EMPTY_TO_NULL = frozenset({"cpu", "ipc_mode", "memory", "pid_mode", "task_role_arn"})
+# Container keys AWS fills with [] when it describes a task definition and the configuration leaves out.
+API_AWS_DEFAULTS = frozenset({"mountPoints", "systemControls", "volumesFrom", "environment"})
+API_SERVICE_UNKNOWN = {"alarms": [], "capacity_provider_strategy": [], "deployment_circuit_breaker": [{}],
+                       "deployment_configuration": [{"canary_configuration": [], "lifecycle_hook": [], "linear_configuration": []}],
+                       "deployment_controller": [{}], "load_balancer": [], "network_configuration": [], "ordered_placement_strategy": [],
+                       "placement_constraints": [], "service_connect_configuration": [], "service_registries": [], "tags": {}, "tags_all": {},
+                       "task_definition": True, "triggers": {}, "volume_configuration": [], "vpc_lattice_configurations": []}
+# The extra arguments of each backend release mode, read back right before the plan (api-settle: the previous image
+# SHA first): the desired image, the last-known-good image and the pending migration marker as <value>@<version>.
+API_ARGUMENTS = {"api-release": ("desired", "pending"), "api-converged": ("desired", "pending"), "api-rollback": ("desired", "pending"),
+                 "api-settle": ("previous", "desired", "last-known-good", "pending")}
+
+
+def api_source_pin(text):
+    """The API image SHA the reviewed source pins: the one local.ecs_api_image_sha line of ecs_application.tf."""
+    pins = API_PIN.findall(text)
+    check(len(pins) == 1, "API source pin")
+    return pins[0]
+
+
+def api_parameter(prior_managed, address, read_back, label):
+    """A deploy parameter in the refreshed state: exactly the value and version read back from AWS right before the plan."""
+    match = API_READ_BACK.fullmatch(read_back) if isinstance(read_back, str) else None
+    check(match is not None, label + " read-back format")
+    stored = prior_managed[address].get("values", {})
+    check(stored.get("value") == match[1] and type(stored.get("version")) is int and stored["version"] == int(match[2]), label + " read-back")
+    return stored
+
+
+def api_containers(text, label):
+    definitions = strict_json(text or "null")
+    check(isinstance(definitions, list) and definitions and all(isinstance(c, dict) and isinstance(c.get("name"), str) for c in definitions), label + " container shape")
+    names = [c["name"] for c in definitions]
+    check(len(names) == len(set(names)), label + " container names")
+    return definitions
+
+
+def api_image(definitions, label):
+    """(repository, tag) of the one api container: an image tag that is a commit SHA, no digest."""
+    images = [c.get("image") for c in definitions if c["name"] == "api"]
+    check(len(images) == 1 and isinstance(images[0], str) and re.fullmatch(r"[^:@]+:[0-9a-f]{40}", images[0]) is not None, label + " api image")
+    return images[0].rsplit(":", 1)
+
+
+def api_canonical(container, defaults=frozenset()):
+    """A container as the configuration states it: the AWS-filled empty defaults dropped, name/value lists in one order."""
+    value = {k: v for k, v in container.items() if not (k in defaults and v == [])}
+    for key in ("environment", "secrets"):
+        if isinstance(value.get(key), list):
+            value[key] = sorted(value[key], key=lambda item: json.dumps(item, sort_keys=True))
+    return value
+
+
+def api_task(managed, prior_managed, address, old_sha, new_sha, label):
+    """One task definition replaced for a container_definitions change alone, and within it the api image tag alone:
+    old_sha -> new_sha in the same repository. Every other attribute and container as the refreshed state has it.
+    Returns the refreshed state (its arn is what the service runs)."""
+    entry, stored = managed[address], prior_managed[address].get("values", {})
+    change = entry.get("change", {})
+    check(entry.get("action_reason") == "replace_because_cannot_update" and change.get("replace_paths") == [["container_definitions"]], label + " replace reason")
+    check(not entry.get("previous_address") and not change.get("importing") and "deposed" not in entry, label + " moved/imported/deposed")
+    before, after = change.get("before"), change.get("after")
+    check(isinstance(before, dict) and isinstance(after, dict) and before == stored, label + " before is the refreshed state")
+    check(set(after) == API_TASK_AFTER and set(before) == API_TASK_AFTER | API_TASK_COMPUTED, label + " keys")
+    check(change.get("after_unknown") == API_TASK_UNKNOWN, label + " unknown shape")
+    check(before.get("skip_destroy") is False and before.get("track_latest") is False and isinstance(before.get("revision"), int), label + " revision handling")
+    for key in sorted(API_TASK_AFTER - {"container_definitions"}):
+        if key in API_TASK_EMPTY_TO_NULL:
+            check(before.get(key) == "" and after.get(key) is None, label + " normalization " + key)
+        else:
+            check(after.get(key) == before.get(key), label + " attribute " + key)
+    old, new = api_containers(before.get("container_definitions"), label), api_containers(after.get("container_definitions"), label)
+    check([c["name"] for c in old] == [c["name"] for c in new], label + " containers")
+    (old_repository, old_tag), (new_repository, new_tag) = api_image(old, label + " before"), api_image(new, label + " after")
+    check(old_repository == new_repository and old_tag == old_sha and new_tag == new_sha and old_sha != new_sha, label + " image tag")
+    for previous, planned in zip(old, new):
+        check(set(previous) - set(planned) <= API_AWS_DEFAULTS and set(planned) <= set(previous), label + " container keys " + planned["name"])
+        if planned["name"] == "api":
+            previous, planned = {**previous, "image": None}, {**planned, "image": None}
+        check(api_canonical(previous, API_AWS_DEFAULTS - set(planned)) == api_canonical(planned), label + " container " + planned["name"])
+    return before
+
+
+def api_service(managed, prior_managed, address, task_before, label):
+    """One DAEMON service updated for its task_definition alone, from the replaced task definition."""
+    entry, stored = managed[address], prior_managed[address].get("values", {})
+    change = entry.get("change", {})
+    check(not entry.get("previous_address") and not change.get("importing") and "deposed" not in entry, label + " moved/imported/deposed")
+    before, after = change.get("before"), change.get("after")
+    check(isinstance(before, dict) and isinstance(after, dict) and before == stored, label + " before is the refreshed state")
+    check(change.get("after_unknown") == API_SERVICE_UNKNOWN, label + " unknown shape")
+    check(set(after) == set(before) - {"task_definition"} and all(after[k] == before[k] for k in after), label + " only task_definition")
+    check(before.get("task_definition") == task_before.get("arn") and before.get("scheduling_strategy") == "DAEMON"
+          and before.get("wait_for_steady_state") is False, label + " runs the replaced task definition")
+
+
+def api_take_drift(plan, address, label):
+    """The one drift of `address` (or None) and the plan without it."""
+    drifts = [d for d in plan.get("resource_drift", []) if isinstance(d, dict) and d.get("address") == address]
+    check(len(drifts) <= 1, label + " drift duplicate")
+    return (drifts[0] if drifts else None), {**plan, "resource_drift": [d for d in plan.get("resource_drift", []) if not any(d is x for x in drifts)]}
+
+
+def api_parameter_drift(drift, stored, before_value, after_value, label):
+    """One drift of a deploy parameter: before_value -> after_value with the version up and nothing else, bound to the
+    refreshed state. Its planned change is the refreshed no-op every mode here requires of an unchanged resource."""
+    change = drift.get("change", {})
+    before, after = change.get("before"), change.get("after")
+    check(change.get("actions") == ["update"] and not drift.get("previous_address") and not change.get("importing") and not change.get("after_unknown")
+          and isinstance(before, dict) and isinstance(after, dict) and set(before) == set(after), label + " drift action")
+    changed = {key for key in before if before[key] != after[key]}
+    check(changed == ({"value", "version"} if before_value != after_value else {"version"}), label + " drift fields")
+    check(before.get("value") == before_value and after == stored and after.get("value") == after_value
+          and type(before.get("version")) is int and before["version"] < after["version"], label + " drift values")
+
+
+def api_release_posture(plan, posture):
+    """The posture drift of the API service in a plan that updates the service itself (api-release, api-rollback):
+    runtime_posture binds a capacity drift to a no-op, so here, first, the one drift of the service must be exactly its
+    desired_count in the posture's direction, bound to the refreshed state and to the planned update's before (the
+    update itself is judged by api_service). runtime_posture then takes the group's drift as for every mode."""
+    if posture is None:
+        return plan
+    check(posture in RUNTIME_POSTURES, "POSTURE release unknown")
+    service, capacity = "aws_ecs_service.api", RUNTIME_OWNED["aws_ecs_service.api"]
+    drifts = [d for d in plan.get("resource_drift", []) if isinstance(d, dict) and d.get("address") == service]
+    check(len(drifts) <= 1, "POSTURE release service duplicate")
+    prior = indexed(resources(plan.get("prior_state", {}).get("values", {}).get("root_module", {})), "POSTURE prior")
+    planned = indexed(plan.get("resource_changes", []), "POSTURE changes").get(service, {}).get("change", {})
+    for drift in drifts:
+        change = drift.get("change", {})
+        before, after = change.get("before"), change.get("after")
+        check(change.get("actions") == ["update"] and not drift.get("previous_address") and not change.get("importing") and not change.get("after_unknown")
+              and isinstance(before, dict) and isinstance(after, dict) and prior.get(service, {}).get("values") == after
+              and planned.get("actions") == ["update"] and planned.get("before") == after, "POSTURE release service binding")
+        changed = {key for key in set(before) | set(after) if before.get(key) != after.get(key)}
+        check(changed == {capacity} and (before.get(capacity), after.get(capacity)) == RUNTIME_POSTURES[posture], "POSTURE release service drift")
+    return {**plan, "resource_drift": [d for d in plan.get("resource_drift", []) if not any(d is x for x in drifts)]}
+
+
+def api_refresh_view(plan):
+    """A refresh-only plan as the other modes read a plan. Terraform writes neither resource_changes nor a planned
+    resource for one (so the real refresh-only plan of 2026-12-04): that is the proof, and a normal plan, even with
+    no change, has both. Every refreshed managed resource then reads as a no-op with its refreshed values, which is
+    what the drift and posture checks bind each drift to."""
+    check("resource_changes" not in plan and plan.get("planned_values", {}).get("root_module") == {}, "API settle not a refresh-only plan")
+    prior = indexed(resources(plan.get("prior_state", {}).get("values", {}).get("root_module", {})), "API settle prior")
+    return {**plan, "resource_changes": [{"address": address, "mode": "managed", "type": value.get("type"), "change": {
+        "actions": ["no-op"], "before": value.get("values"), "after": value.get("values"), "after_unknown": {}}}
+        for address, value in prior.items() if value.get("mode") == "managed"]}
+
+
+def api_posture_view(plan, mode, posture):
+    """The plan the posture is taken from: the refresh-only view for api-settle, the service's own posture drift taken
+    out first for api-release and api-rollback, the plan itself for every other mode."""
+    if mode == "api-settle":
+        return api_refresh_view(plan)
+    if mode in ("api-release", "api-rollback"):
+        return api_release_posture(plan, posture)
+    return plan
+
+
+def api_replacements(plan, rendered, grants, label, ignores):
+    """The common part of a release and a rollback: exactly the two replacements and the two service updates on the
+    state P3-c left; every other resource no-op with its refreshed state."""
+    changes, managed, prior, prior_managed = cutover_common(plan, rendered, grants, label)
+    actions = {address: value.get("change", {}).get("actions") for address, value in managed.items()}
+    check({address: action for address, action in actions.items() if action != ["no-op"]} == API_ACTIONS, label + " exact replacements and updates")
+    check(set(managed) == set(prior_managed), label + " all prior resources represented")
+    for address, resource in prior_managed.items():
+        if address in API_ACTIONS:
+            continue
+        change = managed[address]["change"]
+        check(change.get("before") == change.get("after") == resource.get("values"), label + " existing changed " + address)
+        check(not change.get("after_unknown") and not managed[address].get("previous_address") and not change.get("importing")
+              and "deposed" not in managed[address], label + " existing unknown/moved")
+    p3c_state(prior_managed, rendered, ignores, label)
+    return managed, prior_managed
+
+
+def validate_api_release(plan, rendered, grants, read_back, release_sha, ignores=None):
+    """2 add / 2 change / 2 destroy, made right after the Publish of the release SHA: the two task definitions from the
+    previous SHA (desired == last-known-good == the running task, read back) to the pinned one, the services to them.
+    The pending migration marker the Publish wrote (none -> release SHA, read back) is the one drift beyond the
+    allow-list and a same-SHA rewrite of the desired image."""
+    check(isinstance(release_sha, str) and API_SHA.fullmatch(release_sha) is not None, "API release SHA format")
+    managed, prior_managed = api_replacements(plan, rendered, grants, "API release", ignores)
+    settled = p3c1_desired(plan, prior_managed, read_back[0])
+    previous = prior_managed[P3C1_DESIRED]["values"]["value"]
+    for task, service in API_TASKS.items():
+        task_before = api_task(managed, prior_managed, task, previous, release_sha, "API release task " + task)
+        api_service(managed, prior_managed, service, task_before, "API release service " + service)
+    cutover_tail(plan, managed, "API release")
+    pending = api_parameter(prior_managed, API_PENDING, read_back[1], "API release pending")
+    drift, settled = api_take_drift(settled, API_PENDING, "API release pending")
+    check(drift is not None, "API release pending drift missing")
+    api_parameter_drift(drift, pending, "none", release_sha, "API release pending")
+    drift_check(settled)
+    return {"result": "PASS", "mode": "api-release", "creates": 2, "changes": 2, "destroys": 2, "image_sha_before": previous, "image_sha_after": release_sha,
+            "task_revisions_before": {task: prior_managed[task]["values"]["revision"] for task in API_TASKS},
+            "desired": read_back[0], "pending": read_back[1],
+            "scope": "saved-plan gate only; apply still requires separate approval; the post-check reads every task definition revision"}
+
+
+def validate_api_rollback(plan, rendered, grants, read_back, rollback_sha, ignores=None):
+    """2 add / 2 change / 2 destroy back to the pinned previous SHA after a release that did not finish (R6 or R7
+    failed): the task definitions from the release SHA the pending marker still holds (read back, no drift) to the pin,
+    which desired and last-known-good already hold (read back). desired may drift only as the same SHA written again
+    (an od-standby run that wrote the release SHA must be undone by its own approved step first); nothing else beyond
+    the allow-list. The marker stays: the database keeps the release's migrations."""
+    check(isinstance(rollback_sha, str) and API_SHA.fullmatch(rollback_sha) is not None, "API rollback SHA format")
+    managed, prior_managed = api_replacements(plan, rendered, grants, "API rollback", ignores)
+    desired = api_parameter(prior_managed, P3C1_DESIRED, read_back[0], "API rollback desired")
+    pending = api_parameter(prior_managed, API_PENDING, read_back[1], "API rollback pending")
+    abandoned = pending["value"]
+    check(desired["value"] == prior_managed[P3C1_LAST_GOOD].get("values", {}).get("value") == rollback_sha
+          and API_SHA.fullmatch(abandoned) is not None and abandoned != rollback_sha, "API rollback parameters")
+    for task, service in API_TASKS.items():
+        task_before = api_task(managed, prior_managed, task, abandoned, rollback_sha, "API rollback task " + task)
+        api_service(managed, prior_managed, service, task_before, "API rollback service " + service)
+    cutover_tail(plan, managed, "API rollback")
+    drift, settled = api_take_drift(plan, P3C1_DESIRED, "API rollback desired")
+    if drift is not None:
+        api_parameter_drift(drift, desired, rollback_sha, rollback_sha, "API rollback desired")
+    drift_check(settled)
+    return {"result": "PASS", "mode": "api-rollback", "creates": 2, "changes": 2, "destroys": 2, "image_sha_before": abandoned, "image_sha_after": rollback_sha,
+            "task_revisions_before": {task: prior_managed[task]["values"]["revision"] for task in API_TASKS},
+            "desired": read_back[0], "pending": read_back[1],
+            "scope": "saved-plan gate only; apply still requires separate approval; the pending marker is left as it is"}
+
+
+def validate_api_converged(plan, rendered, grants, read_back, pin, ignores=None):
+    """The convergence plan right after a release or rollback apply: every resource no-op with its refreshed state,
+    every output no-op, no drift beyond the allow-list (no parameter drift at all). Both task definitions hold the
+    pinned image and the services run them. After a release, desired == last-known-good is still the previous SHA
+    and the marker the pinned one; after a rollback, desired == last-known-good is the pin and the marker the release
+    that was abandoned. The two read the same states differently, so a plan passes as at most one of them."""
+    changes, managed, prior, prior_managed = cutover_common(plan, rendered, grants, "API converged")
+    check(all(value.get("change", {}).get("actions") == ["no-op"] for value in managed.values()), "API converged changes")
+    check(set(managed) == set(prior_managed), "API converged all prior resources represented")
+    for address, resource in prior_managed.items():
+        change = managed[address]["change"]
+        check(change.get("before") == change.get("after") == resource.get("values") and not change.get("after_unknown")
+              and not managed[address].get("previous_address") and "deposed" not in managed[address], "API converged existing changed " + address)
+    p3c_state(prior_managed, rendered, ignores, "API converged")
+    cutover_tail(plan, managed, "API converged")
+    desired = api_parameter(prior_managed, P3C1_DESIRED, read_back[0], "API converged desired")
+    pending = api_parameter(prior_managed, API_PENDING, read_back[1], "API converged pending")
+    last_good = prior_managed[P3C1_LAST_GOOD].get("values", {}).get("value")
+    for task, service in API_TASKS.items():
+        values = prior_managed[task].get("values", {})
+        image = api_image(api_containers(values.get("container_definitions"), "API converged " + task), "API converged " + task)[1]
+        check(image == pin, "API converged image " + task)
+        check(prior_managed[service].get("values", {}).get("task_definition") == values.get("arn"), "API converged service " + service)
+    if desired["value"] != pin:
+        check(desired["value"] == last_good and pending["value"] == pin, "API converged release parameters")
+        direction = "release"
+    else:
+        check(last_good == pin and API_SHA.fullmatch(pending["value"]) is not None and pending["value"] != pin, "API converged rollback parameters")
+        direction = "rollback"
+    drift_check(plan)  # nothing beyond the allow-list: no parameter drifts here
+    return {"result": "PASS", "mode": "api-converged", "direction": direction, "image_sha": pin, "desired": read_back[0], "pending": read_back[1],
+            "task_revisions": {task: prior_managed[task]["values"].get("revision") for task in API_TASKS}}
+
+
+def validate_api_settle(plan, rendered, grants, read_back, release_sha, ignores=None):
+    """The refresh-only plan (api_refresh_view) after the release finished: the On-Demand standby converged on the
+    release SHA (R7: desired and last-known-good previous -> release) and the Publish cleared the marker (R8: release ->
+    none). Both task definitions hold the release image and the services run them. The drift beyond the allow-list is
+    exactly those three transitions, value and version only, from the previous SHA given; no resource or output
+    changes. A marker still open is not a settled release: it is refused."""
+    check(isinstance(release_sha, str) and API_SHA.fullmatch(release_sha) is not None, "API settle SHA format")
+    previous = read_back[0]
+    check(isinstance(previous, str) and API_SHA.fullmatch(previous) is not None and previous != release_sha, "API settle previous SHA")
+    changes, managed, prior, prior_managed = cutover_common(plan, rendered, grants, "API settle")
+    p3c_state(prior_managed, rendered, ignores, "API settle")
+    outputs = plan.get("output_changes")
+    check(isinstance(outputs, dict) and all(isinstance(value, dict) and value.get("actions") == ["no-op"] and value.get("before") == value.get("after")
+                                            and not value.get("after_unknown") for value in outputs.values()), "API settle output changed")
+    check(plan.get("planned_values", {}).get("outputs", {}) == plan.get("prior_state", {}).get("values", {}).get("outputs", {}), "API settle output snapshot changed")
+    desired = api_parameter(prior_managed, P3C1_DESIRED, read_back[1], "API settle desired")
+    last_good = api_parameter(prior_managed, P3C1_LAST_GOOD, read_back[2], "API settle last-known-good")
+    pending = api_parameter(prior_managed, API_PENDING, read_back[3], "API settle pending")
+    check(desired["value"] == last_good["value"] == release_sha, "API settle image parameters")
+    check(pending["value"] == "none", "API settle pending marker open")
+    for task, service in API_TASKS.items():
+        values = prior_managed[task].get("values", {})
+        image = api_image(api_containers(values.get("container_definitions"), "API settle " + task), "API settle " + task)[1]
+        check(image == release_sha, "API settle image " + task)
+        check(prior_managed[service].get("values", {}).get("task_definition") == values.get("arn"), "API settle service " + service)
+    rest = plan
+    for address, stored, before_value in ((P3C1_DESIRED, desired, previous), (P3C1_LAST_GOOD, last_good, previous), (API_PENDING, pending, release_sha)):
+        drift, rest = api_take_drift(rest, address, "API settle " + address)
+        check(drift is not None, "API settle drift missing " + address)
+        api_parameter_drift(drift, stored, before_value, stored["value"], "API settle " + address)
+    drift_check(rest)
+    return {"result": "PASS", "mode": "api-settle", "image_sha_before": previous, "image_sha": release_sha, "desired": read_back[1],
+            "last_known_good": read_back[2], "pending": read_back[3],
+            "scope": "refresh-only saved-plan gate; its apply records the three parameters in the state and still requires separate approval"}
+
+
 def regular_file(value, code):
     path = Path(value)
     check(path.is_file() and not path.is_symlink(), code)
@@ -3043,8 +3370,9 @@ def gate(saved_value, plan_value, approved_account_sha, mode="p3a", read_back=No
     shown = load(path)
     check(saved_plan_json(saved) == shown, "PG0 plan JSON is not the saved plan")
     context = context_from_plan(shown, approved_account_sha)
-    # Every mode judges the plan with the posture drift taken out, and only that.
-    plan = runtime_posture(shown, posture)
+    # Every mode judges the plan with the posture drift taken out, and only that (api_posture_view: the backend release
+    # modes read the plan as every other mode before that).
+    plan = runtime_posture(api_posture_view(shown, mode, posture), posture)
     if mode == "p3a2":
         result = validate_p3a2(plan)
     elif mode == "p3a3":
@@ -3089,6 +3417,11 @@ def gate(saved_value, plan_value, approved_account_sha, mode="p3a", read_back=No
         result = validate_p3c8(plan, exporter.export(context), exporter.export_grants(context), read_back)
     elif mode == "cognito":
         result = validate_cognito(plan, exporter.export(context), exporter.export_grants(context), read_back, cognito_contract.real_inputs())
+    elif mode in API_ARGUMENTS:
+        validator = {"api-release": validate_api_release, "api-rollback": validate_api_rollback, "api-converged": validate_api_converged,
+                     "api-settle": validate_api_settle}[mode]
+        result = validator(plan, exporter.export(context), exporter.export_grants(context), read_back,
+                           api_source_pin((exporter.DEMO / "ecs_application.tf").read_text()))
     else:
         result = validate(plan, exporter.export(context))
     check(sha(saved) == saved_sha and sha(path) == plan_sha, "PG0 plan changed during the gate")
@@ -3112,12 +3445,13 @@ def verify(saved_value, saved_sha, commit):
 
 def main(argv):
     # p3c1 to p3c9, spot-mixed, spot-bundle and cognito alone take a fifth argument: the desired image parameter read back right before the plan.
+    # The backend release modes take the arguments API_ARGUMENTS names.
     read_back_modes = ("p3c1", "p3c2", "p3c3", "p3c4", "p3c5", "spot-mixed", "spot-bundle", "p3c6", "p3c7", "p3c9", "p3c8", "cognito")
     posture = None
     if len(argv) > 3 and argv[1] != "verify" and argv[2] == "--runtime-posture":
         posture, argv = argv[3], argv[:2] + argv[4:]
-    if len(argv) < 2 or argv[1] not in ("p3a", "p3a2", "p3a3", "p3a4", "p3a5", "p3a6", "p3c0", "p3a7", "p3a8", "p3c", "p3r", "p3c1", "p3c2", "p3c3", "p3c4", "p3c5", "spot-mixed", "spot-bundle", "p3c6", "p3c7", "p3c9", "p3c8", "cognito", "verify") \
-            or len(argv) != (6 if argv[1] in read_back_modes else 5) or posture not in (None, *RUNTIME_POSTURES):
+    if len(argv) < 2 or argv[1] not in ("p3a", "p3a2", "p3a3", "p3a4", "p3a5", "p3a6", "p3c0", "p3a7", "p3a8", "p3c", "p3r", "p3c1", "p3c2", "p3c3", "p3c4", "p3c5", "spot-mixed", "spot-bundle", "p3c6", "p3c7", "p3c9", "p3c8", "cognito", *API_ARGUMENTS, "verify") \
+            or len(argv) != (6 if argv[1] in read_back_modes else 5 + len(API_ARGUMENTS.get(argv[1], ()))) or posture not in (None, *RUNTIME_POSTURES):
         print(USAGE, file=sys.stderr)
         return 2
     try:
@@ -3125,6 +3459,8 @@ def main(argv):
             result = verify(*argv[2:])
         elif argv[1] in read_back_modes:
             result = gate(*argv[2:5], mode=argv[1], read_back=argv[5], posture=posture)
+        elif argv[1] in API_ARGUMENTS:
+            result = gate(*argv[2:5], mode=argv[1], read_back=tuple(argv[5:]), posture=posture)
         else:
             result = gate(*argv[2:], mode=argv[1], posture=posture)
         print(json.dumps(result, sort_keys=True))

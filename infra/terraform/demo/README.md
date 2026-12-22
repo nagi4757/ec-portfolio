@@ -1027,6 +1027,7 @@ No state machine is started by hand and no rehearsal runs after this apply. The 
   - #208 (P3-c9) adds 56 mutants (17 checks, 39 scope) and records them in the same change: 1037 records, the 981 above unchanged and none missing. A full local run with the new record killed all 1037 by their recorded killer alone.
   - #213 (the database's patch version) adds 11 mutants (1 check, 10 scope) and records them in the same change: 1048 records, the 1037 above unchanged and none missing. The local run that recorded them killed all 1048: the 1037 by their recorded killer alone, the 11 new ones by the whole suite.
   - P3-c8 (#205, #213, #214, #220, #222) adds 76 mutants (20 checks, 56 scope) and records them in the same change: 1124 records, the 1048 above unchanged and none missing.
+  - The backend release modes add 76 mutants (56 checks, 20 scope) and record them in the same change: 1200 records, the 1124 above unchanged and none missing.
   - `scripts/cold-standby-plan-gate.scope.sh` skips the mutants for a change whose every path is known not to be read by the gate or its suite. The Demo files it skips are listed one by one, so a new Demo file is unknown. Gate paths, unknown paths, schedules and manual runs run all of them. `scope.test.sh` checks the scope's gate list against what the exporter, the gate and the suite read (`scope.references.py`).
 
 ### Open points
@@ -2962,6 +2963,51 @@ healthy.
 - When step 3 fails after it started the host, do not repeat it: read the state again from step 1.
 - The procedure takes at least 80 minutes. When the Spot leaves in that time, the running On-Demand host is adopted only after them.
 - `stuckFailoverTests` in `runtime-asl.test.mjs` replays the procedure, each unmet condition and the ends without an operator.
+
+## Backend release: the API image pin
+
+**Not applied.** The API release is a pull request that changes only `local.ecs_api_image_sha` in `ecs_application.tf` to an image the Publish job has already pushed, then a saved plan, gate, apply and convergence plan, each with its own approval. A release whose migrations differ from the running image's is a manual migration release (the [Flyway migration gate](#flyway-migration-gate)): the Publish of its commit records the SHA as `pending-migration-image-sha`, and the Publish of a later `main` commit clears it once the release is complete (#197, a change of its own). Four gate modes check the plans of that sequence; the other modes are unchanged and refuse these plans.
+
+### Plan delta
+
+From the shapes of the real saved plan of 2026-12-07 (AWS provider 6.62.0, Terraform 1.16.0), not from a plan of this release:
+
+```
+Plan: 2 to add, 2 to change, 2 to destroy.
+```
+
+`aws_ecs_task_definition.api` and `aws_ecs_task_definition.measurement[0]` are replaced (`container_definitions`: the `api` container's image tag alone), and `aws_ecs_service.api` and `aws_ecs_service.measurement[0]` are updated in place (`task_definition` alone). A first real plan with any other shape is a STOP, not a reason to widen the gate.
+
+The order the apply replaces a task definition in is **not** part of the contract. The 2026-12-07 plan said `["delete","create"]` for both task definitions; that apply created the new revisions and updated the services without deleting either old one, and a failed step left a deposed `measurement` object that only a separate recovery plan removed. That recovery order is not taken as the order of a normal release. The post-check reads every revision of both families instead (below).
+
+### Gate modes
+
+```bash
+# R4: the release plan, after the pin PR is merged and the Publish of the release commit recorded the marker
+scripts/cold-standby-plan-gate.sh api-release   <saved.tfplan> <plan.json> <account sha256> <desired SHA>@<version> <pending SHA>@<version>
+# R5: the convergence plan right after the apply (also after an api-rollback apply)
+scripts/cold-standby-plan-gate.sh api-converged <saved.tfplan> <plan.json> <account sha256> <desired SHA>@<version> <pending SHA>@<version>
+# rollback before the release finished: the pin reverted to the previous SHA
+scripts/cold-standby-plan-gate.sh api-rollback  <saved.tfplan> <plan.json> <account sha256> <desired SHA>@<version> <pending SHA>@<version>
+# R9: the refresh-only plan after od-standby (R7) and the marker clear (R8)
+scripts/cold-standby-plan-gate.sh api-settle    <saved-refresh-only.tfplan> <plan.json> <account sha256> <previous SHA> <desired SHA>@<version> <last-known-good SHA>@<version> none@<version>
+scripts/cold-standby-plan-gate.sh verify        <saved.tfplan> <saved_plan_sha256> <source_commit>
+```
+
+Each read-back is the value and version read from Parameter Store right before the plan, and the release SHA is always the one line of `ecs_application.tf` in the committed source the plan was made from, never an argument. `--runtime-posture` is accepted as in every mode.
+
+- `api-release`: exactly the two replacements and two updates above, on the state the earlier applies left (every definition and document the reviewed source, the P3-c schedules on), from the SHA `desired-image-sha` and `last-known-good-image-sha` both hold (the running image) to the pinned SHA, in the same repository; every other attribute and container as refreshed. Beyond the allow-list, exactly one drift: the marker `none` → the pinned SHA (value and version only). `desired-image-sha` may drift only as the same SHA written again. The allow-list holds a higher patch of the database (#213): when the database is upgraded before a release, that release's plan shows it and its apply stores it.
+- `api-converged`: every resource and output no-op, both task definitions hold the pinned image and the services run them, and no drift beyond the allow-list. After a release, `desired-image-sha` and `last-known-good-image-sha` are still the previous SHA and the marker is the pin; after a rollback, both are the pin and the marker is the abandoned release. A plan passes as at most one of the two (`direction` in the result).
+- `api-rollback`: the same two replacements and updates, from the SHA the marker holds back to the pin, which `desired-image-sha` and `last-known-good-image-sha` already hold. The marker stays as it is: the database keeps the release's migrations.
+- `api-settle`: a refresh-only plan. Terraform writes no `resource_changes` and no planned resource for one, and a normal plan, even with no change, has both: the mode refuses a plan with either. `desired-image-sha` and `last-known-good-image-sha` both name the release, the marker is `none` (an open marker is refused, not settled), both task definitions hold the release image and the services run them, every output is unchanged, and the drift beyond the allow-list is exactly three transitions with the version up: `desired-image-sha` and `last-known-good-image-sha` from the previous SHA to the release, the marker from the release to `none`. The runner also requires `This is a refresh-only plan` in the plan output.
+
+### Post-check after an apply
+
+Read both families' revisions and the services: the services run the new revision; a previous revision that is `INACTIVE` is the expected end, one still `ACTIVE` is recorded (it costs nothing and runs nothing, but it is not removed by hand), and a deposed object in the state or a failed apply is a STOP. Nothing is retried: each partial state (nothing changed; old revision deregistered and the new one not created; the new one created and the service not updated; a deposed object) gets its own reviewed recovery plan and approval.
+
+### Tests
+
+`scripts/cold-standby-plan-test.py`: 385 tests (360 before). `ApiReleaseTests`, `ApiConvergedTests`, `ApiRollbackTests`, `ApiSettleTests` and `ApiEntryTests` check the modes on synthetic plans on the state P3-c8 leaves, in the shapes of the 2026-12-07 plan and the refresh-only plan of 2026-12-04, one violation at a time, with the release SHA read from the real `ecs_application.tf`. The modes' 56 checks and 20 scope mutants are in the mutation run (1200 mutants, 1124 before), and `cold-standby-plan-gate.killers.json` is recorded again with them.
 
 ## Cognito user pool (code only)
 
