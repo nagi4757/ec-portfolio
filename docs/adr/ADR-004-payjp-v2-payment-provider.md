@@ -222,9 +222,10 @@ Recovery after automation gives up (operator procedure):
 
 - Nothing changes from elapsed time: an exhausted event or attempt leaves the order, payment, refund and stock as they are.
 - A payment still `PAYMENT_PENDING`: `POST /api/admin/orders/{orderId}/payment/reconcile` (admin only, payjp only). It runs the reconciliation's lookup on request: GET only, `allowCancel=false`, no client secret in the answer, independent of the automatic check count, and counted against the order's operator limit. 200 settled, 202 still open or undecided, 402 failed (`PAYMENT_FAILED`), 404 no PAY.JP payment, 429 limit.
+- A payment no lookup will settle, when a drain must finish (a flow left at `requires_payment_method`, an attempt never sent; #193): `POST /api/admin/orders/{orderId}/payment/cancel` (admin only, payjp only). It ends the checkout as the customer's cancel does (B1): an attempt without a flow is closed `FAILED`; a stored flow is cancelled, then decided by a GET, so a payment that completed first is recorded `SUCCESS` and stock comes back only from `canceled`. It creates nothing, returns no client secret, and is counted against the order's operator limit. 200 `CANCELLED` or `PAID`, 202 undecided, 404 no PAY.JP payment, 429 limit.
 - A refund still `REFUND_PENDING` / unknown: the existing `POST /api/admin/orders/{orderId}/refund/reconcile` (B4), which sends only under B4's rules.
 - A `FAILED` inbox event needs no action of its own: it only prompted a lookup that the two endpoints above repeat. The ERROR lines carry the event, attempt and order ids, so the operator starts from the log.
-- The admin screen has a button for the refund reconcile only; a button for the payment reconcile is a pre-activation item (`docs/payjp-demo-activation.md`).
+- The admin order page has a button for each: the refund reconcile, the payment reconcile (#170) and the close (#193, behind a confirmation).
 
 ### B6. Secrets
 
@@ -239,7 +240,7 @@ Fixed windows in Valkey, shared by the API tasks that use the same Valkey: `INCR
 | Limit | Counted per | Default | Window | Paths |
 |---|---|---|---|---|
 | Customer | user | 20 a minute | 1 min | checkout start, payment-status, resume, cancel, a customer's refund retry and reconcile |
-| Operator | order | 6 a minute | 1 min | the admin refund reconcile and the admin payment reconcile, together |
+| Operator | order | 6 a minute | 1 min | the admin refund reconcile, the admin payment reconcile and the admin close, together |
 | Flow scan | attempt | 1 a minute | 1 min | the flow list scan for a lost create (3 pages at most) |
 | Automatic | all API tasks on one Valkey | 15 items a minute | 1 min | the inbox worker and the reconciliation |
 | Provider lookups | all API tasks on one Valkey | 120 GET a minute | 10 s, 20 per window | every PAY.JP GET: flow, flow list, refund, refund list, event |
@@ -272,6 +273,7 @@ Expected PAY.JP calls (estimates, not measured under load):
 | A card payment | create 1, payment-status GET 1, resume GET 0 or 1 |
 | Its webhook | none when the browser settled the payment first; otherwise event GET + flow GET = 2 |
 | An admin refund | flow GET + refund POST = 2; its refund webhooks usually none |
+| An admin close | flow cancel POST + flow GET = 2 (none for an attempt never sent) |
 | An abandoned flow | at most 12 GETs, 3, 6, 12 ... minutes apart, up to 6 h |
 | A lost create | up to 3 list pages per check, at most one scan per attempt a minute |
 | The jobs at most | 15 items a minute × up to 6 calls, but never more than 20 GET per 10 s for all GETs together |

@@ -3,7 +3,13 @@ import { useTranslation } from 'react-i18next'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 import { OrderAdminApi } from '@/features/orders/api'
 import { PaymentAdminApi } from '@/features/payment/api'
-import { checkOfError, checkOfResponse, PAYMENT_CHECK_MESSAGE_KEY, type PaymentCheck } from '@/features/payment/recheck'
+import {
+    checkOfError,
+    checkOfResponse,
+    closeOfResponse,
+    PAYMENT_CHECK_MESSAGE_KEY,
+    type PaymentCheck,
+} from '@/features/payment/recheck'
 import { RefundAdminApi } from '@/features/refund/api'
 import { clearRefundKey, resolveRefundKey } from '@/features/refund/idempotency'
 import { isApiErrorCode } from '@/lib/api'
@@ -152,13 +158,27 @@ export default function AdminOrderDetailPage() {
      * outcome: the provider's answer decides, and only the server records it.
      */
     async function checkPayment() {
+        await askPayment(async (orderId) => checkOfResponse(await PaymentAdminApi.reconcile(orderId)))
+    }
+
+    /**
+     * Closes a payment the customer left open, so that a drain can finish (#193).
+     * The server cancels it at PAY.JP and records what PAY.JP then says: a payment
+     * completed first stays paid, and the operator chooses nothing.
+     */
+    async function closePayment() {
+        if (!confirm(t('admin.order.paymentCheck.closeConfirm'))) return
+        await askPayment(async (orderId) => closeOfResponse(await PaymentAdminApi.close(orderId)))
+    }
+
+    async function askPayment(ask: (orderId: number) => Promise<PaymentCheck>) {
         if (!id || !order || checkingPaymentRef.current) return
         checkingPaymentRef.current = true
         setCheckingPayment(true)
         try {
-            const check = checkOfResponse(await PaymentAdminApi.reconcile(Number(id)))
+            const check = await ask(Number(id))
             setPaymentCheck(check)
-            if (check.kind === 'paid' || check.kind === 'open') setOrder(check.order)
+            if (check.kind === 'paid' || check.kind === 'open' || check.kind === 'closed') setOrder(check.order)
         } catch (cause) {
             const check = checkOfError(cause)
             setPaymentCheck(check)
@@ -248,6 +268,23 @@ export default function AdminOrderDetailPage() {
                             }}
                         >
                             {checkingPayment ? t('admin.order.paymentCheck.checking') : t('admin.order.paymentCheck.action')}
+                        </button>
+                        <button
+                            type="button"
+                            disabled={checkingPayment || updating}
+                            onClick={closePayment}
+                            style={{
+                                marginLeft: 8,
+                                border: '1px solid #c53030',
+                                borderRadius: 6,
+                                padding: '8px 14px',
+                                background: checkingPayment ? '#e2e8f0' : '#fff',
+                                color: '#c53030',
+                                cursor: checkingPayment ? 'not-allowed' : 'pointer',
+                                fontWeight: 600,
+                            }}
+                        >
+                            {t('admin.order.paymentCheck.closeAction')}
                         </button>
                     </div>
                 )}

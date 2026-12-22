@@ -8,8 +8,10 @@ import com.nagi4757.ec.api.checkout.application.PaymentFlowCheckout
 import com.nagi4757.ec.api.checkout.application.PaymentFlowCheckoutService
 import com.nagi4757.ec.api.common.error.NewPaymentsSuspendedException
 import com.nagi4757.ec.api.common.error.TooManyRequestsException
+import com.nagi4757.ec.api.common.security.JwtTokenProvider
 import com.nagi4757.ec.api.order.domain.model.ShippingAddress
 import com.nagi4757.ec.api.payment.application.CreatePaymentFlowRequest
+import com.nagi4757.ec.api.payment.application.PaymentFlowCancelResult
 import com.nagi4757.ec.api.payment.application.PaymentFlowCreateResult
 import com.nagi4757.ec.api.payment.application.PaymentFlowStatus
 import com.nagi4757.ec.api.payment.application.ProviderCallLimit
@@ -61,11 +63,17 @@ import org.springframework.http.MediaType
 import org.springframework.jdbc.core.JdbcTemplate
 import org.springframework.test.context.ActiveProfiles
 import org.springframework.test.web.servlet.MockMvc
+import org.springframework.test.web.servlet.ResultActionsDsl
+import org.springframework.test.web.servlet.post
 import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post
 import org.testcontainers.containers.GenericContainer
 import org.testcontainers.containers.MariaDBContainer
 import org.testcontainers.junit.jupiter.Container
 import org.testcontainers.junit.jupiter.Testcontainers
+import java.net.URI
+import java.net.http.HttpClient
+import java.net.http.HttpRequest
+import java.net.http.HttpResponse
 import java.time.Clock
 import java.time.Duration
 import java.time.Instant
@@ -113,7 +121,8 @@ class PayjpWebhookReconciliationIntegrationTest @Autowired constructor(
     private val limiter: ProviderCallLimiter,
     private val properties: PayjpProperties,
     private val provider: ScriptedPaymentFlowProvider,
-    private val clock: MutableClock
+    private val clock: MutableClock,
+    private val tokens: JwtTokenProvider
 ) {
     @BeforeEach
     fun reset() {
@@ -876,6 +885,198 @@ class PayjpWebhookReconciliationIntegrationTest @Autowired constructor(
     }
 
     @Test
+    fun `while PAY JP drains, the operator closes an abandoned flow and an attempt never sent, a payment made first stays paid, and the drain completes`(
+        output: CapturedOutput
+    ) {
+        val abandoned = awaitingPayment(stock = 5, quantity = 2)
+        // T1 committed and the process stopped before the send claim: nothing was ever sent.
+        val neverSent = awaitingPayment(stock = 5, quantity = 1)
+        jdbcTemplate.update(
+            """
+            UPDATE payment_attempts
+            SET external_payment_id = NULL, provider_request_key = NULL,
+                provider_request_sent_at = NULL, provider_request_state = NULL
+            WHERE id = ?
+            """.trimIndent(),
+            neverSent.attemptId
+        )
+        val paidFirst = awaitingPayment(stock = 5, quantity = 1)
+        ageAttempts(Duration.ofMinutes(10))
+        val creates = provider.creates.size
+
+        restartedApplication("--app.payment.payjp.new-checkouts-enabled=false").use { drained ->
+            val drainedCheckout = drained.getBean(PaymentFlowCheckoutService::class.java)
+            val drainedJobs = drained.getBean(ReconciliationJobs::class.java)
+
+            // Neither ends on its own: the checks leave an unpaid flow open, and an attempt never sent is not checked.
+            drainedJobs.reconcileOpenAttempts()
+            assertThat(output).contains("PAY.JP drain: 3 payment and 0 refund attempts are still open")
+            assertThat(orderStatus(abandoned.orderId)).isEqualTo("PAYMENT_PENDING")
+            assertThat(orderStatus(neverSent.orderId)).isEqualTo("PAYMENT_PENDING")
+
+            // The customer pays in the browser just before the operator's close reaches PAY.JP.
+            provider.setStatus(paidFirst.flowId, PaymentFlowStatus.SUCCEEDED, amountReceived = 1_000)
+            provider.cancels.clear()
+            provider.gets.clear()
+
+            val closedNeverSent = drainedCheckout.closeForOperator(neverSent.orderId) as PaymentFlowCheckout.Settled
+            assertThat(closedNeverSent.result.outcome).isEqualTo(CheckoutOutcome.FAILED)
+            assertThat(provider.cancels + provider.gets).describedAs("nothing to end at PAY.JP").isEmpty()
+
+            val closedAbandoned = drainedCheckout.closeForOperator(abandoned.orderId) as PaymentFlowCheckout.Settled
+            assertThat(closedAbandoned.result.outcome).isEqualTo(CheckoutOutcome.FAILED)
+
+            val closedPaid = drainedCheckout.closeForOperator(paidFirst.orderId) as PaymentFlowCheckout.Settled
+            assertThat(closedPaid.result.outcome).isEqualTo(CheckoutOutcome.PAID)
+
+            // Cancelled at PAY.JP, then decided from its lookup: stock returns only from `canceled`.
+            assertThat(provider.cancels).containsExactly(abandoned.flowId, paidFirst.flowId)
+            assertThat(provider.gets).contains(abandoned.flowId, paidFirst.flowId)
+            assertThat(orderStatus(abandoned.orderId)).isEqualTo("CANCELLED")
+            assertThat(stockOf(abandoned.productId)).isEqualTo(5)
+            assertThat(orderStatus(neverSent.orderId)).isEqualTo("CANCELLED")
+            assertThat(stockOf(neverSent.productId)).isEqualTo(5)
+            assertThat(orderStatus(paidFirst.orderId)).isEqualTo(PAID_ORDER)
+            assertThat(stockOf(paidFirst.productId)).isEqualTo(4)
+            assertThat(attemptRow(paidFirst.orderId)["status"]).isEqualTo("SUCCESS")
+
+            // A second close of a settled payment sends nothing and changes nothing.
+            val again = drainedCheckout.closeForOperator(abandoned.orderId) as PaymentFlowCheckout.Settled
+            assertThat(again.result.outcome).isEqualTo(CheckoutOutcome.FAILED)
+            assertThat(provider.cancels).hasSize(2)
+            assertThat(stockOf(abandoned.productId)).isEqualTo(5)
+
+            drainedJobs.reconcileOpenAttempts()
+            assertThat(output).contains("PAY.JP drain: no open payment or refund attempt is left")
+        }
+        assertThat(provider.creates).hasSize(creates)
+    }
+
+    @Test
+    fun `the operator's close counts against the order's operator limit and needs a PAY JP order`() {
+        val order = awaitingPayment()
+        val limit = properties.limits.operatorOrderPerMinute
+
+        repeat(limit) { checkout.reconcileForOperator(order.orderId) }
+        assertThrows<TooManyRequestsException> { checkout.closeForOperator(order.orderId) }
+        assertThrows<com.nagi4757.ec.api.common.error.ResourceNotFoundException> { checkout.closeForOperator(999_999) }
+
+        assertThat(provider.cancels).isEmpty()
+        assertThat(attemptRow(order.orderId)["status"]).isEqualTo("PENDING")
+        assertThat(stockOf(order.productId)).isEqualTo(4)
+    }
+
+    @Test
+    fun `over HTTP only an administrator closes a payment, and a refused request sends nothing and changes nothing`() {
+        val order = awaitingPayment(stock = 5, quantity = 1)
+        provider.gets.clear()
+        provider.cancels.clear()
+
+        closeOverHttp(order.orderId, token = null).andExpect {
+            status { isUnauthorized() }
+            jsonPath("$.code") { value("UNAUTHORIZED") }
+        }
+        // Not even the customer who owns the order: closing it is an operator's call.
+        closeOverHttp(order.orderId, tokens.createAccessToken(order.userId, "customer@example.test", "USER")).andExpect {
+            status { isForbidden() }
+            jsonPath("$.code") { value("ACCESS_DENIED") }
+        }
+        assertThat(provider.cancels).isEmpty()
+        assertThat(provider.gets).isEmpty()
+        assertThat(orderStatus(order.orderId)).isEqualTo("PAYMENT_PENDING")
+        assertThat(attemptRow(order.orderId)["status"]).isEqualTo("PENDING")
+        assertThat(stockOf(order.productId)).isEqualTo(4)
+
+        closeOverHttp(order.orderId, adminToken()).andExpect {
+            status { isOk() }
+            jsonPath("$.outcome") { value("CANCELLED") }
+        }
+        assertThat(provider.cancels).containsExactly(order.flowId)
+        assertThat(orderStatus(order.orderId)).isEqualTo("CANCELLED")
+        assertThat(attemptRow(order.orderId)["status"]).isEqualTo("FAILED")
+        assertThat(stockOf(order.productId)).isEqualTo(5)
+    }
+
+    @Test
+    fun `two closes of one order at once restore its stock once, and a second close later changes nothing`() {
+        val admin = adminToken()
+        val order = awaitingPayment(stock = 5, quantity = 2)
+
+        val (first, second) = race({ closeStatus(order.orderId, admin) }, { closeStatus(order.orderId, admin) })
+
+        assertThat(listOf(first.getOrThrow(), second.getOrThrow())).containsOnly(200 to "CANCELLED")
+        assertThat(orderStatus(order.orderId)).isEqualTo("CANCELLED")
+        assertThat(attemptRow(order.orderId)["status"]).isEqualTo("FAILED")
+        assertThat(stockOf(order.productId)).isEqualTo(5)
+
+        val cancelsBefore = provider.cancels.size
+        assertThat(closeStatus(order.orderId, admin)).isEqualTo(200 to "CANCELLED")
+        assertThat(provider.cancels).hasSize(cancelsBefore)
+        assertThat(stockOf(order.productId)).isEqualTo(5)
+    }
+
+    @Test
+    fun `a close racing the webhook of a payment made first keeps it paid and restores nothing`() {
+        val admin = adminToken()
+        val paid = awaitingPayment(stock = 5, quantity = 2)
+        provider.setStatus(paid.flowId, PaymentFlowStatus.SUCCEEDED, amountReceived = 2_000)
+        val succeeded = publishedEvent("payment_flow.succeeded", paid.flowId)
+        deliver(delivery(succeeded, "payment_flow.succeeded", paid.flowId))
+
+        val (close, webhook) = race({ closeStatus(paid.orderId, admin) }, { jobs.processInbox() })
+
+        assertThat(close.getOrThrow()).isEqualTo(200 to "PAID")
+        assertThat(webhook.getOrThrow()).isEqualTo(1)
+        assertThat(orderStatus(paid.orderId)).isEqualTo(PAID_ORDER)
+        assertThat(attemptRow(paid.orderId)["status"]).isEqualTo("SUCCESS")
+        assertThat(stockOf(paid.productId)).isEqualTo(3)
+    }
+
+    @Test
+    fun `a close whose outcome cannot be confirmed is 202 and restores nothing, and the close after PAY JP answers restores once`() {
+        val admin = adminToken()
+        val order = awaitingPayment(stock = 5, quantity = 1)
+        provider.cancelAnswer = PaymentFlowCancelResult.UNKNOWN
+        provider.lookupAvailable = false
+
+        closeOverHttp(order.orderId, admin).andExpect { status { isAccepted() } }
+        assertThat(orderStatus(order.orderId)).isEqualTo("PAYMENT_PENDING")
+        assertThat(attemptRow(order.orderId)["status"]).isEqualTo("PENDING")
+        assertThat(stockOf(order.productId)).isEqualTo(4)
+
+        // PAY.JP did cancel it; the operator's next close finds that out.
+        provider.cancelAnswer = null
+        provider.lookupAvailable = true
+        provider.setStatus(order.flowId, PaymentFlowStatus.CANCELED)
+        assertThat(closeStatus(order.orderId, admin)).isEqualTo(200 to "CANCELLED")
+        assertThat(closeStatus(order.orderId, admin)).isEqualTo(200 to "CANCELLED")
+        assertThat(orderStatus(order.orderId)).isEqualTo("CANCELLED")
+        assertThat(stockOf(order.productId)).isEqualTo(5)
+    }
+
+    @Test
+    fun `with the mock provider the close does not exist, also for an administrator over HTTP, and nothing is sent`() {
+        val open = awaitingPayment()
+        provider.gets.clear()
+        provider.cancels.clear()
+
+        val status = restartedApplication(provider = "mock").use { app ->
+            val port = requireNotNull(app.environment.getProperty("local.server.port"))
+            val request = HttpRequest.newBuilder(URI("http://127.0.0.1:$port/api/admin/orders/${open.orderId}/payment/cancel"))
+                .header("Authorization", "Bearer ${adminToken()}")
+                .POST(HttpRequest.BodyPublishers.noBody())
+                .build()
+            HttpClient.newHttpClient().send(request, HttpResponse.BodyHandlers.discarding()).statusCode()
+        }
+
+        assertThat(status).isEqualTo(404)
+        assertThat(provider.cancels).isEmpty()
+        assertThat(provider.gets).isEmpty()
+        assertThat(attemptRow(open.orderId)["status"]).isEqualTo("PENDING")
+        assertThat(orderStatus(open.orderId)).isEqualTo("PAYMENT_PENDING")
+    }
+
+    @Test
     fun `switching to the mock while PAY JP attempts are open says so at startup and changes nothing`(output: CapturedOutput) {
         val open = awaitingPayment()
 
@@ -1141,6 +1342,27 @@ class PayjpWebhookReconciliationIntegrationTest @Autowired constructor(
     }
 
     private fun automaticKey() = "ec:payjp:limit:automatic:all:${clock.millis() / 60_000}"
+
+    private fun closeOverHttp(orderId: Long, token: String?): ResultActionsDsl =
+        mockMvc.post("/api/admin/orders/$orderId/payment/cancel") {
+            token?.let { header("Authorization", "Bearer $it") }
+        }
+
+    /** The HTTP status and the outcome of an administrator's close. */
+    private fun closeStatus(orderId: Long, token: String): Pair<Int, String?> {
+        val response = closeOverHttp(orderId, token).andReturn().response
+        val outcome = Regex("\"outcome\"\\s*:\\s*\"([A-Z_]+)\"").find(response.contentAsString)?.groupValues?.get(1)
+        return response.status to outcome
+    }
+
+    private fun adminToken(): String {
+        jdbcTemplate.update(
+            "INSERT INTO users (email, password_hash, name, role) VALUES (?, 'x', 'Operator', 'ADMIN')",
+            "payjp-operator-${UUID.randomUUID()}@example.test"
+        )
+        val adminId = requireNotNull(jdbcTemplate.queryForObject("SELECT LAST_INSERT_ID()", Long::class.java))
+        return tokens.createAccessToken(adminId, "operator@example.test", "ADMIN")
+    }
 
     private fun <A, B> race(first: () -> A, second: () -> B): Pair<Result<A>, Result<B>> {
         val pool = Executors.newFixedThreadPool(2)

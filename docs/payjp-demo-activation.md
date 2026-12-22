@@ -102,6 +102,10 @@ All must hold before step 1 of section 5. Any one missing is a stop.
   (implemented in #170): "決済状態を再確認" on the order page of a
   `PAYMENT_PENDING` order. It shows the provider's answer and offers no manual
   paid or failed decision.
+- **Admin close** for `POST /api/admin/orders/{orderId}/payment/cancel`
+  (#193): "未完了の決済を閉じる" next to it, behind a confirmation. It ends
+  the checkout as the customer's cancel does: the flow is cancelled at PAY.JP
+  and decided by a GET, so a payment that completed first stays paid.
 - **Cognito, if it is on** (#169; fixed by PR #194, cut from main once #144 and
   #167 were merged; the check with a real User Pool and 3-D Secure is step 8 of
   section 8 and has not run). Cognito keeps its tokens in memory, so the
@@ -317,6 +321,14 @@ So the fallback is in two steps (#170):
      that an older revision accepted before it stopped shows up here.
    - Exhausted attempts are included: they stay open until an admin reconcile
      settles them (section 7).
+   - Two kinds never end on their own and need the admin close (#193): a flow
+     the customer left at `requires_payment_method` (the checks see it as still
+     payable), and an attempt never sent (T1 committed, the send never
+     claimed: nothing to look up). For each order still open, press
+     "決済状態を再確認" first; if it stays open, press "未完了の決済を閉じる".
+     It cancels the flow at PAY.JP and records what the flow then says: 200
+     `CANCELLED` with the stock returned, or `PAID` if the customer paid first
+     (kept as paid; refund it as usual if needed). Nothing is decided by hand.
 3. **Switch.** Only then set the provider back to `mock` and remove the PAY.JP
    settings in a reviewed plan. Remove the dashboard webhook URL first, so
    PAY.JP stops delivering to a path that will answer 404.
@@ -368,13 +380,16 @@ The API logs, in the existing CloudWatch Logs group, carry these lines:
 | `... is still ... after 12 automatic checks` (ERROR) | Automation is done with the attempt | Admin reconcile of the order |
 | `PAY.JP asked to slow down` (WARN) | PAY.JP answered 429; all limited calls pause | Watch; nothing to undo |
 | `Provider call limit ... reached` (WARN) | Our own budget is used up | Check for a burst or a loop |
-| `PAY.JP drain: ... still open` (INFO) | Draining; open attempts left | Wait; settle exhausted ones by admin reconcile |
+| `PAY.JP drain: ... still open` (INFO) | Draining; open attempts left | Wait; settle exhausted ones by admin reconcile, and close abandoned or never-sent ones by the admin close (#193) |
 | `PAY.JP drain: no open payment or refund attempt is left` (INFO) | Drain complete | The mock switch may be planned |
 | `... attempts are open while the provider is the mock` (ERROR) | The mock was started too early | Switch back to `payjp` and drain |
 
 - Admin reconcile: payment through the order page's "決済状態を再確認" button
   (`POST /api/admin/orders/{id}/payment/reconcile`: 200 settled, 202 still
   open, 402 failed, 404 no PAY.JP payment, 429 limit; the button shows each);
+  closing an abandoned payment through "未完了の決済を閉じる"
+  (`POST /api/admin/orders/{id}/payment/cancel`: 200 `CANCELLED` or `PAID`,
+  202 undecided, 404, 429; same limit);
   refund through the page's refund re-check
   (`POST /api/admin/orders/{id}/refund/reconcile`).
 - A daily look at these lines during the trial is enough. An alarm (a metric

@@ -17,4 +17,12 @@ export const PaymentAdminApi = {
      */
     reconcile: (orderId: number) =>
         api.post<PaymentCheckResponse>(`/api/admin/orders/${orderId}/payment/reconcile`, undefined),
+    /**
+     * Closes a PAY.JP payment the customer left open, or one never sent, so that a
+     * drain can finish (ADR-004 B1, #193). The server cancels the flow at PAY.JP and
+     * records what the flow then says: a payment that completed first stays paid. The
+     * operator chooses no outcome. No body and no key.
+     */
+    close: (orderId: number) =>
+        api.post<PaymentCheckResponse>(`/api/admin/orders/${orderId}/payment/cancel`, undefined),
 }

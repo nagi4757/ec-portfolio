@@ -199,6 +199,27 @@ class PaymentFlowCheckoutService(
      * automatic check count as it is.
      */
     fun reconcileForOperator(orderId: Long): PaymentFlowCheckout {
+        val (order, attempt) = operatorOrder(orderId)
+        return lookUp(order, attempt, allowCancel = false)
+    }
+
+    /**
+     * An operator's closing of a PAY.JP payment left open (ADR-004 B1, #193): a flow
+     * the customer left unpaid, or an attempt that was never sent. Neither ends on its
+     * own, so a drain could not finish and the stock stayed held. It ends the checkout
+     * exactly as the customer's [cancel] does: an attempt without a flow is closed
+     * here, and a stored flow is cancelled at PAY.JP and decided by its final state,
+     * so a payment that completed first is recorded as paid and stock comes back only
+     * from `canceled`. Counted against the order's operator limit, shared with
+     * [reconcileForOperator]; it never creates or hands out anything.
+     */
+    fun closeForOperator(orderId: Long): PaymentFlowCheckout {
+        val (order, attempt) = operatorOrder(orderId)
+        log.info("An operator closes the PAY.JP payment of order {} (attempt {})", orderId, attempt.id)
+        return end(order, attempt)
+    }
+
+    private fun operatorOrder(orderId: Long): Pair<Order, PaymentAttempt> {
         if (!limiter.tryAcquire(ProviderCallLimit.OPERATOR_ORDER, orderId.toString())) {
             throw TooManyRequestsException()
         }
@@ -207,7 +228,7 @@ class PaymentFlowCheckoutService(
         val attempt = paymentAttemptRepository.findByOrderId(orderId)
             ?.takeIf { it.provider == PaymentProvider.PAYJP }
             ?: throw ResourceNotFoundException(ApiErrorCode.ORDER_NOT_FOUND)
-        return lookUp(order, attempt, allowCancel = false)
+        return order to attempt
     }
 
     private fun lookUp(order: Order, attempt: PaymentAttempt, allowCancel: Boolean): PaymentFlowCheckout {
@@ -227,6 +248,10 @@ class PaymentFlowCheckoutService(
     fun cancel(userId: Long, orderId: Long): PaymentFlowCheckout {
         admitCustomer(userId)
         val (order, attempt) = owned(userId, orderId)
+        return end(order, attempt)
+    }
+
+    private fun end(order: Order, attempt: PaymentAttempt): PaymentFlowCheckout {
         if (attempt.status.isTerminal()) {
             return PaymentFlowCheckout.Settled(settlement.finalizeAndReport(order, attempt.status))
         }
