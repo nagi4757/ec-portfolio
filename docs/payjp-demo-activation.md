@@ -244,9 +244,9 @@ Each numbered step is approved and checked on its own.
    standby's three runtime parameters of step 5 (`runtime/payment-provider`,
    `runtime/payjp-public-key`, `runtime/payjp-new-checkouts-enabled`).
    - Apply role: `ssm:PutParameter`, `ssm:GetParameter`,
-     `ssm:AddTagsToResource`, `ssm:ListTagsForResource`, and
-     `ssm:DeleteParameter`: going back a stage deletes what the stage created
-     (section 6).
+     `ssm:AddTagsToResource` and `ssm:ListTagsForResource` on all five.
+     `ssm:DeleteParameter` only on `runtime/payjp-public-key` and
+     `runtime/payjp-new-checkouts-enabled` (section 9, going back a stage).
    - Plan role: `ssm:ListTagsForResource`, which every refresh makes once a
      parameter exists. Its other reads of these names are granted already.
 
@@ -472,11 +472,24 @@ judges the step from the prior state and `payjp_demo_stage` and refuses
 | `on` -> `parameters` | 1 / 3 / 4 |
 | `parameters` -> `off` | 0 / 2 / 2 |
 
-- Access root (`infra/terraform/access`): the Apply role's grants for the five
-  parameter names, as a customer managed policy because the Apply inline
-  policy has no room left. It takes the last of the 20 managed policy slots
-  the role may have, so it needs its own decision before it is written. Then
-  the Plan role's tag read of the same names. Not part of #179.
+Going back a stage deletes parameters, and the Apply role may delete only the
+standby's public key and new-checkout switch (#216):
+
+- `on` -> `parameters` ends the fallback to the mock and is within that grant
+  once the provider parameter stays at stage `parameters` as an explicit
+  `mock` (#217). Until then this step also deletes `runtime/payment-provider`
+  and would stop with AccessDenied, so #217 comes before stage `on`.
+- `parameters` -> `off` deletes the two secrets, which the Apply role may not
+  do. It is an administrator's separate operation, approved on its own.
+
+Outside the Demo root:
+
+- Access (#216): the Apply role's grants for the five parameter names go into
+  a new version of its existing customer managed policy
+  `ECPortfolioTerraformApplyPhase5F2a`, written by an administrator. The Apply
+  inline policy has no room left, and a new policy would take the last of the
+  20 managed policy slots the role may have. Then the Plan role's tag read of
+  the same names, in the Access root. Not part of #179.
 - Workflows: the store build step sets `VITE_PAYJP_DEMO_TEST_ENABLED` and
   `VITE_PAYJP_PUBLIC_KEY` as literals in `ci.yml` (`'false'` and `''`), changed
   in a reviewed PR only after stage `on`. A change of `ci.yml` starts the store
