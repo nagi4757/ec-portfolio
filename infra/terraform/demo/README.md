@@ -2299,9 +2299,9 @@ A revert and an apply: a new object version with the previous content and a new 
 
 ## Phase 6C-5c P3-c6: the holder-loss record before the mode moves (#203)
 
-**Not applied to AWS.** The runtime bundle above goes first and was applied and converged on 2026-12-22; this change has its own apply. The
-two interruptions of 2026-12-22 (10:17 and 11:47) did not hit the race: origin-guard's record came before `FailoverMode`, and no
-execution failed.
+**Applied on 2026-12-22 at 15:41 JST** (main `fb75630`; 0 added, 1 changed, 0 destroyed; state serial 77 to 78), after the runtime
+bundle above. The convergence plan at 15:42 reported `No changes`. The two interruptions of that day (10:17 and 11:47) came before
+the apply and did not hit the race: origin-guard's record came before `FailoverMode`, and no execution failed.
 
 On 2026-12-21, od-standby's event run moved the mode to `failover-prep` on the holder's interruption warning at 11:46:45.777 JST.
 origin-guard's run for the same warning waited for the lease (`WaitLease`) and recorded `interruptionAt` only at 11:47:07.171.
@@ -2407,13 +2407,20 @@ od_standby definition), `p3c3` and `p3c1` (one update), `p3c2` (added states), `
 77, production template version 7, measurement template version 2, bundle digest `156f3dac…`. The desired image parameter's
 version moves with every failover (#183), so it is read again right before the plan. In daytime like P3-c5 and the bundle, without
 `--runtime-posture`. A credentialed saved plan with the Plan role, `p3c6`, `ValidateStateMachineDefinition` on the final
-definition, `verify` right before the apply, then the apply and a convergence plan (`No changes`), each with its own approval. An execution already running keeps the definition it started
+definition, `verify` right before the apply, then the apply and a convergence plan (`No changes`), each once. An execution already running keeps the definition it started
 with; the next od-standby execution uses the new one.
+
+Result (2026-12-22, JST):
+
+| Step | Time | Result |
+|---|---|---|
+| Saved plan | 15:38:46-15:40:05 | `Plan: 0 to add, 1 to change, 0 to destroy`; gate `PASS p3c6`; `ValidateStateMachineDefinition` OK, no diagnostic |
+| Apply | 15:41:06-15:41:13 | 0 added, 1 changed, 0 destroyed; only the od_standby `definition` and its `revision_id` moved |
+| Convergence plan | 15:42:20-15:42:34 | `No changes`; changes=0, outputs=0, outside_allowlist=0; state serial 78 |
 
 ### Not verified
 
-- The record on a real interruption (only the 12-21 order is replayed).
-- A real plan: the stored definition AWS holds is P3-c3's real rendering; the digests above are of the fixture rendering.
+- The record on a real interruption (only the 12-21 order is replayed; none has been observed since the apply).
 
 ### Rollback
 
@@ -2422,7 +2429,7 @@ recorded by `RecordHolderLoss` stays on the record; origin-guard writes the same
 
 ## Phase 6C-5c P3-c7: the holder's failed refreshes read by origin-guard (#204)
 
-**Not applied.** Applied after P3-c6 (#203), never in the same apply.
+**Not applied to AWS.** P3-c6 (#203) goes first and was applied and converged on 2026-12-22; this change has its own apply.
 
 od-standby asks for a prepare when its refresh of the Spot holder fails twice (`HealthFailureChoice`,
 `instance#<holder>.healthFailures >= 2`, then `RequestHealthFailover`: a `manual` trigger with reason `health-failed-twice`).
@@ -2432,7 +2439,7 @@ service and its `ready#` from before the failures, and took `RecoverObserved`: t
 (`AbortOdMode`), moved the mode back to `spot-active`, stopped the On-Demand host and counted a promotion. The Spot kept
 failing, so the next failures prepared again, each prepare one of the day's three On-Demand starts. Replay only; whether it
 occurred in production is unconfirmed. Of the 12 combinations of trigger (tick or ECS stop), `ready#` validity (24 h, 9 min, expired) and forced
-shutdown, on main and on main with #203 (the same results):
+shutdown, before and with #203 (the same results):
 
 - 2 stay in `failover-prep` with the address on the failing Spot, the On-Demand host running and the day's three starts used:
   the third prepare's child is refused at the limit of two promotions in 30 minutes;
@@ -2591,9 +2598,10 @@ The tests pin the digests of the fixture rendering: the stored definition is P3-
 
 ### Apply
 
-**Order:** runtime bundle, P3-c6 (#203), then P3-c7, each converged. `p3c6` refuses a plan made from a source that has this
-change (origin_guard would change too): if this change is merged before P3-c6 is applied, P3-c6 is planned from the #203 merge
-commit. In daytime like P3-c5, without `--runtime-posture`. A credentialed saved plan with the Plan role, `p3c7`,
+**Order:** after the runtime bundle and P3-c6 (#203) are applied and converged (both done on 2026-12-22). The plan starts from what
+P3-c6 left: state serial 78, od_standby at the P3-c6 definition, production template version 7, measurement template version 2,
+bundle digest `156f3dac…`. The desired image parameter's version moves with every failover (#183), so it is read again right
+before the plan. In daytime like P3-c5, without `--runtime-posture`. A credentialed saved plan with the Plan role, `p3c7`,
 `ValidateStateMachineDefinition` on the final definition, `verify` right before the apply, then the apply and a convergence
 plan (`No changes`), each with its own approval. An execution already running keeps the definition it started with.
 
