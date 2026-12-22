@@ -2104,8 +2104,8 @@ A revert and an apply of `origin_guard`. The previous definition never reads the
 **Applied on 2026-12-16.** The saved plan at 20:40 JST (`PASS p3c5 0/1/0` without `--runtime-posture`,
 `ValidateStateMachineDefinition` OK with no diagnostic), the apply at 21:10 (state serial 75 → 76) and the convergence plan
 at 21:40 (`No changes`). The real definition digest of `origin_guard` moved from `f3231c2c…` to `6eed5983…`; the other four
-machines are unchanged. The tick at 21:30 on the new definition succeeded on the usual path, so the skip has not run in
-production. P3-c4 (#141, which changes `origin_guard` too) was applied before it.
+machines are unchanged. The tick at 21:30 on the new definition succeeded on the usual path. The skip first ran in production on
+2026-12-21 (see Observed below). P3-c4 (#141, which changes `origin_guard` too) was applied before it.
 
 The promote-od child of a prepare waits 60 s (`WaitStable`) after taking the lease. The wait changes one decision only:
 `StablePromotionPolicy`'s recovered branch, which keeps a Spot holder that is healthy again (`AbortOdMode`,
@@ -2148,6 +2148,24 @@ a skip, a running holder is still refused as before.
 On the 12-10 times, the address would have moved at about 12:07:12 instead of 12:08:30: the replay goes from 85 s (60 s
 wait, 15 s retry wait, 10 s `WaitAddress`) to 10 s, and the API outage from about 174 s to about 96 s. The real effect is
 measured at the next interruption after the apply, as #124 records each one.
+
+### Observed in production
+
+The first three failovers that took the skip, each with `StableSkipChoice` → `SkipStable` → `StableSkipConfirmed`, no `WaitStable`
+and one `associateAddress` that succeeded:
+
+| Interruption (JST) | `PromoteOd` start → association succeeded (measured, Step Functions history) | API task stop → association (estimated API absence) |
+| --- | --- | --- |
+| 2026-12-21 11:46 | 4.9 s | about 88–89 s |
+| 2026-12-22 10:17 | 6.6 s | about 91 s |
+| 2026-12-22 11:47 | 6.8 s | about 92 s |
+
+The first column is the difference of recorded times. The second is an estimate: it takes the stop of the old Spot's API task as
+the start of the absence and the association as its end, and nothing measured it from the user's side
+([#185](https://github.com/nagi4757/ec-portfolio/issues/185)). The time the address had no association was not observed
+continuously, so it stays undetermined; the reads before and after the move saw a holder, and on 2026-12-22 the association
+succeeded about 26 s and 27 s before the old Spot's recorded end. Most of the remaining absence is the On-Demand host's start and
+readiness (about 82 s at 10:17). `StableSkipRevoked` and the added retry have not run in production.
 
 ### Tests
 
@@ -2207,7 +2225,7 @@ AWS stored P3-c4's real rendering (`f3231c2c…`, state serial 75); the digests 
 
 ### Not verified
 
-- The skip on a real interruption (only the 12-10 history is replayed).
+- `StableSkipRevoked` and the retry after a confirmed skip on a real interruption (replay only), and the API absence seen by users.
 - How fast the ECS service counts reflect a drained task at other times (one observation, 12-10).
 - `terminatingAt` recorded by something other than an interruption (an ASG scale-in): the skip needs mode `failover-prep`,
   which only a prepare sets.
@@ -2218,9 +2236,21 @@ Revert the change and apply the previous definition: the wait is back for every 
 
 ## Runtime bundle update: the Nginx per-viewer limits (#121)
 
-**Not applied.** `configure-origin.sh` is one of the files of the Spot runtime bundle, so the per-viewer limits ([aws-demo.md](../../../docs/architecture/aws-demo.md)) reach a Spot host only through a new bundle: a new S3 object version, a new launch template version whose loader pins it, and the group naming that template version. The measurement stack ([ecs_measurement.tf](ecs_measurement.tf), on) runs the same loader, so its template and group follow the bundle too. It is applied with the `spot-bundle` gate mode below, after #155 Stage 1, P3-c4 and P3-c5 are each applied and converged (all three are: the state is serial 76).
+**Applied on 2026-12-22** from main `a5d5b04`: the saved plan at 08:46 JST (`PASS`, 0 / 5 / 0), the apply at 09:09 (0 added, 5 changed, 0 destroyed; state serial 76 → 77) and the convergence plan at 14:09 (`No changes`, 172 resources and 62 outputs no-op). The production launch template moved from version 6 to 7 and the measurement one from 1 to 2; the new bundle digest is `156f3dac…`.
 
-The first saved plan (2026-12-21 08:38 JST, main `9454114`) stopped there: it was 0 / 5 / 0, and the mode of `9454114` expected 0 / 3 / 0 and refused it (`BUNDLE exact updates`). Nothing was applied and the state did not change ([#200](https://github.com/nagi4757/ec-portfolio/issues/200)). The mode below is the corrected one.
+- The local check after the apply reported a failure that was the check's own: it compared the outputs with the plan's refreshed state, which already held the new digest, and so counted two changed outputs instead of three. The state itself was as planned. The check was corrected and judged again on the same evidence before the convergence plan.
+- The two Spot hosts launched from version 7 so far (10:20 and 11:53, after the two interruptions of that day) completed their bootstrap, which verifies the bundle digest, and became InService. Both interruptions were AWS capacity reclaims; the first took a host launched before the apply.
+- Failovers rewrite the desired image parameter with the same SHA ([#183](https://github.com/nagi4757/ec-portfolio/issues/183)), so the convergence plan refreshed its version from 40 to 42 as allowed drift.
+
+Still open:
+
+- no scheduled ready-check (weekdays 08:00) has run since the apply;
+- the On-Demand host does not have the limits (see Apply below);
+- the limits themselves have not been checked in production: no request has been driven to a `429` on a Demo host ([#121](https://github.com/nagi4757/ec-portfolio/issues/121)).
+
+`configure-origin.sh` is one of the files of the Spot runtime bundle, so the per-viewer limits ([aws-demo.md](../../../docs/architecture/aws-demo.md)) reach a Spot host only through a new bundle: a new S3 object version, a new launch template version whose loader pins it, and the group naming that template version. The measurement stack ([ecs_measurement.tf](ecs_measurement.tf), on) runs the same loader, so its template and group follow the bundle too. It was applied with the `spot-bundle` gate mode below, after #155 Stage 1, P3-c4 and P3-c5 were each applied and converged (state serial 76).
+
+The first saved plan (2026-12-21 08:38 JST, main `9454114`) stopped at the gate: it was 0 / 5 / 0, and the mode of `9454114` expected 0 / 3 / 0 and refused it (`BUNDLE exact updates`). Nothing was applied and the state did not change ([#200](https://github.com/nagi4757/ec-portfolio/issues/200)). The mode below is the corrected one.
 
 ### Plan delta
 
@@ -2258,9 +2288,9 @@ The mode prints the digests before and after (`bundle_sha256_before` / `bundle_s
 
 ### Apply
 
-In daytime (a weekday, 08:08–21:50 JST, outside the `origin-guard` ticks), like P3-c5: the group's capacity cannot drift in this plan, and the state records the daytime posture of the P3-c5 apply, so the plan takes no `--runtime-posture` and a plan at rest is refused. A credentialed saved plan with the Plan role, `spot-bundle`, `verify` right before the apply, then the apply and a convergence plan (`No changes`), each with its own approval. The running Spot keeps its configuration (no instance refresh); a Spot launched after the apply, the replacement after an interruption or the next day-open's, runs the new bundle. After the apply, the live object version's digest is compared with `bundle_sha256_after`, and the next Spot launch is watched until InService. No IAM change is expected: the Apply role already writes this object and updates the template and the group.
+Done on 2026-12-22 as follows. In daytime (a weekday, 08:08–21:50 JST, outside the `origin-guard` ticks), like P3-c5: the group's capacity cannot drift in this plan, and the state records the daytime posture of the P3-c5 apply, so the plan takes no `--runtime-posture` and a plan at rest is refused. A credentialed saved plan with the Plan role, `spot-bundle`, `verify` right before the apply, then the apply and a convergence plan (`No changes`), each with its own approval. The running Spot keeps its configuration (no instance refresh); a Spot launched after the apply, the replacement after an interruption or the next day-open's, runs the new bundle. After the apply, the live object version's digest is compared with `bundle_sha256_after`, and the next Spot launch is watched until InService. No IAM change is expected: the Apply role already writes this object and updates the template and the group.
 
-The On-Demand host keeps its Nginx configuration on disk; a bundle does not change it. It gets the limits with `deploy-origin-runtime.sh` and `configure-origin.sh` ([runtime README](../../runtime/demo/README.md)), which need the host running and their own approval. Until then the On-Demand host serves without the limits.
+The On-Demand host keeps its Nginx configuration on disk; a bundle does not change it. It gets the limits with `deploy-origin-runtime.sh` and `configure-origin.sh` ([runtime README](../../runtime/demo/README.md)), which need the host running and their own approval. This has not been done: when the On-Demand host is the origin, it serves without the limits.
 
 ### Rollback
 
@@ -2268,7 +2298,9 @@ A revert and an apply: a new object version with the previous content and a new 
 
 ## Phase 6C-5c P3-c6: the holder-loss record before the mode moves (#203)
 
-**Not applied.** Applied after the runtime bundle above, never in the same apply.
+**Not applied to AWS.** The runtime bundle above goes first and was applied and converged on 2026-12-22; this change has its own apply. The
+two interruptions of 2026-12-22 (10:17 and 11:47) did not hit the race: origin-guard's record came before `FailoverMode`, and no
+execution failed.
 
 On 2026-12-21, od-standby's event run moved the mode to `failover-prep` on the holder's interruption warning at 11:46:45.777 JST.
 origin-guard's run for the same warning waited for the lease (`WaitLease`) and recorded `interruptionAt` only at 11:47:07.171.
@@ -2313,6 +2345,10 @@ to `Failure`. Manual prepares (manual, guard-signal, guard-health) and ignored e
 
 Not changed here, the same before and after: a prepare with no notice on the holder (manual, guard-health) is moved back to
 `spot-active` by an origin-guard reconcile run in its boot wait while the Spot is healthy, in service and ready (replay only; [#204](https://github.com/nagi4757/ec-portfolio/issues/204)).
+This is more than an extra On-Demand start and an alert: each revert counts as a promotion (two per 30 minutes) and uses one of the
+day's three On-Demand starts. In the replay, a guard-health prepare whose promotion is then refused by the 30-minute limit stays at
+`failover-prep` with the On-Demand host running and the address on the failing Spot, so the failover does not complete and does not
+recover by itself until that Spot ends or `day-close`. Whether it happens in production is not confirmed. #204 needs its own change.
 
 ### Tests
 
@@ -2365,11 +2401,11 @@ od_standby definition), `p3c3` and `p3c1` (one update), `p3c2` (added states), `
 
 ### Apply
 
-**Order:** after the runtime bundle is applied and converged. Expected pins, to be filled in from the bundle apply: state
-serial 77, production template version 7, measurement template version 2, bundle digest `156f3dac…`, the object's version ID
-and the state lineage. In daytime like P3-c5 and the bundle, without `--runtime-posture`. A credentialed saved plan with the
-Plan role, `p3c6`, `ValidateStateMachineDefinition` on the final definition, `verify` right before the apply, then the apply and
-a convergence plan (`No changes`), each with its own approval. An execution already running keeps the definition it started
+**Order:** after the runtime bundle is applied and converged (done on 2026-12-22). The plan starts from what it left: state serial
+77, production template version 7, measurement template version 2, bundle digest `156f3dac…`. The desired image parameter's
+version moves with every failover (#183), so it is read again right before the plan. In daytime like P3-c5 and the bundle, without
+`--runtime-posture`. A credentialed saved plan with the Plan role, `p3c6`, `ValidateStateMachineDefinition` on the final
+definition, `verify` right before the apply, then the apply and a convergence plan (`No changes`), each with its own approval. An execution already running keeps the definition it started
 with; the next od-standby execution uses the new one.
 
 ### Not verified

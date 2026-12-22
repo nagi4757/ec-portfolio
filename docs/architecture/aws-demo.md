@@ -29,6 +29,8 @@ The target architecture for a real production service is a separate document, [P
 | ECS on EC2 Spot with the On-Demand cold standby | Applied |
 | Runtime automation (five workflows) | Applied. Scheduled production runs since 2026-12-07 |
 | Fixes for the five failed executions of 2026-12-08 (PR #115) | Applied at 18:08 JST on 2026-12-08 (0 added, 3 changed, 0 destroyed). The convergence plan at 19:39 reported `No changes` |
+| Spot runtime bundle with the per-viewer Nginx limits (#121) | Applied on 2026-12-22 at 09:09 JST (0 added, 5 changed, 0 destroyed; state serial 77, production launch template version 7, measurement version 2). The convergence plan at 14:09 reported `No changes`. Spot hosts launched from version 7 bootstrap successfully; the scheduled ready-check after the apply, the On-Demand host's Nginx configuration and the limits' behavior in production are not confirmed or not done |
+| Holder-loss record before `failover-prep` (#203, P3-c6) | Not applied |
 | Amazon Cognito authentication | In progress: the IAM permissions Terraform needs are designed in a draft pull request. No Cognito resource exists; the API still uses its own JWT. The Demo definition is kept outside the root (`infra/terraform/demo/deferred/`) until the #138 runtime fix is applied |
 
 ## Architecture
@@ -108,7 +110,7 @@ The Demo does not use paid AWS WAF or Shield Advanced. The minimum contract:
 - The API distribution uses the AWS-managed `CachingDisabled` policy, so no API response enters a shared cache. The frontend distributions cache only with the bounded TTLs [below](#s3-static-hosting).
 - Nginx accepts TLS 1.2 and 1.3 only, hides its version (`server_tokens off`), keeps the default 1 MiB request body limit, uses `proxy_connect_timeout 5s` and `proxy_read_timeout 60s`, and removes `X-Origin-Verify` before it proxies to the API.
 
-Per-viewer limits in Nginx (#121), in `configure-origin.sh`. A Spot host gets them from the next reviewed runtime bundle apply: the hosts launched after it. The On-Demand host keeps its Nginx configuration on disk and gets them only when `configure-origin.sh` is run on it ([runtime README](../../infra/runtime/demo/README.md)). Until then the hosts run without them.
+Per-viewer limits in Nginx (#121), in `configure-origin.sh`. Spot hosts get them from the runtime bundle applied on 2026-12-22: every Spot host launched from launch template version 7. The On-Demand host keeps its Nginx configuration on disk and gets them only when `configure-origin.sh` is run on it ([runtime README](../../infra/runtime/demo/README.md)); that has not been done, so it serves without them after a failover. That the limits return `429` on a Demo host has not been checked yet.
 
 - **Trust boundary.** Only CloudFront reaches the origin (the security group allows its origin-facing prefix list), and a request without the origin token gets 403 in the server rewrite phase, before any limit runs. CloudFront appends the address it saw as the last `X-Forwarded-For` entry, so that entry is the key; a viewer can add entries before it but cannot replace it. A request without the header, such as the host's own smoke checks, has an empty key and is not counted.
 - **Limits.** Every API path: 10 requests per second per viewer with a burst of 40, and 20 requests in progress per viewer. Password sign-in and sign-up (`/api/public/auth/login`, `/api/public/auth/signup`) also take a shared 10 per minute with a burst of 5. Nginx matches these paths after it decodes and normalizes the URI, so `//login` or `%6Cogin` takes the same limit; spellings it does not match (a trailing slash, other letter case, `;` parameters, an encoded slash) are refused by the API with 400, 401 or 404. A refused request gets `429` with the API error shape (`TOO_MANY_REQUESTS` with the API's own message, no path) and `Retry-After: 10`; each refusal is logged at `warn` in the Nginx error log.
@@ -490,7 +492,7 @@ Measured from the AWS records:
 
 Estimated: in the failover the API was absent for about 153 s, from the task stop to the association. The ECS agent on the Spot host drains on an interruption notice (`ECS_ENABLE_SPOT_INSTANCE_DRAINING=true`), and there is no other container instance to take the task. In the failback only the moment of the reassociation is affected. No external HTTP probe was run, so the outage seen by users is not measured.
 
-The failback ran at the 10:30 tick and not at 10:00 because it needs one hour of On-Demand operation (the host started at 09:19:19). At 10:33:57 the new Spot host received a rebalance recommendation; it was ignored by design, and no interruption followed by 12:01. The candidate improvements (the Spot draining, the On-Demand start, the stabilization wait and the readiness recheck interval) are tracked in #124; none is implemented.
+The failback ran at the 10:30 tick and not at 10:00 because it needs one hour of On-Demand operation (the host started at 09:19:19). At 10:33:57 the new Spot host received a rebalance recommendation; it was ignored by design, and no interruption followed by 12:01. The candidate improvements (the Spot draining, the On-Demand start, the stabilization wait and the readiness recheck interval) are tracked in #124. The stabilization wait is skipped under fixed conditions since 2026-12-16 ([below](#2026-12-21-and-2026-12-22)); the others are not implemented.
 
 Not confirmed:
 
@@ -517,6 +519,25 @@ Measured: the Elastic IP had no association for about 9 minutes (it lost the Spo
 
 Causes, confirmed from the execution histories: with the AWS SDK integration every EC2 error is named `Ec2.Ec2Exception`, so the catch that should have retried the association did not match. The recovery from `degraded` stopped and restarted an On-Demand host that had already passed its readiness. The fix (a retry limited to the observed error, and adoption of the ready On-Demand host) is described in the [Demo root README](../../infra/terraform/demo/README.md#phase-6c-5c-p3-c1-the-spot-interruption-of-2026-12-09-1321); it was applied on 2026-12-10 at 10:45, and the convergence plan at 11:40 reported `No changes`.
 
+### 2026-12-21 and 2026-12-22
+
+The first three failovers in which the conditional skip of the stabilization wait ran (#124, P3-c5, applied on 2026-12-16). Each failover and failback completed without a manual step.
+
+| | 2026-12-21 11:46 | 2026-12-22 10:17 | 2026-12-22 11:47 |
+|---|---|---|---|
+| Interruption warning | 11:46:45 | 10:17:34 | 11:47:09 |
+| Elastic IP associated to the On-Demand host | 11:48:15.9 | 10:19:11.4 | 11:48:46.1 |
+| Start of the promotion to the association (measured) | 4.9 s | 6.6 s | 6.8 s |
+| API absence (estimated) | about 88–89 s | about 91 s | about 92 s |
+| Elastic IP back on a Spot host | 13:01:38 | 11:31:40 | 13:01:39 |
+| Executions that ended `FAILED` | 3 (#203) | 0 | 0 |
+
+- Measured: differences of the times in the Step Functions history. The promotion skipped the 60 s wait all three times and associated the address once, with no retry.
+- Estimated: the API absence runs from the stop of the old Spot host's API task to the association. No external probe was run, so the outage seen by users is not measured (#185).
+- Not determined: how long the Elastic IP had no association. It was not observed continuously. On 2026-12-22 the association came about 26 s and 27 s before the recorded end of the old Spot host.
+- On 2026-12-21, three `origin-guard` runs that started before the interruption was recorded read the interrupted Spot host as one to recover and ended `FAILED` without a write. The failover was not affected. The fix (#203, P3-c6) is not applied.
+- On 2026-12-22 both interruptions were AWS capacity reclaims. After the second, five replacement launches between 11:50:39 and 11:52:13 failed for lack of Spot capacity in ap-northeast-1a, and the next one (`t3a.medium`) succeeded. The runtime bundle applied that morning is not involved: the launch failures came before an instance existed, and both hosts launched from the new template completed their bootstrap.
+
 ### Verified only offline
 
 - The runtime changes applied on 2026-12-08 (no `FAILED` or SNS alert for non-failure events, the failback lease race, no early recovery of an On-Demand host that a prepare is starting) pass 442 ASL replay tests and 1,018 mutants; their production effect is confirmed in normal operation.
@@ -524,6 +545,7 @@ Causes, confirmed from the execution histories: with the AWS SDK integration eve
 - The #115 fixes, applied on 2026-12-08: only the duplicate prepare and the recovery during a prepare have been seen in production (the 18:08 interruption above); the other paths are confirmed by tests only.
 - The #138 fixes, applied on 2026-12-10: the association retry ran in production in the 12:05 interruption of that day; the reuse of the ready On-Demand host is confirmed by tests only.
 - The #152 fix (a holder refresh refused after the prepare moved the mode ends `refresh-superseded`), applied on 2026-12-10 at 20:40: confirmed by tests only.
+- A prepare with no interruption record (a Spot host whose refresh failed twice, or a manual prepare) can be reverted by an `origin-guard` run while the On-Demand host boots. In the replay this can leave the failover incomplete, with the Elastic IP on the failing Spot host until that host ends or `day-close` (#204). It has not been confirmed in production, and P3-c6 does not change it.
 
 ## Future work and design gates
 
