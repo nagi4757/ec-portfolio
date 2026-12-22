@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import {doomedHolder,launchDocs,noon1210,failuresOnly,churn,graceFixture,superviseNow,launchRun,odActiveAt,jst,LAUNCH_DAY,scaledIn,resumedSpot,racing,racingTick,raceWhile,unobserved} from './runtime-asl.test.mjs';
 import {unheldSpotSpentStarts} from './runtime-asl.test.mjs';
-import {guardPrepareAt,operatorPrepare,plannedSpot,protectedState,refreshRace} from './runtime-asl.test.mjs';
+import {guardPrepareAt,guardStopAt,operatorStop,runningOd,operatorPrepare,plannedSpot,protectedState,refreshRace} from './runtime-asl.test.mjs';
 import {spotAttestations,attestRun,failOnce,lateDay,spentDay,duplicatePrepares} from './runtime-asl.test.mjs';
 import {bootingOd,odRunningEvent,proofRequested,failbackChild,failbackInput,odStopRequested,failbackParent,failbackParentInput,readDoc,fixture,transform,evaluate,contract,vars,replay,caughtResponseLossFixture,notReady,readyResult,hostFailure,prepareFixture,prepareInput,sent,afterFirstRead,raceSpot,raceFixture,guardSignal,guardPromote,foreignLease,QUIESCE,orphanFixture,reconcile,awsWrites,crossedClose,failingRun,racingPrepares,closeFixture,closeInput,runClose,closing,lostResponse,handoff,odHeldClose,closeHandoff,handoffDecisions,LEASE_HANDOFF,RDS_START_PENDING,rdsStart,rdsPolls,recoveredPromotion,spotRecovered,readers,readerRun,guardNotice,preparesSent,peerFixture,guardPrepare,lateDuplicate,preparing,withHook,interruptedSpot,odStateEvent,guardHealth,failingRefresh,promoteOdChild,promoteOdInput,staleEniError,accessDeniedError,ec2Cause,SPOT_ENI,unheldOd,unheldOdAt,adoptRun,adoptRequested,failbackReady,supersededRefresh,cancelCause} from './runtime-asl.test.mjs';
 const fixed=Date.parse('2026-10-21T09:00:00.000Z'),SPOT='i-00000000000000002';
@@ -650,7 +650,8 @@ await behavioral('approval-reset-no-write','origin-guard',()=>fixture({mode:md()
 {
  const OD=vars.od_instance_id,TIME=new Date(fixed).toISOString(),standby=()=>readDoc('od-standby');
  const pm=async(label,run,edit)=>{assert.equal(await run(standby()),false,label+': the control keeps the property');controls++;const d=standby();edit(d.States);assert.equal(await run(d),true,label+': the mutant breaks it');killed++;byType['operator-prepare-'+label]=1};
- const cut=(st,from,to='true')=>{const c=st.Choices.find(x=>x.Condition.includes(from));assert.ok(c,'mutant text present: '+from);assert.equal(c.Condition.split(from).length,2,'once: '+from);c.Condition=c.Condition.replace(from,()=>to)};
+ // The stop branch of ActionChoice has the same clauses since #220; these mutants are the prepare's.
+ const cut=(st,from,to='true')=>{const c=st.Choices.find(x=>x.Next!=='BootstrapStop'&&x.Condition.includes(from));assert.ok(c,'mutant text present: '+from);assert.equal(c.Condition.split(from).length,2,'once: '+from);c.Condition=c.Condition.replace(from,()=>to)};
  // The input, before the lease: every one of these must end in BadInput. The Spot's ready# is valid.
  const accepted=(input,holder)=>async doc=>{const m=plannedSpot(-300000,holder===undefined?{}:{holder});const r=await replay(doc,m,input,3000,'operator');return r.error!=='BadInput'};
  const op=(over={},drop=[])=>{const x={...operatorPrepare(raceSpot),...over};for(const k of drop)delete x[k];return x};
@@ -721,5 +722,39 @@ await behavioral('approval-reset-no-write','origin-guard',()=>fixture({mode:md()
  await pm('gate-starts-a-prepare','od-standby',async doc=>(await standby(doc,lateDay())).m.writes.length>0,s=>{decide(s).Next='PreparePath'});
  await pm('gate-forged-event','od-standby',async doc=>{const m=lateDay();return (await standby(doc,m,{trigger:'event',scheduledTime:new Date(fixed).toISOString(),event:{id:'MOCK-forged',source:'aws.evil','detail-type':'EC2 Spot Instance Interruption Warning',detail:{'instance-id':raceSpot}}})).peer},
   s=>{for(const c of [last(s),decide(s)]){const at=c.Condition.indexOf("($request.trigger!='event' or "),end=c.Condition.indexOf(at<0?'':c===last(s)?' and $mode.state.S in':" and $gateMode.state.S=");assert.ok(at>0&&end>at);c.Condition=c.Condition.slice(0,at)+'true'+c.Condition.slice(end)}});
+}
+// #220. Each part of an operator's stop, removed or widened alone: the On-Demand host must not stop. And each part of the automatic
+// form, broken alone, must change what origin-guard's own stop does.
+{
+ const OD=vars.od_instance_id,standby=()=>readDoc('od-standby');
+ const pm=async(label,run,edit)=>{assert.equal(await run(standby()),false,label+': the control keeps the property');controls++;const d=standby();edit(d.States);assert.equal(await run(d),true,label+': the mutant breaks it');killed++;byType['operator-stop-'+label]=1};
+ const cut=(c,from,to='true')=>{assert.equal(c.Condition.split(from).length,2,'once: '+from);c.Condition=c.Condition.replace(from,()=>to)};
+ const input=s=>s.ActionChoice.Choices.find(x=>x.Next==='BootstrapStop'),path=(s,next)=>s.PathChoice.Choices.find(x=>x.Next===next),planned=s=>s.PlannedHolderChoice.Choices.find(x=>x.Next==='FenceStopOd');
+ const stops=(input,holder=raceSpot,edit)=>async doc=>{const m=runningOd('od-active',holder);if(edit)withHook(m,async(s,x)=>{if(s==='Bootstrap')edit(x)});await replay(doc,m,input,1500,'stop');return m.writes.some(x=>x.operation==='stopInstances')};
+ const op=(over={},drop=[])=>{const x={...operatorStop(raceSpot),...over};for(const k of drop)delete x[k];return x};
+ const automatic="($request.trigger='manual' and $request.action='stop' and $not($exists($request.expectedHolder)) and ",operator="($request.trigger='manual' and $request.action='stop' and $count($keys($request))=4 and ";
+ await pm('input-any-stop',stops(op({},['expectedHolder']),OD),s=>{input(s).Condition="{% $request.action='stop' %}"});
+ for(const[state,reason]of[['StopStray','guard-signal'],['StopPreparedOd','spot-recovered']]){
+  await pm('input-start-'+reason,stops(op({reason},['expectedHolder']),OD),s=>cut(input(s)," and $contains($request.scheduledTime, /^manual-arn:[^:]+:states:[^:]+:[^:]+:execution:[^:]+:[^:]+-"+state+'$/)',''));
+  await pm('automatic-kept-'+reason,async doc=>!await stops(guardStopAt('MOCK',reason),OD)(doc),s=>cut(input(s),"$request.reason='"+reason+"'","$request.reason='other'"));
+ }
+ await pm('input-automatic-reason',stops({...guardStopAt('MOCK'),reason:'other'},OD),s=>cut(input(s),"$request.reason='guard-signal'"));
+ await pm('input-automatic-holder',stops({...guardStopAt('MOCK'),expectedHolder:raceSpot}),s=>cut(input(s),automatic,"($request.trigger='manual' and $request.action='stop' and "));
+ await pm('input-operator-trigger',stops(op({trigger:'scheduler',scheduledTime:new Date(fixed).toISOString()})),s=>cut(input(s),operator,"($request.action='stop' and $count($keys($request))=4 and "));
+ await pm('input-operator-fields',stops(op({reason:'operator'})),s=>cut(input(s),operator,"($request.trigger='manual' and $request.action='stop' and "));
+ await pm('input-operator-serving-host',stops(op({expectedHolder:OD}),OD),s=>cut(input(s)," and $request.expectedHolder!='"+OD+"'",''));
+ await pm('input-operator-empty',async doc=>(await replay(doc,runningOd('degraded',''),op({expectedHolder:''}),1500,'stop')).error!=='BadInput',s=>cut(input(s),"($holder='' ? 'none' : $holder)",'$holder'));
+ await pm('input-operator-holder',async doc=>(await replay(doc,runningOd('degraded',raceSpot),op({expectedHolder:'none'}),1500,'stop')).error!=='BadInput',s=>cut(input(s),"$request.expectedHolder=($holder='' ? 'none' : $holder)"));
+ // Under the lease: the address moved to the On-Demand host after the input was checked.
+ const taken=x=>{x.o.holder=OD};
+ await pm('not-read-again',stops(op(),raceSpot,taken),s=>{path(s,'FenceStopOd').Condition="{% $path='stop' %}"});
+ await pm('holder-not-compared',stops(op(),raceSpot,taken),s=>{planned(s).Condition="{% $path='stop' %}"});
+ await pm('refusal-stops',stops(op(),raceSpot,taken),s=>{s.PlannedHolderChoice.Default='FenceStopOd'});
+ await pm('read-fails-open',async doc=>{const m=runningOd('degraded',raceSpot,{failAt:'ReadPlannedHolder'});await replay(doc,m,op(),1500,'stop');return m.writes.some(x=>x.operation==='stopInstances')},s=>{s.ReadPlannedHolder.Catch[0].Next='FenceStopOd'});
+ await pm('no-holder',async doc=>!await stops(op({expectedHolder:'none'}),'')(doc),s=>cut(planned(s),"($plannedHolder='' ? 'none' : $plannedHolder)",'$plannedHolder'));
+ // A stop never moves the mode, and a prepare never stops the host.
+ await pm('stop-prepares',async doc=>{const m=runningOd('degraded');await replay(doc,m,op(),1500,'stop');return m.trace.includes('FailoverMode')},s=>cut(path(s,'ReadPlannedHolder'),"$path='stop' or ",''));
+ await pm('stop-moves-mode',async doc=>{const m=runningOd('degraded');m.store.get('ready#'+raceSpot).validUntil={N:String(m.now-61000)};await replay(doc,m,op(),1500,'stop');return m.trace.includes('PlannedFailoverMode')},s=>cut(s.PlannedHolderChoice.Choices[0],"$path='prepare' and ",''));
+ await pm('prepare-stops',async doc=>{const m=plannedSpot();await replay(doc,m,operatorPrepare(raceSpot),3000,'operator');return m.trace.includes('FenceStopOd')},s=>{const c=planned(s);cut(c,"$path='stop' and ",'');s.PlannedHolderChoice.Choices.reverse()});
 }
 console.log('RESULT: ASL MUTATION PASS '+killed+'/'+killed+' killed; unmutated controls='+controls+'; '+JSON.stringify(byType)+'; real AWS calls=0');

@@ -839,7 +839,7 @@
       "Type": "Choice",
       "Choices": [
         {
-          "Condition": "{% $request.action='stop' %}",
+          "Condition": "{% ($request.trigger='manual' and $request.action='stop' and $not($exists($request.expectedHolder)) and (($request.reason='guard-signal' and $contains($request.scheduledTime, /^manual-arn:[^:]+:states:[^:]+:[^:]+:execution:[^:]+:[^:]+-StopStray$/)) or ($request.reason='spot-recovered' and $contains($request.scheduledTime, /^manual-arn:[^:]+:states:[^:]+:[^:]+:execution:[^:]+:[^:]+-StopPreparedOd$/)))) or ($request.trigger='manual' and $request.action='stop' and $count($keys($request))=4 and $request.expectedHolder=($holder='' ? 'none' : $holder) and $request.expectedHolder!='${od_instance_id}') %}",
           "Next": "BootstrapStop"
         },
         {
@@ -1203,7 +1203,7 @@
           "Next": "FenceRefreshSpotSmoke"
         },
         {
-          "Condition": "{% $path='stop' %}",
+          "Condition": "{% $path='stop' and $not($exists($request.expectedHolder)) %}",
           "Next": "FenceStopOd"
         },
         {
@@ -1211,7 +1211,7 @@
           "Next": "FenceRefreshOdReadiness"
         },
         {
-          "Condition": "{% $path='prepare' and $exists($request.expectedHolder) and $not($request.expectedHolder in ['none','${od_instance_id}']) %}",
+          "Condition": "{% $exists($request.expectedHolder) and ($path='stop' or ($path='prepare' and $not($request.expectedHolder in ['none','${od_instance_id}']))) %}",
           "Next": "ReadPlannedHolder"
         },
         {
@@ -1411,8 +1411,12 @@
       "Type": "Choice",
       "Choices": [
         {
-          "Condition": "{% $plannedHolder=$request.expectedHolder %}",
+          "Condition": "{% $path='prepare' and $plannedHolder=$request.expectedHolder %}",
           "Next": "PlannedFailoverMode"
+        },
+        {
+          "Condition": "{% $path='stop' and ($plannedHolder='' ? 'none' : $plannedHolder)=$request.expectedHolder %}",
+          "Next": "FenceStopOd"
         }
       ],
       "Default": "Failure"

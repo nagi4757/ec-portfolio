@@ -2759,9 +2759,9 @@ approval. No operator's prepare is started between the merge and the convergence
 Revert the change and apply the previous definition (a plan `p3c9` does not accept; it needs its own reviewed check). The change adds
 no record. An operator's input with `expectedHolder` is accepted by the previous definition too, without its check.
 
-## Phase 6C-5c P3-c8: failure counts, a duplicate prepare and a database upgrade (#205, #214, #213)
+## Phase 6C-5c P3-c8: failure counts, a duplicate prepare, a database upgrade and an operator's stop (#205, #214, #213, #220)
 
-**Not applied.** After P3-c9 (#208) is applied and converged. Three changes of `day-open` and `od-standby` in one apply,
+**Not applied.** After P3-c9 (#208) is applied and converged. Four changes of `day-open` and `od-standby` in one apply,
 because they change the same two definitions. The plan gate has no mode for this change yet (below).
 
 ### The change (`runtime-asl-build.py`)
@@ -2782,6 +2782,18 @@ because they change the same two definitions. The plan gate has no mode for this
   40 polls and 20 minutes. `backing-up` after the upgrade was already waited for. `maintenance`, `modifying` and `rebooting` have not
   been observed there and still fail at once. `NightGate` does not change: a database found `upgrading` before the start ends `FAILED`
   with no write. This is the second line. The first is an upgrade at a chosen time outside service hours.
+- **#220, an operator's stop of the serving host (od-standby).** `ActionChoice` took any input with `action` `stop` and nothing after it read
+  the address, so a stop by hand in `od-active` stopped the host that served and ended `SUCCEEDED`. A stop now has two forms, as a
+  prepare since P3-c9, and every other input ends in `BadInput` before the lease:
+
+  | Form | Fields |
+  | --- | --- |
+  | automatic | `trigger: manual`, `action: stop`, no `expectedHolder`, and one of origin-guard's two child starts: `guard-signal` from `StopStray`, `spot-recovered` from `StopPreparedOd`, each with the `scheduledTime` origin-guard makes |
+  | operator | exactly `trigger: manual`, `scheduledTime`, `action: stop`, `expectedHolder`; `expectedHolder` equals the holder this run reads (`none` when the address has none) and is not the On-Demand host |
+
+  Under the lease `ReadPlannedHolder` reads the address again and `PlannedHolderChoice` compares it: an address that moved since the
+  input was checked ends `FAILED` with no host write and the lease released. The automatic stops keep their states and their writes,
+  with the On-Demand host as the holder too: origin-guard stops it on purpose in `degraded`.
 
 ### The other workflows while the database is `upgrading` (unchanged, now pinned by a replay)
 
@@ -2809,12 +2821,16 @@ hours, with the workflows idle.
 - A day that is really spent, `standby-hold`, a database that is not `available` and an On-Demand host that runs in an unmoved mode keep
   `Failed`; a start in the last 80 minutes costs one more read.
 
+- An automatic stop is the same on the definitions before and after: 420 combinations of the two children, seven modes, three holders,
+  a busy lease, `standby-hold`, a stopped host and two failing writes give the same states, writes and end.
+- An operator's stop does not check the mode: in `failover-prep` it still stops a host that is being prepared, as before.
+
 ### Tests
 
-- `runtime-asl.test.mjs`: 935 tests (844 with #208); 91 new, of which 19 are the recovery procedure below. On the definitions before
-  this change 53 fail and the rest, the recovery procedure and the pinned behaviour included, pass. `upgrading` moved from the
-  statuses that fail at once to the ones that are waited for.
-- `runtime-asl.mutation.mjs`: 30 new mutants, all killed; 1296/1296 (1266 with #208).
+- `runtime-asl.test.mjs`: 1015 tests (844 with #208); 171 new, of which 19 are the recovery procedure below and 80 are #220. On the
+  definitions before each change, 53 of the first three and 42 of #220 fail; the rest pin what does not change. `upgrading` moved from the
+  statuses that fail at once to the ones that are waited for. Four older tests wrote a stop by hand and now send origin-guard's input.
+- `runtime-asl.mutation.mjs`: 50 new mutants, all killed; 1316/1316 (1266 with #208).
 - `runtime-schedule.test.py --mutation` and `runtime-iam.test.py` pass. No IAM change: both roles already update `instance#*` and read the
   table.
 
@@ -2835,16 +2851,18 @@ No mode accepts this plan yet. A `p3c8` mode, on the state P3-c9 leaves, is a se
 that mode is added. The states it has to require:
 
 - `day_open`: `RdsAvailable`, `AttestSpot` and `RefreshReadyAttest` changed;
-- `od_standby`: `ReadGateMode` and `GatePeerChoice` added; `PrepareGate` and `AttestFailback` changed.
+- `od_standby`: `ReadGateMode` and `GatePeerChoice` added; `PrepareGate`, `AttestFailback`, `ActionChoice`, `PathChoice` and
+  `PlannedHolderChoice` changed.
 
 ### Not verified
 
 - A real upgrade: the order and the length of `upgrading` and `backing-up`, and whether 20 minutes are enough.
-- The duplicate prepare of #214 and a cleared count in production (replay only).
+- The duplicate prepare of #214, a cleared count and an operator's stop in production (replay only).
 
 ### Rollback
 
-Revert the change and apply the previous definitions (its own reviewed check). The change adds no attribute.
+Revert the change and apply the previous definitions (its own reviewed check). The change adds no attribute. The previous definition
+accepts an operator's stop with `expectedHolder` too, without its check.
 
 ## Operator recovery of a failover stopped by the promotion limit (#206)
 
@@ -2854,14 +2872,16 @@ A prepare whose promote-od child is refused by the limit of two promotions in 30
 
 It ends without an operator when the Spot leaves (origin-guard adopts the running On-Demand host) or at `day-close` (22:00). To
 recover earlier, an operator runs the two executions below. **Each needs its own approval**: a start of `od-standby` by hand is not
-part of the scheduled operation. Confirmed by replay only, not on AWS. The mode item is never edited by hand.
+part of the scheduled operation. Confirmed by replay only, not on AWS. The mode item is never edited by hand. The inputs are those of
+P3-c9 and P3-c8. **Until P3-c8 is applied, the stop does not check the address**: with the On-Demand host as the holder it stops the
+serving host (#220).
 
 **1. Check, read-only.** Go on only when all of these hold.
 
 | Check | Required | Otherwise |
 | --- | --- | --- |
 | `mode.state` | `degraded` | in `failover-prep`, wait for the first tick after 80 minutes, or, with its own approval, run `origin-guard` once then (`{"trigger":"manual","scheduledTime":"manual-<new value>","intent":"reconcile"}`). A prepare before that changes nothing |
-| Elastic IP holder | the failing Spot | **the On-Demand host: do not run the stop. It does not check the address and stops the serving host.** No holder: origin-guard adopts the host by itself |
+| Elastic IP holder | the failing Spot | the On-Demand host: it serves, no recovery is needed and the stop is refused. No holder: origin-guard adopts the host by itself |
 | `ready#<Spot>.validUntil` | in the past | valid: the Spot is healthy again and origin-guard returns to `spot-active` |
 | `promotion.times` in the last 30 minutes, `dayMoves` | fewer than 2, fewer than 6 | the prepare is refused at the promotion again and has spent a start |
 | `day#<date>.starts` | fewer than 3 | no prepare is possible today; `day-close` ends the day |
@@ -2869,11 +2889,11 @@ part of the scheduled operation. Confirmed by replay only, not on AWS. The mode 
 | Database, `standby-hold` | `available`, absent | refused |
 | Running executions | none of the runtime machines | wait for it to end |
 
-**2. Stop the On-Demand host** (`od-standby`). The prepare needs it stopped. Wait for `SUCCEEDED` and the host `stopped`. When it is already
+**2. Stop the On-Demand host** (`od-standby`), naming the Spot that holds the address. The prepare needs it stopped. Wait for `SUCCEEDED` and the host `stopped`. When it is already
 stopped, skip this step.
 
 ```json
-{"trigger":"manual","scheduledTime":"manual-<new value>","action":"stop"}
+{"trigger":"manual","scheduledTime":"manual-<new value>","action":"stop","expectedHolder":"<the Spot holding the address>"}
 ```
 
 **3. Prepare again** (`od-standby`), naming the Spot that holds the address. It uses one start and one promotion of the day. The input has
@@ -2887,7 +2907,8 @@ exactly these four fields: another one, such as `reason`, is refused as `BadInpu
 healthy.
 
 - A tick (every 30 minutes) between steps 2 and 3 ends `FAILED` with one alert and writes nothing. It does not block step 3.
-- Start step 3 soon after the check: only it reads the holder and the `ready#` again. A refusal there changes no mode, start or host.
+- Start step 3 soon after the check: steps 2 and 3 read the holder again, and only step 3 the `ready#`. A refusal there changes no mode,
+  start or host.
 - When step 3 fails after it started the host, do not repeat it: read the state again from step 1.
 - The procedure takes at least 80 minutes. When the Spot leaves in that time, the running On-Demand host is adopted only after them.
 - `stuckFailoverTests` in `runtime-asl.test.mjs` replays the procedure, each unmet condition and the ends without an operator.
