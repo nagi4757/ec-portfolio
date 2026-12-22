@@ -201,6 +201,7 @@ export async function main(){
  await eipRetryAdoptTests(test);
  await launchCooldownTests(test);
  await stableSkipTests(test);
+ await guardHealthPrepareTests(test);
  console.log('RESULT: ASL STATIC/FIXTURE/MOCK PASS tests='+tests+' parsedExpressions='+expressionCount+'; real AWS calls=0; child outcomes are fixture simulations, not AWS verification');
 }
 
@@ -1607,6 +1608,10 @@ async function stableSkipTests(test){
   assert.equal(seen(after,'StableSnapshot'),1,'still re-read in full under the lease');assert.equal(seen(after,'FenceAssociate'),1);assert.equal(elapsed(after),10000,'WaitAddress only');
   assert.equal(elapsed(before)-elapsed(after),75000)});
 
+ await test('#204 #124: the skipping promote-od child goes from ReadHolderReady to ReadHolderRecord through StableIntentChoice alone: no read added under the lease, a failing re-read cannot reach it, WaitAddress only',async()=>{
+  const m=doomedHolder({failAt:'ReadStableMode',error:'States.TaskFailed'});const r=await promote(m);promoted(r,m,'rev3');skipped(m,'rev3');assert.equal(seen(m,'StableIntentChoice'),1);
+  for(const n of ['ReadStableMode','ReadStableDay','StablePrepareChoice','StablePrepareOwns'])assert.equal(seen(m,n),0,n);
+  assert.equal(calls(m,'ReadStableMode')+calls(m,'ReadStableDay'),0);assert.equal(calls(m,'Associate'),1);assert.equal(elapsed(m),10000)});
  for(const[label,edit]of[
   ['no interruption notice or terminate hook (a transient health failure)',m=>{delete m.store.get('instance#'+SPOT).interruptionAt}],
   ['a rebalance recommendation alone',m=>{const r=m.store.get('instance#'+SPOT);delete r.interruptionAt;r.rebalanceAt={N:String(fixed-60000)}}],
@@ -1651,6 +1656,124 @@ async function stableSkipTests(test){
   const r=await handoff({doc:readDoc('od-standby'),m,input:prepareInput(),start:'ReadOdPromotion',childInput:{trigger:'manual',scheduledTime:'manual-standby-PromoteOd',intent:'promote-od'},hold:'VerifyAddress',release:(s,c)=>s==='ReacquireE2e'&&c===2});
   assert.equal(r.parent.status,'PASS',JSON.stringify(r.parent.error));assert.equal(r.child.status,'PASS');assert.equal(r.leaseAtHold,'child');assert.equal(r.waits('ReacquireE2e'),1);
   skipped(m,'child');assert.equal(m.o.holder,od);assert.equal(mode(m),'od-active');assert.ok(m.calls.some(x=>x.state==='OdEndToEnd'));assert.ok(!m.store.has('lock#runtime'))});
+}
+// #204. A guard-health prepare (od-standby's RequestHealthFailover on the holder's second failed refresh) has no notice on
+// the holder: the Spot is up, only its smoke fails, and its ready# from before the failures can still be valid. A reconcile
+// run in the boot wait missed PrepareOwnsFailover and moved the mode back to spot-active (RecoverObserved); each revert
+// counted as a promotion, so a later prepare could meet the 30-minute limit and stay in failover-prep with the address on the
+// failing Spot. The promote-od child kept the failing Spot (AbortOdMode), and each new prepare took one of the day's three
+// starts. The holder's healthFailures (HOLDER_HEALTH_FAILED) is now evidence in both places, like the notice.
+async function guardHealthPrepareTests(test){
+ const ecsStopped=m=>({trigger:'event',scheduledTime:new Date(m.now).toISOString(),event:{id:'MOCK-ecs-stopped-'+m.now,source:'aws.ecs','detail-type':'ECS Task State Change',detail:{clusterArn:vars.ecs_cluster_arn,group:'service:'+vars.ecs_service_name,lastStatus:'STOPPED'}}});
+ const schedulerTick=m=>({trigger:'scheduler',scheduledTime:new Date(m.now).toISOString()});
+ const holderRecord=m=>m.store.get('instance#'+raceSpot)??{};
+ const failures=(m,hf)=>{const r={...holderRecord(m),pk:{S:'instance#'+raceSpot},asg:{S:vars.asg_name}};if(hf===null)delete r.healthFailures;else r.healthFailures={N:hf};m.store.set('instance#'+raceSpot,r);return m};
+ // The request od-standby sends on the second failure, taken from a real refresh run.
+ const failing=failures(failingRefresh(null),'1');await replay(readDoc('od-standby'),failing,guardHealth(),1500);
+ const requests=failing.writes.filter(x=>x.operation==='startExecution').map(x=>JSON.parse(x.args.Input)).filter(x=>x.action==='prepare');
+ assert.equal(requests.length,1);assert.equal(requests[0].trigger,'manual');assert.equal(requests[0].reason,'health-failed-twice');
+ // A prepare with origin-guard runs before the parent's call of `at`, then the real promote-od child; the Spot stays up.
+ const prepare=async({runs=[],at='PollBoot',hf='2',input=()=>requests[0],readyFor=540000,promotion,edit=()=>{}}={})=>{const seen=[],children=[];
+  const m=raceFixture([notReady(),readyResult()],{[at]:async x=>{for(const[k,make]of runs){const from=x.trace.length,w=x.writes.length;const r=await guardRun(x,make(x),'guard-'+k);seen.push({k,status:r.status,trace:x.trace.slice(from),writes:x.writes.slice(w)})}},
+   ReadOdPromotion:async x=>{const from=x.trace.length;const r=await guardPromote(x);children.push({status:r.status,trace:x.trace.slice(from)});if(x.trace.slice(from).includes('AbortOdMode'))await stopChild(x)}},{holder:raceSpot,...(promotion?{promotion}:{})});
+  failures(m,hf);m.store.get('ready#'+raceSpot).validUntil={N:String(fixed+readyFor)};edit(m);
+  const r=await replay(readDoc('od-standby'),m,input(),3000,'prepare');if(m.hookError)throw m.hookError;return {r,m,seen,children}};
+ const owned=s=>{assert.equal(s.status==='PASS'&&s.trace.at(-1)==='PrepareOwnsFailover',true,s.k+' '+s.trace.slice(-4).join(','));assert.deepEqual(s.writes,[],s.k)};
+ const stops=m=>m.writes.filter(x=>x.operation==='startExecution'&&JSON.parse(x.args.Input).action==='stop').length;
+ const failedOver=(r,m,moves='1')=>{assert.equal(r.status,'PASS',m.trace.slice(-5).join(','));assert.equal(m.store.get('mode').state.S,'od-active');assert.equal(m.o.holder,OD);
+  assert.equal(m.writes.filter(x=>x.operation==='startInstances').length,1);assert.equal(m.store.get('day#2026-10-21').starts.N,'1');assert.equal(m.store.get('promotion').dayMoves.N,moves);assert.equal(stops(m),0);assert.equal(m.store.has('lock#runtime'),false)};
+ const odNotices=[['ecs-stopped',ecsStopped],['od-pending',x=>odStateEvent(x,'pending')],['od-running',x=>odStateEvent(x,'running')]];
+ const twoMoves=()=>({pk:{S:'promotion'},holder:{S:raceSpot},target:{S:raceSpot},at:{N:String(fixed-600000)},day:{S:'2026-10-21'},dayMoves:{N:'2'},times:{L:[{N:String(fixed-1200000)},{N:String(fixed-600000)}]},ttl:{N:'1'}});
+
+ await test('#204 guard-health prepare: the reconcile runs in its boot wait end prepare-owns-failover with no lease and no write, and the failover completes with one start and one move',async()=>{
+  const{r,m,seen,children}=await prepare({runs:[['tick',schedulerTick],...odNotices,['reconcile',x=>reconcile(x,'tick')]]});
+  assert.equal(seen.length,5);seen.forEach(owned);assert.ok(!m.trace.includes('SpotActive')&&!m.trace.includes('AbortOdMode'));assert.equal(children.length,1);assert.ok(children[0].trace.includes('StableTarget'),children[0].trace.slice(-4).join(','));failedOver(r,m)});
+ for(const hf of ['2','3'])await test('#204 guard-health prepare: its promote-od child does not keep the failing Spot on a ready# from before the failures (healthFailures '+hf+')',async()=>{
+  const{r,m,children}=await prepare({hf});assert.ok(!children[0].trace.includes('AbortOdMode')&&children[0].trace.includes('StableTarget'),children[0].trace.slice(-4).join(','));failedOver(r,m)});
+ await test('#204 guard-health prepare after a promotion 10 minutes before (the morning one, a failback): one prepare and two moves, not a failover-prep stuck at the 30-minute limit',async()=>{
+  const{r,m,seen}=await prepare({promotion:recoveredPromotion(raceSpot,fixed-600000),runs:[['tick',schedulerTick],['ecs-stopped',ecsStopped]]});seen.forEach(owned);failedOver(r,m,'2');assert.equal(m.store.get('promotion').times.L.length,2)});
+ await test('#204 guard-health prepare with the holder ready# expired: the boot-wait runs no longer fail at PromotionPolicy (no alert) and the failover completes',async()=>{
+  const{r,m,seen}=await prepare({readyFor:-1,runs:[['tick',schedulerTick],['ecs-stopped',ecsStopped]]});seen.forEach(owned);assert.ok(seen.every(s=>!s.trace.includes('PromotionPolicy')));failedOver(r,m)});
+
+ // Unchanged: the spot-recovered abort (#99) below two failures, a manual prepare's reconcile path, the limits, the orphan
+ // bound and every mode but failover-prep.
+ for(const hf of [null,'0','1'])await test('#204 unchanged: the promote-od child of a manual prepare still keeps a Spot healthy again at healthFailures '+hf+' (spot-recovered)',async()=>{
+  const{r,m,children}=await prepare({hf,input:prepareInput,readyFor:86400000,promotion:recoveredPromotion(raceSpot)});
+  ended(r,m,'SpotRecovered');assert.ok(children[0].trace.includes('AbortOdMode'));assert.equal(m.o.holder,raceSpot);assert.equal(m.o.odState,'stopped')});
+ await test('#204 unchanged: a manual prepare with no health failure is still moved back by a reconcile run in its boot wait (RecoverObserved)',async()=>{
+  const{r,m,seen}=await prepare({hf:null,input:prepareInput,runs:[['tick',schedulerTick]]});
+  assert.equal(seen[0].status,'PASS');assert.ok(seen[0].trace.includes('RecoverObserved')&&seen[0].trace.includes('SpotActive'),seen[0].trace.slice(-4).join(','));assert.equal(r.status,'FAIL');assert.equal(m.store.get('mode').state.S,'spot-active')});
+ await test('#204 unchanged limits: with two promotions in the last 30 minutes the promote-od child of a guard-health prepare is still refused, and the boot-wait run writes nothing',async()=>{
+  const{r,m,seen,children}=await prepare({promotion:twoMoves(),runs:[['tick',schedulerTick]]});owned(seen[0]);
+  assert.equal(children[0].status,'FAIL');assert.equal(children[0].trace.at(-2),'PromotionPolicy',children[0].trace.slice(-3).join(','));assert.equal(r.status,'FAIL');assert.equal(m.o.holder,raceSpot);
+  assert.equal(m.store.get('promotion').dayMoves.N,'2');assert.equal(m.calls.filter(x=>x.state==='Associate').length,0)});
+ for(const[ago,end]of[[QUIESCE-60000,'PrepareOwnsFailover'],[QUIESCE+60000,'OrphanDegraded']])await test('#204 unchanged orphan bound: a guard-health prepare that never ended, '+(ago<QUIESCE?'60 s before':'60 s after')+' the 80-minute bound, ends '+end,async()=>{
+  const m=failures(preparing(raceFixture([readyResult()],{},{holder:raceSpot}),fixed-ago),'2');const r=await guardRun(m,schedulerTick(m),'guard-orphan');
+  assert.equal(r.status,'PASS');assert.ok(m.trace.includes(end),m.trace.slice(-4).join(','));assert.ok(!m.trace.includes('SpotActive'));
+  if(ago<QUIESCE){assert.equal(m.trace.at(-1),end);noWrites(m)}assert.equal(m.store.get('mode').state.S,ago<QUIESCE?'failover-prep':'degraded')});
+ await test('#204 unchanged outside failover-prep: in degraded a healthy, ready holder at healthFailures 2 is still recovered (RecoverObserved)',async()=>{
+  const m=failures(raceFixture([readyResult()],{},{holder:raceSpot}),'2');m.store.get('mode').state.S='degraded';const r=await guardRun(m,schedulerTick(m),'guard-degraded');
+  assert.equal(r.status,'PASS');assert.ok(m.trace.includes('RecoverObserved')&&m.trace.includes('SpotActive'),m.trace.slice(-4).join(','));assert.equal(m.store.get('mode').state.S,'spot-active')});
+
+ // The trade-off of a count that only a passing refresh resets: a Spot attested again by a failback, day-open or ready-check
+ // (none resets healthFailures) with 2 left from before is replaced by a manual prepare, not kept, until its next passing
+ // refresh sets 0. The guard cannot tell that count from a guard-health prepare's: the stored state is the same.
+ for(const[hf,kept]of[['2',false],['0',true]])await test('#204 trade-off: a manual prepare right after a failback attestation of a Spot at healthFailures '+hf+(kept?' keeps it (spot-recovered)':' fails over to the On-Demand host'),async()=>{
+  const{r,m,children}=await prepare({hf,input:prepareInput,promotion:recoveredPromotion(raceSpot,fixed-50000),edit:x=>{const rd=x.store.get('ready#'+raceSpot);rd.readyAt={N:String(fixed-60000)};rd.validUntil={N:String(fixed+540000)}}});
+  if(kept){ended(r,m,'SpotRecovered');assert.ok(children[0].trace.includes('AbortOdMode'));assert.equal(m.o.holder,raceSpot)}else{assert.ok(!children[0].trace.includes('AbortOdMode'));failedOver(r,m,'2')}});
+ // The window: a run that reads the mode after FailoverMode and the day before RecordStart (no odStartedAt; 111 ms on 12-21,
+ // and the run reads the mode first and the day last) misses PrepareOwnsFailover and waits for the prepare's lease. Under the
+ // lease it reads the mode and the day again and takes the same branch on them (StablePrepareChoice): no write. The prepare's
+ // progress (RecordStart, the host started, the boot release) is applied at the run's Bootstrap after 20 s of lease wait.
+ const prepareLease=m=>m.store.set('lock#runtime',{pk:{S:'lock#runtime'},owner:{S:'arn:aws:states:ap-northeast-1:111111111111:execution:MOCK:prepare'},lockToken:{S:'prepare'},expiresAt:{N:String(fixed+vars.lease_ms)},writeUntil:{N:String(fixed+vars.write_window_ms)},redriveCount:{N:'0'},ttl:{N:'1'}});
+ const windowRun=async({hf='2',from='failover-prep',startedAt=()=>fixed+1,then=()=>{}}={})=>{
+  const m=failures(raceFixture([readyResult()],{},{holder:raceSpot}),hf);m.store.get('mode').state.S=from;prepareLease(m);
+  withHook(m,async(s,x)=>{if(s==='Bootstrap'&&x.now>=fixed+20000&&!x.booted){x.booted=true;preparing(x,startedAt(x));x.store.delete('lock#runtime');then(x)}});
+  const r=await guardRun(m,ecsStopped(m),'guard-window');assert.ok(m.booted);return {r,m}};
+ const leftToPrepare=(r,m)=>{assert.equal(r.status,'PASS');assert.ok(m.trace.includes('BootstrapBusy')&&m.trace.includes('StablePrepareOwns')&&!m.trace.includes('StablePromotionPolicy'),m.trace.slice(-5).join(','));
+  assert.equal(m.store.get('mode').state.S,'failover-prep');assert.equal(stops(m),0);assert.equal(m.calls.filter(x=>x.state==='Associate').length,0);assert.equal(m.o.odState,'running');assert.equal(m.store.has('lock#runtime'),false)};
+ const movedBack=(r,m)=>{assert.equal(r.status,'PASS');assert.ok(m.trace.includes('SpotActive')&&!m.trace.includes('StablePrepareOwns'),m.trace.slice(-5).join(','));assert.equal(m.store.get('mode').state.S,'spot-active');assert.equal(stops(m),1)};
+ for(const hf of ['2','3'])await test('#204 window: a run between FailoverMode and RecordStart reads the mode and the day again under the lease and leaves the guard-health prepare (healthFailures '+hf+'): no mode write, no stop',async()=>{
+  const{r,m}=await windowRun({hf});assert.ok(m.trace.includes('RecoverObserved'));leftToPrepare(r,m)});
+ for(const field of ['interruptionAt','terminatingAt'])await test('#204 window: the same for a notice ('+field+') recorded on the holder after the run\'s first reads (before: refused under the lease and marked degraded during the boot)',async()=>{
+  const{r,m}=await windowRun({hf:null,then:x=>{x.store.get('instance#'+raceSpot)[field]={N:String(x.now-1000)}}});leftToPrepare(r,m)});
+ await test('#204 window: a run that read degraded before a prepare\'s FailoverMode reads failover-prep under the lease and leaves that prepare',async()=>{
+  const{r,m}=await windowRun({from:'degraded'});assert.ok(m.trace.includes('RecoverObserved'));leftToPrepare(r,m)});
+ await test('#204 window bound: a start 60 s inside the 80-minute bound when StablePrepareChoice reads it (after the 60 s stability wait) is still left to the prepare',async()=>{
+  const{r,m}=await windowRun({startedAt:x=>x.now-QUIESCE+120000});leftToPrepare(r,m)});
+ for(const[hf,ago,why]of[[null,0,'a manual prepare (no notice, no failure) is still moved back (RecoverObserved)'],['1',0,'a holder at one failure is still moved back'],['2',QUIESCE,'a start 60 s past the 80-minute bound when StablePrepareChoice reads it is moved back as before']])
+  await test('#204 window unchanged: '+why,async()=>{const{r,m}=await windowRun({hf,...(ago?{startedAt:x=>x.now-ago}:{})});movedBack(r,m)});
+ // A re-read that fails on every READ_RETRY attempt takes the failure path every read under the lease already had, the same
+ // as ReadHolderRecord failing in that run: Failure, then MarkDegraded (the run's associate dispatch, failover-prep), FAILED.
+ const failedRead=async(state,hf)=>{const{r,m}=await windowRun({hf,then:x=>{x.o.failAt=state;x.o.error='States.TaskFailed'}});
+  return {status:r.status,error:r.error,failure:m.trace.includes('Failure')&&m.trace.includes('MarkDegraded'),mode:m.store.get('mode').state.S,stops:stops(m),associations:m.calls.filter(x=>x.state==='Associate').length,lease:m.store.has('lock#runtime'),attempts:m.calls.filter(x=>x.state===state).length}};
+ await test('#204 window: a re-read failing on every attempt (ReadStableMode, ReadStableDay) ends as a failing ReadHolderRecord does in that run: MarkDegraded, FAILED (alert), no stop, no association, lease released',async()=>{
+  const before=await failedRead('ReadHolderRecord',null);
+  assert.deepEqual(before,{status:'FAIL',error:'Runtime.Failed',failure:true,mode:'degraded',stops:0,associations:0,lease:false,attempts:3});
+  for(const state of ['ReadStableMode','ReadStableDay'])assert.deepEqual(await failedRead(state,'2'),before,state)});
+ await test('#204 window unchanged: a prepare that ended degraded before the run took the lease is recovered as before (degraded)',async()=>{
+  const{r,m}=await windowRun({then:x=>{x.store.get('mode').state.S='degraded'}});assert.equal(r.status,'PASS');assert.ok(m.trace.includes('SpotActive')&&!m.trace.includes('StablePrepareOwns'),m.trace.slice(-5).join(','));assert.equal(m.store.get('mode').state.S,'spot-active')});
+
+ await test('#204 static: only a promote-spot (StableIntentChoice, before any read) reads the mode and the day again under the lease (consistent reads), and StablePrepareChoice is Reconcile\'s branch to PrepareOwnsFailover on them, released with no write; every other intent goes on to ReadHolderRecord',async()=>{
+  const g=readDoc('origin-guard').States;const owns=g.Reconcile.Choices.filter(c=>c.Next==='PrepareOwnsFailover');assert.equal(owns.length,1);
+  assert.equal(g.ReadHolderReady.Next,'StableIntentChoice');assert.deepEqual(g.StableIntentChoice,{Type:'Choice',Choices:[{Condition:"{% $request.intent='promote-spot' %}",Next:'ReadStableMode'}],Default:'ReadHolderRecord'});
+  assert.equal(g.ReadStableMode.Next,'ReadStableDay');assert.equal(g.ReadStableDay.Next,'StablePrepareChoice');assert.equal(g.ReadHolderRecord.Next,'StableSkipConfirm');
+  assert.deepEqual(g.ReadStableMode.Arguments,{TableName:vars.table_name,Key:{pk:{S:'mode'}},ConsistentRead:true});assert.deepEqual(g.ReadStableDay.Arguments,{TableName:vars.table_name,Key:{pk:{S:'{% $dayKey %}'}},ConsistentRead:true});
+  assert.deepEqual(g.ReadStableMode.Catch,g.ReadHolderRecord.Catch);assert.deepEqual(g.ReadStableDay.Retry,g.ReadHolderRecord.Retry);
+  const body=owns[0].Condition.slice(3,-3).replace('$mode.state.S','$stableMode.state.S').replaceAll('$tickDay.','$stableDay.');
+  assert.deepEqual(g.StablePrepareChoice,{Type:'Choice',Choices:[{Condition:"{% "+body+" %}",Next:'StablePrepareOwns'}],Default:'ReadHolderRecord'});
+  assert.equal(g.StablePrepareOwns.Type,'Pass');assert.equal(g.StablePrepareOwns.Next,'Release');assert.equal(g.StablePrepareOwns.Assign,undefined)});
+ for(const[label,options,end]of[['a guard-health prepare fails over',{},'failover'],['a manual prepare keeps a Spot healthy again (spot-recovered)',{hf:null,input:prepareInput,readyFor:86400000,promotion:recoveredPromotion(raceSpot)},'SpotRecovered']])
+  await test('#204 the re-read is never a promote-od child\'s: with ReadStableMode failing on every call, '+label,async()=>{
+   const{r,m,children}=await prepare({...options,edit:x=>{x.o.failAt='ReadStableMode';x.o.error='States.TaskFailed'}});
+   assert.ok(children[0].trace.includes('StableIntentChoice')&&!children[0].trace.includes('ReadStableMode'),children[0].trace.slice(-4).join(','));assert.equal(m.calls.filter(x=>x.state==='ReadStableMode').length,0);
+   if(end==='failover')failedOver(r,m);else{ended(r,m,end);assert.equal(m.o.holder,raceSpot);assert.equal(m.o.odState,'stopped')}});
+ await test('#204 static: both conditions read the holder record at the threshold of od-standby HealthFailureChoice, and PrepareOwnsFailover writes nothing',async()=>{
+  const g=readDoc('origin-guard'),o=readDoc('od-standby');const at=(c,v)=>[...c.matchAll(new RegExp('\\$number\\(\\$'+v+'\\.healthFailures\\.N\\)>=(\\d+)','g'))].map(x=>x[1]);
+  const asks=at(o.States.HealthFailureChoice.Choices.find(c=>c.Next.endsWith('RequestHealthFailover')).Condition,'healthRecord');
+  const owns=g.States.Reconcile.Choices.filter(c=>c.Next==='PrepareOwnsFailover'),keeps=g.States.StablePromotionPolicy.Choices.filter(c=>c.Next.endsWith('AbortOdMode'));
+  assert.deepEqual(asks,['2']);assert.equal(owns.length,1);assert.equal(keeps.length,1);assert.deepEqual(at(owns[0].Condition,'holderRecord'),asks);assert.deepEqual(at(keeps[0].Condition,'holderRecord'),asks);
+  assert.ok(keeps[0].Condition.includes('$not(($exists($holderRecord.healthFailures.N) and'));assert.equal(g.States.PrepareOwnsFailover.Type,'Succeed')});
 }
 // origin-guard on the notice inside another run: conflicts apply to this run only.
 const noticeRunAt=async(m,conflicts)=>{const saved=m.o.conflicts;m.o.conflicts={...conflicts};const r=await noticeRun(m);m.o.conflicts=saved;return r};

@@ -765,7 +765,7 @@
           "Next": "Done"
         },
         {
-          "Condition": "{% $mode.state.S='failover-prep' and $holder!='' and $holder!='${od_instance_id}' and $holder in $group.Instances.InstanceId and ($exists($holderRecord.interruptionAt.N) or $exists($holderRecord.terminatingAt.N)) and $exists($tickDay.odStartedAt.N) and $millis()<$number($tickDay.odStartedAt.N)+4800000 %}",
+          "Condition": "{% $mode.state.S='failover-prep' and $holder!='' and $holder!='${od_instance_id}' and $holder in $group.Instances.InstanceId and ($exists($holderRecord.interruptionAt.N) or $exists($holderRecord.terminatingAt.N) or ($exists($holderRecord.healthFailures.N) and $number($holderRecord.healthFailures.N)>=2)) and $exists($tickDay.odStartedAt.N) and $millis()<$number($tickDay.odStartedAt.N)+4800000 %}",
           "Next": "PrepareOwnsFailover"
         },
         {
@@ -3507,7 +3507,7 @@
         },
         "ConsistentRead": true
       },
-      "Next": "ReadHolderRecord",
+      "Next": "StableIntentChoice",
       "Retry": [
         {
           "ErrorEquals": [
@@ -3571,7 +3571,7 @@
       "Type": "Choice",
       "Choices": [
         {
-          "Condition": "{% $request.intent='promote-od' and $holder in $group.Instances[LifecycleState='InService' and HealthStatus='Healthy'].InstanceId and $instances[InstanceId=$holder][0].State.Name='running' and $holderReady.instanceId.S=$holder and $holderReady.sha.S=$liveSha and $holderReady.taskDefinition.S=$tdArn and $number($holderReady.validUntil.N)>$millis() and $instances[InstanceId=$holder][0].InstanceLifecycle='spot' and $instances[InstanceId=$holder][0].IamInstanceProfile.Arn='${spot_instance_profile_arn}' and $exists($holderRecord.firstInServiceAt.N) and $millis()-$number($holderRecord.firstInServiceAt.N)>=60000 and $not($exists($holderRecord.interruptionAt)) and $not($exists($holderRecord.terminatingAt)) and ($not($exists($holderRecord.rebalanceAt.N)) or $number($holderRecord.rebalanceAt.N)<$millis()-1800000) %}",
+          "Condition": "{% $request.intent='promote-od' and $holder in $group.Instances[LifecycleState='InService' and HealthStatus='Healthy'].InstanceId and $instances[InstanceId=$holder][0].State.Name='running' and $holderReady.instanceId.S=$holder and $holderReady.sha.S=$liveSha and $holderReady.taskDefinition.S=$tdArn and $number($holderReady.validUntil.N)>$millis() and $instances[InstanceId=$holder][0].InstanceLifecycle='spot' and $instances[InstanceId=$holder][0].IamInstanceProfile.Arn='${spot_instance_profile_arn}' and $exists($holderRecord.firstInServiceAt.N) and $millis()-$number($holderRecord.firstInServiceAt.N)>=60000 and $not($exists($holderRecord.interruptionAt)) and $not($exists($holderRecord.terminatingAt)) and ($not($exists($holderRecord.rebalanceAt.N)) or $number($holderRecord.rebalanceAt.N)<$millis()-1800000) and $not(($exists($holderRecord.healthFailures.N) and $number($holderRecord.healthFailures.N)>=2)) %}",
           "Next": "AbortOdMode"
         },
         {
@@ -5010,10 +5010,107 @@
     },
     "PrepareOwnsFailover": {
       "Type": "Succeed",
-      "Comment": "A prepare is replacing a Spot holder that is going away; nothing is recovered to it. No lease, no write.",
+      "Comment": "A prepare is replacing a Spot holder that is going away or failed its refresh twice; nothing is recovered to it. No lease, no write.",
       "Output": {
         "outcome": "prepare-owns-failover"
       }
+    },
+    "ReadStableMode": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:getItem",
+      "Arguments": {
+        "TableName": "${table_name}",
+        "Key": {
+          "pk": {
+            "S": "mode"
+          }
+        },
+        "ConsistentRead": true
+      },
+      "Next": "ReadStableDay",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "States.TaskFailed"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 2,
+          "BackoffRate": 2
+        }
+      ],
+      "Assign": {
+        "stableMode": "{% $exists($states.result.Item) ? $states.result.Item : {} %}"
+      },
+      "TimeoutSeconds": 60,
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "Failure"
+        }
+      ]
+    },
+    "ReadStableDay": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:getItem",
+      "Arguments": {
+        "TableName": "${table_name}",
+        "Key": {
+          "pk": {
+            "S": "{% $dayKey %}"
+          }
+        },
+        "ConsistentRead": true
+      },
+      "Next": "StablePrepareChoice",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "States.TaskFailed"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 2,
+          "BackoffRate": 2
+        }
+      ],
+      "Assign": {
+        "stableDay": "{% $exists($states.result.Item) ? $states.result.Item : {} %}"
+      },
+      "TimeoutSeconds": 60,
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "Failure"
+        }
+      ]
+    },
+    "StableIntentChoice": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Condition": "{% $request.intent='promote-spot' %}",
+          "Next": "ReadStableMode"
+        }
+      ],
+      "Default": "ReadHolderRecord"
+    },
+    "StablePrepareChoice": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Condition": "{% $stableMode.state.S='failover-prep' and $holder!='' and $holder!='${od_instance_id}' and $holder in $group.Instances.InstanceId and ($exists($holderRecord.interruptionAt.N) or $exists($holderRecord.terminatingAt.N) or ($exists($holderRecord.healthFailures.N) and $number($holderRecord.healthFailures.N)>=2)) and $exists($stableDay.odStartedAt.N) and $millis()<$number($stableDay.odStartedAt.N)+4800000 %}",
+          "Next": "StablePrepareOwns"
+        }
+      ],
+      "Default": "ReadHolderRecord"
+    },
+    "StablePrepareOwns": {
+      "Type": "Pass",
+      "Comment": "A prepare that started after this run read the day is replacing the Spot holder, which is going away or failed its refresh twice; nothing is recovered to it. No write; the lease is released.",
+      "Next": "Release"
     },
     "FailbackOwnsOd": {
       "Type": "Succeed",
