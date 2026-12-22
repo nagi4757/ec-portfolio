@@ -2832,7 +2832,8 @@ hours, with the workflows idle.
 
 - An automatic stop in `off`, `spot-active`, `day-close` and `degraded` makes the same writes as before, after one more read.
 - 3,972 replayed races of an origin-guard with a slow or a normal read against a failover, automatic and by hand: 570 ended with the
-  host stopped before #222 and none after. Another 11,989 races of the manual switch with the other workflows keep their results.
+  host stopped before #222 and none after. Of another 11,989 races of the manual switch with the other workflows, 134 did, all with a
+  slow read of an origin-guard, and none does now; the other results are the same.
 
 ### Tests
 
