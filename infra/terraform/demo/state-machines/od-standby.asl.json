@@ -1203,7 +1203,7 @@
           "Next": "FenceRefreshSpotSmoke"
         },
         {
-          "Condition": "{% $path='stop' and $not($exists($request.expectedHolder)) %}",
+          "Condition": "{% $path='stop' and $request.action='supervise' %}",
           "Next": "FenceStopOd"
         },
         {
@@ -1211,7 +1211,11 @@
           "Next": "FenceRefreshOdReadiness"
         },
         {
-          "Condition": "{% $exists($request.expectedHolder) and ($path='stop' or ($path='prepare' and $not($request.expectedHolder in ['none','${od_instance_id}']))) %}",
+          "Condition": "{% $path='stop' %}",
+          "Next": "ReadStopMode"
+        },
+        {
+          "Condition": "{% $path='prepare' and $exists($request.expectedHolder) and $not($request.expectedHolder in ['none','${od_instance_id}']) %}",
           "Next": "ReadPlannedHolder"
         },
         {
@@ -1220,6 +1224,60 @@
         }
       ],
       "Default": "FailoverMode"
+    },
+    "ReadStopMode": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:getItem",
+      "Arguments": {
+        "TableName": "${table_name}",
+        "Key": {
+          "pk": {
+            "S": "mode"
+          }
+        },
+        "ConsistentRead": true
+      },
+      "Next": "StopModeChoice",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "States.TaskFailed"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 2,
+          "BackoffRate": 2
+        }
+      ],
+      "Assign": {
+        "stopMode": "{% $exists($states.result.Item) ? $states.result.Item : {} %}"
+      },
+      "TimeoutSeconds": 60,
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "Failure"
+        }
+      ]
+    },
+    "StopModeChoice": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Condition": "{% $stopMode.state.S in ['off','spot-active','day-close','degraded'] and $not($exists($request.expectedHolder)) %}",
+          "Next": "FenceStopOd"
+        },
+        {
+          "Condition": "{% $stopMode.state.S in ['off','spot-active','day-close','degraded'] %}",
+          "Next": "ReadPlannedHolder"
+        },
+        {
+          "Condition": "{% $stopMode.state.S in ['failover-prep','od-active','failback'] and $not($exists($request.expectedHolder)) %}",
+          "Next": "Release"
+        }
+      ],
+      "Default": "Failure"
     },
     "FailoverMode": {
       "Type": "Task",

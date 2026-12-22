@@ -730,7 +730,7 @@ await behavioral('approval-reset-no-write','origin-guard',()=>fixture({mode:md()
  const pm=async(label,run,edit)=>{assert.equal(await run(standby()),false,label+': the control keeps the property');controls++;const d=standby();edit(d.States);assert.equal(await run(d),true,label+': the mutant breaks it');killed++;byType['operator-stop-'+label]=1};
  const cut=(c,from,to='true')=>{assert.equal(c.Condition.split(from).length,2,'once: '+from);c.Condition=c.Condition.replace(from,()=>to)};
  const input=s=>s.ActionChoice.Choices.find(x=>x.Next==='BootstrapStop'),path=(s,next)=>s.PathChoice.Choices.find(x=>x.Next===next),planned=s=>s.PlannedHolderChoice.Choices.find(x=>x.Next==='FenceStopOd');
- const stops=(input,holder=raceSpot,edit)=>async doc=>{const m=runningOd('od-active',holder);if(edit)withHook(m,async(s,x)=>{if(s==='Bootstrap')edit(x)});await replay(doc,m,input,1500,'stop');return m.writes.some(x=>x.operation==='stopInstances')};
+ const stops=(input,holder=raceSpot,edit,state='degraded')=>async doc=>{const m=runningOd(state,holder);if(edit)withHook(m,async(s,x)=>{if(s==='Bootstrap')edit(x)});await replay(doc,m,input,1500,'stop');return m.writes.some(x=>x.operation==='stopInstances')};
  const op=(over={},drop=[])=>{const x={...operatorStop(raceSpot),...over};for(const k of drop)delete x[k];return x};
  const automatic="($request.trigger='manual' and $request.action='stop' and $not($exists($request.expectedHolder)) and ",operator="($request.trigger='manual' and $request.action='stop' and $count($keys($request))=4 and ";
  await pm('input-any-stop',stops(op({},['expectedHolder']),OD),s=>{input(s).Condition="{% $request.action='stop' %}"});
@@ -747,14 +747,31 @@ await behavioral('approval-reset-no-write','origin-guard',()=>fixture({mode:md()
  await pm('input-operator-holder',async doc=>(await replay(doc,runningOd('degraded',raceSpot),op({expectedHolder:'none'}),1500,'stop')).error!=='BadInput',s=>cut(input(s),"$request.expectedHolder=($holder='' ? 'none' : $holder)"));
  // Under the lease: the address moved to the On-Demand host after the input was checked.
  const taken=x=>{x.o.holder=OD};
- await pm('not-read-again',stops(op(),raceSpot,taken),s=>{path(s,'FenceStopOd').Condition="{% $path='stop' %}"});
+ await pm('not-read-again',stops(op(),raceSpot,taken),s=>cut(s.StopModeChoice.Choices[0],' and $not($exists($request.expectedHolder))',''));
  await pm('holder-not-compared',stops(op(),raceSpot,taken),s=>{planned(s).Condition="{% $path='stop' %}"});
  await pm('refusal-stops',stops(op(),raceSpot,taken),s=>{s.PlannedHolderChoice.Default='FenceStopOd'});
  await pm('read-fails-open',async doc=>{const m=runningOd('degraded',raceSpot,{failAt:'ReadPlannedHolder'});await replay(doc,m,op(),1500,'stop');return m.writes.some(x=>x.operation==='stopInstances')},s=>{s.ReadPlannedHolder.Catch[0].Next='FenceStopOd'});
  await pm('no-holder',async doc=>!await stops(op({expectedHolder:'none'}),'')(doc),s=>cut(planned(s),"($plannedHolder='' ? 'none' : $plannedHolder)",'$plannedHolder'));
  // A stop never moves the mode, and a prepare never stops the host.
- await pm('stop-prepares',async doc=>{const m=runningOd('degraded');await replay(doc,m,op(),1500,'stop');return m.trace.includes('FailoverMode')},s=>cut(path(s,'ReadPlannedHolder'),"$path='stop' or ",''));
+ await pm('stop-prepares',async doc=>{const m=runningOd('degraded');await replay(doc,m,op(),1500,'stop');return m.trace.includes('FailoverMode')},s=>{s.PathChoice.Choices=s.PathChoice.Choices.filter(x=>x.Next!=='ReadStopMode')});
  await pm('stop-moves-mode',async doc=>{const m=runningOd('degraded');m.store.get('ready#'+raceSpot).validUntil={N:String(m.now-61000)};await replay(doc,m,op(),1500,'stop');return m.trace.includes('PlannedFailoverMode')},s=>cut(s.PlannedHolderChoice.Choices[0],"$path='prepare' and ",''));
  await pm('prepare-stops',async doc=>{const m=plannedSpot();await replay(doc,m,operatorPrepare(raceSpot),3000,'operator');return m.trace.includes('FenceStopOd')},s=>{const c=planned(s);cut(c,"$path='stop' and ",'');s.PlannedHolderChoice.Choices.reverse()});
+
+ // #222. The mode is read again under the lease: a requested stop leaves the host alone while a failover or a failback uses it.
+ const pm2=(label,...rest)=>pm('mode-'+label,...rest),auto=guardStopAt('MOCK'),stopMode=s=>s.StopModeChoice.Choices;
+ const ends=(input,state)=>async doc=>{const m=runningOd(state);const r=await replay(doc,m,input,1500,'stop');return {r,m}};
+ await pm2('not-read',stops(auto,raceSpot,null,'failover-prep'),s=>{path(s,'FenceStopOd').Condition="{% $path='stop' %}"});
+ for(const state of ['failover-prep','od-active','failback'])for(const[who,input]of[['automatic',auto],['operator',op()]]){
+  await pm2(who+'-in-'+state,stops(input,raceSpot,null,state),s=>cut(stopMode(s)[who==='automatic'?0:1],"['off',","['off','"+state+"',"));
+  if(who==='automatic')await pm2('alert-in-'+state,async doc=>(await ends(auto,state)(doc)).r.status==='FAIL',s=>cut(stopMode(s)[2],"'"+state+"'","'none'"));
+ }
+ for(const state of ['off','spot-active','day-close','degraded'])for(const[who,input]of[['automatic',auto],['operator',op()]])
+  await pm2(who+'-kept-in-'+state,async doc=>!await stops(input,raceSpot,null,state)(doc),s=>cut(stopMode(s)[who==='automatic'?0:1],"'"+state+"'","'none'"));
+ await pm2('first-read',stops(auto,raceSpot,x=>{x.store.get('mode').state.S='failover-prep'}),s=>{for(const c of stopMode(s))c.Condition=c.Condition.replace('$stopMode.','$mode.')});
+ await pm2('read-fails-open',async doc=>{const m=runningOd('degraded',raceSpot,{failAt:'ReadStopMode'});await replay(doc,m,auto,1500,'stop');return m.writes.some(x=>x.operation==='stopInstances')},s=>{s.ReadStopMode.Catch[0].Next='FenceStopOd'});
+ await pm2('refusal-stops',stops(auto,raceSpot,null,'failover-prep'),s=>{stopMode(s)[2].Next='FenceStopOd'});
+ await pm2('operator-refusal-hidden',async doc=>(await ends(op(),'failover-prep')(doc)).r.status==='PASS',s=>cut(stopMode(s)[2],' and $not($exists($request.expectedHolder))',''));
+ await pm2('operator-refusal-stops',stops(op(),raceSpot,null,'failover-prep'),s=>{s.StopModeChoice.Default='FenceStopOd'});
+ await pm2('supervision-deadline',async doc=>{const m=runningOd('od-active',OD);m.store.set('day#2026-10-21',{pk:{S:'day#2026-10-21'},odDeadline:{N:String(m.now-1)}});await replay(doc,m,{...auto,action:'supervise'},1500,'stop');return m.o.odState==='running'},s=>{s.PathChoice.Choices=s.PathChoice.Choices.filter(x=>x.Next!=='FenceStopOd')});
 }
 console.log('RESULT: ASL MUTATION PASS '+killed+'/'+killed+' killed; unmutated controls='+controls+'; '+JSON.stringify(byType)+'; real AWS calls=0');

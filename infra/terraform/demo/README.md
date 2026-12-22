@@ -2759,9 +2759,9 @@ approval. No operator's prepare is started between the merge and the convergence
 Revert the change and apply the previous definition (a plan `p3c9` does not accept; it needs its own reviewed check). The change adds
 no record. An operator's input with `expectedHolder` is accepted by the previous definition too, without its check.
 
-## Phase 6C-5c P3-c8: failure counts, a duplicate prepare, a database upgrade and an operator's stop (#205, #214, #213, #220)
+## Phase 6C-5c P3-c8: failure counts, a duplicate prepare, a database upgrade and the stops of the On-Demand host (#205, #214, #213, #220, #222)
 
-**Not applied.** After P3-c9 (#208) is applied and converged. Four changes of `day-open` and `od-standby` in one apply,
+**Not applied.** After P3-c9 (#208) is applied and converged. Five changes of `day-open` and `od-standby` in one apply,
 because they change the same two definitions. The plan gate has no mode for this change yet (below).
 
 ### The change (`runtime-asl-build.py`)
@@ -2792,8 +2792,17 @@ because they change the same two definitions. The plan gate has no mode for this
   | operator | exactly `trigger: manual`, `scheduledTime`, `action: stop`, `expectedHolder`; `expectedHolder` equals the holder this run reads (`none` when the address has none) and is not the On-Demand host |
 
   Under the lease `ReadPlannedHolder` reads the address again and `PlannedHolderChoice` compares it: an address that moved since the
-  input was checked ends `FAILED` with no host write and the lease released. The automatic stops keep their states and their writes,
-  with the On-Demand host as the holder too: origin-guard stops it on purpose in `degraded`.
+  input was checked ends `FAILED` with no host write and the lease released. The automatic stops are not checked for the holder:
+  origin-guard stops an On-Demand host that holds the address on purpose in `degraded`.
+- **#222, a stop decided before a failover (od-standby).** origin-guard reads the mode first and the hosts later. When the reads between
+  them are slow (about 4 seconds or more, a retry is enough), it combines `spot-active` with an On-Demand host that a prepare has started
+  since, takes it for a stray one and asks for the stop. The transaction before the stop accepted every mode, so the stop took the
+  host from the running failover, which ended `degraded`, with no holder of the address after a Spot interruption. A requested stop
+  (`action` `stop`) now reads the mode again under the lease (`ReadStopMode`, consistent; every writer of the mode needs that lease).
+  In `failover-prep`, `od-active` and `failback` (`StopModeChoice`) an automatic stop releases the lease and ends `SUCCEEDED` with no
+  other write, and an operator's ends `FAILED`. In every other mode it goes on as before. `StopPreparedOd` is sent after the mode is
+  back in `spot-active`, so it still stops the host. The supervision's own stop keeps its path: past the deadline of the day it stops
+  the host in `od-active` on purpose.
 
 ### The other workflows while the database is `upgrading` (unchanged, now pinned by a replay)
 
@@ -2821,16 +2830,17 @@ hours, with the workflows idle.
 - A day that is really spent, `standby-hold`, a database that is not `available` and an On-Demand host that runs in an unmoved mode keep
   `Failed`; a start in the last 80 minutes costs one more read.
 
-- An automatic stop is the same on the definitions before and after: 420 combinations of the two children, seven modes, three holders,
-  a busy lease, `standby-hold`, a stopped host and two failing writes give the same states, writes and end.
-- An operator's stop does not check the mode: in `failover-prep` it still stops a host that is being prepared, as before.
+- An automatic stop in `off`, `spot-active`, `day-close` and `degraded` makes the same writes as before, after one more read.
+- 3,972 replayed races of an origin-guard with a slow or a normal read against a failover, automatic and by hand: 570 ended with the
+  host stopped before #222 and none after. Another 11,989 races of the manual switch with the other workflows keep their results.
 
 ### Tests
 
-- `runtime-asl.test.mjs`: 1015 tests (844 with #208); 171 new, of which 19 are the recovery procedure below and 80 are #220. On the
-  definitions before each change, 53 of the first three and 42 of #220 fail; the rest pin what does not change. `upgrading` moved from the
-  statuses that fail at once to the ones that are waited for. Four older tests wrote a stop by hand and now send origin-guard's input.
-- `runtime-asl.mutation.mjs`: 50 new mutants, all killed; 1316/1316 (1266 with #208).
+- `runtime-asl.test.mjs`: 1032 tests (844 with #208); 188 new, of which 19 are the recovery procedure below, 67 #220 and 30 #222. 151
+  tests fail on the definitions of P3-c9, all 30 of #222 also on those before it; the rest pin what does not change. `upgrading` moved
+  from the statuses that fail at once to the ones that are waited for. Four older tests wrote a stop by hand and now send origin-guard's
+  input.
+- `runtime-asl.mutation.mjs`: 74 new mutants, all killed; 1340/1340 (1266 with #208).
 - `runtime-schedule.test.py --mutation` and `runtime-iam.test.py` pass. No IAM change: both roles already update `instance#*` and read the
   table.
 
@@ -2851,13 +2861,13 @@ No mode accepts this plan yet. A `p3c8` mode, on the state P3-c9 leaves, is a se
 that mode is added. The states it has to require:
 
 - `day_open`: `RdsAvailable`, `AttestSpot` and `RefreshReadyAttest` changed;
-- `od_standby`: `ReadGateMode` and `GatePeerChoice` added; `PrepareGate`, `AttestFailback`, `ActionChoice`, `PathChoice` and
+- `od_standby`: `ReadGateMode`, `GatePeerChoice`, `ReadStopMode` and `StopModeChoice` added; `PrepareGate`, `AttestFailback`, `ActionChoice`, `PathChoice` and
   `PlannedHolderChoice` changed.
 
 ### Not verified
 
 - A real upgrade: the order and the length of `upgrading` and `backing-up`, and whether 20 minutes are enough.
-- The duplicate prepare of #214, a cleared count and an operator's stop in production (replay only).
+- The duplicate prepare of #214, a cleared count, an operator's stop and a stop refused by the mode in production (replay only).
 
 ### Rollback
 
@@ -2873,14 +2883,14 @@ A prepare whose promote-od child is refused by the limit of two promotions in 30
 It ends without an operator when the Spot leaves (origin-guard adopts the running On-Demand host) or at `day-close` (22:00). To
 recover earlier, an operator runs the two executions below. **Each needs its own approval**: a start of `od-standby` by hand is not
 part of the scheduled operation. Confirmed by replay only, not on AWS. The mode item is never edited by hand. The inputs are those of
-P3-c9 and P3-c8. **Until P3-c8 is applied, the stop does not check the address**: with the On-Demand host as the holder it stops the
-serving host (#220).
+P3-c9 and P3-c8. **Until P3-c8 is applied, the stop checks neither the address nor the mode**: with the On-Demand host as the holder
+it stops the serving host (#220).
 
 **1. Check, read-only.** Go on only when all of these hold.
 
 | Check | Required | Otherwise |
 | --- | --- | --- |
-| `mode.state` | `degraded` | in `failover-prep`, wait for the first tick after 80 minutes, or, with its own approval, run `origin-guard` once then (`{"trigger":"manual","scheduledTime":"manual-<new value>","intent":"reconcile"}`). A prepare before that changes nothing |
+| `mode.state` | `degraded` | in `failover-prep`, wait for the first tick after 80 minutes, or, with its own approval, run `origin-guard` once then (`{"trigger":"manual","scheduledTime":"manual-<new value>","intent":"reconcile"}`). A prepare or a stop before that changes nothing |
 | Elastic IP holder | the failing Spot | the On-Demand host: it serves, no recovery is needed and the stop is refused. No holder: origin-guard adopts the host by itself |
 | `ready#<Spot>.validUntil` | in the past | valid: the Spot is healthy again and origin-guard returns to `spot-active` |
 | `promotion.times` in the last 30 minutes, `dayMoves` | fewer than 2, fewer than 6 | the prepare is refused at the promotion again and has spent a start |

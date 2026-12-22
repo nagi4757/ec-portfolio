@@ -12,6 +12,8 @@ S = lambda x: {'S': x}
 N = lambda x: {'N': E('$string(' + x + ')')}
 TABLE = '${table_name}'
 MODE_STATES = ['off','spot-active','failover-prep','od-active','failback','day-close','degraded']
+# The modes in which a failover or a failback uses the On-Demand host.
+FAILOVER_STATES = ['failover-prep','od-active','failback']
 ARM = "$exists($mode.pk.S) and $mode.enabled.BOOL = true and $mode.scope.S in ['production','rehearsal'] and $type($mode.approvalRef.S) = 'string' and $length($trim($mode.approvalRef.S)) > 0 and $maintenance = false and (($mode.scope.S = 'production' and $request.trigger in ['scheduler','event','manual'] and $not($exists($mode.armedUntil))) or ($mode.scope.S = 'rehearsal' and $request.trigger = 'manual' and $type($mode.armedUntil.S) = 'string' and $contains($mode.armedUntil.S, /^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$/) and $toMillis($mode.armedUntil.S) > $millis() and $toMillis($mode.armedUntil.S) - $millis() <= ${rehearsal_arming_max_ms}))"
 ARM_COND = 'attribute_exists(enabled) AND enabled = :yes AND #scope = :scope AND approvalRef = :approval AND (#scope = :production OR (#scope = :rehearsal AND armedUntil = :armedUntil AND armedUntil > :nowUtc)) AND #state IN ('
 LEASE_COND = '#owner = :owner AND lockToken = :token AND expiresAt > :minExpiry AND writeUntil = :writeUntil AND writeUntil > :now AND redriveCount = :zero'
@@ -1120,7 +1122,14 @@ def od_standby():
  b.choice('PrepareGate',[("$hold=false and $db.DbInstanceStatus='available' and $mode.state.S in ['spot-active','degraded'] and $instances[InstanceId='${od_instance_id}'][0].State.Name='stopped' and ($not($exists($day.starts.N)) or $number($day.starts.N)<3) and "+PREPARE_WINDOW,'PreparePath')],'Failed')
  b.add('PreparePath',{'Type':'Pass','Assign':{'path':'prepare','target':'${od_instance_id}'},'Next':'BootstrapGate'})
  b.bootstrap('PathChoice')
- b.choice('PathChoice',[("$path='stop' and $not($exists($request.expectedHolder))",'StopOd'),("$path='failback'",'FailbackSmoke'),("$exists($request.expectedHolder) and ($path='stop' or ($path='prepare' and $not($request.expectedHolder in ['none','${od_instance_id}'])))",'ReadPlannedHolder')],'FailoverMode')
+ b.choice('PathChoice',[("$path='stop' and $request.action='supervise'",'StopOd'),("$path='failback'",'FailbackSmoke'),("$path='stop'",'ReadStopMode'),("$path='prepare' and $exists($request.expectedHolder) and $not($request.expectedHolder in ['none','${od_instance_id}'])",'ReadPlannedHolder')],'FailoverMode')
+ # #222: a requested stop was decided on a mode read before it, by an origin-guard whose later reads may have taken seconds. The
+ # On-Demand host it saw running can be the one a prepare started since. Read the mode again under the lease (every writer of
+ # the mode needs it): while a failover or a failback uses the host, an automatic stop ends with no write and an operator's
+ # is refused. The supervision's own stop keeps its path: past the deadline it stops the host in od-active on purpose.
+ b.read('ReadStopMode','dynamodb','getItem',{'TableName':TABLE,'Key':{'pk':S('mode')},'ConsistentRead':True},'StopModeChoice',{'stopMode':E('$exists($states.result.Item) ? $states.result.Item : {}')})
+ stoppable='$stopMode.state.S in '+repr([m for m in MODE_STATES if m not in FAILOVER_STATES]).replace(' ','')
+ b.choice('StopModeChoice',[(stoppable+' and $not($exists($request.expectedHolder))','StopOd'),(stoppable,'ReadPlannedHolder'),('$stopMode.state.S in '+repr(FAILOVER_STATES).replace(' ','')+' and $not($exists($request.expectedHolder))','Release')],'Failure')
  b.modewrite('FailoverMode','failover-prep','RecordStart',['spot-active','degraded'])
  # P3-c9 (F2): an operator's prepare on a Spot holder. While that Spot has a valid ready#, origin-guard moves the prepare back
  # after it spent a start of the day. The address is read again under the lease (only a run with the lease moves it), then
