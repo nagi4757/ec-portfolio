@@ -2815,6 +2815,7 @@ def suite():
                                unittest.defaultTestLoader.loadTestsFromTestCase(P3c7Tests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(P3c9Tests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(CutoverDriftTests),
+                               unittest.defaultTestLoader.loadTestsFromTestCase(DatabasePatchTests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(CognitoTests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(RuntimePostureTests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(EntryTests)])
@@ -7172,6 +7173,96 @@ class CutoverDriftTests(CutoverCase):
         self.judge(lambda: G.drift_check(self.plan(configured), {}), "PG4 backstop unconfigured time")
 
 
+DATABASE = "aws_db_instance.demo"
+
+
+class DatabasePatchTests(CutoverCase):
+    """AWS raises the database's patch version by itself (#213): every later plan accepts exactly that, a higher patch of
+    10.11, and no other version, field or address."""
+
+    @staticmethod
+    def drifted(plan, old, new, before=None, fields=None):
+        """The refresh saw the version go from old to new. `before` holds what else the state had recorded otherwise,
+        `fields` what both sides hold."""
+        refreshed = {**after(plan, DATABASE), "engine_version": "10.11", "instance_class": "db.t4g.micro", "status": "stopped",
+                     "latest_restorable_time": "2026-12-26T03:05:00Z", **(fields or {}), "engine_version_actual": new}
+        bind_refreshed(plan, DATABASE, refreshed)
+        plan["resource_drift"].append({"address": DATABASE, "mode": "managed", "type": "aws_db_instance", "name": "demo", "change": {
+            "actions": ["update"], "before": {**refreshed, "engine_version_actual": old, **(before or {})}, "after": copy.deepcopy(refreshed), "after_unknown": {}}})
+        return plan
+
+    def passes(self, call):
+        """A valid plan refused is an assertion failure here, so a mutant that refuses too much is killed too."""
+        try:
+            return call()
+        except G.Rejected as error:
+            self.fail("valid plan rejected: %s" % error)
+
+    def refused(self, plan, prefix="PG4 database patch upgrade"):
+        self.judge(lambda: G.drift_check(plan), prefix)
+
+    def test_the_rule_is_one_field_of_one_address(self):
+        self.assertEqual(G.ADDRESSES["DATABASE_DRIFT_RULES"], {DATABASE: {"patch_upgrade": "engine_version_actual", "family": "10.11"}})
+        self.assertEqual(G.DRIFT[DATABASE], ["engine_version_actual", "latest_restorable_time", "status"])
+        self.assertEqual([address for address, fields in G.DRIFT.items() if any("engine" in field for field in fields)], [DATABASE])
+
+    def test_a_higher_patch_passes_alone_and_with_the_other_listed_fields(self):
+        moved = {"status": "available", "latest_restorable_time": "2026-12-25T13:20:00Z"}
+        # 10.11.9 to 10.11.10 is higher as a number, not as text.
+        for old, new in (("10.11.18", "10.11.19"), ("10.11.18", "10.11.20"), ("10.11.9", "10.11.10"), ("10.11.0", "10.11.1")):
+            for before in ({}, moved):
+                self.passes(lambda: G.drift_check(self.drifted(p3c_converged(), old, new, before)))
+        # As before: the other two fields without a new version.
+        for before in (moved, {"status": "available"}):
+            self.passes(lambda: G.drift_check(self.drifted(p3c_converged(), "10.11.19", "10.11.19", before)))
+
+    def test_the_modes_still_ahead_accept_it(self):
+        plan = self.drifted(p3c9_plan(), "10.11.18", "10.11.19", {"status": "available"})
+        p3a3_sync(plan)
+        self.assertEqual(self.passes(lambda: G.validate_p3c9(plan, RENDERED_LIVE, GRANTS, P3C1_READ_BACK))["changes"], 1)
+        plan = self.drifted(cognito_plan(), "10.11.18", "10.11.19", {"status": "available"})
+        cognito_sync(plan)
+        self.assertEqual(self.passes(lambda: G.validate_cognito(plan, RENDERED_LIVE, GRANTS, P3C1_READ_BACK, COGNITO_INPUTS))["creates"], 7)
+
+    def test_any_other_version_is_refused(self):
+        for old, new in (("10.11.19", "10.11.18"), ("10.11.10", "10.11.9"), ("10.11.19", "10.6.20"), ("10.11.18", "10.12.19"), ("10.11.18", "11.4.19"),
+                         ("10.6.18", "10.11.19"), ("11.4.3", "10.11.19"), ("10.11.18", "10.11"), ("10.11", "10.11.19"), ("10.11.18", "10.11.19.1"),
+                         ("10.11.18", "10.11.19-log"), ("10.11.18.1", "10.11.19"), ("10.11.18", "10.11.019"), ("10.11.018", "10.11.19"), ("10.11.18", "10111.19"),
+                         ("10.11.18", "10.11.19\n"), ("10.11.18", "110.11.19"), ("10.11.18", ""), ("", "10.11.19"), ("10.11.18", None), (None, "10.11.19")):
+            with self.subTest(old=old, new=new):
+                self.refused(self.drifted(p3c_converged(), old, new))
+                # Not hidden by the fields that may move with it.
+                self.refused(self.drifted(p3c_converged(), old, new, {"status": "available"}))
+
+    def test_any_other_field_is_refused(self):
+        for field, old, new in (("engine_version", "10.6", "10.11"), ("engine", "mysql", "mariadb"), ("instance_class", "db.t4g.small", "db.t4g.micro"),
+                                ("allocated_storage", 20, 30), ("parameter_group_name", "default.mariadb10.6", "default.mariadb10.11"), ("publicly_accessible", False, True),
+                                ("deletion_protection", True, False), ("auto_minor_version_upgrade", True, False), ("backup_retention_period", 1, 0)):
+            with self.subTest(field=field):
+                for actual in ("10.11.18", "10.11.19"):
+                    self.refused(self.drifted(p3c_converged(), actual, "10.11.19", {field: old}, {field: new}), "PG4 unexpected drift fields")
+
+    def test_only_an_observation_of_the_unchanged_database(self):
+        def edited(edit):
+            plan = self.drifted(p3c_converged(), "10.11.18", "10.11.19")
+            edit(plan, plan["resource_drift"][0])
+            return plan
+        self.refused(edited(lambda p, d: resource(p, DATABASE)["change"].update(actions=["update"])), "PG4 drift refreshed no-op binding")
+        self.refused(edited(lambda p, d: resource(p, DATABASE)["change"]["after"].update(engine_version_actual="10.11.20")), "PG4 drift refreshed no-op binding")
+        self.refused(edited(lambda p, d: d["change"]["after"].update(engine_version_actual="10.11.20")), "PG4 drift refreshed no-op binding")
+        self.refused(edited(lambda p, d: d["change"].update(actions=["delete"])), "PG4 drift action/unknown")
+        self.refused(edited(lambda p, d: d["change"].update(after_unknown={"engine_version_actual": True})), "PG4 drift action/unknown")
+        self.refused(edited(lambda p, d: p["resource_drift"].append(copy.deepcopy(d))), "PG4 duplicate drift")
+        self.refused(edited(lambda p, d: d["change"]["before"].pop("engine_version_actual")), "PG4 drift object keys")
+        # The same value on another address.
+        plan = p3c_converged()
+        refreshed = {**after(plan, "aws_instance.demo"), "engine_version_actual": "10.11.19"}
+        bind_refreshed(plan, "aws_instance.demo", refreshed)
+        plan["resource_drift"] = [{"address": "aws_instance.demo", "mode": "managed", "type": "aws_instance", "change": {
+            "actions": ["update"], "before": {**refreshed, "engine_version_actual": "10.11.18"}, "after": copy.deepcopy(refreshed), "after_unknown": {}}}]
+        self.refused(plan, "PG4 unexpected drift fields")
+
+
 # The seven Cognito creates and four outputs as AWS provider 6.62.0 plans them for the reviewed cognito.tf: an offline
 # scratch plan of that file and its outputs (fake keys, no backend or state, the network blocked). Written out here,
 # not taken from the gate, so the gate's contract is compared with what the provider plans.
@@ -7595,6 +7686,16 @@ class CognitoTests(CutoverCase):
 
 
 SCOPE_MUTATIONS = [
+    ("database: the patch rule not read", '**ADDRESSES["DATABASE_DRIFT_RULES"], ', ''),
+    ("database: a version required to move", 'check(field not in changed or patch_raised(', 'check(patch_raised('),
+    ("database: a lower patch", 'int(patches[0][1]) < int(patches[1][1])', 'int(patches[0][1]) != int(patches[1][1])'),
+    ("database: patches compared as text", 'int(patches[0][1]) < int(patches[1][1])', 'patches[0][1] < patches[1][1]'),
+    ("database: from any version", 'return all(patches) and int(patches[0][1])', 'return bool(patches[1]) and int((patches[0] or [0, 0])[1])'),
+    ("database: to any version", 'return all(patches) and int(patches[0][1]) < int(patches[1][1])', 'return bool(patches[0]) and int(patches[0][1]) < int((patches[1] or [0, 10**9])[1])'),
+    ("database: any family", 're.fullmatch(re.escape(family) + r"', 're.fullmatch(r"[0-9]+\\.[0-9]+'),
+    ("database: the family's dot as any character", 're.escape(family)', 'family'),
+    ("database: text after the patch", 're.fullmatch(re.escape(family)', 're.match(re.escape(family)'),
+    ("database: a patch with a leading zero", '(0|[1-9][0-9]*)", version)', '([0-9]+)", version)'),
     ("posture: the modes judge the plan as shown", 'plan = runtime_posture(shown, posture)', 'plan = shown'),
     ("posture: the result without the posture", '        result.update(runtime_posture=posture)\n', '        pass\n'),
     ("posture: day and rest swapped", 'RUNTIME_POSTURES = {"day": (0, 1), "rest": (1, 0)}', 'RUNTIME_POSTURES = {"day": (1, 0), "rest": (0, 1)}'),
@@ -8582,7 +8683,7 @@ def mutation_runs(source):
                 "PG5 table extras", "PG5 shared SSM document", "PG5 target extras", "PG5 role extra permissions", "PG0 instance context", "PG0 ENI context", "PG0 EIP context", "PG0 unapproved account", "PG0 planned caller account mismatch",
                 "PG0 database scope", "PG0 ASG scope", "PG0 CloudFront context", "PG2 unknown leaf has concrete value",
                 "PG4 mirror separate-policy binding", "PG4 mirror inline binding", "PG4 mirror topic binding", "PG4 mirror refreshed value",
-                "PG4 mirror previous value", "PG4 configured mirror"}
+                "PG4 mirror previous value", "PG4 configured mirror", "PG4 database patch upgrade"}
     # "PG4 mirror document shape" is not mutated: without it a document that is not a string still fails, as a
     # TypeError the entry point reports as NOT VERIFIED; it stays as the named second line.
     # "PG5 computed setting with a planned value " and "PG5 computed setting

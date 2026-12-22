@@ -626,7 +626,7 @@ def drift_check(plan, first_refresh=None):
     prior = indexed(resources(plan.get("prior_state", {}).get("values", {}).get("root_module", {})), "PG4 prior")
     changes = indexed(plan.get("resource_changes", []), "PG4 changes")
     drifts = indexed(plan.get("resource_drift", []), "PG4 duplicate drift")
-    rules = {**ADDRESSES["MEASUREMENT_DRIFT_RULES"], **ADDRESSES["CUTOVER_DRIFT_RULES"], **first_refresh}
+    rules = {**ADDRESSES["MEASUREMENT_DRIFT_RULES"], **ADDRESSES["DATABASE_DRIFT_RULES"], **ADDRESSES["CUTOVER_DRIFT_RULES"], **first_refresh}
     for address, drift in drifts.items():
         check(address in first_refresh or (address in DRIFT and address not in NEW), "PG4 unexpected drift")
         change = drift.get("change", {})
@@ -645,7 +645,7 @@ def drift_check(plan, first_refresh=None):
         check(changed <= set(allowed), "PG4 unexpected drift fields")
         rule = rules.get(address)
         if not rule:
-            # Preserve the existing OD/RDS/EIP field boundary. New resources
+            # Preserve the existing OD/EIP field boundary. New resources
             # and every unlisted field remain rejected, including all IAM.
             continue
         if "null_to_empty" in rule:
@@ -678,6 +678,11 @@ def drift_check(plan, first_refresh=None):
                   after.get("permissions") == {} and after.get("name") == rule["empty_permissions_document"], "PG4 document permissions")
             config = indexed(plan.get("configuration", {}).get("root_module", {}).get("resources", []), "PG4 config")
             check("permissions" not in config.get(address, {}).get("expressions", {}), "PG4 configured document permissions")
+        elif "patch_upgrade" in rule:
+            # AWS raises the database's patch version by itself (auto_minor_version_upgrade, #213), or an operator does
+            # ahead of it. The other listed fields may drift with it or alone, as before.
+            field = rule["patch_upgrade"]
+            check(field not in changed or patch_raised(before[field], after[field], rule["family"]), "PG4 database patch upgrade")
         elif "policy_mirror" in rule:
             # A refreshed copy of a grant in the role or topic it is attached to: now the stored grant, and before it
             # exactly that grant without the statement P3-c0 added. Any other statement added, removed or changed fails.
@@ -720,6 +725,12 @@ def drift_check(plan, first_refresh=None):
             old_time = datetime.datetime.fromtimestamp(old, datetime.timezone.utc)
             check(old <= timestamp < new and new == candidate.timestamp() and old_time.minute == minute and old_time.second == 0 and
                   old_time.microsecond == 0 and (old_time.hour + 9) % 24 in hours, "PG4 backstop next occurrence")
+
+
+def patch_raised(old, new, family):
+    """Whether both versions are a patch of `family` ("10.11": 10.11.<number>) and the new patch is the higher number."""
+    patches = [re.fullmatch(re.escape(family) + r"\.(0|[1-9][0-9]*)", version) if isinstance(version, str) else None for version in (old, new)]
+    return all(patches) and int(patches[0][1]) < int(patches[1][1])
 
 
 def backstop_times(rule):
