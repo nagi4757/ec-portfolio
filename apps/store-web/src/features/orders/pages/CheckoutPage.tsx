@@ -4,14 +4,10 @@ import { useTranslation } from 'react-i18next'
 import { Link, useNavigate } from 'react-router-dom'
 import { CartAPI } from '@/features/cart/api'
 import { CheckoutAPI } from '@/features/checkout/api'
-import { cartSignature, clearIdempotencyKey, resolveIdempotencyKey } from '@/features/checkout/idempotency'
+import { cartSignature, resolveIdempotencyKey } from '@/features/checkout/idempotency'
 import { payjpConfig } from '@/features/checkout/payjp/config'
-import {
-    handOffClientSecret,
-    openPaymentOrderId,
-    rememberOpenPayment,
-} from '@/features/checkout/payjp/openPayment'
-import { isApiErrorCode } from '@/lib/api'
+import { openPaymentOrderId } from '@/features/checkout/payjp/openPayment'
+import { submitCheckout as submitForSession } from '@/features/checkout/submission'
 import { authStore } from '@/lib/authStore'
 import { cartStore } from '@/lib/cartStore'
 import type { CartResponse } from '@/types/cart'
@@ -42,7 +38,7 @@ export default function CheckoutPage() {
     const [paymentMethodId, setPaymentMethodId] = useState<string>(PAYJP ? PAYJP_PAYMENT_METHOD_ID : 'mock:success')
     // A PAY.JP payment this tab has not finished. It is continued, never replaced by
     // a second checkout with a new key, until the server settles it.
-    const [openOrderId] = useState(() => (PAYJP ? openPaymentOrderId() : null))
+    const [openOrderId] = useState(() => (PAYJP ? openPaymentOrderId(authStore.getUser()?.id ?? null) : null))
     // An unconfirmed charge is not an error and not a success. It gets its own state
     // so the page can offer a re-check without pretending the order is paid.
     const [pendingConfirmation, setPendingConfirmation] = useState(false)
@@ -53,10 +49,12 @@ export default function CheckoutPage() {
             return
         }
 
+        const session = authStore.session()
         CartAPI.get()
             .then((data) => {
                 setCart(data)
-                cartStore.setTotalQuantity(data.totalQuantity)
+                // The badge is the tab's: a cart that arrives after a sign-out is not shown in it.
+                if (authStore.isCurrent(session)) cartStore.setTotalQuantity(data.totalQuantity)
             })
             .catch(() => setErrorKey('store.checkout.loadFailed'))
             .finally(() => setLoading(false))
@@ -87,78 +85,14 @@ export default function CheckoutPage() {
         })
 
         try {
-            const result = await CheckoutAPI.submit(
-                { shippingAddress, paymentMethodId },
-                idempotencyKey,
-            )
-
-            if (result.outcome === 'AWAITING_PAYMENT' || (PAYJP && result.outcome !== 'PAID')) {
-                // PAY.JP: the order is reserved and paid in the browser, on the next
-                // page. The key is kept until the server settles the payment, and the
-                // client secret only passes through memory.
-                const orderId = result.order.id
-                if (result.payment) handOffClientSecret(orderId, result.payment.clientSecret)
-                rememberOpenPayment(orderId)
-                navigate(`/checkout/payment/${orderId}`)
-                return
-            }
-
-            if (result.outcome === 'PENDING_CONFIRMATION') {
-                // Not a success. The order is reserved, the charge is unresolved, and
-                // the key is kept so a re-check continues the same attempt.
-                setPendingConfirmation(true)
-                return
-            }
-
-            clearIdempotencyKey()
-            // The badge is refreshed from the server rather than forced to zero:
-            // cleanup only removes the reserved lines, so anything added during the
-            // payment is still in the cart and must stay visible.
-            try {
-                const remaining = await CartAPI.get()
-                cartStore.setTotalQuantity(remaining.totalQuantity)
-            } catch {
-                // The order is paid; a stale badge must not block the confirmation.
-            }
-            navigate(`/orders/${result.order.id}`, { replace: true })
-        } catch (cause) {
-            // Declined and failed are terminal: the next attempt is a new payment and
-            // must not reuse this key.
-            if (isApiErrorCode(cause, 'PAYMENT_DECLINED')) {
-                clearIdempotencyKey()
-                setPendingConfirmation(false)
-                setErrorKey('store.checkout.declined')
-            } else if (isApiErrorCode(cause, 'PAYMENT_FAILED')) {
-                clearIdempotencyKey()
-                setPendingConfirmation(false)
-                setErrorKey('store.checkout.failed')
-            } else if (isApiErrorCode(cause, 'PAYMENT_IDEMPOTENCY_CONFLICT')) {
-                // The key was reused for a different purchase. Minting a new one here
-                // would hide that from the customer, so the change is surfaced instead.
-                setErrorKey('store.checkout.idempotencyConflict')
-            } else if (isApiErrorCode(cause, 'PRODUCT_NOT_AVAILABLE')) {
-                setErrorKey('store.errors.api.productNotAvailable')
-            } else if (isApiErrorCode(cause, 'INSUFFICIENT_STOCK')) {
-                setErrorKey('store.stock.insufficient')
-            } else if (isApiErrorCode(cause, 'NEW_PAYMENTS_SUSPENDED')) {
-                // Nothing was reserved. The key stays: a later retry of this purchase
-                // is the same checkout.
-                setErrorKey('store.checkout.paymentsSuspended')
-            } else if (isApiErrorCode(cause, 'PAYMENT_ATTEMPT_IN_PROGRESS')) {
-                // Another payment of this customer is still open: it is continued,
-                // not replaced. Without a record of it here, the orders list has it.
-                const open = PAYJP ? openPaymentOrderId() : null
-                if (open) {
-                    navigate(`/checkout/payment/${open}`)
-                } else {
-                    setErrorKey('store.checkout.attemptInProgress')
-                }
-            } else {
-                // Network failures and unknown errors leave the key in place: the
-                // charge may have reached the server, so a retry must be the same
-                // attempt rather than a second payment.
-                setErrorKey('store.checkout.submitFailed')
-            }
+            await submitForSession({ shippingAddress, paymentMethodId }, idempotencyKey, {
+                submit: CheckoutAPI.submit,
+                cartQuantity: async () => (await CartAPI.get()).totalQuantity,
+                navigate,
+                showError: setErrorKey,
+                showPendingConfirmation: setPendingConfirmation,
+                payjp: PAYJP !== null,
+            })
         } finally {
             setSubmitting(false)
         }

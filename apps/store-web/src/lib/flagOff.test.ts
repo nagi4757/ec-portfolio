@@ -70,4 +70,24 @@ describe('Store with Cognito sign-in off', () => {
         expect(authStore.getUser()).toBeNull()
         expect(location.href).toBe('/login')
     })
+
+    it('keeps the next sign-in when a 401 for the earlier token arrives late (#192)', async () => {
+        authStore.save('legacy-token', LEGACY_USER)
+        let release: () => void = () => undefined
+        vi.stubGlobal('fetch', () => new Promise<Response>((resolve) => {
+            release = () => resolve(new Response(JSON.stringify({ code: 'UNAUTHORIZED' }), {
+                status: 401,
+                headers: { 'Content-Type': 'application/json' },
+            }))
+        }))
+        const late = api.get('/api/user/orders').catch((error: unknown) => error)
+        authStore.clear()
+        authStore.save('next-token', { ...LEGACY_USER, id: 8 })
+
+        release()
+        expect(await late).toMatchObject({ status: 401 })
+
+        expect(authStore.getToken()).toBe('next-token')
+        expect(location.href).toBe('/')
+    })
 })
