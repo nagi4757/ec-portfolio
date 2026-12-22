@@ -966,6 +966,10 @@
         {
           "Condition": "{% ($not($exists($request.action)) or $request.action='prepare') and ($request.trigger!='event' or ($event.source='aws.ec2' and $event.\"detail-type\"='EC2 Spot Instance Interruption Warning' and $event.detail.\"instance-id\"=$holder and $holder in $group.Instances.InstanceId) or ($event.source='aws.autoscaling' and $event.\"detail-type\"='EC2 Instance-terminate Lifecycle Action' and $event.detail.AutoScalingGroupName='${asg_name}' and $event.detail.EC2InstanceId=$holder and $holder in $group.Instances.InstanceId)) and $mode.state.S='failover-prep' and $exists($day.odStartedAt.N) and $millis()<$number($day.odStartedAt.N)+4800000 %}",
           "Next": "PrepareOwnedByPeer"
+        },
+        {
+          "Condition": "{% ($not($exists($request.action)) or $request.action='prepare') and ($request.trigger!='event' or ($event.source='aws.ec2' and $event.\"detail-type\"='EC2 Spot Instance Interruption Warning' and $event.detail.\"instance-id\"=$holder and $holder in $group.Instances.InstanceId) or ($event.source='aws.autoscaling' and $event.\"detail-type\"='EC2 Instance-terminate Lifecycle Action' and $event.detail.AutoScalingGroupName='${asg_name}' and $event.detail.EC2InstanceId=$holder and $holder in $group.Instances.InstanceId)) and $mode.state.S in ['spot-active','degraded'] and $exists($day.odStartedAt.N) and $millis()<$number($day.odStartedAt.N)+4800000 %}",
+          "Next": "ReadGateMode"
         }
       ],
       "Default": "Failed"
@@ -5636,6 +5640,22 @@
                 },
                 "ttl": {
                   "N": "{% $string($floor($millis()/1000)+86400) %}"
+                }
+              }
+            }
+          },
+          {
+            "Update": {
+              "TableName": "${table_name}",
+              "Key": {
+                "pk": {
+                  "S": "{% 'instance#' & $target %}"
+                }
+              },
+              "UpdateExpression": "SET healthFailures=:none",
+              "ExpressionAttributeValues": {
+                ":none": {
+                  "N": "0"
                 }
               }
             }
@@ -12444,6 +12464,52 @@
       "Output": {
         "outcome": "event-ignored"
       }
+    },
+    "ReadGateMode": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:getItem",
+      "Arguments": {
+        "TableName": "${table_name}",
+        "Key": {
+          "pk": {
+            "S": "mode"
+          }
+        },
+        "ConsistentRead": true
+      },
+      "Next": "GatePeerChoice",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "States.TaskFailed"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 2,
+          "BackoffRate": 2
+        }
+      ],
+      "Assign": {
+        "gateMode": "{% $exists($states.result.Item) ? $states.result.Item : {} %}"
+      },
+      "TimeoutSeconds": 60,
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "Failure"
+        }
+      ]
+    },
+    "GatePeerChoice": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Condition": "{% ($not($exists($request.action)) or $request.action='prepare') and ($request.trigger!='event' or ($event.source='aws.ec2' and $event.\"detail-type\"='EC2 Spot Instance Interruption Warning' and $event.detail.\"instance-id\"=$holder and $holder in $group.Instances.InstanceId) or ($event.source='aws.autoscaling' and $event.\"detail-type\"='EC2 Instance-terminate Lifecycle Action' and $event.detail.AutoScalingGroupName='${asg_name}' and $event.detail.EC2InstanceId=$holder and $holder in $group.Instances.InstanceId)) and $gateMode.state.S='failover-prep' and $exists($day.odStartedAt.N) and $millis()<$number($day.odStartedAt.N)+4800000 and $gateMode.enabled.BOOL=true and $gateMode.scope.S=$mode.scope.S and $gateMode.approvalRef.S=$mode.approvalRef.S and ($mode.scope.S='production' or $gateMode.armedUntil.S=$mode.armedUntil.S) %}",
+          "Next": "PrepareOwnedByPeer"
+        }
+      ],
+      "Default": "Failed"
     },
     "ReadPeerMode": {
       "Type": "Task",

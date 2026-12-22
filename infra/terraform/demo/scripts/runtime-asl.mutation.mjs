@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import {doomedHolder,launchDocs,noon1210,failuresOnly,churn,graceFixture,superviseNow,launchRun,odActiveAt,jst,LAUNCH_DAY,scaledIn,resumedSpot,racing,racingTick,raceWhile,unobserved} from './runtime-asl.test.mjs';
 import {unheldSpotSpentStarts} from './runtime-asl.test.mjs';
 import {guardPrepareAt,operatorPrepare,plannedSpot,protectedState,refreshRace} from './runtime-asl.test.mjs';
+import {spotAttestations,attestRun,failOnce,lateDay,spentDay,duplicatePrepares} from './runtime-asl.test.mjs';
 import {bootingOd,odRunningEvent,proofRequested,failbackChild,failbackInput,odStopRequested,failbackParent,failbackParentInput,readDoc,fixture,transform,evaluate,contract,vars,replay,caughtResponseLossFixture,notReady,readyResult,hostFailure,prepareFixture,prepareInput,sent,afterFirstRead,raceSpot,raceFixture,guardSignal,guardPromote,foreignLease,QUIESCE,orphanFixture,reconcile,awsWrites,crossedClose,failingRun,racingPrepares,closeFixture,closeInput,runClose,closing,lostResponse,handoff,odHeldClose,closeHandoff,handoffDecisions,LEASE_HANDOFF,RDS_START_PENDING,rdsStart,rdsPolls,recoveredPromotion,spotRecovered,readers,readerRun,guardNotice,preparesSent,peerFixture,guardPrepare,lateDuplicate,preparing,withHook,interruptedSpot,odStateEvent,guardHealth,failingRefresh,promoteOdChild,promoteOdInput,staleEniError,accessDeniedError,ec2Cause,SPOT_ENI,unheldOd,unheldOdAt,adoptRun,adoptRequested,failbackReady,supersededRefresh,cancelCause} from './runtime-asl.test.mjs';
 const fixed=Date.parse('2026-10-21T09:00:00.000Z'),SPOT='i-00000000000000002';
 const owner='arn:aws:states:ap-northeast-1:111111111111:execution:MOCK:test',token='MOCK-token',until=fixed+8880000;
@@ -308,6 +309,7 @@ await behavioral('approval-reset-no-write','origin-guard',()=>fixture({mode:md()
  await behavioral('rds-start-without-backup','day-open',()=>rdsStart([...observed,'backing-up','available']),open,d=>cut(wait(d),",'backing-up'"),opens);
  await behavioral('rds-start-any-status','day-open',()=>rdsStart(['starting','failed']),open,d=>cut(wait(d),LIST),async(r,m,mut)=>assert.equal(rdsPolls(m)>2,mut));
  await behavioral('rds-start-default-waits','day-open',()=>rdsStart(['failed']),open,d=>{d.States.RdsAvailable.Default='WaitRds'},async(r,m,mut)=>assert.equal(r.status,mut?'LIMIT':'FAIL'));
+ await behavioral('rds-start-without-upgrade','day-open',()=>rdsStart(['starting','upgrading','available']),open,d=>cut(wait(d),",'upgrading'"),opens);
  for(const status of RDS_START_PENDING)await behavioral('rds-start-opens-at-'+status,'day-open',()=>rdsStart([status]),open,d=>{const c=go(d);assert.ok(c.Condition.includes("$dbStatus='available'"));c.Condition=c.Condition.replace("$dbStatus='available'","$dbStatus in ['available','"+status+"']")},async(r,m,mut)=>assert.equal(m.trace.includes('OpenMode'),mut));
  await behavioral('rds-start-poll-limit','day-open',()=>rdsStart(['backing-up'],{onPoll:async(n,m)=>{m.now-=30000}}),open,d=>cut(wait(d),COUNT),async(r,m,mut)=>{assert.equal(r.status,mut?'LIMIT':'FAIL');if(!mut)assert.equal(rdsPolls(m),40)});
  await behavioral('rds-start-deadline','day-open',()=>rdsStart(['configuring-enhanced-monitoring'],{onPoll:async(n,m)=>{m.now+=420000}}),open,d=>cut(wait(d),WALL),async(r,m,mut)=>assert.equal(rdsPolls(m)>3,mut));
@@ -685,5 +687,39 @@ await behavioral('approval-reset-no-write','origin-guard',()=>fixture({mode:md()
  await pm('refresh-smoke-any-mode',async doc=>{const{m}=await refreshRace(doc,operator9);return sent(m,'RefreshSpotSmoke')>0},s=>every(s,'FenceRefreshSpotSmoke'));
  await pm('refresh-proof-any-mode',async doc=>{const m=raceFixture([readyResult()],{},{holder:raceSpot});m.store.get('ready#'+raceSpot).validUntil={N:String(m.now-61000)};withHook(m,async(s,x)=>{if(s==='RefreshSpotAttest'&&!x.moved){x.moved=true;preparing(x,x.now)}});await replay(doc,m,guardHealth(),1500,'refresh');return Number(m.store.get('ready#'+raceSpot).validUntil.N)>m.now},s=>every(s,'RefreshSpotAttest'));
  await pm('refresh-race',async doc=>{const{m}=await refreshRace(doc,operator9);return m.store.get('mode').state.S!=='od-active'},s=>every(s,'FenceRefreshSpotSmoke','RefreshSpotAttest'));
+}
+// P3-c8. Each part of the reset at a Spot attestation (#205), of the second mode read of PrepareGate (#214) and of the wait for a
+// database upgrade (#213), removed or widened alone, must change the replay it is there for. run returns true when the property
+// is broken; the unmutated control keeps it.
+{
+ const pm=async(label,name,run,edit)=>{assert.equal(await run(readDoc(name)),false,label+': the control keeps the property');controls++;const d=readDoc(name);edit(d.States);assert.equal(await run(d),true,label+': the mutant breaks it');killed++;byType['p3c8-'+label]=1};
+ const cut=(c,from,to='true')=>{assert.equal(c.Condition.split(from).length,2,'once: '+from);c.Condition=c.Condition.replace(from,()=>to)};
+ // #205: with 1 left from before, the next single failure must ask for no prepare.
+ for(const[state,c]of Object.entries(spotAttestations)){
+  const items=s=>s[state].Arguments.TransactItems,reset=s=>items(s).findIndex(x=>x.Update?.Key.pk.S.includes("'instance#'"));
+  const askedAfterOne=async doc=>{const{r,m}=await attestRun(state,1,{doc});assert.equal(r.status,'PASS');return (await failOnce(m,'one')).prepares>0};
+  await pm('reset-removed-'+state,c.name,askedAfterOne,s=>{items(s).splice(reset(s),1)});
+  await pm('reset-to-one-'+state,c.name,askedAfterOne,s=>{items(s)[reset(s)].Update.ExpressionAttributeValues[':none'].N='1'});
+  await pm('reset-other-record-'+state,c.name,askedAfterOne,s=>{items(s)[reset(s)].Update.Key.pk.S="{% 'instance#none' %}"});
+ }
+ // #214.
+ const standby=async(doc,m,input=guardPrepare())=>{const r=await replay(doc,m,input,1500,'duplicate');return {r,m,peer:r.status==='PASS'&&m.trace.at(-1)==='PrepareOwnedByPeer'}};
+ const last=s=>s.PrepareGate.Choices.at(-1),decide=s=>s.GatePeerChoice.Choices[0],WINDOW=' and $millis()<$number($day.odStartedAt.N)+4800000';
+ for(const[label,input]of Object.entries(duplicatePrepares))await pm('gate-reread-removed-'+label.split(' ').at(-1),'od-standby',async doc=>{const m=lateDay();return !(await standby(doc,m,input(m))).peer},s=>{s.PrepareGate.Choices.pop()});
+ await pm('gate-decides-on-first-read','od-standby',async doc=>!(await standby(doc,lateDay())).peer,s=>{decide(s).Condition=decide(s).Condition.replaceAll('$gateMode','$mode')});
+ const hidden=make=>async doc=>(await standby(doc,make())).peer;
+ await pm('gate-hides-a-spent-day','od-standby',hidden(()=>spentDay()),s=>cut(decide(s),"$gateMode.state.S='failover-prep'"));
+ await pm('gate-default-succeeds','od-standby',hidden(()=>spentDay()),s=>{s.GatePeerChoice.Default='PrepareOwnedByPeer'});
+ for(const state of ['degraded','od-active','failback','day-close'])await pm('gate-peer-in-'+state,'od-standby',hidden(()=>lateDay({edit:x=>{x.store.get('mode').state.S=state}})),s=>cut(decide(s),"$gateMode.state.S='failover-prep'","$gateMode.state.S in ['failover-prep','"+state+"']"));
+ await pm('gate-window','od-standby',hidden(()=>lateDay({startedAt:x=>x.now-QUIESCE})),s=>{cut(last(s),WINDOW,'');cut(decide(s),WINDOW,'')});
+ await pm('gate-window-reads','od-standby',async doc=>(await standby(doc,spentDay({ago:QUIESCE}))).m.trace.includes('ReadGateMode'),s=>cut(last(s),WINDOW,''));
+ await pm('gate-disarmed','od-standby',hidden(()=>lateDay({edit:x=>{x.store.get('mode').enabled.BOOL=false}})),s=>cut(decide(s),'$gateMode.enabled.BOOL=true'));
+ await pm('gate-approval','od-standby',hidden(()=>lateDay({edit:x=>{x.store.get('mode').approvalRef.S='ANOTHER-APPROVAL'}})),s=>cut(decide(s),'$gateMode.approvalRef.S=$mode.approvalRef.S'));
+ await pm('gate-scope','od-standby',hidden(()=>lateDay({edit:x=>{x.store.get('mode').scope.S='rehearsal'}})),s=>cut(decide(s),'$gateMode.scope.S=$mode.scope.S'));
+ await pm('gate-armed-until','od-standby',hidden(()=>lateDay({extra:{mode:md()},edit:x=>{x.store.get('mode').armedUntil.S=new Date(fixed+3000000).toISOString()}})),s=>cut(decide(s),"($mode.scope.S='production' or $gateMode.armedUntil.S=$mode.armedUntil.S)"));
+ await pm('gate-read-fails-open','od-standby',hidden(()=>lateDay({extra:{failAt:'ReadGateMode'}})),s=>{s.ReadGateMode.Catch[0].Next='PrepareOwnedByPeer'});
+ await pm('gate-starts-a-prepare','od-standby',async doc=>(await standby(doc,lateDay())).m.writes.length>0,s=>{decide(s).Next='PreparePath'});
+ await pm('gate-forged-event','od-standby',async doc=>{const m=lateDay();return (await standby(doc,m,{trigger:'event',scheduledTime:new Date(fixed).toISOString(),event:{id:'MOCK-forged',source:'aws.evil','detail-type':'EC2 Spot Instance Interruption Warning',detail:{'instance-id':raceSpot}}})).peer},
+  s=>{for(const c of [last(s),decide(s)]){const at=c.Condition.indexOf("($request.trigger!='event' or "),end=c.Condition.indexOf(at<0?'':c===last(s)?' and $mode.state.S in':" and $gateMode.state.S=");assert.ok(at>0&&end>at);c.Condition=c.Condition.slice(0,at)+'true'+c.Condition.slice(end)}});
 }
 console.log('RESULT: ASL MUTATION PASS '+killed+'/'+killed+' killed; unmutated controls='+controls+'; '+JSON.stringify(byType)+'; real AWS calls=0');
