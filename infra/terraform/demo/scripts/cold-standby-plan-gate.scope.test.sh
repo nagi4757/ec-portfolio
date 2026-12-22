@@ -249,5 +249,28 @@ if scan_gate "A = 'loop.json'" "B = 'kept.tf'" >/dev/null; then
     fail "the reference scan passed over a path it cannot read"
 fi
 grep -q '^OSError: ' "$work_directory/scan-error" || fail "the reference scan failed for another reason"
+# What terraform init and plan leave in a checkout is no reference (#211); the lock file, which git tracks, is one.
+mkdir -p "$scan_root/.terraform/ec-portfolio"
+touch "$scan_root/.terraform/ec-portfolio/spot-runtime.tar.gz" "$scan_root/.terraform.lock.hcl"
+scanned="$(scan_gate "A = '.terraform'" "B = './.terraform/ec-portfolio/spot-runtime.tar.gz'" "C = '.terraform.lock.hcl'")" ||
+    fail "a Terraform working directory ended the reference scan"
+[[ "$scanned" == "PATH infra/terraform/demo/.terraform.lock.hcl" ]] || fail "the references beside a Terraform working directory: $scanned"
+# In a checkout so deep that the path of a file is over the limit, while the scripts can still be opened, that file is
+# still found (#211). It is made from inside its directory, because its whole path cannot be used.
+deep_root="$(cd "$work_directory" && pwd -P)"
+deep_length=$(($(getconf PATH_MAX /) - 120))
+while ((${#deep_root} < deep_length)); do
+    deep_part=$((deep_length - ${#deep_root}))
+    deep_root+="/$(printf 'd%.0s' $(seq 1 $((deep_part > 200 ? 200 : deep_part))))"
+done
+mkdir -p "$deep_root/scripts/fixtures"
+deep_name="$(printf 'f%.0s' {1..200})"
+(
+    cd "$scan_root/scripts" && cp cold-standby-plan-gate.scope.references.py cold-standby-plan-export.py cold-standby-plan-test.py "$deep_root/scripts/"
+    cd "$deep_root/scripts" && touch "fixtures/$deep_name" && printf '%s\n' "A = 'fixtures/$deep_name'" >cold-standby-plan-gate.py
+)
+! (: <"$deep_root/scripts/fixtures/$deep_name") 2>/dev/null || fail "the deep checkout is not deep enough to test the path limit"
+scanned="$(python3 -I -B "$deep_root/scripts/cold-standby-plan-gate.scope.references.py")" || fail "the reference scan failed in a deep checkout"
+[[ "$scanned" == "PATH infra/terraform/demo/scripts/fixtures/$deep_name" ]] || fail "the reference scan lost a file in a deep checkout: $scanned"
 
 printf '[plan-gate-scope-test] PASS\n'
