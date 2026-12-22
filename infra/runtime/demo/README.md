@@ -267,7 +267,8 @@ gh api "repos/{owner}/{repo}/actions/runs/$RUN_ID/pending_deployments" --jq '.[]
 
 `main`へのpushは、変更した範囲だけをリリースします。
 
-- `build-and-push-api`は`publish-api-image.sh release-scope`で`api_changed`、`api_converge`、`runtime_pending`を判定します。`apps/api`が変わらないpushでは、imageを公開しません。CI build-only 以降、job が使うのは`api_changed`だけです。
+- `build-and-push-api`は`publish-api-image.sh release-scope`で`api_changed`、`api_converge`、`runtime_pending`、`pending_release`を判定します。`apps/api`が変わらないpushでは、imageを公開しません。CI build-only 以降、job が使うのは`api_changed`と`pending_release`だけです。
+- `pending-migration-image-sha`が`none`でないとき、`release-scope`は release commit の Terraform pin（`ecs_api_image_sha`）、desired、last known good がすべてその SHA の場合だけ`pending_release=complete`とし、それ以外は何も公開・記録せずに job を止めます（進行中の手動 migration release の記録を上書きしません）。`complete`のときは`api_changed`に関係なく`clear-pending`が、同じ判定を読み直し、その image が ECR にあることを確認してから記録を`none`に戻し、読み返して確認します。image pin の PR は Terraform だけを変えるため、`api_changed`は`false`になります（#197）。
 - CI は desired image SHA を記録せず、host へ runtime を導入しません（Phase 6C-5c D3）。以前は`deploy-api`が、runtime を`deploy-runtime.sh install-runtime`で導入してから desired を記録し、失敗時は`restore-desired`で戻していました。
 
 hostへのruntime導入（`install-runtime`、runtimeのみのrelease、deploy commandのinstaller）は、すべて上記のlockの下で行い、次の順序を守ります。

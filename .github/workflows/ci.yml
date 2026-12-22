@@ -666,16 +666,25 @@ jobs:
           allowed-account-ids: ${{ env.AWS_ACCOUNT_ID }}
           mask-aws-account-id: true
 
-      # Fail-closed: an unreadable or malformed desired or last known good SHA,
-      # a missing commit or a git failure stops the job here, before anything is
-      # published or recorded. A push that does not change the API build context
-      # (an access, infrastructure or documentation change) skips the three steps
-      # below: no image is published. CI is build-only (Phase 6C-5c D3): no job
-      # records the desired image SHA or reaches the host. A published image is
-      # released only by pinning ecs_api_image_sha in Terraform.
+      # Fail-closed: an unreadable or malformed desired, last known good or
+      # pending SHA, a missing commit or a git failure stops the job here, before
+      # anything is published or recorded, and so does a manual migration release
+      # still in progress (its pending marker is never overwritten). A push that
+      # does not change the API build context (an access, infrastructure or
+      # documentation change) skips the three image steps below: no image is
+      # published. CI is build-only (Phase 6C-5c D3): no job records the desired
+      # image SHA or reaches the host. A published image is released only by
+      # pinning ecs_api_image_sha in Terraform.
       - name: Decide what this push releases
         id: scope
         run: infra/runtime/demo/publish-api-image.sh release-scope
+
+      # Runs whether or not the API changed: the push that pins a manual
+      # migration release changes Terraform only. Before the migration guard,
+      # which records a new marker.
+      - name: Clear the marker of a completed manual migration release
+        if: steps.scope.outputs.pending_release == 'complete'
+        run: infra/runtime/demo/publish-api-image.sh clear-pending
 
       - name: Publish the immutable API image
         if: steps.scope.outputs.api_changed == 'true'
