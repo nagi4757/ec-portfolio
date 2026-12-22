@@ -11,7 +11,7 @@ const session = vi.hoisted(() => ({
 
 vi.mock('@/lib/cognitoAuth', () => ({
     cognitoSession: session,
-    cognitoMember: { get: () => null, set: () => undefined },
+    cognitoMember: { get: () => null, set: () => undefined, generation: () => 0 },
 }))
 
 const { api, ApiError } = await import('@/lib/api')

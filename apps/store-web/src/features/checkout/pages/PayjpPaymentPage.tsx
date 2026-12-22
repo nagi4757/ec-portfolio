@@ -4,29 +4,19 @@ import { Link, useNavigate, useParams } from 'react-router-dom'
 import type { PayjpPaymentForm, PayjpWidgets } from '@payjp/payments-js'
 import { CartAPI } from '@/features/cart/api'
 import { CheckoutAPI } from '@/features/checkout/api'
-import { clearIdempotencyKey } from '@/features/checkout/idempotency'
 import { payjpConfig } from '@/features/checkout/payjp/config'
 import {
-    STATUS_CHECKS,
-    followUpOf,
     isSettled,
-    pollWhileProcessing,
     returnUrl,
     signInPath,
     viewFrom,
     widgetLocale,
 } from '@/features/checkout/payjp/flow'
 import type { PaymentView } from '@/features/checkout/payjp/flow'
-import {
-    forgetClientSecret,
-    forgetOpenPayment,
-    handedOffClientSecret,
-    openPaymentOrderId,
-    rememberOpenPayment,
-} from '@/features/checkout/payjp/openPayment'
+import { handedOffClientSecret } from '@/features/checkout/payjp/openPayment'
+import { actFor, checkWhileProcessing, confirmAndCheck, finishPaid, recordPaymentView } from '@/features/checkout/payjp/paymentAnswer'
 import { payjpPayments } from '@/features/checkout/payjp/payments'
-import { authStore } from '@/lib/authStore'
-import { cartStore } from '@/lib/cartStore'
+import { authStore, type AuthSession } from '@/lib/authStore'
 import { cognitoSession } from '@/lib/cognitoAuth'
 
 const VIEW_MESSAGE_KEY: Record<Exclude<PaymentView['kind'], 'pay'>, string> = {
@@ -63,6 +53,11 @@ export default function PayjpPaymentPage({ returned = false }: { returned?: bool
     const busyRef = useRef(false)
     const widgetsRef = useRef<PayjpWidgets | null>(null)
     const formHostRef = useRef<HTMLDivElement | null>(null)
+    // The session the payment on screen was opened for. Every click acts for it, never
+    // for whoever is signed in at the click; once it has ended the page sends nothing
+    // more, drops the widget and says the page is unavailable (#192).
+    const openedSessionRef = useRef<AuthSession | null>(null)
+    const [ended, setEnded] = useState(false)
 
     // PAY.JP returns here with its own query. It is removed before anything else
     // runs, and this page sends no referrer while it is shown.
@@ -78,30 +73,19 @@ export default function PayjpPaymentPage({ returned = false }: { returned?: bool
         return () => meta.remove()
     }, [returned])
 
-    const show = useCallback((next: PaymentView) => {
-        const recorded = openPaymentOrderId()
-        if (isSettled(next) || next.kind === 'notFound') {
-            forgetClientSecret(orderId)
-            // Only the payment this tab's checkout opened releases its key: the next
-            // checkout is then a new purchase. Any other order leaves the tab as it is.
-            if (recorded === orderId) {
-                forgetOpenPayment()
-                if (isSettled(next)) clearIdempotencyKey()
-            }
-        } else if (next.kind !== 'unknown' && recorded === null) {
-            // The server knows this payment as open: no new checkout until it ends.
-            rememberOpenPayment(orderId)
-        }
+    // Every answer is shown for the session that asked for it, which each call takes
+    // before it starts: a late answer for an earlier sign-in changes nothing (#192).
+    const show = useCallback((next: PaymentView, session: AuthSession | null) => {
+        if (!recordPaymentView(orderId, next, session)) return
+        openedSessionRef.current = session
         setView((current) =>
             // A status answer has no secret; keep the widget the customer is using.
             current?.kind === 'pay' && next.kind === 'awaiting' ? current : next)
         if (next.kind === 'paid') {
-            CartAPI.get()
-                .then((cart) => cartStore.setTotalQuantity(cart.totalQuantity))
-                .catch(() => {
-                    // The order is paid; a stale badge must not block the confirmation.
-                })
-                .finally(() => navigate(`/orders/${orderId}`, { replace: true }))
+            void finishPaid(orderId, session, {
+                cartQuantity: async () => (await CartAPI.get()).totalQuantity,
+                navigate,
+            })
         }
     }, [navigate, orderId])
 
@@ -114,14 +98,15 @@ export default function PayjpPaymentPage({ returned = false }: { returned?: bool
     useEffect(() => {
         if (!config || !validOrder || !authStore.isLoggedIn()) return
         let active = true
-        const handedOver = returned ? null : handedOffClientSecret(orderId)
+        const session = authStore.session()
+        const handedOver = returned ? null : handedOffClientSecret(orderId, session?.userId ?? null)
         const first = handedOver
             ? Promise.resolve<PaymentView>({ kind: 'pay', clientSecret: handedOver })
             : viewFrom(() => (returned ? CheckoutAPI.paymentStatus(orderId) : CheckoutAPI.resume(orderId)))
         first
-            .then((view) => view.kind === 'processing' ? pollWhileProcessing(checkStatus, STATUS_CHECKS) : view)
+            .then((view) => view.kind === 'processing' ? checkWhileProcessing(checkStatus, session, () => active) : view)
             .then((view) => {
-                if (active) show(view)
+                if (active) show(view, session)
             })
         return () => {
             active = false
@@ -153,6 +138,11 @@ export default function PayjpPaymentPage({ returned = false }: { returned?: bool
         }
     }, [config, clientSecret, i18n.language])
 
+    function end() {
+        setView(null)
+        setEnded(true)
+    }
+
     async function guarded(action: () => Promise<void>) {
         if (busyRef.current) return
         busyRef.current = true
@@ -169,44 +159,40 @@ export default function PayjpPaymentPage({ returned = false }: { returned?: bool
     function pay() {
         const widgets = widgetsRef.current
         if (!widgets) return
-        void guarded(async () => {
-            try {
-                // On success the browser leaves for 3-D Secure or the return page.
-                const result = await widgets.confirmPayment({ return_url: returnUrl(window.location.origin, orderId) })
-                const followUp = followUpOf(result?.error)
-                if (followUp === 'retryCard') {
-                    setNoticeKey('store.payjp.cardDeclined')
-                    return
-                }
-                if (followUp === 'fixForm') return
-            } catch {
-                // A confirm that failed in transit may still have reached PAY.JP.
-            }
-            show(await checkStatus())
-        })
+        void guarded(() => actFor(openedSessionRef.current, (session) => confirmAndCheck(session, {
+            confirm: () => widgets.confirmPayment({ return_url: returnUrl(window.location.origin, orderId) }),
+            checkStatus,
+            show,
+            notice: setNoticeKey,
+        }), end))
     }
 
     function payAgain() {
         // The same flow, handed out again; it takes another card.
-        void guarded(async () => show(await viewFrom(() => CheckoutAPI.resume(orderId))))
+        void guarded(() => actFor(openedSessionRef.current, async (session) => {
+            show(await viewFrom(() => CheckoutAPI.resume(orderId)), session)
+        }, end))
     }
 
     function recheck() {
         // One check per click: past the automatic checks, the customer decides.
-        void guarded(async () => show(await checkStatus()))
+        void guarded(() => actFor(openedSessionRef.current, async (session) => {
+            show(await checkStatus(), session)
+        }, end))
     }
 
     function cancelPayment() {
         if (!window.confirm(t('store.payjp.cancelConfirm'))) return
-        void guarded(async () => {
+        void guarded(() => actFor(openedSessionRef.current, async (session) => {
             const next = await viewFrom(() => CheckoutAPI.cancel(orderId))
+            if (!authStore.isCurrent(session)) return
             if (next.kind === 'awaiting' || next.kind === 'pay') {
                 // The flow can still be paid, e.g. a confirm is under way.
                 setNoticeKey('store.payjp.cancelNotDone')
                 return
             }
-            show(next)
-        })
+            show(next, session)
+        }, end))
     }
 
     if (!authStore.isLoggedIn()) {
@@ -223,7 +209,7 @@ export default function PayjpPaymentPage({ returned = false }: { returned?: bool
             </main>
         )
     }
-    if (!config || !validOrder) {
+    if (!config || !validOrder || ended) {
         return (
             <main style={pageStyle}>
                 <p role="alert">{t('store.payjp.unavailable')}</p>

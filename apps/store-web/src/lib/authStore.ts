@@ -12,6 +12,14 @@ export type AuthUser = {
     role: string
 }
 
+/**
+ * The member signed in now and the sign-in that holds them. An asynchronous answer
+ * is acted on only while the session that asked is still the current one: a sign-out
+ * or another sign-in in between, in this tab or another, makes it stale (#192).
+ * Compared only; never shown, logged or stored.
+ */
+export type AuthSession = { readonly userId: number; readonly key: string }
+
 export const authStore = {
     getToken(): string | null {
         return localStorage.getItem(TOKEN_KEY)
@@ -43,6 +51,18 @@ export const authStore = {
     },
     isLoggedIn(): boolean {
         return cognitoMember.get() !== null || !!this.getToken()
+    },
+    session(): AuthSession | null {
+        const member = cognitoMember.get()
+        if (member) return { userId: member.id, key: `cognito:${cognitoMember.generation()}` }
+        const token = this.getToken()
+        const user = this.getUser()
+        return token && user ? { userId: user.id, key: `legacy:${token}` } : null
+    },
+    /** True while the member and the sign-in of `session` are still the current ones. */
+    isCurrent(session: AuthSession | null): session is AuthSession {
+        const now = this.session()
+        return session !== null && now !== null && now.userId === session.userId && now.key === session.key
     },
     /** Signs out of whichever sign-in is active. A Cognito sign-out leaves the page. */
     async signOut() {

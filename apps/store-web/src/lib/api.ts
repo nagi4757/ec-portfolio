@@ -1,6 +1,6 @@
 // apps/store-web/src/lib/api.ts
 import { authStore } from '@/lib/authStore';
-import { cognitoSession } from '@/lib/cognitoAuth';
+import { cognitoMember, cognitoSession } from '@/lib/cognitoAuth';
 
 const BASE_URL = (import.meta.env.VITE_API_BASE_URL ?? '').trim().replace(/\/+$/, '');
 
@@ -34,6 +34,8 @@ export function isApiErrorCode(error: unknown, code: string): error is ApiError 
 
 async function request<T>(path: string, init?: RequestInit, extraHeaders?: Record<string, string>): Promise<T> {
     const cognito = cognitoSession?.isSignedIn() ? cognitoSession : null;
+    // The sign-in this request is sent for; a token refresh keeps it (#192).
+    const signIn = cognito ? cognitoMember.generation() : null;
     const cognitoToken = cognito ? await cognito.accessToken() : null;
     // The refresh failed and the session ended; the session watcher sends the user to sign in.
     if (cognito && !cognitoToken) throw new ApiError(401, 'SESSION_EXPIRED', 'The sign-in session has ended.');
@@ -64,7 +66,8 @@ async function request<T>(path: string, init?: RequestInit, extraHeaders?: Recor
         if (cognito && res.status === 401 && code !== 'IDENTITY_NOT_LINKED') {
             // The API refused this Cognito token: end the session, never retry with it.
             // An unlinked identity is handled by the sign-in callback (registration).
-            cognito.expire();
+            // A late 401 for an earlier sign-in leaves the current one alone (#192).
+            if (cognitoMember.generation() === signIn) cognito.expire();
         }
         // A late 401 must not clear a newer session. Failed logins stay on the form.
         else if (res.status === 401 && !isAuthRequest && !cognito && token && token === authStore.getToken()) {

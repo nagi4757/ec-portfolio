@@ -35,8 +35,8 @@ describe('checkout is the only order creation path', () => {
     it('the checkout page never sends a client-computed amount', () => {
         const checkoutPage = readSource('features/orders/pages/CheckoutPage.tsx')
         const submitCall = checkoutPage.slice(
-            checkoutPage.indexOf('CheckoutAPI.submit('),
-            checkoutPage.indexOf('idempotencyKey,'),
+            checkoutPage.indexOf('submitForSession('),
+            checkoutPage.indexOf('idempotencyKey, {'),
         )
 
         expect(submitCall).toContain('shippingAddress')
@@ -46,37 +46,40 @@ describe('checkout is the only order creation path', () => {
 
     it('does not poll on an unresolved charge', () => {
         const checkoutPage = readSource('features/orders/pages/CheckoutPage.tsx')
+        const submission = readSource('features/checkout/submission.ts')
 
         // An automatic retry loop would hammer the gateway on every timeout. Re-checking
         // is an explicit user action.
         expect(checkoutPage).not.toMatch(/setInterval|setTimeout\s*\(/)
+        expect(submission).not.toMatch(/setInterval|setTimeout\s*\(/)
     })
 
     it('clears the key only on terminal outcomes', () => {
-        const checkoutPage = readSource('features/orders/pages/CheckoutPage.tsx')
-        const pendingBranch = checkoutPage.slice(
-            checkoutPage.indexOf("result.outcome === 'PENDING_CONFIRMATION'"),
-            checkoutPage.indexOf('clearIdempotencyKey()'),
+        // The checkout page sends through submission.ts, which acts on the answer (#192).
+        const submission = readSource('features/checkout/submission.ts')
+        const pendingBranch = submission.slice(
+            submission.indexOf("result.outcome === 'PENDING_CONFIRMATION'"),
+            submission.indexOf('clearIdempotencyKey()'),
         )
 
         // The 202 branch must return before any clear happens.
-        expect(pendingBranch).toContain('setPendingConfirmation(true)')
+        expect(pendingBranch).toContain('showPendingConfirmation(true)')
         expect(pendingBranch).not.toContain('clearIdempotencyKey')
 
         // A reused-key conflict must not silently mint a new key either.
-        const conflictBranch = checkoutPage.slice(
-            checkoutPage.indexOf("isApiErrorCode(cause, 'PAYMENT_IDEMPOTENCY_CONFLICT')"),
-            checkoutPage.indexOf("isApiErrorCode(cause, 'PRODUCT_NOT_AVAILABLE')"),
+        const conflictBranch = submission.slice(
+            submission.indexOf("isApiErrorCode(cause, 'PAYMENT_IDEMPOTENCY_CONFLICT')"),
+            submission.indexOf("isApiErrorCode(cause, 'PRODUCT_NOT_AVAILABLE')"),
         )
         expect(conflictBranch).toContain('idempotencyConflict')
         expect(conflictBranch).not.toContain('clearIdempotencyKey')
     })
 
     it('keeps the key when PAY.JP is draining', () => {
-        const checkoutPage = readSource('features/orders/pages/CheckoutPage.tsx')
-        const drainBranch = checkoutPage.slice(
-            checkoutPage.indexOf("isApiErrorCode(cause, 'NEW_PAYMENTS_SUSPENDED')"),
-            checkoutPage.indexOf("isApiErrorCode(cause, 'PAYMENT_ATTEMPT_IN_PROGRESS')"),
+        const submission = readSource('features/checkout/submission.ts')
+        const drainBranch = submission.slice(
+            submission.indexOf("isApiErrorCode(cause, 'NEW_PAYMENTS_SUSPENDED')"),
+            submission.indexOf("isApiErrorCode(cause, 'PAYMENT_ATTEMPT_IN_PROGRESS')"),
         )
 
         // Nothing was reserved; a later retry of the same purchase uses the same key.
@@ -127,15 +130,50 @@ describe('order status presentation', () => {
 
     it('refreshes the cart badge from the server after a successful checkout', () => {
         const checkoutPage = readSource('features/orders/pages/CheckoutPage.tsx')
-        const successBranch = checkoutPage.slice(
-            checkoutPage.indexOf('clearIdempotencyKey()'),
-            checkoutPage.indexOf('navigate(`/orders/'),
+        const submission = readSource('features/checkout/submission.ts')
+        const successBranch = submission.slice(
+            submission.indexOf('clearIdempotencyKey()'),
+            submission.indexOf('navigate(`/orders/'),
         )
 
         // Cleanup only removes the reserved lines, so anything added during the
         // payment survives and the badge must reflect that instead of being zeroed.
-        expect(successBranch).toContain('CartAPI.get()')
+        expect(successBranch).toContain('deps.cartQuantity()')
         expect(successBranch).not.toContain('setTotalQuantity(0)')
+        expect(checkoutPage).toContain('cartQuantity: async () => (await CartAPI.get()).totalQuantity')
+    })
+
+    it('acts on every checkout and payment answer only for the session that asked (#192)', () => {
+        const checkoutPage = readSource('features/orders/pages/CheckoutPage.tsx')
+        const paymentPage = readSource('features/checkout/pages/PayjpPaymentPage.tsx')
+
+        // The checkout page leaves the answer to submission.ts, and its own cart fetch
+        // touches the badge only for the session that fetched it.
+        expect(checkoutPage).not.toMatch(/CheckoutAPI\.submit\(/)
+        expect(checkoutPage).toContain('if (authStore.isCurrent(session)) cartStore.setTotalQuantity(data.totalQuantity)')
+
+        // The first look takes the session before it starts; every click acts for the
+        // session the payment on screen was opened for, never for whoever is signed in
+        // at the click, and ends the page once it has ended (actFor). Each hands it to
+        // show(), which records nothing for another session.
+        const shows = paymentPage.match(/show\([^)]*\)[^\n]*/g) ?? []
+        expect(shows.length).toBe(4)
+        for (const call of shows) expect(call).toMatch(/, session\)$/)
+        expect(paymentPage.match(/const session = authStore\.session\(\)/g)?.length).toBe(1)
+        expect(paymentPage.match(/authStore\.session\(\)/g)?.length).toBe(1)
+        expect(paymentPage.match(/void guarded\(\(\) => actFor\(openedSessionRef\.current, /g)?.length).toBe(4)
+        expect(paymentPage.match(/, end\)\)\n/g)?.length).toBe(4)
+        expect(paymentPage).toContain('if (!recordPaymentView(orderId, next, session)) return\n        openedSessionRef.current = session\n')
+        expect(paymentPage).toContain('if (!config || !validOrder || ended) {')
+        // The confirm and what follows it are confirmAndCheck's, for the session the
+        // widget was opened for (payjp/sessionChange.test.ts); a cancel that returns for
+        // an earlier session shows no notice either.
+        expect(paymentPage).toMatch(/actFor\(openedSessionRef\.current, \(session\) => confirmAndCheck\(session, \{\n/)
+        expect(paymentPage.match(/widgets\.confirmPayment\(/g)?.length).toBe(1)
+        expect(paymentPage.match(/if \(!authStore\.isCurrent\(session\)\) return/g)?.length).toBe(1)
+        expect(paymentPage).toMatch(/await viewFrom\(\(\) => CheckoutAPI\.cancel\(orderId\)\)\n\s*if \(!authStore\.isCurrent\(session\)\) return\n/)
+        expect(paymentPage).not.toContain('authStore.getUser()')
+        expect(paymentPage).not.toContain('cartStore')
     })
 
     it('translates every demo payment method in both locales', () => {

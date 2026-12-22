@@ -166,4 +166,43 @@ describe('Store sign-in flows against stand-ins', () => {
 
         expect(apiCalls.map((call) => call.token)).toEqual([1, 2])
     })
+
+    it('keeps a later sign-in in the same page when a 401 for the earlier one arrives late (#192)', async () => {
+        await signIn()
+        let release: () => void = () => undefined
+        answer = () => new Promise<Response>((resolve) => {
+            release = () => resolve(json(401, { code: 'UNAUTHORIZED' }))
+        })
+        const late = api.get('/api/user/orders').catch((error: unknown) => error)
+        await vi.waitFor(() => expect(apiCalls).toHaveLength(1))
+        await session.signOut()
+        answer = () => json(200, [])
+        await signIn()
+
+        release()
+        expect(await late).toMatchObject({ status: 401 })
+
+        expect(session.isSignedIn()).toBe(true)
+        await api.get('/api/user/orders')
+        expect(apiCalls.map((call) => call.token)).toEqual([1, 2])
+    })
+
+    it('still ends the sign-in when the API refuses a token of it that a refresh has replaced', async () => {
+        await signIn()
+        let release: () => void = () => undefined
+        answer = () => new Promise<Response>((resolve) => {
+            release = () => resolve(json(401, { code: 'UNAUTHORIZED' }))
+        })
+        const refused = api.get('/api/user/orders').catch((error: unknown) => error)
+        await vi.waitFor(() => expect(apiCalls).toHaveLength(1))
+        answer = () => json(200, [])
+        expireSoon()
+        await api.get('/api/user/cart')
+
+        release()
+        expect(await refused).toMatchObject({ status: 401 })
+
+        expect(session.isSignedIn()).toBe(false)
+        expect(apiCalls.map((call) => call.token)).toEqual([1, 2])
+    })
 })
