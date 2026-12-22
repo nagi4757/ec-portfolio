@@ -3336,10 +3336,21 @@ returns against the built one.
   the secrets write-only, the three policy statements extended by exactly the
   stage's ARNs, only the webhook header in the origin request policy, the task
   definition replaced only for the `APP_PAYMENT_` environment and the two
-  secrets, nothing else changed, moved or imported, no drift beyond the two
-  runtime-owned fields (#161), and no secret key anywhere in the plan.
-  `scripts/payjp-plan-gate.test.py --mutation`: 25 tests, and each of the 65
-  `check()` calls disabled in turn fails them.
+  secrets, nothing else changed, moved or imported, no drift beyond the ones
+  below, and no secret key anywhere in the plan.
+  `scripts/payjp-plan-gate.test.py --mutation`: 35 tests, and each of the 68
+  `check()` calls and the two shared drift rules disabled in turn fails them.
+- Drift: the two runtime-owned capacities (#161), and what the runtime, the
+  backups or AWS move with no Terraform change, judged by the allow-list and
+  the functions of `scripts/cold-standby-plan-gate.py` itself: the next
+  occurrence in the `start_time` of the Spot and the measurement backstop, the
+  origin address's association, the standby's state and public address, the
+  database's `status` and `latest_restorable_time`, and the desired image
+  parameter written again with the same SHA. The database's engine version is
+  refused here (#213), and so is every other address of that allow-list.
+  `day-open` writes the desired image parameter again, so most plans
+  need the gate's second argument, `<SHA>@<version>` of that parameter as read
+  right before the plan (the read-back argument of `p3c1`).
 - `tests/payjp.tftest.hcl`: each stage, the drain and 8 refused inputs,
   planned and applied by `terraform test` against mock providers (no
   credential, no AWS call): 13 runs.
