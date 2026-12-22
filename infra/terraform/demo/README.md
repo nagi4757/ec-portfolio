@@ -2433,7 +2433,8 @@ recorded by `RecordHolderLoss` stays on the record; origin-guard writes the same
 
 ## Phase 6C-5c P3-c7: the holder's failed refreshes read by origin-guard (#204)
 
-**Not applied to AWS.** P3-c6 (#203) goes first and was applied and converged on 2026-12-22; this change has its own apply.
+**Applied on 2026-12-22 at 20:11 JST** (0 added, 1 changed, 0 destroyed; state serial 78 to 79), after P3-c6 above. The
+convergence plan at 20:12 reported `No changes`. How a real guard-health prepare behaves is not confirmed in production.
 
 od-standby asks for a prepare when its refresh of the Spot holder fails twice (`HealthFailureChoice`,
 `instance#<holder>.healthFailures >= 2`, then `RequestHealthFailover`: a `manual` trigger with reason `health-failed-twice`).
@@ -2556,8 +2557,10 @@ the prepare's timing).
   or state): 328 test cases pass; the mutation run kills all 981 mutants (57 for this change, 15 checks and
   42 scope; plan gate 501/501, first-refresh scope 480/480); the killers are recorded again (#190): 981
   records, the 924 earlier ones unchanged and none missing, and with the new record all 981 are killed by their recorded
-  killer alone. CI has not run them for this change yet.
-- `runtime-iam.test.py`: PASS in the same run (offline source contract; the runtime roles' calls as with #203). origin-guard
+  killer alone. CI ran them on PR #212 (run 51018743592) and on main `0dd3d61` (run 51026322349): 328 test cases pass, 981/981
+  mutants are killed, all by their recorded killer alone, and the ASL mutation run above kills 1231/1231.
+- `runtime-iam.test.py`: PASS in the same local run and in both CI runs (offline source contract; the runtime roles' calls as with
+  #203). origin-guard
   already reads `instance#`, `mode` and `day#` (the `Reconcile` snapshot, `ReadHolderRecord`, `ReadMode`, `ReadTickDay`): no IAM
   change.
 
@@ -2609,11 +2612,17 @@ before the plan. In daytime like P3-c5, without `--runtime-posture`. A credentia
 `ValidateStateMachineDefinition` on the final definition, `verify` right before the apply, then the apply and a convergence
 plan (`No changes`), each with its own approval. An execution already running keeps the definition it started with.
 
+Result (2026-12-22, JST):
+
+| Step | Time | Result |
+|---|---|---|
+| Apply | 20:09:57-20:11:02 | 0 added, 1 changed, 0 destroyed; state serial 79 |
+| Convergence plan | 20:11:25-20:12:26 | `No changes` |
+
 ### Not verified
 
 - A real guard-health prepare, the `FailoverMode` to `RecordStart` window and a notice recorded after a run's first reads
-  (replay only), and a real plan.
-- The suite, the gate mutation run, its killer record and `runtime-iam.test.py` in CI (run locally only, above).
+  (replay only).
 
 ### Rollback
 
@@ -2622,8 +2631,8 @@ writes nothing.
 
 ## Phase 6C-5c P3-c9: a refresh and an operator's prepare on a healthy Spot (#208)
 
-**Not applied.** Applied after P3-c7 (#204), never in the same apply, and before the P3-c8 change (#205, #206) in spite of its
-number.
+**Not applied.** Applied after P3-c7 (#204, applied and converged on 2026-12-22), never in the same apply, and before the P3-c8
+change (#205, #206) in spite of its number.
 
 An operator's prepare on a healthy Spot is a planned switch to the On-Demand host. While the On-Demand host boots,
 origin-guard moves the mode back to `spot-active` if the Spot's `ready#` is valid (`RecoverObserved`, or the promote-od child's
@@ -2693,7 +2702,8 @@ host running), with the real definitions of both machines:
   DynamoDB values with their type.
 - `runtime-asl.mutation.mjs`: 35 new mutants, all killed; 1266/1266 (1231 with #204).
 - `cold-standby-plan-test.py`: 340 tests (328 with #204; 12 new in `P3c9Tests`). Gate mutation: 1037/1037 killed (981 with #204), 518 checks
-  and 519 scope. `runtime-iam.test.py` passes. They were run locally with a provider-free `terraform console`; no plan was made.
+  and 519 scope. `runtime-iam.test.py` passes. These are local runs with a provider-free `terraform console`; no plan was made. CI
+  runs the same suites on the pull request and on main.
 - No IAM change: `CheckRuntimeFence` already allows `ConditionCheckItem` on `ready#*`. The reads are ones od-standby already makes.
 
 ### Plan delta
@@ -2731,15 +2741,15 @@ The tests pin the digests of the fixture rendering: the stored definition is P3-
 
 ### Apply
 
-**Order:** runtime bundle, P3-c6 (#203), P3-c7 (#204), then this change, each converged. `p3c6` and `p3c7` refuse a plan made from a
-source that has this change. In daytime like P3-c7, without `--runtime-posture`. A credentialed saved plan with the Plan role, `p3c9`,
-`ValidateStateMachineDefinition` on the final definition, `verify` right before the apply, then the apply and a convergence plan
-(`No changes`), each with its own approval. No operator's prepare is started between the merge and the convergence.
+**Order:** runtime bundle, P3-c6 (#203), P3-c7 (#204), then this change, each converged. The first three were applied and converged
+on 2026-12-22 and left state serial 79. `p3c6` and `p3c7` refuse a plan made from a source that has this change. In daytime like
+P3-c7, without `--runtime-posture`. A credentialed saved plan with the Plan role, `p3c9`, `ValidateStateMachineDefinition` on the
+final definition, `verify` right before the apply, then the apply and a convergence plan (`No changes`), each with its own
+approval. No operator's prepare is started between the merge and the convergence.
 
 ### Not verified
 
 - A real refresh refused by F1, a real operator's prepare with this input, and a real plan.
-- Any CI run: every result above is local.
 - DynamoDB's own answer for a `validUntil` of another type (the mock refuses it).
 
 ### Rollback
