@@ -883,6 +883,67 @@ async function interruptionTests(test){
   ['spot-active is not a prepare',()=>{const m=interruptedSpot(peerFixture(fixed-2000));m.store.get('mode').state.S='spot-active';return m},null]])
   await test('prepare owns failover: '+label,async()=>{const m=make();await guardRun(m,odStateEvent(m),'od-event');assert.ok(!m.trace.includes('PrepareOwnsFailover'));if(expect)assert.ok(m.trace.includes(expect),m.trace.slice(-6).join(','))});
 
+ // 3b-2. 2026-12-21 (N1): od-standby's event run moved the mode to failover-prep on the holder's interruption notice while
+ // origin-guard's run for the same notice waited 21 s for the lease before RecordSignal. The ECS stop and the OD pending and
+ // running notices in between found failover-prep with no notice on the holder, missed PrepareOwnsFailover and failed at
+ // PromotionPolicy, refused only by the expired ready and the rebalanceAt of that day. With a valid ready and no rebalanceAt
+ // (H1) such a run took the lease in the boot wait, moved the mode back to spot-active and stopped the prepared OD. The event
+ // run now records the notice itself, before it moves the mode.
+ const lossEvent=m=>guardSignal(m,'EC2 Spot Instance Interruption Warning');
+ const holderTerminate=m=>({trigger:'event',scheduledTime:new Date(m.now).toISOString(),event:{id:'MOCK-terminate',source:'aws.autoscaling','detail-type':'EC2 Instance-terminate Lifecycle Action',detail:{AutoScalingGroupName:vars.asg_name,EC2InstanceId:raceSpot}}});
+ const ecsStopped=m=>({trigger:'event',scheduledTime:new Date(m.now).toISOString(),event:{id:'MOCK-ecs-stopped',source:'aws.ecs','detail-type':'ECS Task State Change',detail:{clusterArn:vars.ecs_cluster_arn,group:'service:'+vars.ecs_service_name,lastStatus:'STOPPED'}}});
+ const schedulerTick=m=>({trigger:'scheduler',scheduledTime:new Date(m.now).toISOString()});
+ const holderRecord=m=>m.store.get('instance#'+raceSpot)??{};
+ const holderWrites=m=>m.writes.filter(x=>x.key==='instance#'+raceSpot);
+ // A prepare with origin-guard runs before the parent's call of `at`, and the promote-od child once the Spot is going away.
+ const lossPrepare=async({at='PollBoot',runs=[],edit=()=>{},input=lossEvent}={})=>{const seen=[];
+  const m=raceFixture([notReady(),readyResult()],{[at]:async x=>{for(const[k,make]of runs){const from=x.trace.length,w=x.writes.length;const r=await guardRun(x,make(x),'guard-'+k);seen.push({k,status:r.status,trace:x.trace.slice(from),writes:x.writes.slice(w)})}},
+   ReadOdPromotion:async x=>{x.o.spotState='shutting-down';assert.equal((await guardPromote(x)).status,'PASS')}},{holder:raceSpot});
+  edit(m);const r=await replay(readDoc('od-standby'),m,input(m),3000,'event');if(m.hookError)throw m.hookError;return {r,m,seen}};
+ const failedOver=(r,m)=>{assert.equal(r.status,'PASS',m.trace.slice(-5).join(','));assert.equal(m.store.get('mode').state.S,'od-active');assert.equal(m.o.holder,OD);assert.equal(m.writes.filter(x=>x.operation==='startInstances').length,1);assert.equal(m.store.get('day#2026-10-21').starts.N,'1');assert.equal(m.store.has('lock#runtime'),false)};
+ const owned=s=>{assert.equal(s.status==='PASS'&&s.trace.at(-1)==='PrepareOwnsFailover',true,s.k+' '+s.trace.slice(-4).join(','));assert.deepEqual(s.writes,[],s.k)};
+ const odNotices=[['ecs-stopped',ecsStopped],['od-pending',x=>odStateEvent(x,'pending')],['od-running',x=>odStateEvent(x,'running')]];
+ await test('12-21 replay: the ECS stop and the OD pending and running notices in the boot wait end prepare-owns-failover, and the late notice run only records',async()=>{
+  const{r,m,seen}=await lossPrepare({runs:[...odNotices,['notice',lossEvent]],edit:x=>{x.store.get('ready#'+raceSpot).validUntil.N=String(x.now-1);x.store.set('instance#'+raceSpot,{...holderRecord(x),pk:{S:'instance#'+raceSpot},rebalanceAt:{N:String(x.now-400)}})}});
+  seen.slice(0,3).forEach(owned);const late=seen[3];assert.equal(late.status,'PASS');assert.ok(late.trace.includes('RecordSignal')&&!late.trace.includes('FencePrepare'),late.trace.slice(-5).join(','));
+  assert.equal(preparesSent(m),0);failedOver(r,m)});
+ for(const at of ['PollBoot','ReadSsmOnline'])await test('12-21 H1: with a valid ready and no rebalanceAt, origin-guard runs at '+at+' cannot move the prepare back to spot-active or stop its OD',async()=>{
+  const{r,m,seen}=await lossPrepare({at,runs:[...odNotices,['tick',schedulerTick],['reconcile',x=>reconcile(x,'tick')]]});
+  seen.forEach(owned);assert.ok(!m.trace.includes('SpotActive')&&!m.trace.includes('StopPreparedOd'));assert.ok(!m.writes.some(x=>x.operation==='startExecution'&&JSON.parse(x.args.Input).action==='stop'));failedOver(r,m)});
+ await test('12-21 residual: a run between FailoverMode and RecordStart fails at PromotionPolicy with no lease and no write, and the failover goes on',async()=>{
+  const{r,m,seen}=await lossPrepare({at:'RecordStart',runs:[['ecs-stopped',ecsStopped],['tick',schedulerTick]]});
+  for(const s of seen){assert.equal(s.status,'FAIL',s.k);assert.equal(s.trace.at(-2),'PromotionPolicy',s.k+' '+s.trace.slice(-3).join(','));assert.ok(!s.trace.includes('Bootstrap'),s.k);assert.deepEqual(s.writes,[],s.k)}
+  failedOver(r,m)});
+ await test('holder-loss record: the event run records the interruption notice before it moves the mode',async()=>{const{r,m}=await lossPrepare();failedOver(r,m);
+  const keys=m.writes.filter(x=>x.operation==='ddb:Update').map(x=>x.key);assert.ok(keys.indexOf('instance#'+raceSpot)>=0&&keys.indexOf('instance#'+raceSpot)<keys.indexOf('mode'),keys.join(','));
+  assert.ok(m.trace.indexOf('RecordHolderLoss')<m.trace.indexOf('FailoverMode'));assert.ok(holderRecord(m).interruptionAt&&!holderRecord(m).terminatingAt)});
+ await test('holder-loss record: an ASG terminate hook on the holder records terminatingAt, not interruptionAt',async()=>{const{r,m}=await lossPrepare({input:holderTerminate});failedOver(r,m);assert.ok(holderRecord(m).terminatingAt&&!holderRecord(m).interruptionAt)});
+ for(const[field,input,added]of[['interruptionAt',lossEvent,null],['terminatingAt',holderTerminate,null],['terminatingAt',lossEvent,'interruptionAt']])
+  await test('holder-loss record: a '+field+' recorded first is kept'+(added?', and '+added+' is added':''),async()=>{const{r,m}=await lossPrepare({input,edit:x=>interruptedSpot(x,{at:fixed-25000,field})});failedOver(r,m);
+   assert.equal(holderRecord(m)[field].N,String(fixed-25000));if(added)assert.ok(holderRecord(m)[added])});
+ // The manual prepares are unchanged: guard-signal recorded its notice before its request, guard-health has none by design.
+ const healthPrepare=()=>{const m=failingRefresh(null);m.store.set('instance#'+raceSpot,{...holderRecord(m),pk:{S:'instance#'+raceSpot},healthFailures:{N:'1'}});return m};
+ for(const[label,input]of[['guard-signal',async()=>guardPrepare()],['manual',async()=>prepareInput()],['guard-health',async()=>{const m=healthPrepare();await replay(readDoc('od-standby'),m,guardHealth(),1500);const sent=m.writes.filter(x=>x.operation==='startExecution').map(x=>JSON.parse(x.args.Input)).filter(x=>x.action==='prepare');assert.equal(sent.length,1);return sent[0]}]])
+  await test('holder-loss record: a '+label+' prepare records nothing and moves the mode as before',async()=>{const request=await input();const{r,m}=await lossPrepare({input:()=>request});failedOver(r,m);
+   assert.ok(!m.trace.includes('RecordHolderLoss')&&m.trace.includes('FailoverMode'));assert.ok(!holderRecord(m).interruptionAt&&!holderRecord(m).terminatingAt)});
+ for(const[label,input]of[['a rebalance recommendation',m=>guardSignal(m,'EC2 Instance Rebalance Recommendation')],["another host's notice",m=>guardSignal(m,'EC2 Spot Instance Interruption Warning','i-0000000000000000f')]])
+  await test('holder-loss record: '+label+' is ignored with no record',async()=>{const m=raceFixture([readyResult()],{},{holder:raceSpot});const r=await replay(readDoc('od-standby'),m,input(m),1500);ended(r,m,'EventIgnored');noWrites(m);assert.ok(!holderRecord(m).interruptionAt&&!holderRecord(m).rebalanceAt)});
+ // Refusals and failures of the record.
+ await test('holder-loss record: a duplicate event run that loses the mode after its Bootstrap is refused here, records nothing and releases',async()=>{
+  const m=lateDuplicate(x=>{preparing(x,x.now);interruptedSpot(x,{at:x.now-100})});const r=await replay(readDoc('od-standby'),m,lossEvent(m),1500);ended(r,m,'PrepareOwnedByPeer');
+  assert.ok(m.trace.includes('RecordHolderLoss')&&!m.trace.includes('FailoverMode'));assert.deepEqual(holderWrites(m),[]);assert.equal(holderRecord(m).interruptionAt.N,String(fixed-100));assert.deepEqual(awsWrites(m),[]);assert.equal(m.store.has('lock#runtime'),false)});
+ await test('holder-loss record: a lease lost before it ends Failed with no record, no mode change and no OD start',async()=>{
+  const m=withHook(raceFixture([readyResult()],{},{holder:raceSpot}),async(s,x)=>{if(s==='RecordHolderLoss'&&!x.attempt)foreignLease(x,600000)});const r=await replay(readDoc('od-standby'),m,lossEvent(m),1500);
+  assert.equal(r.status,'FAIL');assert.ok(m.trace.includes('PeerPrepareChoice')&&!m.trace.includes('FailoverMode'),m.trace.slice(-6).join(','));assert.deepEqual(holderWrites(m),[]);assert.equal(m.store.get('mode').state.S,'spot-active');assert.deepEqual(awsWrites(m),[]);assert.equal(m.store.get('lock#runtime').owner.S.split(':').pop(),'guard')});
+ await test('holder-loss record: any other error of the record goes to Failure, not to the peer check',async()=>{
+  const m=raceFixture([readyResult()],{},{holder:raceSpot,failAt:'RecordHolderLoss',error:'DynamoDb.InternalServerError'});const r=await replay(readDoc('od-standby'),m,lossEvent(m),1500);
+  assert.equal(r.status,'FAIL');assert.ok(!m.trace.includes('ReadPeerMode')&&!m.trace.includes('FailoverMode'),m.trace.slice(-6).join(','));assert.deepEqual(holderWrites(m),[]);assert.equal(m.store.get('mode').state.S,'spot-active');assert.deepEqual(awsWrites(m),[])});
+ await test('holder-loss record: FailoverMode refused after it keeps the true notice, leaves the mode and starts nothing',async()=>{
+  const m=withHook(raceFixture([readyResult()],{},{holder:raceSpot}),async(s,x)=>{if(s==='FailoverMode'&&!x.attempt)x.store.set('maintenance',{pk:{S:'maintenance'}})});const r=await replay(readDoc('od-standby'),m,lossEvent(m),1500);
+  assert.equal(r.status,'FAIL');assert.ok(holderRecord(m).interruptionAt);assert.equal(m.store.get('mode').state.S,'spot-active');assert.deepEqual(awsWrites(m),[])});
+ await test('holder-loss record: a terminate hook after the interruption notice is refused at PrepareGate with no write',async()=>{
+  const m=interruptedSpot(peerFixture(fixed-2000));const r=await replay(readDoc('od-standby'),m,holderTerminate(m),1500);ended(r,m,'PrepareOwnedByPeer');noWrites(m);assert.ok(!holderRecord(m).terminatingAt)});
+
  // 3c. A refresh of a holder that has its Spot interruption notice.
  await test('12-08 replay: a refresh failing 9 s after the holder notice records the failure, releases and ends holder-leaving',async()=>{const m=failingRefresh({at:fixed-9000});const r=await replay(readDoc('od-standby'),m,guardHealth(),1500);ended(r,m,'HolderLeaving');
   assert.equal(m.store.get('instance#'+raceSpot).healthFailures.N,'1');assert.equal(m.store.has('lock#runtime'),false);assert.equal(preparesSent(m),0)});

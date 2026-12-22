@@ -402,6 +402,7 @@ USAGE = ("usage: cold-standby-plan-gate.sh p3a <saved.tfplan> <plan.json> <appro
          "       cold-standby-plan-gate.sh p3c4 <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>\n"
          "       cold-standby-plan-gate.sh p3c5 <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>\n"
          "       cold-standby-plan-gate.sh spot-bundle <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>\n"
+         "       cold-standby-plan-gate.sh p3c6 <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>\n"
          "       cold-standby-plan-gate.sh cognito <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>\n"
          "       cold-standby-plan-gate.sh verify <saved.tfplan> <saved-plan-sha256> <source-commit>\n"
          "Every mode but verify also takes --runtime-posture day|rest right after the mode: the posture the plan was made in.\n"
@@ -2311,6 +2312,127 @@ def validate_spot_bundle(plan, rendered, grants, read_back, ignores=None, measur
             "scope": "saved-plan gate only; apply still requires separate approval; the post-check compares the live bundle with bundle_sha256_after"}
 
 
+# #203 (N1, 2026-12-21): od_standby moved the mode to failover-prep on the holder's interruption notice it received itself,
+# while origin_guard's run for the same notice waited for the lease before it recorded the notice; for 21 s origin_guard
+# read failover-prep with no notice and missed PrepareOwnsFailover. On its own holder-loss event od_standby now records the
+# notice first (RecordHolderLoss), then moves the mode. od_standby alone changes, by that one state and the one PathChoice
+# branch to it, on the state the runtime bundle (#177, spot-bundle) left; the other four machines and every other resource
+# stay as that apply left them.
+P3C6_STANDBY = P3C1_STANDBY
+P3C6_ADDED = frozenset({"RecordHolderLoss"})
+P3C6_CHANGED = frozenset({"PathChoice"})
+# The branch: a prepare from an event, on exactly the holder-loss events PrepareGate prepares on (its test of an event,
+# unchanged by this change, read from it): a manual prepare, a rebalance recommendation or another host never records.
+P3C6_GATE_EVENT = " and ($request.trigger!='event' or "
+P3C6_BRANCH = "{% $path='prepare' and $request.trigger='event' and ("
+# The one write: the notice field of the event's kind on the holder's record, kept when one is already there.
+P3C6_SIGNAL = "{% $event.source='aws.ec2' ? 'interruptionAt' : 'terminatingAt' %}"
+P3C6_RECORD = {"Key": {"pk": {"S": "{% 'instance#' & $holder %}"}}, "UpdateExpression": "SET #signal = if_not_exists(#signal, :now)",
+               "ExpressionAttributeNames": {"#signal": P3C6_SIGNAL}, "ExpressionAttributeValues": {":now": {"N": "{% $string($millis()) %}"}}}
+# The state the runtime bundle left: each template at the version after the one spot-bundle replaced.
+P3C6_TEMPLATE_VERSION = BUNDLE_TEMPLATE_VERSION + 1
+P3C6_MEASURE_VERSION = BUNDLE_MEASURE_VERSION + 1
+
+
+def p3c6_loss_event(states):
+    """PrepareGate's test of an event (a state this change leaves as it was): the text after its `trigger!='event' or `."""
+    condition = states["PrepareGate"]["Choices"][0].get("Condition")
+    check(isinstance(condition, str) and condition.count(P3C6_GATE_EVENT) == 1 and condition.endswith(") %}"), "P3C6 prepare gate event")
+    return condition.split(P3C6_GATE_EVENT, 1)[1][:-len(") %}")]
+
+
+def p3c6_mode(update):
+    """FailoverMode's mode update read as a check: the same condition, names and values, without the state it sets."""
+    condition = {key: value for key, value in update.items() if key != "UpdateExpression"}
+    condition["ExpressionAttributeValues"] = {key: value for key, value in update["ExpressionAttributeValues"].items() if key not in (":newState", ":updated")}
+    return {"ConditionCheck": condition}
+
+
+def p3c6_lease(lease):
+    """FailoverMode's lease update (a copy) under this state's label."""
+    lease = json.loads(json.dumps(lease))
+    lease["Update"]["ExpressionAttributeValues"][":label"] = {"S": "RecordHolderLoss"}
+    return lease
+
+
+def p3c6_reviewed(states):
+    """What the gate reads in the new content itself: the one branch, on PrepareGate's own holder-loss events; the record
+    fenced as FailoverMode is (maintenance, the same mode condition, the lease) with its retry, a refusal to the peer check
+    and every other error to Failure, then FailoverMode; and its one write, the notice of the event's kind on the holder's
+    record, never overwritten."""
+    branches = [choice for choice in states["PathChoice"].get("Choices", []) if isinstance(choice, dict) and choice.get("Next") == "RecordHolderLoss"]
+    check(branches == [{"Condition": P3C6_BRANCH + p3c6_loss_event(states) + ") %}", "Next": "RecordHolderLoss"}], "P3C6 branch")
+    record, failover = states["RecordHolderLoss"], states["FailoverMode"]
+    check(set(record) == set(failover) - {"Assign"} and record["Next"] == "FailoverMode"
+          and all(record[key] == failover[key] for key in ("Type", "Comment", "Resource", "Retry", "Catch", "TimeoutSeconds")), "P3C6 record task")
+    items, fence = record["Arguments"].get("TransactItems"), failover["Arguments"]["TransactItems"]
+    check(set(record["Arguments"]) == {"TransactItems"} and isinstance(items, list) and len(items) == len(fence) + 1 == 4, "P3C6 record items")
+    check(items[0] == fence[0] and items[1] == p3c6_mode(fence[1]["Update"]) and items[2] == p3c6_lease(fence[2]), "P3C6 record fence")
+    check(items[3] == {"Update": {"TableName": fence[0]["ConditionCheck"]["TableName"], **P3C6_RECORD}}, "P3C6 record write")
+
+
+def p3c6_previous(definition):
+    """The definition the reviewed one replaces: without the record and its PathChoice branch."""
+    document = json.loads(json.dumps(definition))
+    states = document["States"]
+    del states["RecordHolderLoss"]
+    states["PathChoice"]["Choices"] = [choice for choice in states["PathChoice"]["Choices"] if choice.get("Next") != "RecordHolderLoss"]
+    return document
+
+
+def p3c6_bundle_state(prior_managed):
+    """The state the runtime bundle left: the production template at P3C6_TEMPLATE_VERSION, its group naming that version
+    and its loader pinning the stored bundle object; with the measurement stack on, the measurement template at
+    P3C6_MEASURE_VERSION, its group naming that version and its loader pinning the same object. Returns the object."""
+    bundle, template = prior_managed[BUNDLE_OBJECT].get("values", {}), prior_managed[BUNDLE_TEMPLATE].get("values", {})
+    check(template.get("latest_version") == P3C6_TEMPLATE_VERSION and isinstance(template.get("user_data"), str)
+          and spotmix_leaf(prior_managed[BUNDLE_GROUP].get("values", {}), SPOTMIX_SPEC + "version") == str(P3C6_TEMPLATE_VERSION), "P3C6 bundle template version")
+    bundle_loader(template["user_data"], bundle)
+    if bundle_measurement_switch():
+        measure = prior_managed[BUNDLE_MEASURE_TEMPLATE].get("values", {})
+        check(measure.get("latest_version") == P3C6_MEASURE_VERSION and isinstance(measure.get("user_data"), str)
+              and prior_managed[BUNDLE_MEASURE_GROUP].get("values", {}).get("launch_template")
+              == [{"id": measure.get("id"), "name": BUNDLE_MEASURE_NAME, "version": str(P3C6_MEASURE_VERSION)}], "P3C6 bundle measurement version")
+        bundle_loader(measure["user_data"], bundle)
+    return bundle
+
+
+def validate_p3c6(plan, rendered, grants, read_back, ignores=None):
+    """0 add / 1 change / 0 destroy on the state the runtime bundle left: od_standby alone updates in place, definition
+    only, from exactly the definition P3-c3 applied to the reviewed source. Every other resource and output no-op, and no
+    drift beyond the allow-list except the desired image parameter written again with the same SHA it was read back with."""
+    changes, managed, prior, prior_managed = cutover_common(plan, rendered, grants, "P3C6", updating={P3C6_STANDBY})
+    actions = {address: value.get("change", {}).get("actions") for address, value in managed.items()}
+    changed = {address for address, action in actions.items() if action != ["no-op"]}
+    check(changed == {P3C6_STANDBY}, "P3C6 exact updates")
+    check(set(managed) == set(prior_managed), "P3C6 all prior resources represented")
+    for address, resource in prior_managed.items():
+        if address in changed:
+            continue
+        change = managed[address]["change"]
+        check(change.get("before") == change.get("after") == resource.get("values"), "P3C6 existing changed " + address)
+        check(not change.get("after_unknown") and not managed[address].get("previous_address") and not change.get("importing"), "P3C6 existing unknown/moved")
+    p3c_state(prior_managed, rendered, ignores, "P3C6")
+    bundle = p3c6_bundle_state(prior_managed)
+    before, after = p3a3_update(managed, prior, P3C6_STANDBY, set())
+    check(p3a2_changed_keys(before, after) == {"definition"}, "P3C6 machine changed fields")
+    old, new = strict_json(before["definition"]), strict_json(after["definition"])
+    check(new == strict_json(rendered["resources"][P3C6_STANDBY]["definition"]), "P3C6 machine reviewed definition")
+    old_states, new_states = p3c1_states(old, "before"), p3c1_states(new, "after")
+    check(set(new_states) - set(old_states) == P3C6_ADDED and set(old_states) <= set(new_states), "P3C6 added states")
+    check({name for name in old_states if old_states[name] != new_states[name]} == P3C6_CHANGED, "P3C6 changed states")
+    p3c6_reviewed(new_states)
+    check(p3c6_previous(new) == old, "P3C6 definition changes beyond the reviewed states")
+    cutover_tail(plan, managed, "P3C6")
+    settled = p3c1_desired(plan, prior_managed, read_back)
+    drift_check(settled)
+    desired = prior_managed[P3C1_DESIRED]["values"]
+    return {"result": "PASS", "mode": "p3c6", "creates": 0, "changes": len(changed), "destroys": 0,
+            "bundle_sha256": bundle["source_hash"], "bundle_version_id": bundle["version_id"], "template_version": P3C6_TEMPLATE_VERSION,
+            "desired_image_sha": desired["value"], "desired_version": desired["version"],
+            "scope": "saved-plan gate only; apply still requires separate approval; bundle_sha256 and bundle_version_id are the ones the bundle apply recorded"}
+
+
 def cognito_planned(owner):
     """Every value the plan knows for each Cognito create; the unknown ones are COGNITO_COMPUTED and COGNITO_REFERENCES.
     The pool: Essentials tier, deletion protection, email as the sign-in name, self sign-up closed, MFA required with
@@ -2527,6 +2649,8 @@ def gate(saved_value, plan_value, approved_account_sha, mode="p3a", read_back=No
         result = validate_p3c5(plan, exporter.export(context), exporter.export_grants(context), read_back)
     elif mode == "spot-bundle":
         result = validate_spot_bundle(plan, exporter.export(context), exporter.export_grants(context), read_back)
+    elif mode == "p3c6":
+        result = validate_p3c6(plan, exporter.export(context), exporter.export_grants(context), read_back)
     elif mode == "cognito":
         result = validate_cognito(plan, exporter.export(context), exporter.export_grants(context), read_back, cognito_contract.real_inputs())
     else:
@@ -2551,12 +2675,12 @@ def verify(saved_value, saved_sha, commit):
 
 
 def main(argv):
-    # p3c1 to p3c5, spot-mixed, spot-bundle and cognito alone take a fifth argument: the desired image parameter read back right before the plan.
-    read_back_modes = ("p3c1", "p3c2", "p3c3", "p3c4", "p3c5", "spot-mixed", "spot-bundle", "cognito")
+    # p3c1 to p3c6, spot-mixed, spot-bundle and cognito alone take a fifth argument: the desired image parameter read back right before the plan.
+    read_back_modes = ("p3c1", "p3c2", "p3c3", "p3c4", "p3c5", "spot-mixed", "spot-bundle", "p3c6", "cognito")
     posture = None
     if len(argv) > 3 and argv[1] != "verify" and argv[2] == "--runtime-posture":
         posture, argv = argv[3], argv[:2] + argv[4:]
-    if len(argv) < 2 or argv[1] not in ("p3a", "p3a2", "p3a3", "p3a4", "p3a5", "p3a6", "p3c0", "p3a7", "p3a8", "p3c", "p3r", "p3c1", "p3c2", "p3c3", "p3c4", "p3c5", "spot-mixed", "spot-bundle", "cognito", "verify") \
+    if len(argv) < 2 or argv[1] not in ("p3a", "p3a2", "p3a3", "p3a4", "p3a5", "p3a6", "p3c0", "p3a7", "p3a8", "p3c", "p3r", "p3c1", "p3c2", "p3c3", "p3c4", "p3c5", "spot-mixed", "spot-bundle", "p3c6", "cognito", "verify") \
             or len(argv) != (6 if argv[1] in read_back_modes else 5) or posture not in (None, *RUNTIME_POSTURES):
         print(USAGE, file=sys.stderr)
         return 2
