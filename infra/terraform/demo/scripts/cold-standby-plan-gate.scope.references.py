@@ -12,7 +12,9 @@ A read through a name not written in these files needs a directory-wide call,
 which shows up as UNREVIEWED until it is reviewed here.
 """
 import ast
+import errno
 from pathlib import Path
+import stat
 
 SCRIPTS = Path(__file__).resolve().parent
 DEMO = SCRIPTS.parent
@@ -29,6 +31,22 @@ REVIEWED = {
 # The console root the exporter writes in its own temporary directory.
 NOT_DEMO = {"main.tf"}
 DIRECTORY_CALLS = {"glob", "rglob", "iterdir", "listdir", "scandir", "walk", "copytree", "copy", "copy2", "copyfile"}
+
+
+def file_type(root, value):
+    """The type (stat.S_IFMT) of what is at `value` below `root`, None if nothing is or can be there.
+
+    Not Path.is_file() and the like: Python 3.12 raises there for a string too long to be a path (a condition the
+    gate compares, for one), and 3.14 answers False to every error. A path that cannot be read may be a reference,
+    so any other error ends the scan."""
+    try:
+        return stat.S_IFMT((root / value).stat().st_mode)
+    except ValueError:  # a NUL, which no path has
+        return None
+    except OSError as error:
+        if error.errno in (errno.ENOENT, errno.ENOTDIR, errno.ENAMETOOLONG):
+            return None
+        raise
 
 
 def scan(role, text):
@@ -52,10 +70,11 @@ def scan(role, text):
         # taken for scripts/ssm.
         if set(value) <= {".", "/"}:
             continue
-        if (DEMO / value).is_file() or ((DEMO / value).is_dir() and value != "scripts"):
-            yield "PATH infra/terraform/demo/%s%s" % (value, "/x" if (DEMO / value).is_dir() else "")
-        if (SCRIPTS / value).is_file() or ("/" in value and (SCRIPTS / value).exists()):
-            yield "PATH infra/terraform/demo/scripts/%s%s" % (value, "/x" if (SCRIPTS / value).is_dir() else "")
+        in_demo, in_scripts = file_type(DEMO, value), file_type(SCRIPTS, value)
+        if in_demo == stat.S_IFREG or (in_demo == stat.S_IFDIR and value != "scripts"):
+            yield "PATH infra/terraform/demo/%s%s" % (value, "/x" if in_demo == stat.S_IFDIR else "")
+        if in_scripts == stat.S_IFREG or ("/" in value and in_scripts is not None):
+            yield "PATH infra/terraform/demo/scripts/%s%s" % (value, "/x" if in_scripts == stat.S_IFDIR else "")
 
 
 def main():

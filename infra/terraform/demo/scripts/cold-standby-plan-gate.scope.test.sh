@@ -222,4 +222,32 @@ done | sort -u)"
 [[ -n "$named" && "$named" == "$listed" ]] ||
     fail "gate Terraform files differ: named by the exporter and the gate [$(tr '\n' ' ' <<<"$named")], listed [$(tr '\n' ' ' <<<"$listed")]"
 
+# --- the reference scan itself -----------------------------------------------------
+# On a small Demo root of its own: a constant that cannot be a path (too long, or
+# with a NUL) is no reference and hides none, on any Python version, and a path that
+# cannot be read ends the scan. A symlink to itself is such a path, for root too.
+scan_root="$work_directory/scan"
+mkdir -p "$scan_root/scripts/fixtures" "$scan_root/state-machines"
+cp "$SCRIPT_DIRECTORY/cold-standby-plan-gate.scope.references.py" "$scan_root/scripts/"
+touch "$scan_root/kept.tf" "$scan_root/scripts/fixtures/kept.json"
+printf 'X = 1\n' | tee "$scan_root/scripts/cold-standby-plan-export.py" >"$scan_root/scripts/cold-standby-plan-test.py"
+scan_gate() {
+    printf '%s\n' "$@" >"$scan_root/scripts/cold-standby-plan-gate.py"
+    python3 -I -B "$scan_root/scripts/cold-standby-plan-gate.scope.references.py" 2>"$work_directory/scan-error"
+}
+long_name="$(printf 'x%.0s' {1..256})"
+long_path="$(printf 'x/%.0s' {1..3000})"
+scanned="$(scan_gate "A = '\$holder = $long_name'" "B = 'state-machines/$long_name'" "C = '$long_path'" "NUL = 'a\0b'" \
+    "D = 'kept.tf'" "E = 'state-machines'" "F = 'fixtures/kept.json'" "G = 'absent.json'" "H = 'kept.tf/absent'")" ||
+    fail "a constant that cannot be a path ended the reference scan: $(tail -n 1 "$work_directory/scan-error" | cut -c 1-200)"
+[[ "$scanned" == "TERRAFORM kept.tf
+PATH infra/terraform/demo/kept.tf
+PATH infra/terraform/demo/state-machines/x
+PATH infra/terraform/demo/scripts/fixtures/kept.json" ]] || fail "the references beside a long constant: $scanned"
+ln -s loop.json "$scan_root/loop.json"
+if scan_gate "A = 'loop.json'" "B = 'kept.tf'" >/dev/null; then
+    fail "the reference scan passed over a path it cannot read"
+fi
+grep -q '^OSError: ' "$work_directory/scan-error" || fail "the reference scan failed for another reason"
+
 printf '[plan-gate-scope-test] PASS\n'
