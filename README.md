@@ -196,7 +196,7 @@ EventBridge Scheduler と EventBridge が 5 つの Step Functions workflow を�
 
 - **build-only CI** — CI は API image を publish するだけで、desired SHA の記録や host へのデプロイは行いません。API の release は Terraform の `ecs_api_image_sha` を pin する PR と、承認済みの plan / apply で行います。
 - **Production image の検証** — 実行イメージに JAR 以外のビルド成果物が残っていないこと、RDS の CA bundle が正しい権限で存在すること、環境変数やレイヤー履歴に secret が含まれないことを CI が確認します。
-- **Migration guard** — 最後に正常稼働した release と今回の commit の間に Flyway の migration ファイルまたは設定の差分があれば、publish job を fail-closed で止めます。対象 SHA は「保留中の migration release」として Parameter Store に記録され、手動 release の入力になります。
+- **Migration guard** — 最後に正常稼働した release と今回の commit の間に Flyway の migration ファイルまたは設定の差分があれば、publish job を fail-closed で止めます。対象 SHA は「保留中の migration release」として Parameter Store に記録され、手動 release の入力になります。release の進行中は publish job を止めてこの記録を上書きせず、その image が Terraform で pin され、desired と最後に正常稼働した SHA の両方になった後の最初の publish で記録を解除します。
 - **3 つの release state** — 「デプロイすべき SHA」「最後に正常稼働した SHA」「migration 待ちの SHA」を Parameter Store で管理します。ロールバック先が存在しない release は publish 時点で拒否します。
 - **frontend / backend の順序** — 各 Environment の直近の成功記録（Backend は Publish job の成功で、稼働中の API への反映ではありません）と比較し、配信対象に差分がある場合だけ承認を求めます。判定に失敗した場合は Publish と配信を開始しません。Frontend だけの変更は Publish を省略でき、両方に変更がある場合は Publish の成功を待ちます。新しい endpoint を必要とする frontend は、対応する `ecs_api_image_sha` の apply 後に `demo-frontend` の承認を行います。
 - **承認ゲート** — API image の publish は `demo-backend`、frontend のデプロイは `demo-frontend` の GitHub Environment で承認を必要とします。

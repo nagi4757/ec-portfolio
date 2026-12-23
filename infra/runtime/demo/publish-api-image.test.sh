@@ -438,7 +438,7 @@ commit_change "$repository" "$MIGRATION_PATH/V2__add_table.sql" "migration"
 migration_sha="$(git -C "$repository" rev-parse HEAD)"
 
 output="$(run_publish "$repository" migration-guard IMAGE_TAG="$migration_sha" \
-    MOCK_PARAMETER_VALUE="$base_sha" 2>&1)" &&
+    MOCK_PARAMETER_VALUE="$base_sha" MOCK_PENDING_VALUE=none 2>&1)" &&
     fail "A migration release must block automatic deployment."
 assert_contains "$output" "Flyway migration change detected" "The guard must name the failure."
 assert_contains "$output" "manual migration release is required" "The guard must demand a manual release."
@@ -600,7 +600,7 @@ flyway_blocked() {
     local blocked_calls
 
     blocked_output="$(run_publish "$repository" migration-guard IMAGE_TAG="$variant_sha" \
-        MOCK_PARAMETER_VALUE="$base_sha" 2>&1)" &&
+        MOCK_PARAMETER_VALUE="$base_sha" MOCK_PENDING_VALUE=none 2>&1)" &&
         fail "$description must block automatic deployment."
     assert_contains "$blocked_output" "$expected_reason" "$description must report its reason."
     blocked_calls="$(cat "$work_directory/calls.log")"
@@ -678,7 +678,7 @@ run_scope() {
     shift
     scope_output_file="$work_directory/github-output"
     : >"$scope_output_file"
-    run_publish "$repository_path" release-scope GITHUB_OUTPUT="$scope_output_file" "$@"
+    run_publish "$repository_path" release-scope GITHUB_OUTPUT="$scope_output_file" MOCK_PENDING_VALUE=none "$@"
 }
 
 scope_value() {
@@ -688,10 +688,13 @@ scope_value() {
 assert_scope() {
     local description="$1"
     local expected="$2"
+    local expected_pending="${3:-none}"
     local actual
     actual="api_changed=$(scope_value api_changed) api_converge=$(scope_value api_converge) runtime_pending=$(scope_value runtime_pending)"
     [[ "$actual" == "$expected" ]] || fail "$description: got [$actual] want [$expected]"
-    [[ "$(grep -c . "$scope_output_file")" == 3 ]] || fail "$description: GITHUB_OUTPUT must hold exactly three decisions."
+    [[ "$(scope_value pending_release)" == "$expected_pending" ]] ||
+        fail "$description: got pending_release=[$(scope_value pending_release)] want [$expected_pending]"
+    [[ "$(grep -c . "$scope_output_file")" == 4 ]] || fail "$description: GITHUB_OUTPUT must hold exactly four decisions."
     assert_absent "$(cat "$work_directory/calls.log")" "put-parameter" "$description: release-scope must never write deployment state."
     assert_absent "$(cat "$work_directory/calls.log")" "ecr " "$description: release-scope must never touch ECR."
     assert_absent "$(cat "$work_directory/calls.log")" "docker " "$description: release-scope must never build or push."
@@ -709,7 +712,7 @@ run_scope "$repository" IMAGE_TAG="$access_sha" MOCK_DESIRED_VALUE="$base_sha" M
     fail "An access-only push must be decided, not fail."
 assert_scope "An access-only push" "api_changed=false api_converge=false runtime_pending=false"
 assert_count_calls() { [[ "$(grep -c "ssm get-parameter" "$work_directory/calls.log")" == "$1" ]] || fail "$2"; }
-assert_count_calls 2 "release-scope must read exactly the two deployment-state parameters."
+assert_count_calls 3 "release-scope must read exactly the three deployment-state parameters."
 
 scenario
 origin_sha="$(commit_variant "$repository" "$base_sha" "infra/runtime/demo/origin-smoke-check.sh" "origin change"$'\n' "origin script")"
@@ -888,6 +891,111 @@ scope_fails "A git diff failure" "Unable to compare" \
 printf '#!/usr/bin/env bash\nif [[ "${1-}" == rev-list ]]; then echo "fatal: simulated rev-list failure" >&2; exit 128; fi\nexec "%s" "$@"\n' "$REAL_GIT" >"$git_mock_directory/git"
 scope_fails "A git rev-list failure" "Unable to list the commits that changed" \
     IMAGE_TAG="$access_sha" MOCK_DESIRED_VALUE="$base_sha" MOCK_LAST_KNOWN_GOOD_VALUE="$base_sha" PATH="$git_mock_directory:$PATH"
+
+
+# --- #197: a manual migration release, from its pin to its completion --------
+# The marker names the release that changed migrations. It is complete only
+# when the release commit pins it in Terraform and the runtime runs it: desired
+# (od-standby) and last known good (the On-Demand host). The push that pins it
+# changes Terraform only, so api_changed is false and clear-pending is the only
+# step that settles it. Any other marker stops the job before anything is
+# published or recorded.
+readonly PIN_PATH="infra/terraform/demo/ecs_application.tf"
+pin_file() { printf 'locals {\n  ecs_api_image_sha = "%s"\n}\n' "$1"; }
+scenario
+release_sha="$(commit_variant "$repository" "$base_sha" "$MIGRATION_PATH/V3__release.sql" "SELECT 3;"$'\n' "migration release")"
+pin_sha="$(commit_variant "$repository" "$release_sha" "$PIN_PATH" "$(pin_file "$release_sha")" "pin the release")"
+pin_old_sha="$(commit_variant "$repository" "$release_sha" "$PIN_PATH" "$(pin_file "$base_sha")" "pin still the old image")"
+pin_two_sha="$(commit_variant "$repository" "$release_sha" "$PIN_PATH" "$(pin_file "$release_sha")$(pin_file "$release_sha")" "two pins")"
+pin_bad_sha="$(commit_variant "$repository" "$release_sha" "$PIN_PATH" "$(pin_file "$(printf '%s' "$release_sha" | tr 'a-f' 'A-F')")" "uppercase pin")"
+git -C "$repository" checkout -f --quiet --detach "$release_sha"
+pinless_sha="$(commit_change "$repository" "README.md" "no pin file" && git -C "$repository" rev-parse HEAD)"
+
+complete=(MOCK_DESIRED_VALUE="$release_sha" MOCK_LAST_KNOWN_GOOD_VALUE="$release_sha" MOCK_PENDING_VALUE="$release_sha")
+run_scope "$repository" IMAGE_TAG="$pin_sha" "${complete[@]}" >/dev/null 2>&1 ||
+    fail "A completed manual migration release must be decided."
+assert_scope "The pin push of a completed release" "api_changed=false api_converge=false runtime_pending=false" complete
+assert_count_calls 3 "release-scope must read exactly the three deployment-state parameters."
+
+run_scope "$repository" IMAGE_TAG="$pinless_sha" MOCK_DESIRED_VALUE="$base_sha" MOCK_LAST_KNOWN_GOOD_VALUE="$base_sha" >/dev/null 2>&1 ||
+    fail "With no marker the pin is not read."
+assert_scope "No pending release" "api_changed=true api_converge=true runtime_pending=false" none
+
+scope_fails "A release still to be verified on the host" "is not complete" \
+    IMAGE_TAG="$pin_sha" MOCK_DESIRED_VALUE="$release_sha" MOCK_LAST_KNOWN_GOOD_VALUE="$base_sha" MOCK_PENDING_VALUE="$release_sha"
+scope_fails "A release not yet desired" "is not complete" \
+    IMAGE_TAG="$pin_sha" MOCK_DESIRED_VALUE="$base_sha" MOCK_LAST_KNOWN_GOOD_VALUE="$base_sha" MOCK_PENDING_VALUE="$release_sha"
+scope_fails "A release published but not yet pinned" "is not complete" \
+    IMAGE_TAG="$pin_old_sha" "${complete[@]}"
+scope_fails "A marker the runtime does not run" "is not complete" \
+    IMAGE_TAG="$pin_sha" MOCK_DESIRED_VALUE="$base_sha" MOCK_LAST_KNOWN_GOOD_VALUE="$base_sha" MOCK_PENDING_VALUE="$pin_old_sha"
+scope_fails "Two pins" "pin exactly one API image SHA" IMAGE_TAG="$pin_two_sha" "${complete[@]}"
+scope_fails "An uppercase pin" "pin exactly one API image SHA" IMAGE_TAG="$pin_bad_sha" "${complete[@]}"
+scope_fails "A release commit without the pin file" "does not contain $PIN_PATH" IMAGE_TAG="$pinless_sha" "${complete[@]}"
+scope_fails "An unreadable pending marker" "Unable to read the pending migration image SHA" \
+    IMAGE_TAG="$pin_sha" MOCK_DESIRED_VALUE="$release_sha" MOCK_LAST_KNOWN_GOOD_VALUE="$release_sha" MOCK_PENDING_VALUE=__missing__
+scope_fails "A malformed pending marker" "neither none nor a full lowercase Git SHA" \
+    IMAGE_TAG="$pin_sha" MOCK_DESIRED_VALUE="$release_sha" MOCK_LAST_KNOWN_GOOD_VALUE="$release_sha" MOCK_PENDING_VALUE=None
+scope_fails "A pending marker missing from the checkout" "is not present" \
+    IMAGE_TAG="$pin_sha" MOCK_DESIRED_VALUE="$release_sha" MOCK_LAST_KNOWN_GOOD_VALUE="$release_sha" MOCK_PENDING_VALUE=0123456789abcdef0123456789abcdef01234567
+scope_fails "A pending parameter outside the deployment-state prefix" "is not a Demo deployment-state parameter" \
+    IMAGE_TAG="$pin_sha" "${complete[@]}" PENDING_MIGRATION_IMAGE_SHA_PARAMETER=/ec-portfolio/demo/app/auth-jwt-secret
+
+# clear-pending: decides again from fresh reads, requires the released image in
+# ECR, writes only the marker, and only reports what it reads back.
+output="$(run_publish "$repository" clear-pending IMAGE_TAG="$pin_sha" "${complete[@]}" MOCK_IMAGE_PRESENT=true 2>&1)" ||
+    fail "A completed release must clear its marker: $output"
+assert_contains "$output" "pending migration marker is cleared" "clear-pending must report the clear."
+calls="$(cat "$work_directory/calls.log")"
+assert_count_puts 1 "clear-pending must write exactly once."
+assert_contains "$calls" "put-parameter --region ap-northeast-1 --name $PENDING_PARAMETER --value none" \
+    "clear-pending must write none to the pending marker."
+assert_absent "$calls" "put-parameter --region ap-northeast-1 --name $DESIRED_PARAMETER" "clear-pending must never write the desired image."
+assert_absent "$calls" "put-parameter --region ap-northeast-1 --name $LAST_KNOWN_GOOD_PARAMETER" "clear-pending must never write the last known good image."
+assert_order "$work_directory/calls.log" "imageTag=$release_sha" "put-parameter" \
+    "The released image must be found in ECR before the marker is cleared."
+assert_absent "$calls" "docker " "clear-pending must never build or push."
+[[ "$(cat "$work_directory/calls.log.state.pending-migration-image-sha")" == none ]] ||
+    fail "The marker must read back as none."
+
+clear_fails() {
+    local description="$1"
+    local expected_message="$2"
+    local expected_puts="$3"
+    shift 3
+    local clear_output
+    clear_output="$(run_publish "$repository" clear-pending "$@" 2>&1)" && fail "$description must fail closed."
+    assert_contains "$clear_output" "$expected_message" "$description must report its reason."
+    assert_count_puts "$expected_puts" "$description must write the marker $expected_puts time(s)."
+    assert_absent "$(cat "$work_directory/calls.log")" "docker " "$description must never build or push."
+}
+clear_fails "A release that is no longer complete" "is not complete" 0 \
+    IMAGE_TAG="$pin_sha" MOCK_DESIRED_VALUE="$base_sha" MOCK_LAST_KNOWN_GOOD_VALUE="$release_sha" MOCK_PENDING_VALUE="$release_sha" MOCK_IMAGE_PRESENT=true
+clear_fails "No pending release" "nothing to clear" 0 \
+    IMAGE_TAG="$pin_sha" MOCK_DESIRED_VALUE="$release_sha" MOCK_LAST_KNOWN_GOOD_VALUE="$release_sha" MOCK_PENDING_VALUE=none MOCK_IMAGE_PRESENT=true
+clear_fails "A released image missing from ECR" "is not published in ECR" 0 \
+    IMAGE_TAG="$pin_sha" "${complete[@]}" MOCK_IMAGE_PRESENT=true MOCK_MISSING_TAG="$release_sha"
+clear_fails "An ECR read failure" "Unable to inspect the API repository" 0 \
+    IMAGE_TAG="$pin_sha" "${complete[@]}" MOCK_DESCRIBE_ERROR=denied
+clear_fails "A failed clear" "could not be cleared" 1 \
+    IMAGE_TAG="$pin_sha" "${complete[@]}" MOCK_IMAGE_PRESENT=true MOCK_PUT_FAIL=true
+clear_fails "A clear that does not read back" "could not be confirmed" 1 \
+    IMAGE_TAG="$pin_sha" "${complete[@]}" MOCK_IMAGE_PRESENT=true MOCK_PUT_NOT_PERSISTED=true
+clear_fails "A clear whose read-back fails" "could not be confirmed" 1 \
+    IMAGE_TAG="$pin_sha" "${complete[@]}" MOCK_IMAGE_PRESENT=true MOCK_READBACK_FAIL=true
+clear_fails "An unreadable marker" "Unable to read the pending migration image SHA" 0 \
+    IMAGE_TAG="$pin_sha" MOCK_DESIRED_VALUE="$release_sha" MOCK_LAST_KNOWN_GOOD_VALUE="$release_sha" MOCK_PENDING_VALUE=__missing__ MOCK_IMAGE_PRESENT=true
+
+# migration-guard never overwrites the marker of a release in progress.
+output="$(run_publish "$repository" migration-guard IMAGE_TAG="$migration_sha" \
+    MOCK_PARAMETER_VALUE="$base_sha" MOCK_PENDING_VALUE="$release_sha" 2>&1)" &&
+    fail "A migration release during an open release must stop."
+assert_contains "$output" "already pending" "The guard must name the open release."
+assert_count_puts 0 "The guard must not overwrite an open release's marker."
+output="$(run_publish "$repository" migration-guard IMAGE_TAG="$migration_sha" \
+    MOCK_PARAMETER_VALUE="$base_sha" MOCK_PENDING_VALUE=__missing__ 2>&1)" &&
+    fail "An unreadable marker must stop the guard."
+assert_count_puts 0 "The guard must not write a marker it cannot read."
 
 git -C "$repository" checkout -f --quiet --detach "$code_sha"
 

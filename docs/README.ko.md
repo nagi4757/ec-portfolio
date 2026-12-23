@@ -196,7 +196,7 @@ EventBridge Scheduler와 EventBridge가 5개의 Step Functions workflow를 기�
 
 - **build-only CI** — CI는 API image를 publish할 뿐, desired SHA 기록이나 host 배포는 하지 않습니다. API release는 Terraform의 `ecs_api_image_sha`를 pin하는 PR과 승인된 plan / apply로 진행합니다.
 - **Production image 검증** — 실행 이미지에 JAR 이외의 빌드 산출물이 남지 않았는지, RDS CA bundle이 올바른 권한으로 존재하는지, 환경 변수나 레이어 이력에 secret이 없는지 CI가 확인합니다.
-- **Migration guard** — 마지막으로 정상 가동한 release와 이번 commit 사이에 Flyway migration 파일이나 설정의 차이가 있으면 publish job을 fail-closed로 멈춥니다. 대상 SHA는 "보류 중인 migration release"로 Parameter Store에 기록되어 수동 release의 입력이 됩니다.
+- **Migration guard** — 마지막으로 정상 가동한 release와 이번 commit 사이에 Flyway migration 파일이나 설정의 차이가 있으면 publish job을 fail-closed로 멈춥니다. 대상 SHA는 "보류 중인 migration release"로 Parameter Store에 기록되어 수동 release의 입력이 됩니다. release 진행 중에는 publish job을 멈추고 이 기록을 덮어쓰지 않으며, 그 image가 Terraform에 pin되고 desired와 마지막으로 정상 가동한 SHA가 모두 된 뒤의 첫 publish에서 기록을 해제합니다.
 - **3가지 release state** — "배포할 SHA", "마지막으로 정상 가동한 SHA", "migration 대기 SHA"를 Parameter Store로 관리합니다. 롤백 대상이 없는 release는 publish 시점에 거부합니다.
 - **frontend / backend 순서** — 각 Environment의 마지막 성공 기록(Backend는 Publish job의 성공이며 운영 중인 API 반영을 뜻하지 않습니다)을 기준으로 배포 입력에 차이가 있을 때 승인을 요청합니다. 판정에 실패하면 Publish와 배포를 시작하지 않습니다. Frontend만 바뀌면 Publish를 생략할 수 있고, 둘 다 바뀌면 Publish가 성공해야 Frontend를 배포합니다. 새 endpoint가 필요한 frontend는 해당 `ecs_api_image_sha`를 apply한 뒤에 `demo-frontend`를 승인합니다.
 - **승인 게이트** — API image publish는 `demo-backend`, frontend 배포는 `demo-frontend` GitHub Environment의 승인이 필요합니다.
