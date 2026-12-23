@@ -82,6 +82,8 @@ class PaymentIdempotencyConflictException :
 
 class EmailAlreadyExistsException : ApplicationException(ApiErrorCode.EMAIL_ALREADY_EXISTS)
 
+class SignUpClosedException : ApplicationException(ApiErrorCode.SIGN_UP_CLOSED)
+
 class InvalidCredentialsException : ApplicationException(ApiErrorCode.INVALID_CREDENTIALS)
 
 class UserCreationFailedException : ApplicationException(ApiErrorCode.USER_CREATION_FAILED)
@@ -95,7 +97,23 @@ class TooManyRequestsException : ApplicationException(ApiErrorCode.TOO_MANY_REQU
 class PayloadTooLargeException : ApplicationException(ApiErrorCode.PAYLOAD_TOO_LARGE)
 
 /**
+ * The external identity is already linked to a user, or the user already has an
+ * identity at that issuer. A link is never replaced silently.
+ */
+class IdentityAlreadyLinkedException : ApplicationException(ApiErrorCode.IDENTITY_ALREADY_LINKED)
+
+/**
  * PAY.JP is draining: no new checkout starts. Nothing was reserved; orders already
  * open keep their payment-status, resume, cancel and refunds.
  */
 class NewPaymentsSuspendedException : ApplicationException(ApiErrorCode.NEW_PAYMENTS_SUSPENDED)
+
+/**
+ * A new checkout names a payment method of another provider than the one this API
+ * runs: a store built for PAY.JP against the mock, or the reverse. Refused before
+ * anything is reserved, so the same key can be sent again once the two agree.
+ */
+class PaymentMethodProviderMismatchException : ApplicationException(
+    ApiErrorCode.VALIDATION_FAILED,
+    "paymentMethodId does not belong to the configured payment provider"
+)

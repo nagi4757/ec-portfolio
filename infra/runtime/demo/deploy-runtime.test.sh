@@ -1121,11 +1121,22 @@ for gated_mode in ensure-image migration-guard assert-rollback-image; do
     [[ "$(printf '%s\n' "$publish_job" | sed -n "$((mode_line - 1))p")" == "        if: steps.scope.outputs.api_changed == 'true'" ]] ||
         fail "$gated_mode must run only when the API build context changed."
 done
+# #197: the pending marker of a completed manual migration release is cleared
+# whether or not the API changed (the push that pins the release changes
+# Terraform only), after the scope and before the guard that records a new one.
+clear_line="$(printf '%s\n' "$publish_job" | grep -n "run: infra/runtime/demo/publish-api-image.sh clear-pending\$" | cut -d: -f1)"
+[[ "$clear_line" =~ ^[0-9]+$ ]] || fail "build-and-push-api must clear the marker of a completed manual migration release."
+[[ "$(printf '%s\n' "$publish_job" | sed -n "$((clear_line - 1))p")" == "        if: steps.scope.outputs.pending_release == 'complete'" ]] ||
+    fail "clear-pending must run only for a completed manual migration release."
+for gated_mode in ensure-image migration-guard; do
+    mode_line="$(printf '%s\n' "$publish_job" | grep -n "run: infra/runtime/demo/publish-api-image.sh $gated_mode\$" | cut -d: -f1)"
+    ((scope_line < clear_line && clear_line < mode_line)) || fail "clear-pending must run after the scope and before $gated_mode."
+done
 
 # Every workflow, not only ci.yml. The publication modes are the only
 # publish-api-image.sh modes a job may run: record-desired, read-desired and
 # restore-desired are what deploy-api ran, and publish-api-image.test.sh shows
-# that the four allowed modes never write the desired image SHA. Nothing may
+# that the five allowed modes never write the desired image SHA. Nothing may
 # reach the host or write a parameter by itself either.
 all_workflow_contents=""
 for workflow in "$(dirname -- "$WORKFLOW_FILE")"/*.yml "$(dirname -- "$WORKFLOW_FILE")"/*.yaml; do
@@ -1136,7 +1147,7 @@ for workflow in "$(dirname -- "$WORKFLOW_FILE")"/*.yml "$(dirname -- "$WORKFLOW_
     while IFS= read -r publish_mode; do
         [[ -n "$publish_mode" ]] || continue
         case "$publish_mode" in
-            release-scope | ensure-image | migration-guard | assert-rollback-image) ;;
+            release-scope | clear-pending | ensure-image | migration-guard | assert-rollback-image) ;;
             *) fail "CI is build-only: $workflow_name must not run publish-api-image.sh $publish_mode." ;;
         esac
     done < <(grep -oE 'publish-api-image\.sh [a-z-]+' <<<"$workflow_contents" | sed 's/^publish-api-image\.sh //')

@@ -9,10 +9,11 @@ an apply.
 The seven Cognito resources of
 [#132](https://github.com/nagi4757/ec-portfolio/pull/132) were merged as code
 only and were never applied. Every plan of the Demo root from main would
-therefore create the user pool, which is on hold. The runtime fix of
-[#138](https://github.com/nagi4757/ec-portfolio/issues/138) has to be applied
-first, with a plan that changes only the two state machines, and `-target` is
-not used. Both files are therefore kept here until that apply has converged.
+therefore create the user pool, which is on hold, and `-target` is not used.
+The files were moved here so that the runtime fix of
+[#138](https://github.com/nagi4757/ec-portfolio/issues/138) could be applied
+first; that apply converged on 2026-12-10. They stay here until right before the
+user pool is created.
 
 - `cognito.tf` is the file from the Demo root, byte for byte (SHA-256
   `f4431ebf657b5b86ad9323c50bad3dfdd624c452feef7df4b312700bb1ca4669`).
@@ -29,13 +30,12 @@ not used. Both files are therefore kept here until that apply has converged.
 - ADR-002 and the IAM design in `infra/terraform/access` do not change.
 
 No Cognito resource exists in the Demo state, so moving the files out changes
-nothing in AWS. The Demo root has not been applied since #132 was merged, and
-the Apply role has no `CreateUserPool` grant: `ECPortfolioTerraformApplyCognito`
-is not attached.
+nothing in AWS. The IAM permissions for them were applied on 2026-12-10
+([Cognito rollout](../../../../docs/cognito-rollout.md)).
 
 ### Restoring
 
-After the #138 apply and its `No changes` convergence plan, revert the commit
+Right before the user pool is created, revert the commit
 that moved the files here (`git revert <merge commit>`). That moves both files
 back, `cognito.tf` as it was and the four outputs to the end of `outputs.tf`,
 and restores the test and the documentation. The Cognito apply then follows

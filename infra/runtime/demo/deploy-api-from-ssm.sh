@@ -48,8 +48,8 @@ readonly RUNTIME_DB_NAME_PARAMETER="/ec-portfolio/demo/runtime/db-name"
 readonly RUNTIME_DB_USERNAME_PARAMETER="/ec-portfolio/demo/runtime/db-username"
 readonly RUNTIME_CORS_PARAMETER="/ec-portfolio/demo/runtime/cors-allowed-origins"
 # PAY.JP test mode on the Demo (docs/payjp-demo-activation.md). Terraform creates
-# these parameters, and grants this host's role their ARNs, only while PAY.JP is
-# on; otherwise the role may not read them and the API keeps the mock provider.
+# these parameters, and grants this host's role their ARNs, by stage. A provider
+# this host may not read, or that is mock, keeps the API on the mock provider.
 readonly RUNTIME_PAYMENT_PROVIDER_PARAMETER="/ec-portfolio/demo/runtime/payment-provider"
 readonly RUNTIME_PAYJP_PUBLIC_KEY_PARAMETER="/ec-portfolio/demo/runtime/payjp-public-key"
 readonly RUNTIME_PAYJP_NEW_CHECKOUTS_PARAMETER="/ec-portfolio/demo/runtime/payjp-new-checkouts-enabled"
@@ -266,22 +266,29 @@ load_runtime_configuration() {
     load_payment_configuration
 }
 
-# The payment provider of this host. The provider parameter exists, and this
-# host's role may read it, only while PAY.JP is on for the Demo: then it must be
-# payjp, and the public key and the new-checkout switch are required. While it
-# is off, the read is refused (the role has no grant) or finds nothing, and the
-# API keeps the mock provider, as before. Any other failure stops the run.
+# The payment provider of this host. payjp: the public key and the new-checkout
+# switch are required. mock, or no provider parameter this host may read (the
+# read is refused or finds nothing): the API keeps the mock provider, and
+# deploy-api.sh gets the same empty value either way. Any other value and any
+# other failure stop the run.
 load_payment_configuration() {
     payjp_public_key=""
     payjp_new_checkouts_enabled=""
 
     payment_provider="$(read_optional_parameter "$RUNTIME_PAYMENT_PROVIDER_PARAMETER")"
-    if [[ -z "$payment_provider" ]]; then
-        log "PAY.JP is not configured for the Demo; the API keeps the mock provider."
-        return 0
-    fi
-    [[ "$payment_provider" == "payjp" ]] ||
-        fail "$RUNTIME_PAYMENT_PROVIDER_PARAMETER must be payjp when it exists."
+    case "$payment_provider" in
+        payjp) ;;
+        mock)
+            payment_provider=""
+            log "The Demo uses the mock payment provider."
+            return 0
+            ;;
+        "")
+            log "PAY.JP is not configured for the Demo; the API keeps the mock provider."
+            return 0
+            ;;
+        *) fail "$RUNTIME_PAYMENT_PROVIDER_PARAMETER must be mock or payjp when it exists." ;;
+    esac
     payjp_public_key="$(read_required_parameter "$RUNTIME_PAYJP_PUBLIC_KEY_PARAMETER")"
     payjp_new_checkouts_enabled="$(read_required_parameter "$RUNTIME_PAYJP_NEW_CHECKOUTS_PARAMETER")"
     validate_value "The PAY.JP public key" "$PAYJP_PUBLIC_KEY_PATTERN" "$payjp_public_key"

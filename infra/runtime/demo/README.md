@@ -101,8 +101,9 @@ PAY.JP を使う時だけ、次の 3 つも渡します。`deploy-api-from-ssm.s
 | `PAYJP_NEW_CHECKOUTS_ENABLED` | `true` または `false`（drain）。`payjp` の時だけ必須 |
 
 - `/ec-portfolio/demo/runtime/payment-provider` が存在しない（`ParameterNotFound`）、または host role に読む権限がない（`AccessDeniedException`）時は、PAY.JP は設定されていないものとして mock provider のまま deploy します（log: `PAY.JP is not configured for the Demo; the API keeps the mock provider.`）。それ以外の読み取り失敗（throttling など）は fail-closed で deploy しません。
+- 値が `mock` の時も mock provider のまま deploy します（log: `The Demo uses the mock payment provider.`）。`deploy-api.sh` に渡す値は、設定されていない時と同じ空です。`mock` と `payjp` 以外の値では deploy しません。
 - 値が `payjp` の時は、public key と switch の 2 つが必須で、形式（`pk_test_`、`true|false`）が違えば deploy しません。live key は受け付けません。
-- 起動中の standby は container の再起動まで以前の設定のままです。drain や戻しの後は、container の開始時刻と parameter の `LastModifiedDate` で反映を確認します。
+- standby の API container は、作成時の設定を持ち続けます。container の再起動や、同じ image での boot では runtime parameter を読み直しません。収束の判定が image だけを比べるためです（#196、PAY.JP の有効化前に修正）。drain や戻しの後は、container の作成時刻と parameter の `LastModifiedDate` で反映を確認します。
 
 ## Secret boundary
 
@@ -264,11 +265,28 @@ gh api "repos/{owner}/{repo}/actions/runs/$RUN_ID/pending_deployments" --jq '.[]
 
 対象 SHA、承認待ちの Environment、必須 CI の成功、Publish・配信で AWS 認証以降のステップが未実行であることを確認します。対象 run のキャンセルが承認された場合に限り、その run をキャンセルします。終了後にジョブの conclusion、承認待ち 0 件、後続 run の状態を確認します。後続 run の承認は個別に判断します。
 
+#### 古い承認待ちの自動キャンセル（#119）
+
+承認待ちの job は、承認・却下・キャンセル・30 日の timeout まで concurrency のスロット（`demo-backend-publish` / `demo-frontend-deploy`）を保持し、後続の run の保護された job はその後ろで `pending` になります。main が進んだ後の古い run は、承認しても各 job の最初のステップ（stale な run の拒否）で AWS 認証の前に失敗します。また、release scope の基準は直近の成功記録で、キャンセルした run は基準を進めないため、古い run の差分は新しい run の判定に含まれます。
+
+そこで CI の `Supersede waiting releases` job（`infra/runtime/demo/ci-supersede-waiting-releases.sh`）が、main への push のたびに、その run の保護された job が並ぶ直前（`release-scope`、`backend`、`frontend`、`docker` の完了後。失敗した場合も実行）に、次の条件をすべて満たす古い run だけをキャンセルします。
+
+- この job を実行している run の commit が、現在の remote `main` の HEAD である（自身が stale な run は何もしない）
+- 対象は未完了の main の push run で、その commit はこの run の commit の祖先（同じ commit、祖先でない commit、checkout にない commit は対象外）
+- Environment の承認待ち（`pending_deployments`）があり、そのすべてが既知の Environment（`demo-backend` は Publish、`demo-frontend` は Frontend 配信）の承認待ちである。それ以外の Environment があれば対象外
+- run の job 一覧が完全で（`total_count` と件数が一致）空でなく、承認待ちの Environment ごとに、その保護された job がちょうど 1 つ、`waiting` でステップ未開始の状態で含まれている。保護された job が見つからない、重複している、別の状態である場合は対象外
+- 保護された job（Publish・Frontend 配信）が実行中でなく、ステップを 1 つも開始していない。完了済みの job はキャンセルの影響を受けません
+
+実行中の Publish・配信はキャンセルしません。条件を確認できない run は残します。読み取りに失敗した場合や応答の形が想定と違う場合は、それ以上キャンセルせずに job が失敗します。キャンセルした run と残した run は理由とともに job summary に表示されます。この job は Environment、AWS 認証、release のスロットを使わず、権限は `actions: write` と `contents: read` だけです。
+
+判定の時点: この job は run の開始時ではなく、保護された job が並ぶ直前に 1 回だけ判定します。数分前に push された古い run は、新しい run の開始時にはまだテスト中のことが多く、後から承認待ちになるためです。この時点より前にスロットを取った古い run は承認待ちになっているので対象になります。この時点より後に並んだ古い run は新しい run の job の後ろに並ぶため、新しい run を止めません。その run は次の main push の判定で対象になるか、上の手順で確認し、承認を得てキャンセルします。
+
 ### release scope と runtime 導入の順序（Phase 6C-5c M1）
 
 `main`へのpushは、変更した範囲だけをリリースします。
 
-- `build-and-push-api`は`publish-api-image.sh release-scope`で`api_changed`、`api_converge`、`runtime_pending`を判定します。`apps/api`が変わらないpushでは、imageを公開しません。CI build-only 以降、job が使うのは`api_changed`だけです。
+- `build-and-push-api`は`publish-api-image.sh release-scope`で`api_changed`、`api_converge`、`runtime_pending`、`pending_release`を判定します。`apps/api`が変わらないpushでは、imageを公開しません。CI build-only 以降、job が使うのは`api_changed`と`pending_release`だけです。
+- `pending-migration-image-sha`が`none`でないとき、`release-scope`は release commit の Terraform pin（`ecs_api_image_sha`）、desired、last known good がすべてその SHA の場合だけ`pending_release=complete`とし、それ以外は何も公開・記録せずに job を止めます（進行中の手動 migration release の記録を上書きしません）。`complete`のときは`api_changed`に関係なく`clear-pending`が、同じ判定を読み直し、その image が ECR にあることを確認してから記録を`none`に戻し、読み返して確認します。image pin の PR は Terraform だけを変えるため、`api_changed`は`false`になります（#197）。
 - CI は desired image SHA を記録せず、host へ runtime を導入しません（Phase 6C-5c D3）。以前は`deploy-api`が、runtime を`deploy-runtime.sh install-runtime`で導入してから desired を記録し、失敗時は`restore-desired`で戻していました。
 
 hostへのruntime導入（`install-runtime`、runtimeのみのrelease、deploy commandのinstaller）は、すべて上記のlockの下で行い、次の順序を守ります。
@@ -952,6 +970,7 @@ AWS CLIのRegionがhostで設定されていない場合のみ、non-secretの`A
 - `Host`、`X-Forwarded-For`、`X-Forwarded-Proto`をupstreamへ渡す
 - `X-Origin-Verify`自体はSpring Bootへ転送しない
 - upstreamは常に`http://127.0.0.1:8080`
+- viewerごとの制限（#121）: CloudFrontが付けた`X-Forwarded-For`の最後のaddressをkeyに、全API pathで10 r/s（burst 40）と同時20、`/api/public/auth/login`と`/api/public/auth/signup`はさらに共有の10 r/min（burst 5）。超過は`429`（APIのerror形式、`TOO_MANY_REQUESTS`、`Retry-After: 10`）。headerのないrequest（hostのsmoke check）は数えない。Spot hostには2026-12-22に適用したruntime bundleで反映済み（launch template version 7から起動したhost）。On-Demand hostには`configure-origin.sh`の実行で反映し、これは未実施（反映までは制限なしで応答する。#187）。本番では2026-12-23 11:10に、Spot hostが応答する公開URLで設計どおりの`200`と`429`を確認した（同時20の上限はlocalのtestだけで確認）
 
 ### origin scriptsのhostへのverified install
 

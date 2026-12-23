@@ -21,7 +21,7 @@ describe('PAY.JP in the store', () => {
     it('is on in the Demo build with the demo switch and a test public key', () => {
         expect(payjpConfig({ VITE_PAYJP_DEMO_TEST_ENABLED: 'true', VITE_PAYJP_PUBLIC_KEY: TEST_PUBLIC_KEY }))
             .toEqual({ publicKey: TEST_PUBLIC_KEY })
-        // The repository variables unset: the workflow passes empty strings.
+        // Empty values, or a switch other than 'true', keep the mock payment.
         expect(payjpConfig({ VITE_PAYJP_DEMO_TEST_ENABLED: '', VITE_PAYJP_PUBLIC_KEY: '' })).toBeNull()
         expect(payjpConfig({ VITE_PAYJP_DEMO_TEST_ENABLED: 'true', VITE_PAYJP_PUBLIC_KEY: '' })).toBeNull()
         expect(payjpConfig({ VITE_PAYJP_DEMO_TEST_ENABLED: 'TRUE', VITE_PAYJP_PUBLIC_KEY: TEST_PUBLIC_KEY })).toBeNull()

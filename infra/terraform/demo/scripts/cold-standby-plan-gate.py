@@ -52,7 +52,15 @@ COMPUTED_UNKNOWN = ADDRESSES["PROVIDER_COMPUTED_UNKNOWN"]
 # P3-a creates the control plane inert whatever the source says: a schedule or
 # rule that the reviewed source itself switched on still fails the gate.
 INERT_TYPES = ("aws_scheduler_schedule", "aws_cloudwatch_event_rule")
+# The two capacities the runtime owns (Terraform ignores them after the create). The state keeps the value of the last
+# apply, so a plan made in the other runtime posture refreshes one or both of them (#161). With --runtime-posture, the
+# gate takes out only that drift, in the one direction the posture names; no other drift, field or value is accepted.
+RUNTIME_OWNED = {"aws_autoscaling_group.ecs_spot": "desired_capacity", "aws_ecs_service.api": "desired_count"}
+RUNTIME_POSTURES = {"day": (0, 1), "rest": (1, 0)}
 DEMO_PATH = "infra/terraform/demo"
+# The runtime directory the Demo root reads files from (locals.tf spot_runtime_source_directory): the Spot bundle
+# (runtime_artifacts.tf) and the measurement commands (ecs_measurement.tf). A plan depends on it as on the Demo root.
+RUNTIME_PATH = "infra/runtime/demo"
 # CloudFront takes a viewer certificate only from ACM in us-east-1 (#107), so the
 # Demo root has one more AWS provider configuration. PG0 accepts it only exactly
 # as Terraform writes it into the plan, and only for the two ACM resource blocks
@@ -260,6 +268,74 @@ P3C3_UNTIL = {"before": {":until": {"N": "{% $string($millis()+3600000) %}"}},
               "after": {":until": {"N": "{% $string(($at:=(($exists($coolDay.launchFailures.N) and $number($coolDay.launchFailures.N)>=3) or ($exists($coolDay.abandonCount.N) and $number($coolDay.abandonCount.N)>=2)) ? $coolDay.lastLaunchFailureAt.N : $coolDay.lastLaunchEventAt.N; ($exists($at) and $number($at)>0 ? $number($at) : $millis())+3600000)) %}"}}}
 P3C3_RESET = {"before": {"UpdateExpression": "SET cooldownUntil=:zero, launchCount=:zero, abandonCount=:zero, launchWindowStart=:now", "ExpressionAttributeValues": {":zero": {"N": "0"}, ":now": {"N": "{% $string($millis()) %}"}}},
               "after": {"UpdateExpression": "SET cooldownUntil=:zero, launchCount=:zero, abandonCount=:zero, launchWindowStart=:now, launchFailures=:zero, launchFailureTimes=:none, launchFailuresSince=:now, launchSuccesses=:zero", "ExpressionAttributeValues": {":zero": {"N": "0"}, ":none": {"S": ""}, ":now": {"N": "{% $string($millis()) %}"}}}}
+# #155 Stage 1: the Spot group draws from two instance types in its one subnet. The template stops requesting Spot
+# itself (a group with a MixedInstancesPolicy refuses one that does) and the group's launch_template block becomes a
+# MixedInstancesPolicy on the same template, all Spot. Both update in place on the state P3-c3 left; nothing else.
+# AWS provider 6.62.0 (internal/service/autoscaling/group.go) keeps the group's launch_template Optional + Computed, so
+# the plan carries the refreshed reference unchanged in after and only mixed_instances_policy changes; the update sends
+# LaunchTemplate only when launch_template changes, and the read after it clears launch_template when AWS returns none.
+SPOTMIX_TEMPLATE, SPOTMIX_GROUP, SPOTMIX_OUTPUT = P3A2_TEMPLATE, P3A2_GROUP, P3A2_OUTPUT
+# The template version the group runs today: P3-a2 made it (P3A2_VERSION + 1), and nothing has changed it since.
+SPOTMIX_VERSION = 5
+SPOTMIX_NAME = "ec-portfolio-demo-ecs-spot"
+SPOTMIX_MARKET = [{"market_type": "spot", "spot_options": []}]
+SPOTMIX_TYPES = ["t3a.medium", "t3.medium"]
+SPOTMIX_DISTRIBUTION = {"on_demand_base_capacity": 0, "on_demand_percentage_above_base_capacity": 0, "spot_allocation_strategy": "price-capacity-optimized"}
+SPOTMIX_POLICY = "/mixed_instances_policy/0/"
+SPOTMIX_SPEC = SPOTMIX_POLICY + "launch_template/0/launch_template_specification/0/"
+SPOTMIX_DIST = SPOTMIX_POLICY + "instances_distribution/0/"
+# Settings the source leaves to AWS. The version is always unknown in the plan (the template's next version); each of
+# the others is unknown, null (provider 6.62.0 plans the new nested block with them null, as the saved plan of
+# 2026-12-15 showed), or the one value AWS gives it for this source.
+SPOTMIX_UNKNOWN = SPOTMIX_SPEC + "version"
+SPOTMIX_COMPUTED = {SPOTMIX_DIST + "on_demand_allocation_strategy": "prioritized", SPOTMIX_DIST + "spot_instance_pools": 0,
+                    SPOTMIX_SPEC + "launch_template_name": SPOTMIX_NAME}
+# Optional settings the source does not set: the plan may show them as null, "" or [].
+SPOTMIX_EMPTY = (None, "", [])
+# The plan is made at rest, after day-close. The state P3-c3 left recorded the daytime posture, so the refresh sees the
+# night value of the two capacities the runtime owns: each may drift once, in that one field, from 1 to 0, and nothing
+# else. This mode alone takes them; the shared allow-list and every other mode are unchanged.
+SPOTMIX_SERVICE = "aws_ecs_service.api"
+SPOTMIX_NIGHT = {SPOTMIX_GROUP: "desired_capacity", SPOTMIX_SERVICE: "desired_count"}
+# #177: a new Spot runtime bundle (configure-origin.sh with the origin Nginx limits). Terraform rebuilds the archive the
+# template's loader pins from the reviewed runtime files, so the bundle object takes the new digest and a new S3 version,
+# the template a new loader and its next version, and the group that version: three updates in place on the state P3-c5
+# left, nothing else. The shapes are those of the real 6C-5c-2 bundle plan (2026-10-07, Terraform 1.16.0) on the group
+# #155 Stage 1 left; a first real plan that differs is a STOP, never a reason to widen this.
+BUNDLE_OBJECT = "aws_s3_object.spot_runtime_bundle"
+BUNDLE_TEMPLATE, BUNDLE_GROUP, BUNDLE_TEMPLATE_OUTPUT = SPOTMIX_TEMPLATE, SPOTMIX_GROUP, SPOTMIX_OUTPUT
+BUNDLE_VERSION_OUTPUT, BUNDLE_DIGEST_OUTPUT = "spot_runtime_bundle_version_id", "spot_runtime_bundle_sha256"
+BUNDLE_OUTPUTS = frozenset({BUNDLE_TEMPLATE_OUTPUT, BUNDLE_VERSION_OUTPUT, BUNDLE_DIGEST_OUTPUT})
+# The template version the group runs once #155 Stage 1 is applied: its apply made the one after SPOTMIX_VERSION.
+BUNDLE_TEMPLATE_VERSION = SPOTMIX_VERSION + 1
+BUNDLE_FIXED = {"key": "runtime/spot-runtime.tar.gz", "source": "./.terraform/ec-portfolio/spot-runtime.tar.gz", "content_type": "application/gzip"}
+# The lines of the loader (templates/ecs-spot-user-data.sh.tftpl) that pin the bundle object it fetches.
+BUNDLE_PINS = {"bucket": "readonly RUNTIME_BUCKET=", "key": "readonly RUNTIME_OBJECT_KEY=",
+               "version_id": "readonly RUNTIME_OBJECT_VERSION_ID=", "source_hash": "readonly RUNTIME_ARCHIVE_SHA256="}
+BUNDLE_SPEC = {"launch_template_id", "launch_template_name", "version"}
+# The measurement stack (ecs_measurement.tf) runs the production loader against its own cluster, group and hook, so its
+# template pins the same bundle object. With the stack on, the bundle also moves that template (a new loader, its next
+# version) and its group (a plain launch template reference, no MixedInstancesPolicy) to that version: 0 / 5 / 0, as the
+# first real #177 saved plan (2026-12-21) showed. The switch is the literal local of the reviewed source, and the state
+# must agree with it. Off, the shared root contract (EXISTING_ADDRESSES) still refuses the state before this mode reads
+# it: turning the stack off is its own reviewed change.
+BUNDLE_MEASURE_FILE, BUNDLE_MEASURE_SWITCH = "ecs_measurement.tf", "measurement_stack_enabled"
+BUNDLE_MEASURE_TEMPLATE = "aws_launch_template.ecs_spot_measurement[0]"
+BUNDLE_MEASURE_GROUP = "aws_autoscaling_group.ecs_spot_measurement[0]"
+BUNDLE_MEASURED = frozenset({BUNDLE_MEASURE_TEMPLATE, BUNDLE_MEASURE_GROUP})
+BUNDLE_MEASURE_NAME = "ec-portfolio-demo-ecs-spot-measure"
+# The measurement template's one version so far, and the group's min / desired / max between measurement runs.
+BUNDLE_MEASURE_VERSION = 1
+BUNDLE_MEASURE_SIZES = (0, 0, 1)
+# The template settings that are the measurement stack's own; every other one (AMI, instance type, network interface,
+# metadata options, credits, root volume) is the production template's.
+BUNDLE_MEASURE_OWN = frozenset({"arn", "description", "iam_instance_profile", "id", "instance_market_options", "latest_version", "name",
+                                "tag_specifications", "tags", "tags_all", "user_data"})
+# The loader lines the measurement stack points at its own cluster, group and hook; every other line, the bundle pins
+# and the empty Elastic IP allocation included, is the production loader's.
+BUNDLE_MEASURE_LINES = {"readonly ECS_CLUSTER_NAME_VALUE=": "ec-portfolio-demo-measure", "readonly AUTOSCALING_GROUP_NAME=": BUNDLE_MEASURE_NAME,
+                        "readonly LIFECYCLE_HOOK_NAME=": BUNDLE_MEASURE_NAME + "-launching"}
+
 # Cognito (Issue #120): the seven creates of the reviewed cognito.tf and its four outputs, on the converged runtime
 # state. The Apply role can create them only inside the reviewed create window of the Access root, so this mode is the
 # gate of that one saved plan. The contract below is every value the plan knows for each create, exactly, so a setting
@@ -322,8 +398,23 @@ USAGE = ("usage: cold-standby-plan-gate.sh p3a <saved.tfplan> <plan.json> <appro
          "       cold-standby-plan-gate.sh p3c1 <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>\n"
          "       cold-standby-plan-gate.sh p3c2 <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>\n"
          "       cold-standby-plan-gate.sh p3c3 <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>\n"
+         "       cold-standby-plan-gate.sh spot-mixed <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>\n"
+         "       cold-standby-plan-gate.sh p3c4 <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>\n"
+         "       cold-standby-plan-gate.sh p3c5 <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>\n"
+         "       cold-standby-plan-gate.sh spot-bundle <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>\n"
+         "       cold-standby-plan-gate.sh p3c6 <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>\n"
+         "       cold-standby-plan-gate.sh p3c7 <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>\n"
+         "       cold-standby-plan-gate.sh p3c9 <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>\n"
+         "       cold-standby-plan-gate.sh p3c8 <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>\n"
          "       cold-standby-plan-gate.sh cognito <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>\n"
-         "       cold-standby-plan-gate.sh verify <saved.tfplan> <saved-plan-sha256> <source-commit>")
+         "       cold-standby-plan-gate.sh api-release <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version> <pending-migration-image-sha>@<pending-version>\n"
+         "       cold-standby-plan-gate.sh api-converged <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version> <pending-migration-image-sha|none>@<pending-version>\n"
+         "       cold-standby-plan-gate.sh api-rollback <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version> <pending-migration-image-sha>@<pending-version>\n"
+         "       cold-standby-plan-gate.sh api-settle <saved-refresh-only.tfplan> <plan.json> <approved-account-sha256> <previous-image-sha> <desired-image-sha>@<desired-version> <last-known-good-image-sha>@<last-known-good-version> none@<pending-version>\n"
+         "       cold-standby-plan-gate.sh verify <saved.tfplan> <saved-plan-sha256> <source-commit>\n"
+         "Every mode but verify also takes --runtime-posture day|rest right after the mode: the posture the plan was made in.\n"
+         "It accepts the drift of the Spot group's desired_capacity and the API service's desired_count toward it (day 0 -> 1,\n"
+         "rest 1 -> 0) and nothing else; without it, every mode judges exactly as before.")
 
 
 class Rejected(Exception):
@@ -540,7 +631,7 @@ def drift_check(plan, first_refresh=None):
     prior = indexed(resources(plan.get("prior_state", {}).get("values", {}).get("root_module", {})), "PG4 prior")
     changes = indexed(plan.get("resource_changes", []), "PG4 changes")
     drifts = indexed(plan.get("resource_drift", []), "PG4 duplicate drift")
-    rules = {**ADDRESSES["MEASUREMENT_DRIFT_RULES"], **ADDRESSES["CUTOVER_DRIFT_RULES"], **first_refresh}
+    rules = {**ADDRESSES["MEASUREMENT_DRIFT_RULES"], **ADDRESSES["DATABASE_DRIFT_RULES"], **ADDRESSES["CUTOVER_DRIFT_RULES"], **first_refresh}
     for address, drift in drifts.items():
         check(address in first_refresh or (address in DRIFT and address not in NEW), "PG4 unexpected drift")
         change = drift.get("change", {})
@@ -559,7 +650,7 @@ def drift_check(plan, first_refresh=None):
         check(changed <= set(allowed), "PG4 unexpected drift fields")
         rule = rules.get(address)
         if not rule:
-            # Preserve the existing OD/RDS/EIP field boundary. New resources
+            # Preserve the existing OD/EIP field boundary. New resources
             # and every unlisted field remain rejected, including all IAM.
             continue
         if "null_to_empty" in rule:
@@ -592,6 +683,11 @@ def drift_check(plan, first_refresh=None):
                   after.get("permissions") == {} and after.get("name") == rule["empty_permissions_document"], "PG4 document permissions")
             config = indexed(plan.get("configuration", {}).get("root_module", {}).get("resources", []), "PG4 config")
             check("permissions" not in config.get(address, {}).get("expressions", {}), "PG4 configured document permissions")
+        elif "patch_upgrade" in rule:
+            # AWS raises the database's patch version by itself (auto_minor_version_upgrade, #213), or an operator does
+            # ahead of it. The other listed fields may drift with it or alone, as before.
+            field = rule["patch_upgrade"]
+            check(field not in changed or patch_raised(before[field], after[field], rule["family"]), "PG4 database patch upgrade")
         elif "policy_mirror" in rule:
             # A refreshed copy of a grant in the role or topic it is attached to: now the stored grant, and before it
             # exactly that grant without the statement P3-c0 added. Any other statement added, removed or changed fails.
@@ -634,6 +730,12 @@ def drift_check(plan, first_refresh=None):
             old_time = datetime.datetime.fromtimestamp(old, datetime.timezone.utc)
             check(old <= timestamp < new and new == candidate.timestamp() and old_time.minute == minute and old_time.second == 0 and
                   old_time.microsecond == 0 and (old_time.hour + 9) % 24 in hours, "PG4 backstop next occurrence")
+
+
+def patch_raised(old, new, family):
+    """Whether both versions are a patch of `family` ("10.11": 10.11.<number>) and the new patch is the higher number."""
+    patches = [re.fullmatch(re.escape(family) + r"\.(0|[1-9][0-9]*)", version) if isinstance(version, str) else None for version in (old, new)]
+    return all(patches) and int(patches[0][1]) < int(patches[1][1])
 
 
 def backstop_times(rule):
@@ -1520,6 +1622,31 @@ def validate_p3c1(plan, rendered, grants, read_back, ignores=None):
             "desired_image_sha": desired["value"], "desired_version": desired["version"],
             "scope": "saved-plan gate only; apply still requires separate approval"}
 
+# P3-c4 (#141) changes origin_guard alone, on the definition P3-c3 left: with the address held by no instance, the one
+# healthy Spot of the group is promoted in place of the prepare when PromotionPolicy accepts it. It adds these states, one
+# branch of Reconcile just before the prepare (to UnheldSpot) and one branch of StablePromotionPolicy, after the promote-od
+# recovery (to Release), and nothing else.
+P3C4_GUARD = P3C1_GUARD
+P3C4_READS = (("ReadUnheldReady", "{% 'ready#' & $target %}", "ready", "ReadUnheldRecord"),
+              ("ReadUnheldRecord", "{% 'instance#' & $target %}", "instanceRecord", "ReadUnheldPromotion"),
+              ("ReadUnheldPromotion", "promotion", "promotion", "UnheldSpotPolicy"))
+P3C4_ADDED = frozenset(read[0] for read in P3C4_READS) | {"UnheldSpot", "UnheldSpotPolicy", "RecoverUnheld"}
+P3C4_CHANGED = frozenset({"Reconcile", "StablePromotionPolicy"})
+P3C4_HEALTHY = "$group.Instances[LifecycleState='InService' and HealthStatus='Healthy']"
+P3C4_SPOT = "$instances[InstanceId=" + P3C4_HEALTHY + "[0].InstanceId][0]"
+P3C4_PICK = {"Type": "Pass", "Assign": {"target": "{% " + P3C4_HEALTHY + "[0].InstanceId %}"}, "Next": "ReadUnheldReady"}
+P3C4_RECOVER = {"Type": "Pass", "Assign": {"request": "{% $merge([$request, {'intent':'promote-spot','target':$target,'recovery':'unheld-spot'}]) %}",
+                                           "dispatch": "associate"}, "Next": "PromotionPolicy"}
+P3C4_STABLE_GUARD = {"Condition": "{% $request.recovery='unheld-spot' and $not($holder in ['', $target]) %}", "Next": "Release"}
+P3C4_WINDOW = ("($mode.scope.S='rehearsal' or ($number($fromMillis($millis(),'[F1]','+0900'))<=5 and $fromMillis($millis(),'[H01]:[m01]','+0900')>='07:00'"
+               " and $fromMillis($millis(),'[H01]:[m01]','+0900')<'21:40'))")
+
+
+def p3c4_eligible(profile):
+    """The new Reconcile branch, with the Spot instance profile the rendered source names."""
+    return ("{% $mode.state.S in ['spot-active','degraded'] and $holder='' and $count(" + P3C4_HEALTHY + ")=1 and " + P3C4_SPOT + ".State.Name='running'"
+            " and " + P3C4_SPOT + ".InstanceLifecycle='spot' and " + P3C4_SPOT + ".IamInstanceProfile.Arn='" + profile + "' and " + P3C4_WINDOW + " %}")
+
 
 def p3c2_reviewed(states):
     """What the gate reads in the new content itself: five reads with the usual bounded retry that fail closed, a
@@ -1719,6 +1846,1027 @@ def validate_p3c3(plan, rendered, grants, read_back, ignores=None):
             "scope": "saved-plan gate only; apply still requires separate approval"}
 
 
+def spotmix_leaf(values, path):
+    """The value at a "/a/0/b" path of the planned values, None when any step is missing."""
+    for step in path.strip("/").split("/"):
+        if isinstance(values, list) and step.isdigit() and int(step) < len(values):
+            values = values[int(step)]
+        elif isinstance(values, dict):
+            values = values.get(step)
+        else:
+            return None
+    return values
+
+
+def spotmix_template(managed, prior):
+    """The template: instance_market_options removed and the next version, nothing else."""
+    resource, change = managed[SPOTMIX_TEMPLATE], managed[SPOTMIX_TEMPLATE]["change"]
+    check(change.get("actions") == ["update"] and not change.get("importing") and not resource.get("previous_address"), "SPOTMIX template update in place")
+    before, after = change.get("before"), change.get("after")
+    check(isinstance(before, dict) and before == prior[SPOTMIX_TEMPLATE].get("values") and isinstance(after, dict), "SPOTMIX template not bound to refreshed state")
+    check(unknown_leaves(change.get("after_unknown")) == {"/latest_version"}, "SPOTMIX template unknown")
+    check(p3a2_changed_keys(before, after) == {"instance_market_options", "latest_version"}, "SPOTMIX template changed fields")
+    check(before.get("latest_version") == SPOTMIX_VERSION and after.get("latest_version") is None, "SPOTMIX template version")
+    check(before.get("instance_market_options") == SPOTMIX_MARKET and after.get("instance_market_options") in SPOTMIX_EMPTY, "SPOTMIX template market")
+    check(before.get("name") == SPOTMIX_NAME, "SPOTMIX template identity")
+
+
+def spotmix_group(managed, prior):
+    """The group: the reviewed MixedInstancesPolicy on the same template, nothing else. The refreshed launch_template
+    reference (version 5 of the template) stays in after exactly as it was: the provider keeps it computed and does not
+    send it. Every setting the policy has is read: two types in the source order, all Spot, no max price, no weights."""
+    resource, change = managed[SPOTMIX_GROUP], managed[SPOTMIX_GROUP]["change"]
+    check(change.get("actions") == ["update"] and not change.get("importing") and not resource.get("previous_address"), "SPOTMIX group update in place")
+    before, after = change.get("before"), change.get("after")
+    check(isinstance(before, dict) and before == prior[SPOTMIX_GROUP].get("values") and isinstance(after, dict), "SPOTMIX group not bound to refreshed state")
+    # At rest, and the update keeps it: the runtime owns the capacity, and this plan neither reads nor sets another.
+    check(before.get("desired_capacity") == 0 and after.get("desired_capacity") == 0, "SPOTMIX group desired")
+    check(p3a2_changed_keys(before, after) == {"mixed_instances_policy"}, "SPOTMIX group changed fields")
+    check((before.get("min_size"), before.get("max_size"), before.get("capacity_rebalance"), before.get("instance_refresh")) == (0, 2, False, []), "SPOTMIX group settings")
+    template = before.get("launch_template")
+    check(isinstance(template, list) and len(template) == 1 and isinstance(template[0], dict) and isinstance(template[0].get("id"), str) and template[0]["id"] != ""
+          and template[0] == {"id": template[0]["id"], "name": SPOTMIX_NAME, "version": str(SPOTMIX_VERSION)}
+          and before.get("mixed_instances_policy") in SPOTMIX_EMPTY and after.get("launch_template") == template, "SPOTMIX group template reference")
+    unknown = unknown_leaves(change.get("after_unknown"))
+    check(SPOTMIX_UNKNOWN in unknown and unknown - {SPOTMIX_UNKNOWN} <= set(SPOTMIX_COMPUTED), "SPOTMIX group unknown")
+    for path, value in SPOTMIX_COMPUTED.items():
+        check(path in unknown or spotmix_leaf(after, path) in (None, value), "SPOTMIX group computed " + path)
+    policy = after.get("mixed_instances_policy")
+    check(isinstance(policy, list) and len(policy) == 1 and isinstance(policy[0], dict) and set(policy[0]) == {"instances_distribution", "launch_template"}, "SPOTMIX policy shape")
+    distribution, launch = policy[0]["instances_distribution"], policy[0]["launch_template"]
+    check(isinstance(distribution, list) and len(distribution) == 1 and isinstance(distribution[0], dict)
+          and {key: distribution[0].get(key) for key in SPOTMIX_DISTRIBUTION} == SPOTMIX_DISTRIBUTION, "SPOTMIX distribution")
+    check(distribution[0].get("spot_max_price") in SPOTMIX_EMPTY and set(distribution[0]) <= set(SPOTMIX_DISTRIBUTION) | {"spot_max_price", "on_demand_allocation_strategy", "spot_instance_pools"},
+          "SPOTMIX distribution extras")
+    check(isinstance(launch, list) and len(launch) == 1 and isinstance(launch[0], dict) and set(launch[0]) == {"launch_template_specification", "override"}, "SPOTMIX launch shape")
+    specification = launch[0]["launch_template_specification"]
+    check(isinstance(specification, list) and len(specification) == 1 and isinstance(specification[0], dict)
+          and specification[0].get("launch_template_id") == template[0]["id"] and specification[0].get("version") is None
+          and set(specification[0]) <= {"launch_template_id", "launch_template_name", "version"}, "SPOTMIX template specification")
+    overrides = launch[0]["override"]
+    check(isinstance(overrides, list) and [entry.get("instance_type") if isinstance(entry, dict) else None for entry in overrides] == SPOTMIX_TYPES, "SPOTMIX instance types")
+    check(all(value in SPOTMIX_EMPTY for entry in overrides for key, value in entry.items() if key != "instance_type"), "SPOTMIX override extras")
+
+
+def spotmix_configuration(plan):
+    """The source the plan was made from: the group sets no top-level launch_template (the provider keeps the refreshed
+    one only because it is computed) and no launch configuration, and its one policy names the template by its id and
+    latest version."""
+    configuration = indexed(plan.get("configuration", {}).get("root_module", {}).get("resources", []), "SPOTMIX configuration")
+    expressions = configuration.get(SPOTMIX_GROUP, {}).get("expressions")
+    check(isinstance(expressions, dict) and "launch_template" not in expressions and "launch_configuration" not in expressions,
+          "SPOTMIX configuration launch_template")
+    policy = expressions.get("mixed_instances_policy")
+    launch = policy[0].get("launch_template") if isinstance(policy, list) and len(policy) == 1 and isinstance(policy[0], dict) else None
+    specification = launch[0].get("launch_template_specification") if isinstance(launch, list) and len(launch) == 1 and isinstance(launch[0], dict) else None
+    check(specification == [{"launch_template_id": {"references": [SPOTMIX_TEMPLATE + ".id", SPOTMIX_TEMPLATE]},
+                             "version": {"references": [SPOTMIX_TEMPLATE + ".latest_version", SPOTMIX_TEMPLATE]}}],
+          "SPOTMIX configuration template specification")
+
+
+def spotmix_night(plan, prior_managed):
+    """The plan without the runtime's night drift of the two capacities, once each drift is checked: one entry per
+    address, an update with no unknown, bound to the refreshed state, exactly that one field from 1 to 0. Then the
+    refreshed state at rest beyond the group: the API service DAEMON at 0, the On-Demand host and RDS stopped. Every
+    other drift is left in the plan for the shared check."""
+    drifts = plan.get("resource_drift", [])
+    night = [drift for drift in drifts if isinstance(drift, dict) and drift.get("address") in SPOTMIX_NIGHT] if isinstance(drifts, list) else []
+    for address, field in SPOTMIX_NIGHT.items():
+        entries = [drift for drift in night if drift.get("address") == address]
+        check(len(entries) <= 1, "SPOTMIX night drift duplicate")
+        for drift in entries:
+            change = drift.get("change", {})
+            before, after = change.get("before"), change.get("after")
+            check(change.get("actions") == ["update"] and not change.get("after_unknown") and not change.get("importing") and not drift.get("previous_address"),
+                  "SPOTMIX night drift action/unknown")
+            check(isinstance(before, dict) and isinstance(after, dict) and after == prior_managed[address].get("values"), "SPOTMIX night drift refreshed binding")
+            check({key for key in set(before) | set(after) if before.get(key) != after.get(key)} == {field} and (before.get(field), after.get(field)) == (1, 0),
+                  "SPOTMIX night drift " + field)
+    service = prior_managed[SPOTMIX_SERVICE].get("values", {})
+    check((service.get("scheduling_strategy"), service.get("desired_count")) == ("DAEMON", 0), "SPOTMIX at rest service")
+    check((prior_managed["aws_instance.demo"].get("values", {}).get("instance_state"), prior_managed["aws_db_instance.demo"].get("values", {}).get("status")) == ("stopped", "stopped"),
+          "SPOTMIX at rest hosts")
+    # Malformed drift is left to the shared check, which refuses it.
+    return {**plan, "resource_drift": [drift for drift in drifts if not any(drift is entry for entry in night)]} if night else plan
+
+
+def validate_spot_mixed(plan, rendered, grants, read_back, ignores=None):
+    """0 add / 2 change / 0 destroy on the state P3-c3 left (#155 Stage 1): the Spot template and group update in place
+    to the reviewed MixedInstancesPolicy. The template version output follows the template; every other resource and
+    output no-op. Made at rest: the runtime's night drift of the two capacities is checked and taken out here, and no other
+    drift beyond the allow-list except the desired image parameter written again with the same SHA."""
+    changes, managed, prior, prior_managed = cutover_common(plan, rendered, grants, "SPOTMIX")
+    actions = {address: value.get("change", {}).get("actions") for address, value in managed.items()}
+    changed = {address for address, action in actions.items() if action != ["no-op"]}
+    check(changed == {SPOTMIX_TEMPLATE, SPOTMIX_GROUP}, "SPOTMIX exact updates")
+    check(set(managed) == set(prior_managed), "SPOTMIX all prior resources represented")
+    for address, resource in prior_managed.items():
+        if address in changed:
+            continue
+        change = managed[address]["change"]
+        check(change.get("before") == change.get("after") == resource.get("values"), "SPOTMIX existing changed " + address)
+        check(not change.get("after_unknown") and not managed[address].get("previous_address") and not change.get("importing"), "SPOTMIX existing unknown/moved")
+    p3c_state(prior_managed, rendered, ignores, "SPOTMIX")
+    spotmix_template(managed, prior)
+    spotmix_group(managed, prior)
+    spotmix_configuration(plan)
+    planned_check(plan, managed, "SPOTMIX")
+    outputs = plan.get("output_changes")
+    version = outputs.get(SPOTMIX_OUTPUT) if isinstance(outputs, dict) else None
+    check(isinstance(version, dict) and version.get("actions") == ["update"] and version.get("before") == SPOTMIX_VERSION and version.get("after_unknown") is True, "SPOTMIX version output")
+    check(all(value.get("actions") == ["no-op"] and value.get("before") == value.get("after") and not value.get("after_unknown")
+              for name, value in outputs.items() if name != SPOTMIX_OUTPUT), "SPOTMIX output changed")
+    others = lambda values: {name: value for name, value in values.items() if name != SPOTMIX_OUTPUT}
+    planned_outputs = plan.get("planned_values", {}).get("outputs", {})
+    check(others(planned_outputs) == others(plan.get("prior_state", {}).get("values", {}).get("outputs", {})) and "value" not in planned_outputs.get(SPOTMIX_OUTPUT, {}),
+          "SPOTMIX output snapshot changed")
+    settled = p3c1_desired(spotmix_night(plan, prior_managed), prior_managed, read_back)
+    drift_check(settled)
+    desired = prior_managed[P3C1_DESIRED]["values"]
+    return {"result": "PASS", "mode": "spot-mixed", "creates": 0, "changes": len(changed), "destroys": 0,
+            "instance_types": SPOTMIX_TYPES, "spot_allocation_strategy": SPOTMIX_DISTRIBUTION["spot_allocation_strategy"],
+            "desired_image_sha": desired["value"], "desired_version": desired["version"],
+            "scope": "saved-plan gate only; apply still requires separate approval"}
+
+
+
+def p3c4_reviewed(states):
+    """What the gate reads in the new content itself: the pick of the one healthy Spot, three consistent reads with the
+    usual bounded retry that fail closed, a pre-lease policy that is PromotionPolicy itself and falls back to the prepare,
+    the promote-spot request marked as this recovery, and the two new branches in place."""
+    check(states["UnheldSpot"] == P3C4_PICK, "P3C4 pick")
+    for name, key, variable, nxt in P3C4_READS:
+        state = states[name]
+        check(state == {"Type": "Task", "Resource": "arn:aws:states:::dynamodb:getItem", "Arguments": {"TableName": states["ReadPromotion"]["Arguments"]["TableName"],
+                                                                                                    "Key": {"pk": {"S": key}}, "ConsistentRead": True},
+                        "Next": nxt, "Retry": P3C2_READ_RETRY, "Assign": {variable: "{% $exists($states.result.Item) ? $states.result.Item : {} %}"},
+                        "TimeoutSeconds": 60, "Catch": [{"ErrorEquals": ["States.ALL"], "Next": "Failure"}]}, "P3C4 added read " + name)
+    policy = states["UnheldSpotPolicy"]
+    check(policy == {"Type": "Choice", "Choices": [{"Condition": states["PromotionPolicy"]["Choices"][0]["Condition"], "Next": "RecoverUnheld"}],
+                     "Default": "BootstrapPrepare"}, "P3C4 policy")
+    check(states["RecoverUnheld"] == P3C4_RECOVER, "P3C4 recovery request")
+    reconcile = states["Reconcile"]["Choices"]
+    index = [choice.get("Next") for choice in reconcile].index("UnheldSpot")
+    profile = re.search(r"IamInstanceProfile\.Arn='([^']+)'", states["TargetPrecheck"]["Choices"][0]["Condition"])
+    check(profile is not None and reconcile[index] == {"Condition": p3c4_eligible(profile.group(1)), "Next": "UnheldSpot"}
+          and reconcile[index + 1].get("Next") == "BootstrapPrepare", "P3C4 reconcile branch")
+    stable = states["StablePromotionPolicy"]["Choices"]
+    check(len(stable) == 3 and stable[0].get("Next") == "AbortOdMode" and stable[1] == P3C4_STABLE_GUARD, "P3C4 stable branch")
+
+
+def p3c4_previous(definition):
+    """The definition the reviewed one replaces: without the new states and the two new branches."""
+    document = json.loads(json.dumps(definition))
+    states = document["States"]
+    for name in P3C4_ADDED:
+        del states[name]
+    states["Reconcile"]["Choices"] = [choice for choice in states["Reconcile"]["Choices"] if choice.get("Next") != "UnheldSpot"]
+    states["StablePromotionPolicy"]["Choices"] = [choice for choice in states["StablePromotionPolicy"]["Choices"] if choice != P3C4_STABLE_GUARD]
+    return document
+
+
+def validate_p3c4(plan, rendered, grants, read_back, ignores=None):
+    """0 add / 1 change / 0 destroy on the state P3-c3 left: origin_guard alone updates in place, definition only, from
+    exactly the definition P3-c3 applied to the reviewed source. Every other resource and output no-op, and no drift
+    beyond the allow-list except the desired image parameter written again with the same SHA it was read back with."""
+    changes, managed, prior, prior_managed = cutover_common(plan, rendered, grants, "P3C4", updating={P3C4_GUARD})
+    actions = {address: value.get("change", {}).get("actions") for address, value in managed.items()}
+    changed = {address for address, action in actions.items() if action != ["no-op"]}
+    check(changed == {P3C4_GUARD}, "P3C4 exact updates")
+    check(set(managed) == set(prior_managed), "P3C4 all prior resources represented")
+    for address, resource in prior_managed.items():
+        if address in changed:
+            continue
+        change = managed[address]["change"]
+        check(change.get("before") == change.get("after") == resource.get("values"), "P3C4 existing changed " + address)
+        check(not change.get("after_unknown") and not managed[address].get("previous_address") and not change.get("importing"), "P3C4 existing unknown/moved")
+    p3c_state(prior_managed, rendered, ignores, "P3C4")
+    before, after = p3a3_update(managed, prior, P3C4_GUARD, set())
+    check(p3a2_changed_keys(before, after) == {"definition"}, "P3C4 machine changed fields")
+    old, new = strict_json(before["definition"]), strict_json(after["definition"])
+    check(new == strict_json(rendered["resources"][P3C4_GUARD]["definition"]), "P3C4 machine reviewed definition")
+    old_states, new_states = p3c1_states(old, "before"), p3c1_states(new, "after")
+    check(set(new_states) - set(old_states) == P3C4_ADDED and set(old_states) <= set(new_states), "P3C4 added states")
+    check({name for name in old_states if old_states[name] != new_states[name]} == P3C4_CHANGED, "P3C4 changed states")
+    p3c4_reviewed(new_states)
+    check(p3c4_previous(new) == old, "P3C4 definition changes beyond the reviewed states")
+    cutover_tail(plan, managed, "P3C4")
+    settled = p3c1_desired(plan, prior_managed, read_back)
+    drift_check(settled)
+    desired = prior_managed[P3C1_DESIRED]["values"]
+    return {"result": "PASS", "mode": "p3c4", "creates": 0, "changes": len(changed), "destroys": 0,
+            "desired_image_sha": desired["value"], "desired_version": desired["version"],
+            "scope": "saved-plan gate only; apply still requires separate approval"}
+
+# P3-c5 (#124) changes origin_guard alone, on the definition P3-c4 left: a promote-od child skips WaitStable only when the
+# Spot holder has an interruption or terminating signal of the last 10 minutes and nothing else can change the outcome,
+# confirms that once under the lease, and otherwise waits as before. It adds five states, moves three edges and one
+# variable, and widens the associate retry to the deleted interface of that confirmed holder; nothing else.
+P3C5_GUARD = P3C1_GUARD
+P3C5_ADDED = frozenset({"StableSkipChoice", "SkipStable", "StableSkipConfirm", "StableSkipConfirmed", "StableSkipRevoked"})
+P3C5_CHANGED = frozenset({"Init", "Dispatch", "ReadHolderRecord", "ClassifyAssociateError"})
+P3C5_HOLDER_BEFORE = "($holder = '' or $instances[InstanceId=$holder][0].State.Name in ['shutting-down','terminated'])"
+P3C5_HOLDER_AFTER = ("(($holder = '' or $instances[InstanceId=$holder][0].State.Name in ['shutting-down','terminated'])"
+                     " or ($stableSkip = 'confirmed' and $holder in $group.Instances.InstanceId and $instances[InstanceId=$holder][0].InstanceLifecycle = 'spot'"
+                     " and ($exists($holderRecord.interruptionAt.N) or $exists($holderRecord.terminatingAt.N))))")
+# Each clause the skip needs, read in the condition itself with what bounds it on both sides (so no clause can be
+# extended in place): the child and its target, the Spot holder, a recent signal, the API stopped, and the On-Demand
+# host ready in this boot. The condition has no disjunction, so none of them can be bypassed.
+P3C5_SKIP_CLAUSES = ("{% $request.intent='promote-od' and $mode.state.S='failover-prep' and $target='",
+                     " and $holder!='' and $holder!='",
+                     " and $holder in $group.Instances.InstanceId and $instances[InstanceId=$holder][0].State.Name='running' and ",
+                     " and $instances[InstanceId=$holder][0].InstanceLifecycle='spot' and ",
+                     "; $signalAt>0 and $signalAt<=$millis() and $millis()-$signalAt<600000) and ",
+                     " and $service.DesiredCount=0 and $service.RunningCount=0 and $service.PendingCount=0 and ",
+                     " and $ready.sha.S=$liveSha and $ready.taskDefinition.S=$tdArn and $number($ready.validUntil.N)>$millis() and ",
+                     " and $number($ready.readyAt.N)>=$number($tickDay.odStartedAt.N) %}")
+
+
+def p3c5_mark(value, nxt):
+    return {"Type": "Pass", "Assign": {"stableSkip": value}, "Next": nxt}
+
+
+def p3c5_reviewed(states):
+    """What the gate reads in the new content itself: the skip condition with every clause, the same condition again under
+    the lease, the three marks and where each leads, the edges moved, and the retry clause bound to the confirmed skip."""
+    choice = states["StableSkipChoice"]
+    check(isinstance(choice.get("Choices"), list) and len(choice["Choices"]) == 1 and set(choice) == {"Type", "Choices", "Default"}
+          and choice["Type"] == "Choice" and choice["Default"] == "WaitStable" and choice["Choices"][0].get("Next") == "SkipStable", "P3C5 skip choice")
+    condition = choice["Choices"][0].get("Condition")
+    check(isinstance(condition, str) and condition.startswith(P3C5_SKIP_CLAUSES[0]) and condition.endswith(P3C5_SKIP_CLAUSES[-1])
+          and all(condition.count(clause) == 1 for clause in P3C5_SKIP_CLAUSES) and " or " not in condition, "P3C5 skip condition")
+    check(states["StableSkipConfirm"] == {"Type": "Choice", "Choices": [{"Condition": "{% $stableSkip!='pending' %}", "Next": "StablePromotionPolicy"},
+                                                                        {"Condition": condition, "Next": "StableSkipConfirmed"}],
+                                          "Default": "StableSkipRevoked"}, "P3C5 confirm")
+    check(states["SkipStable"] == p3c5_mark("pending", "ReReadTarget") and states["StableSkipConfirmed"] == p3c5_mark("confirmed", "StablePromotionPolicy")
+          and states["StableSkipRevoked"] == p3c5_mark("revoked", "WaitStable"), "P3C5 marks")
+    check(states["Dispatch"].get("Default") == "StableSkipChoice" and states["ReadHolderRecord"].get("Next") == "StableSkipConfirm"
+          and states["Init"]["Assign"].get("stableSkip") == "", "P3C5 edges")
+    check(states["ClassifyAssociateError"]["Choices"][0]["Condition"].count(P3C5_HOLDER_AFTER) == 1, "P3C5 associate retry")
+
+
+def p3c5_previous(definition):
+    """The definition the reviewed one replaces: without the five states, with the edges, the variable and the retry clause
+    as P3-c4 left them."""
+    document = json.loads(json.dumps(definition))
+    states = document["States"]
+    for name in P3C5_ADDED:
+        del states[name]
+    states["Dispatch"]["Default"] = "WaitStable"
+    states["ReadHolderRecord"]["Next"] = "StablePromotionPolicy"
+    del states["Init"]["Assign"]["stableSkip"]
+    choice = states["ClassifyAssociateError"]["Choices"][0]
+    choice["Condition"] = choice["Condition"].replace(P3C5_HOLDER_AFTER, P3C5_HOLDER_BEFORE)
+    return document
+
+
+def validate_p3c5(plan, rendered, grants, read_back, ignores=None):
+    """0 add / 1 change / 0 destroy on the state P3-c4 left: origin_guard alone updates in place, definition only, from
+    exactly the definition P3-c4 applied to the reviewed source. Every other resource and output no-op, and no drift
+    beyond the allow-list except the desired image parameter written again with the same SHA it was read back with."""
+    changes, managed, prior, prior_managed = cutover_common(plan, rendered, grants, "P3C5", updating={P3C5_GUARD})
+    actions = {address: value.get("change", {}).get("actions") for address, value in managed.items()}
+    changed = {address for address, action in actions.items() if action != ["no-op"]}
+    check(changed == {P3C5_GUARD}, "P3C5 exact updates")
+    check(set(managed) == set(prior_managed), "P3C5 all prior resources represented")
+    for address, resource in prior_managed.items():
+        if address in changed:
+            continue
+        change = managed[address]["change"]
+        check(change.get("before") == change.get("after") == resource.get("values"), "P3C5 existing changed " + address)
+        check(not change.get("after_unknown") and not managed[address].get("previous_address") and not change.get("importing"), "P3C5 existing unknown/moved")
+    p3c_state(prior_managed, rendered, ignores, "P3C5")
+    before, after = p3a3_update(managed, prior, P3C5_GUARD, set())
+    check(p3a2_changed_keys(before, after) == {"definition"}, "P3C5 machine changed fields")
+    old, new = strict_json(before["definition"]), strict_json(after["definition"])
+    check(new == strict_json(rendered["resources"][P3C5_GUARD]["definition"]), "P3C5 machine reviewed definition")
+    old_states, new_states = p3c1_states(old, "before"), p3c1_states(new, "after")
+    check(set(new_states) - set(old_states) == P3C5_ADDED and set(old_states) <= set(new_states), "P3C5 added states")
+    check({name for name in old_states if old_states[name] != new_states[name]} == P3C5_CHANGED, "P3C5 changed states")
+    p3c5_reviewed(new_states)
+    check(p3c5_previous(new) == old, "P3C5 definition changes beyond the reviewed states")
+    cutover_tail(plan, managed, "P3C5")
+    settled = p3c1_desired(plan, prior_managed, read_back)
+    drift_check(settled)
+    desired = prior_managed[P3C1_DESIRED]["values"]
+    return {"result": "PASS", "mode": "p3c5", "creates": 0, "changes": len(changed), "destroys": 0,
+            "desired_image_sha": desired["value"], "desired_version": desired["version"],
+            "scope": "saved-plan gate only; apply still requires separate approval"}
+
+
+def bundle_update(managed, prior, address, unknown):
+    """One of the three: an update in place, bound to the refreshed state, with exactly these unknown leaves."""
+    resource, change = managed[address], managed[address]["change"]
+    check(change.get("actions") == ["update"] and not change.get("importing") and not resource.get("previous_address"), "BUNDLE update in place " + address)
+    before, after = change.get("before"), change.get("after")
+    check(isinstance(before, dict) and before == prior[address].get("values") and isinstance(after, dict), "BUNDLE not bound to refreshed state " + address)
+    check(unknown_leaves(change.get("after_unknown")) == unknown, "BUNDLE unknown " + address)
+    return before, after
+
+
+def bundle_object(managed, prior):
+    """The bundle object: the new archive digest and a new S3 version, on the same bucket and key; nothing else."""
+    before, after = bundle_update(managed, prior, BUNDLE_OBJECT, {"/version_id"})
+    check(p3a2_changed_keys(before, after) == {"source_hash", "version_id"}, "BUNDLE object changed fields")
+    digests = (before.get("source_hash"), after.get("source_hash"))
+    check(all(isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) for value in digests), "BUNDLE object digest")
+    check(isinstance(before.get("version_id"), str) and before["version_id"] not in ("", "null"), "BUNDLE object version")
+    check({key: before.get(key) for key in BUNDLE_FIXED} == BUNDLE_FIXED and isinstance(before.get("bucket"), str) and before["bucket"] != "", "BUNDLE object identity")
+    return before, after
+
+
+def bundle_lines(user_data):
+    """A template's loader as lines, or None."""
+    try:
+        return base64.b64decode(user_data, validate=True).decode().split("\n")
+    except (ValueError, UnicodeDecodeError):
+        return None
+
+
+def bundle_loader(user_data, bundle):
+    """The loader the template runs today fetches exactly this bundle object: each pin line once, with its value. Returns
+    its lines."""
+    lines = bundle_lines(user_data)
+    check(lines is not None, "BUNDLE loader encoding")
+    for field, prefix in BUNDLE_PINS.items():
+        check([line for line in lines if line.startswith(prefix)] == [prefix + '"' + bundle[field] + '"'], "BUNDLE loader pin " + field)
+    return lines
+
+
+def bundle_template(managed, prior, bundle):
+    """The template: a new loader and its next version, nothing else. The loader it replaces pinned the bundle object
+    being replaced; the new one is unknown until the new S3 version exists."""
+    before, after = bundle_update(managed, prior, BUNDLE_TEMPLATE, {"/latest_version", "/user_data"})
+    check(p3a2_changed_keys(before, after) == {"latest_version", "user_data"}, "BUNDLE template changed fields")
+    check(before.get("latest_version") == BUNDLE_TEMPLATE_VERSION and before.get("name") == SPOTMIX_NAME and before.get("instance_market_options") in SPOTMIX_EMPTY
+          and isinstance(before.get("id"), str) and before["id"] != "" and isinstance(before.get("user_data"), str), "BUNDLE template identity")
+    bundle_loader(before["user_data"], bundle)
+    return before["id"]
+
+
+def bundle_policy(values):
+    """The group's MixedInstancesPolicy without the template version (a copy)."""
+    policy = json.loads(json.dumps(values["mixed_instances_policy"]))
+    spotmix_leaf({"mixed_instances_policy": policy}, SPOTMIX_SPEC).pop("version", None)
+    return policy
+
+
+def bundle_group(managed, prior, template):
+    """The group: the #155 Stage 1 MixedInstancesPolicy names the template's next version, nothing else changes. The
+    capacity the runtime owns stays as refreshed: this plan neither reads nor sets another."""
+    before, after = bundle_update(managed, prior, BUNDLE_GROUP, {SPOTMIX_UNKNOWN})
+    check(p3a2_changed_keys(before, after) == {"mixed_instances_policy"}, "BUNDLE group changed fields")
+    check(before.get("desired_capacity") in (0, 1), "BUNDLE group desired")
+    check((before.get("min_size"), before.get("max_size"), before.get("capacity_rebalance"), before.get("instance_refresh")) == (0, 2, False, [])
+          and before.get("launch_template") in SPOTMIX_EMPTY, "BUNDLE group settings")
+    distribution, overrides = spotmix_leaf(before, SPOTMIX_DIST), spotmix_leaf(before, SPOTMIX_POLICY + "launch_template/0/override")
+    check(isinstance(distribution, dict) and {key: distribution.get(key) for key in SPOTMIX_DISTRIBUTION} == SPOTMIX_DISTRIBUTION
+          and isinstance(overrides, list) and [entry.get("instance_type") if isinstance(entry, dict) else None for entry in overrides] == SPOTMIX_TYPES, "BUNDLE group policy")
+    old, new = spotmix_leaf(before, SPOTMIX_SPEC), spotmix_leaf(after, SPOTMIX_SPEC)
+    check(isinstance(old, dict) and old == {"launch_template_id": template, "launch_template_name": SPOTMIX_NAME, "version": str(BUNDLE_TEMPLATE_VERSION)},
+          "BUNDLE group template reference")
+    check(isinstance(new, dict) and new.get("version") is None and set(new) <= BUNDLE_SPEC, "BUNDLE group next version")
+    check(bundle_policy(before) == bundle_policy(after), "BUNDLE group policy beyond the version")
+
+
+def bundle_measurement_switch():
+    """The measurement switch of the reviewed source: the literal `true` or `false` it is written as, nothing else."""
+    _, blocks = exporter.body((exporter.DEMO / BUNDLE_MEASURE_FILE).read_text())
+    values = [contents[0][BUNDLE_MEASURE_SWITCH] for kind, labels, contents in blocks if kind == "locals" and BUNDLE_MEASURE_SWITCH in contents[0]]
+    check(values in (["true"], ["false"]), "BUNDLE measurement switch")
+    return values == ["true"]
+
+
+def bundle_measurement(managed, prior, production, bundle):
+    """With the stack on: the measurement template takes a new loader and its next version, nothing else. Its settings
+    are the production template's but its own, Spot by its own market options (the production template has none: its
+    group's MixedInstancesPolicy asks for Spot), and its loader is the production one, the same bundle pins and no
+    Elastic IP, but the cluster, group and hook lines. Its group names that version, nothing else, at the sizes the
+    measurement runs leave."""
+    before, after = bundle_update(managed, prior, BUNDLE_MEASURE_TEMPLATE, {"/latest_version", "/user_data"})
+    check(p3a2_changed_keys(before, after) == {"latest_version", "user_data"}, "BUNDLE measurement template changed fields")
+    check(before.get("latest_version") == before.get("default_version") == BUNDLE_MEASURE_VERSION and before.get("name") == BUNDLE_MEASURE_NAME
+          and before.get("instance_market_options") == SPOTMIX_MARKET and isinstance(before.get("iam_instance_profile"), list)
+          and [entry.get("name") if isinstance(entry, dict) else None for entry in before["iam_instance_profile"]] == [BUNDLE_MEASURE_NAME]
+          and isinstance(before.get("id"), str) and before["id"] not in ("", production["id"]) and isinstance(before.get("user_data"), str),
+          "BUNDLE measurement template identity")
+    check({key for key in set(before) | set(production) if before.get(key) != production.get(key)} <= BUNDLE_MEASURE_OWN,
+          "BUNDLE measurement template beyond its own settings")
+    # The production loader was checked by bundle_template before; here it is only the text to compare with.
+    lines, production_lines = bundle_loader(before["user_data"], bundle), bundle_lines(production["user_data"])
+    own, theirs = ({prefix: [line for line in text if line.startswith(prefix)] for prefix in BUNDLE_MEASURE_LINES} for text in (lines, production_lines))
+    check(own == {prefix: [prefix + '"' + value + '"'] for prefix, value in BUNDLE_MEASURE_LINES.items()}
+          and all(theirs[prefix] != own[prefix] for prefix in BUNDLE_MEASURE_LINES), "BUNDLE measurement loader target")
+    check(len(lines) == len(production_lines) and all(line == other or any(line.startswith(prefix) and other.startswith(prefix) for prefix in BUNDLE_MEASURE_LINES)
+                                                      for line, other in zip(lines, production_lines)), "BUNDLE measurement loader beyond its target")
+    check([line for line in lines if line.startswith(P3A2_ALLOCATION_LINE)] == [P3A2_ALLOCATION_LINE + '""'], "BUNDLE measurement loader Elastic IP")
+    group, planned = bundle_update(managed, prior, BUNDLE_MEASURE_GROUP, {"/launch_template/0/version"})
+    check(p3a2_changed_keys(group, planned) == {"launch_template"}, "BUNDLE measurement group changed fields")
+    check((group.get("min_size"), group.get("desired_capacity"), group.get("max_size")) == BUNDLE_MEASURE_SIZES and group.get("name") == BUNDLE_MEASURE_NAME
+          and (group.get("capacity_rebalance"), group.get("instance_refresh")) == (False, []) and group.get("mixed_instances_policy") in SPOTMIX_EMPTY,
+          "BUNDLE measurement group settings")
+    check(group.get("launch_template") == [{"id": before["id"], "name": BUNDLE_MEASURE_NAME, "version": str(BUNDLE_MEASURE_VERSION)}],
+          "BUNDLE measurement group template reference")
+    new = planned.get("launch_template")
+    check(isinstance(new, list) and len(new) == 1 and isinstance(new[0], dict) and new[0].get("version") is None
+          and {key: value for key, value in new[0].items() if key != "version"} == {"id": before["id"], "name": BUNDLE_MEASURE_NAME}, "BUNDLE measurement group next version")
+
+
+def bundle_outputs(plan, old, new):
+    """The template version and the bundle version follow their resources (unknown); the bundle digest is the new one,
+    known. Every other output no-op, and its planned value the prior one."""
+    outputs = plan.get("output_changes")
+    check(isinstance(outputs, dict) and BUNDLE_OUTPUTS <= set(outputs), "BUNDLE outputs")
+    template, version, digest = outputs[BUNDLE_TEMPLATE_OUTPUT], outputs[BUNDLE_VERSION_OUTPUT], outputs[BUNDLE_DIGEST_OUTPUT]
+    check(isinstance(template, dict) and template.get("actions") == ["update"] and template.get("before") == BUNDLE_TEMPLATE_VERSION
+          and template.get("after_unknown") is True, "BUNDLE template version output")
+    check(isinstance(version, dict) and version.get("actions") == ["update"] and version.get("before") == old["version_id"]
+          and version.get("after_unknown") is True, "BUNDLE version output")
+    check(isinstance(digest, dict) and digest.get("actions") == ["update"] and (digest.get("before"), digest.get("after")) == (old["source_hash"], new["source_hash"])
+          and digest.get("after_unknown") is False, "BUNDLE digest output")
+    check(all(isinstance(value, dict) and value.get("actions") == ["no-op"] and value.get("before") == value.get("after") and not value.get("after_unknown")
+              for name, value in outputs.items() if name not in BUNDLE_OUTPUTS), "BUNDLE output changed")
+    planned = plan.get("planned_values", {}).get("outputs", {})
+    others = lambda values: {name: value for name, value in values.items() if name not in BUNDLE_OUTPUTS}
+    check(others(planned) == others(plan.get("prior_state", {}).get("values", {}).get("outputs", {})), "BUNDLE output snapshot changed")
+    check(all(name in planned and "value" not in planned[name] for name in (BUNDLE_TEMPLATE_OUTPUT, BUNDLE_VERSION_OUTPUT))
+          and planned.get(BUNDLE_DIGEST_OUTPUT, {}).get("value") == new["source_hash"], "BUNDLE planned outputs")
+
+
+def validate_spot_bundle(plan, rendered, grants, read_back, ignores=None, measurement=None):
+    """0 add / 3 change / 0 destroy on the state P3-c5 left (#177): the Spot runtime bundle object, the template and the
+    group update in place to the rebuilt bundle; with the measurement stack on, 0 / 5 / 0: its template and group follow
+    the bundle too. `measurement` is the switch of the reviewed source unless a test gives it. Every definition is the
+    reviewed source; every other resource no-op; the three outputs that follow the bundle change, every other output
+    no-op. No drift beyond the allow-list except the desired image parameter written again with the same SHA; the group's
+    own capacity cannot drift (it is updated), so the plan is made in the posture the last apply recorded."""
+    changes, managed, prior, prior_managed = cutover_common(plan, rendered, grants, "BUNDLE")
+    measured = BUNDLE_MEASURED if (bundle_measurement_switch() if measurement is None else measurement) else frozenset()
+    check(BUNDLE_MEASURED & set(prior_managed) == measured, "BUNDLE measurement switch vs state")
+    actions = {address: value.get("change", {}).get("actions") for address, value in managed.items()}
+    changed = {address for address, action in actions.items() if action != ["no-op"]}
+    check(changed == {BUNDLE_OBJECT, BUNDLE_TEMPLATE, BUNDLE_GROUP} | measured, "BUNDLE exact updates")
+    check(set(managed) == set(prior_managed), "BUNDLE all prior resources represented")
+    for address, resource in prior_managed.items():
+        if address in changed:
+            continue
+        change = managed[address]["change"]
+        check(change.get("before") == change.get("after") == resource.get("values"), "BUNDLE existing changed " + address)
+        check(not change.get("after_unknown") and not managed[address].get("previous_address") and not change.get("importing"), "BUNDLE existing unknown/moved")
+    p3c_state(prior_managed, rendered, ignores, "BUNDLE")
+    old, new = bundle_object(managed, prior)
+    bundle_group(managed, prior, bundle_template(managed, prior, old))
+    if measured:
+        bundle_measurement(managed, prior, prior_managed[BUNDLE_TEMPLATE]["values"], old)
+    planned_check(plan, managed, "BUNDLE")
+    bundle_outputs(plan, old, new)
+    settled = p3c1_desired(plan, prior_managed, read_back)
+    drift_check(settled)
+    desired = prior_managed[P3C1_DESIRED]["values"]
+    return {"result": "PASS", "mode": "spot-bundle", "creates": 0, "changes": len(changed), "destroys": 0,
+            "bundle_sha256_before": old["source_hash"], "bundle_sha256_after": new["source_hash"], "template_version_before": BUNDLE_TEMPLATE_VERSION,
+            "measurement_template_version_before": BUNDLE_MEASURE_VERSION if measured else None,
+            "desired_image_sha": desired["value"], "desired_version": desired["version"],
+            "scope": "saved-plan gate only; apply still requires separate approval; the post-check compares the live bundle with bundle_sha256_after"}
+
+
+# #203 (N1, 2026-12-21): od_standby moved the mode to failover-prep on the holder's interruption notice it received itself,
+# while origin_guard's run for the same notice waited for the lease before it recorded the notice; for 21 s origin_guard
+# read failover-prep with no notice and missed PrepareOwnsFailover. On its own holder-loss event od_standby now records the
+# notice first (RecordHolderLoss), then moves the mode. od_standby alone changes, by that one state and the one PathChoice
+# branch to it, on the state the runtime bundle (#177, spot-bundle) left; the other four machines and every other resource
+# stay as that apply left them.
+P3C6_STANDBY = P3C1_STANDBY
+P3C6_ADDED = frozenset({"RecordHolderLoss"})
+P3C6_CHANGED = frozenset({"PathChoice"})
+# The branch: a prepare from an event, on exactly the holder-loss events PrepareGate prepares on (its test of an event,
+# unchanged by this change, read from it): a manual prepare, a rebalance recommendation or another host never records.
+P3C6_GATE_EVENT = " and ($request.trigger!='event' or "
+P3C6_BRANCH = "{% $path='prepare' and $request.trigger='event' and ("
+# The one write: the notice field of the event's kind on the holder's record, kept when one is already there.
+P3C6_SIGNAL = "{% $event.source='aws.ec2' ? 'interruptionAt' : 'terminatingAt' %}"
+P3C6_RECORD = {"Key": {"pk": {"S": "{% 'instance#' & $holder %}"}}, "UpdateExpression": "SET #signal = if_not_exists(#signal, :now)",
+               "ExpressionAttributeNames": {"#signal": P3C6_SIGNAL}, "ExpressionAttributeValues": {":now": {"N": "{% $string($millis()) %}"}}}
+# The state the runtime bundle left: each template at the version after the one spot-bundle replaced.
+P3C6_TEMPLATE_VERSION = BUNDLE_TEMPLATE_VERSION + 1
+P3C6_MEASURE_VERSION = BUNDLE_MEASURE_VERSION + 1
+
+
+def p3c6_loss_event(states):
+    """PrepareGate's test of an event (a state this change leaves as it was): the text after its `trigger!='event' or `."""
+    condition = states["PrepareGate"]["Choices"][0].get("Condition")
+    check(isinstance(condition, str) and condition.count(P3C6_GATE_EVENT) == 1 and condition.endswith(") %}"), "P3C6 prepare gate event")
+    return condition.split(P3C6_GATE_EVENT, 1)[1][:-len(") %}")]
+
+
+def p3c6_mode(update):
+    """FailoverMode's mode update read as a check: the same condition, names and values, without the state it sets."""
+    condition = {key: value for key, value in update.items() if key != "UpdateExpression"}
+    condition["ExpressionAttributeValues"] = {key: value for key, value in update["ExpressionAttributeValues"].items() if key not in (":newState", ":updated")}
+    return {"ConditionCheck": condition}
+
+
+def p3c6_lease(lease):
+    """FailoverMode's lease update (a copy) under this state's label."""
+    lease = json.loads(json.dumps(lease))
+    lease["Update"]["ExpressionAttributeValues"][":label"] = {"S": "RecordHolderLoss"}
+    return lease
+
+
+def p3c6_reviewed(states):
+    """What the gate reads in the new content itself: the one branch, on PrepareGate's own holder-loss events; the record
+    fenced as FailoverMode is (maintenance, the same mode condition, the lease) with its retry, a refusal to the peer check
+    and every other error to Failure, then FailoverMode; and its one write, the notice of the event's kind on the holder's
+    record, never overwritten."""
+    branches = [choice for choice in states["PathChoice"].get("Choices", []) if isinstance(choice, dict) and choice.get("Next") == "RecordHolderLoss"]
+    check(branches == [{"Condition": P3C6_BRANCH + p3c6_loss_event(states) + ") %}", "Next": "RecordHolderLoss"}], "P3C6 branch")
+    record, failover = states["RecordHolderLoss"], states["FailoverMode"]
+    check(set(record) == set(failover) - {"Assign"} and record["Next"] == "FailoverMode"
+          and all(record[key] == failover[key] for key in ("Type", "Comment", "Resource", "Retry", "Catch", "TimeoutSeconds")), "P3C6 record task")
+    items, fence = record["Arguments"].get("TransactItems"), failover["Arguments"]["TransactItems"]
+    check(set(record["Arguments"]) == {"TransactItems"} and isinstance(items, list) and len(items) == len(fence) + 1 == 4, "P3C6 record items")
+    check(items[0] == fence[0] and items[1] == p3c6_mode(fence[1]["Update"]) and items[2] == p3c6_lease(fence[2]), "P3C6 record fence")
+    check(items[3] == {"Update": {"TableName": fence[0]["ConditionCheck"]["TableName"], **P3C6_RECORD}}, "P3C6 record write")
+
+
+def p3c6_previous(definition):
+    """The definition the reviewed one replaces: without the record and its PathChoice branch."""
+    document = json.loads(json.dumps(definition))
+    states = document["States"]
+    del states["RecordHolderLoss"]
+    states["PathChoice"]["Choices"] = [choice for choice in states["PathChoice"]["Choices"] if choice.get("Next") != "RecordHolderLoss"]
+    return document
+
+
+def p3c6_bundle_state(prior_managed):
+    """The state the runtime bundle left: the production template at P3C6_TEMPLATE_VERSION, its group naming that version
+    and its loader pinning the stored bundle object; with the measurement stack on, the measurement template at
+    P3C6_MEASURE_VERSION, its group naming that version and its loader pinning the same object. Returns the object."""
+    bundle, template = prior_managed[BUNDLE_OBJECT].get("values", {}), prior_managed[BUNDLE_TEMPLATE].get("values", {})
+    check(template.get("latest_version") == P3C6_TEMPLATE_VERSION and isinstance(template.get("user_data"), str)
+          and spotmix_leaf(prior_managed[BUNDLE_GROUP].get("values", {}), SPOTMIX_SPEC + "version") == str(P3C6_TEMPLATE_VERSION), "P3C6 bundle template version")
+    bundle_loader(template["user_data"], bundle)
+    if bundle_measurement_switch():
+        measure = prior_managed[BUNDLE_MEASURE_TEMPLATE].get("values", {})
+        check(measure.get("latest_version") == P3C6_MEASURE_VERSION and isinstance(measure.get("user_data"), str)
+              and prior_managed[BUNDLE_MEASURE_GROUP].get("values", {}).get("launch_template")
+              == [{"id": measure.get("id"), "name": BUNDLE_MEASURE_NAME, "version": str(P3C6_MEASURE_VERSION)}], "P3C6 bundle measurement version")
+        bundle_loader(measure["user_data"], bundle)
+    return bundle
+
+
+def validate_p3c6(plan, rendered, grants, read_back, ignores=None):
+    """0 add / 1 change / 0 destroy on the state the runtime bundle left: od_standby alone updates in place, definition
+    only, from exactly the definition P3-c3 applied to the reviewed source. Every other resource and output no-op, and no
+    drift beyond the allow-list except the desired image parameter written again with the same SHA it was read back with."""
+    changes, managed, prior, prior_managed = cutover_common(plan, rendered, grants, "P3C6", updating={P3C6_STANDBY})
+    actions = {address: value.get("change", {}).get("actions") for address, value in managed.items()}
+    changed = {address for address, action in actions.items() if action != ["no-op"]}
+    check(changed == {P3C6_STANDBY}, "P3C6 exact updates")
+    check(set(managed) == set(prior_managed), "P3C6 all prior resources represented")
+    for address, resource in prior_managed.items():
+        if address in changed:
+            continue
+        change = managed[address]["change"]
+        check(change.get("before") == change.get("after") == resource.get("values"), "P3C6 existing changed " + address)
+        check(not change.get("after_unknown") and not managed[address].get("previous_address") and not change.get("importing"), "P3C6 existing unknown/moved")
+    p3c_state(prior_managed, rendered, ignores, "P3C6")
+    bundle = p3c6_bundle_state(prior_managed)
+    before, after = p3a3_update(managed, prior, P3C6_STANDBY, set())
+    check(p3a2_changed_keys(before, after) == {"definition"}, "P3C6 machine changed fields")
+    old, new = strict_json(before["definition"]), strict_json(after["definition"])
+    check(new == strict_json(rendered["resources"][P3C6_STANDBY]["definition"]), "P3C6 machine reviewed definition")
+    old_states, new_states = p3c1_states(old, "before"), p3c1_states(new, "after")
+    check(set(new_states) - set(old_states) == P3C6_ADDED and set(old_states) <= set(new_states), "P3C6 added states")
+    check({name for name in old_states if old_states[name] != new_states[name]} == P3C6_CHANGED, "P3C6 changed states")
+    p3c6_reviewed(new_states)
+    check(p3c6_previous(new) == old, "P3C6 definition changes beyond the reviewed states")
+    cutover_tail(plan, managed, "P3C6")
+    settled = p3c1_desired(plan, prior_managed, read_back)
+    drift_check(settled)
+    desired = prior_managed[P3C1_DESIRED]["values"]
+    return {"result": "PASS", "mode": "p3c6", "creates": 0, "changes": len(changed), "destroys": 0,
+            "bundle_sha256": bundle["source_hash"], "bundle_version_id": bundle["version_id"], "template_version": P3C6_TEMPLATE_VERSION,
+            "desired_image_sha": desired["value"], "desired_version": desired["version"],
+            "scope": "saved-plan gate only; apply still requires separate approval; bundle_sha256 and bundle_version_id are the ones the bundle apply recorded"}
+
+
+# #204 (2026-12-21): a guard-health prepare (od_standby's, on the Spot holder's second failed refresh) leaves no notice on the
+# holder. While the On-Demand host booted, origin_guard read failover-prep with that Spot still in the group and its ready#
+# from before the failures: RecoverObserved moved the mode back to spot-active and the promote-od child kept the Spot
+# (AbortOdMode). Each revert counted as a promotion, so a third prepare met the 30-minute limit and stayed in failover-prep
+# with the address on the failing Spot. origin_guard now reads instance#.healthFailures at the count od_standby prepares on
+# as the holder going away (Reconcile's branch to PrepareOwnsFailover) and as not recovered (StablePromotionPolicy's branch
+# to AbortOdMode). A run that read the mode after a prepare's FailoverMode and the day before its RecordStart still moved the
+# prepare back once its boot release freed the lease: under the lease origin_guard reads the mode and the day again and takes
+# the branch to PrepareOwnsFailover on them (StablePrepareChoice), ending with no write. Only a promote-spot reads them: the
+# intent is decided before the first read (StableIntentChoice), so a promote-od child and its #124 SkipStable path read
+# nothing more. origin_guard alone changes, by those two conditions, that state's Comment, ReadHolderReady's Next and the five
+# states it now leads through, on the state P3-c6 (#203) left: od_standby is the one P3-c6 applied, judged as an unchanged
+# machine, and every other resource stays as it was.
+P3C7_GUARD = P3C1_GUARD
+P3C7_CHANGED = frozenset({"Reconcile", "StablePromotionPolicy", "PrepareOwnsFailover", "ReadHolderReady"})
+P3C7_ADDED = frozenset({"StableIntentChoice", "ReadStableMode", "ReadStableDay", "StablePrepareChoice", "StablePrepareOwns"})
+P3C7_HEALTH = "($exists($holderRecord.healthFailures.N) and $number($holderRecord.healthFailures.N)>=2)"
+# The branch to PrepareOwnsFailover: the count beside the two notices it read before, inside the same parentheses.
+P3C7_NOTICE = "($exists($holderRecord.interruptionAt.N) or $exists($holderRecord.terminatingAt.N)"
+P3C7_LEAVING = (P3C7_NOTICE + ")", P3C7_NOTICE + " or " + P3C7_HEALTH + ")")
+# The branch to AbortOdMode: the count, negated, as its last clause.
+P3C7_RECOVERED = " and $not(" + P3C7_HEALTH + ") %}"
+P3C7_COMMENT = ("A prepare is replacing a Spot holder that is going away; ",
+                "A prepare is replacing a Spot holder that is going away or failed its refresh twice; ")
+# The re-read under the lease: a Choice before it sends a promote-spot alone there and every other intent on to
+# ReadHolderRecord; each read is ReadHolderRecord's own Task (Resource, Retry, Catch, timeout, consistent read) with another
+# key and variable; the choice after them is the branch to PrepareOwnsFailover on those variables.
+P3C7_READS = (("ReadStableMode", "mode", "stableMode", "ReadStableDay"),
+              ("ReadStableDay", "{% $dayKey %}", "stableDay", "StablePrepareChoice"))
+P3C7_ITEM = "{% $exists($states.result.Item) ? $states.result.Item : {} %}"
+P3C7_STABLE = (("$mode.state.S", "$stableMode.state.S"), ("$tickDay.", "$stableDay."))
+P3C7_STABLE_INTENT = {"Type": "Choice", "Choices": [{"Condition": "{% $request.intent='promote-spot' %}", "Next": "ReadStableMode"}],
+                      "Default": "ReadHolderRecord"}
+P3C7_STABLE_OWNS = {"Type": "Pass", "Comment": "A prepare that started after this run read the day is replacing the Spot holder, which is going "
+                    "away or failed its refresh twice; nothing is recovered to it. No write; the lease is released.", "Next": "Release"}
+
+
+def p3c7_branches(states, name, target):
+    """The choices of `name` that lead to `target`."""
+    return [choice for choice in states[name].get("Choices", []) if isinstance(choice, dict) and choice.get("Next") == target]
+
+
+def p3c7_reviewed(states):
+    """What the gate reads in the new content itself: the count once, beside the notices, in the one branch to
+    PrepareOwnsFailover; once, negated and joined by `and`, as the last clause of the one branch to AbortOdMode; and the
+    re-read under the lease: for a promote-spot alone, ReadHolderRecord's read of the mode and of the day, then that branch on
+    them, ending with no write."""
+    leaving = p3c7_branches(states, "Reconcile", "PrepareOwnsFailover")
+    check(len(leaving) == 1 and isinstance(leaving[0].get("Condition"), str) and leaving[0]["Condition"].count(P3C7_LEAVING[1]) == 1
+          and leaving[0]["Condition"].count(P3C7_HEALTH) == 1, "P3C7 owns failover")
+    recovered = p3c7_branches(states, "StablePromotionPolicy", "AbortOdMode")
+    check(len(recovered) == 1 and isinstance(recovered[0].get("Condition"), str) and recovered[0]["Condition"].endswith(P3C7_RECOVERED)
+          and recovered[0]["Condition"].count(P3C7_HEALTH) == 1, "P3C7 recovered")
+    holder = states["ReadHolderRecord"]
+    reads = []
+    for name, key, variable, after in P3C7_READS:
+        expected = json.loads(json.dumps(holder))
+        expected["Arguments"] = {**expected.get("Arguments", {}), "Key": {"pk": {"S": key}}}
+        expected["Assign"], expected["Next"] = {variable: P3C7_ITEM}, after
+        reads.append(states[name] == expected)
+    check(states["ReadHolderReady"].get("Next") == "StableIntentChoice" and states["StableIntentChoice"] == P3C7_STABLE_INTENT, "P3C7 stable intent")
+    check(all(reads), "P3C7 stable reads")
+    # The branch to PrepareOwnsFailover is pinned by the two checks above and the previous compare below; the choice is
+    # that branch on the variables read under the lease.
+    fresh = leaving[0]["Condition"][len("{% "):]
+    for old, new in P3C7_STABLE:
+        fresh = fresh.replace(old, new)
+    check(states["StablePrepareChoice"] == {"Type": "Choice", "Choices": [{"Condition": "{% " + fresh, "Next": "StablePrepareOwns"}],
+                                            "Default": "ReadHolderRecord"}, "P3C7 stable owns")
+    check(states["StablePrepareOwns"] == P3C7_STABLE_OWNS, "P3C7 stable released")
+
+
+def p3c7_previous(definition):
+    """The definition the reviewed one replaces: the two branches without the count, the Comment as P3-c5 applied it, and
+    no re-read under the lease."""
+    document = json.loads(json.dumps(definition))
+    states = document["States"]
+    leaving = p3c7_branches(states, "Reconcile", "PrepareOwnsFailover")[0]
+    leaving["Condition"] = leaving["Condition"].replace(P3C7_LEAVING[1], P3C7_LEAVING[0])
+    recovered = p3c7_branches(states, "StablePromotionPolicy", "AbortOdMode")[0]
+    recovered["Condition"] = recovered["Condition"].replace(P3C7_RECOVERED, " %}")
+    states["PrepareOwnsFailover"]["Comment"] = states["PrepareOwnsFailover"]["Comment"].replace(P3C7_COMMENT[1], P3C7_COMMENT[0])
+    for name in P3C7_ADDED:
+        del states[name]
+    states["ReadHolderReady"]["Next"] = "ReadHolderRecord"
+    return document
+
+
+def p3c7_definition(old, new):
+    """The definition change itself: the added states exactly, the changed ones exactly, their reviewed content, and nothing
+    else once the reviewed change is taken back."""
+    old_states, new_states = p3c1_states(old, "before"), p3c1_states(new, "after")
+    check(set(old_states) <= set(new_states) and set(new_states) - set(old_states) == P3C7_ADDED, "P3C7 added states")
+    check({name for name in old_states if old_states[name] != new_states[name]} == P3C7_CHANGED, "P3C7 changed states")
+    p3c7_reviewed(new_states)
+    check(p3c7_previous(new) == old, "P3C7 definition changes beyond the reviewed states")
+
+
+def validate_p3c7(plan, rendered, grants, read_back, ignores=None):
+    """0 add / 1 change / 0 destroy on the state P3-c6 left: origin_guard alone updates in place, definition only, from
+    exactly the definition P3-c5 applied (kept by the runtime bundle and P3-c6) to the reviewed source. od_standby must be
+    the one P3-c6 applied. Every other resource and output no-op, and no drift beyond the allow-list except the desired
+    image parameter written again with the same SHA it was read back with."""
+    changes, managed, prior, prior_managed = cutover_common(plan, rendered, grants, "P3C7", updating={P3C7_GUARD})
+    actions = {address: value.get("change", {}).get("actions") for address, value in managed.items()}
+    changed = {address for address, action in actions.items() if action != ["no-op"]}
+    check(changed == {P3C7_GUARD}, "P3C7 exact updates")
+    check(set(managed) == set(prior_managed), "P3C7 all prior resources represented")
+    for address, resource in prior_managed.items():
+        if address in changed:
+            continue
+        change = managed[address]["change"]
+        check(change.get("before") == change.get("after") == resource.get("values"), "P3C7 existing changed " + address)
+        check(not change.get("after_unknown") and not managed[address].get("previous_address") and not change.get("importing"), "P3C7 existing unknown/moved")
+    p3c_state(prior_managed, rendered, ignores, "P3C7")
+    before, after = p3a3_update(managed, prior, P3C7_GUARD, set())
+    check(p3a2_changed_keys(before, after) == {"definition"}, "P3C7 machine changed fields")
+    old, new = strict_json(before["definition"]), strict_json(after["definition"])
+    check(new == strict_json(rendered["resources"][P3C7_GUARD]["definition"]), "P3C7 machine reviewed definition")
+    p3c7_definition(old, new)
+    cutover_tail(plan, managed, "P3C7")
+    settled = p3c1_desired(plan, prior_managed, read_back)
+    drift_check(settled)
+    desired = prior_managed[P3C1_DESIRED]["values"]
+    return {"result": "PASS", "mode": "p3c7", "creates": 0, "changes": len(changed), "destroys": 0,
+            "desired_image_sha": desired["value"], "desired_version": desired["version"],
+            "scope": "saved-plan gate only; apply still requires separate approval"}
+
+
+# P3-c9, on the state P3-c7 left and before P3-c8. An operator's planned prepare on a healthy Spot holder could be moved back
+# to spot-active by origin_guard after it spent a start of the day, whenever that Spot had a valid ready#: one a refresh
+# wrote after it had read spot-active (F1), or one that had not lapsed yet (F2). F1: the refresh's smoke and its proof are
+# fenced on spot-active, as its count (ResetHealthFailures) already was, and a refusal of the smoke's fence on the mode alone
+# takes the #152 reads, so a refresh under a holder-loss failover still ends refresh-superseded. F2: a prepare is accepted
+# only from an event, from one of the three child starts of the definitions, or from an operator who names the holder this
+# run reads; anything else ends in BadInput before the lease. An operator's prepare on a Spot reads the address again under
+# the lease and moves the mode in one transaction with that Spot's own ready# present and lapsed. od_standby alone changes,
+# definition only, by those states; every other machine is the one P3-c7 left, and every other resource stays as it was.
+P3C9_STANDBY = P3C1_STANDBY
+P3C9_ADDED = frozenset({"ClassifyRefreshFence", "ReadPlannedHolder", "PlannedHolderChoice", "PlannedFailoverMode"})
+P3C9_CHANGED = frozenset({"ActionChoice", "FenceRefreshSpotSmoke", "PathChoice", "RefreshSpotAttest"})
+P3C9_FENCED = ("FenceRefreshSpotSmoke", "RefreshSpotAttest")
+# The prepare input: an event, the three child starts by reason and scheduledTime, or an operator's four fields.
+P3C9_PREPARE = ("{% ($request.trigger='event' and ($not($exists($request.action))"
+                " or $request.action='prepare'))"
+                " or ($request.trigger='manual' and $request.action='prepare' and $not($exists($request.expectedHolder)) and (($request.reason='guard-signal' and $contains($request.scheduledTime, /^manual-arn:[^:]+:states:[^:]+:[^:]+:execution:[^:]+:[^:]+-Prepare$/))"
+                " or ($request.reason='health-failed-twice' and $contains($request.scheduledTime, /^manual-arn:[^:]+:states:[^:]+:[^:]+:execution:[^:]+:[^:]+-RequestHealthFailover$/))"
+                " or ($request.reason='open-missed' and $contains($request.scheduledTime, /^manual-arn:[^:]+:states:[^:]+:[^:]+:execution:[^:]+:[^:]+-OpenMissed$/))))"
+                " or ($request.trigger='manual' and $request.action='prepare' and $count($keys($request))=4 and $request.expectedHolder=($holder='' ? 'none' : $holder)) %}")
+P3C9_ACTIONS = ({"Condition": "{% $request.action='stop' %}", "Next": "BootstrapStop"}, {"Condition": "{% $request.action='supervise' %}", "Next": "Supervision"})
+P3C9_ACTION = {"Type": "Choice", "Choices": [*P3C9_ACTIONS, {"Condition": P3C9_PREPARE, "Next": "PrepareGate"}], "Default": "BadInput"}
+P3C9_ACTION_BEFORE = {"Type": "Choice", "Choices": [*P3C9_ACTIONS, {"Condition": "{% $not($exists($request.action)) or $request.action='prepare' %}",
+                                                                   "Next": "PrepareGate"}], "Default": "Failed"}
+P3C9_PLANNED = {"Condition": "{% $path='prepare' and $exists($request.expectedHolder) and $not($request.expectedHolder in ['none','<host>']) %}",
+                "Next": "ReadPlannedHolder"}
+# The On-Demand host, from PrepareGate's own test of it (a state this change leaves as it was).
+P3C9_HOST = re.compile(r"\$instances\[InstanceId='([^']+)'\]\[0\]\.State\.Name='stopped'")
+P3C9_HOLDER = {"Type": "Choice", "Choices": [{"Condition": "{% $plannedHolder=$request.expectedHolder %}", "Next": "PlannedFailoverMode"}],
+               "Default": "Failure"}
+P3C9_PROOF = {"Key": {"pk": {"S": "{% 'ready#' & $request.expectedHolder %}"}}, "ConditionExpression": "instanceId = :expected AND validUntil < :now",
+              "ExpressionAttributeValues": {":expected": {"S": "{% $request.expectedHolder %}"}, ":now": {"N": "{% $string($millis()) %}"}}}
+
+
+def p3c9_mode(states, name):
+    """The mode check of the transaction of `name`."""
+    items = states[name].get("Arguments", {}).get("TransactItems")
+    modes = [item for item in items or [] if isinstance(item, dict) and item.get("ConditionCheck", {}).get("Key") == {"pk": {"S": "mode"}}]
+    check(len(modes) == 1, "P3C9 mode check " + name)
+    return modes[0]["ConditionCheck"]
+
+
+def p3c9_planned(states):
+    """The PathChoice branches of an operator's prepare on a Spot."""
+    return [choice for choice in states["PathChoice"].get("Choices", []) if isinstance(choice, dict) and choice.get("Next") == "ReadPlannedHolder"]
+
+
+def p3c9_reviewed(states):
+    """What the gate reads in the new content itself. F1: both refresh writes have ResetHealthFailures' own mode check
+    (spot-active alone), and a refusal of the smoke's fence goes through a classifier that is P3-c2's for three items. F2:
+    the input choice; the one branch to the second address read (P3-c2's own read under another variable); the choice on it;
+    and FailoverMode's own Task under its label with one more check, the Spot's lapsed ready#."""
+    fence = p3c9_mode(states, "ResetHealthFailures")
+    check("#state IN (:s0)" in fence.get("ConditionExpression", "") and fence.get("ExpressionAttributeValues", {}).get(":s0") == {"S": "spot-active"}
+          and all(p3c9_mode(states, name) == fence for name in P3C9_FENCED), "P3C9 refresh fence")
+    caught = json.loads(json.dumps(states[P3C2_RECORD]["Catch"]))
+    caught[0]["Next"] = "ClassifyRefreshFence"
+    check(states["FenceRefreshSpotSmoke"].get("Catch") == caught, "P3C9 refresh fence catch")
+    classified = P3C2_CLASSIFIED.replace("[None, ConditionalCheckFailed, None, None\\]", "[None, ConditionalCheckFailed, None\\]")
+    check(states["ClassifyRefreshFence"] == {"Type": "Choice", "Choices": [{"Condition": classified, "Next": "ReadSupersedeMode"}], "Default": "Failure"},
+          "P3C9 refresh fence classified")
+    check(states["ActionChoice"] == P3C9_ACTION, "P3C9 prepare input")
+    host = P3C9_HOST.findall(states["PrepareGate"]["Choices"][0].get("Condition", ""))
+    check(len(host) == 1 and p3c9_planned(states) == [{**P3C9_PLANNED, "Condition": P3C9_PLANNED["Condition"].replace("<host>", host[0])}], "P3C9 planned branch")
+    read = json.loads(json.dumps(states["ReadSupersedeAddress"]))
+    read["Assign"], read["Next"] = {"plannedHolder": read["Assign"]["supersedeHolder"]}, "PlannedHolderChoice"
+    check(states["ReadPlannedHolder"] == read and states["PlannedHolderChoice"] == P3C9_HOLDER, "P3C9 planned holder")
+    failover = json.loads(json.dumps(states["FailoverMode"]))
+    items = failover["Arguments"]["TransactItems"]
+    items[2]["Update"]["ExpressionAttributeValues"][":label"] = {"S": "PlannedFailoverMode"}
+    items.append({"ConditionCheck": {"TableName": items[0]["ConditionCheck"]["TableName"], **P3C9_PROOF}})
+    check(states["PlannedFailoverMode"] == failover, "P3C9 planned failover")
+
+
+def p3c9_previous(definition):
+    """The definition the reviewed one replaces: the added states, the input choice and the branch taken back, and the two
+    refresh writes on every mode, as SuperviseOdAttestation still is, with the smoke's fence failing on any error."""
+    document = json.loads(json.dumps(definition))
+    states = document["States"]
+    every = p3c9_mode(states, "SuperviseOdAttestation")
+    for name in P3C9_FENCED:
+        fence = p3c9_mode(states, name)
+        fence.clear()
+        fence.update(json.loads(json.dumps(every)))
+    states["FenceRefreshSpotSmoke"]["Catch"] = states["FenceRefreshSpotSmoke"]["Catch"][1:]
+    states["ActionChoice"] = json.loads(json.dumps(P3C9_ACTION_BEFORE))
+    states["PathChoice"]["Choices"] = [choice for choice in states["PathChoice"]["Choices"] if choice.get("Next") != "ReadPlannedHolder"]
+    for name in P3C9_ADDED:
+        del states[name]
+    return document
+
+
+def p3c9_definition(old, new):
+    """The definition change itself: the added states exactly, the changed ones exactly, their reviewed content, and nothing
+    else once the reviewed change is taken back."""
+    old_states, new_states = p3c1_states(old, "before"), p3c1_states(new, "after")
+    check(set(new_states) - set(old_states) == P3C9_ADDED and set(old_states) <= set(new_states), "P3C9 added states")
+    check({name for name in old_states if old_states[name] != new_states[name]} == P3C9_CHANGED, "P3C9 changed states")
+    p3c9_reviewed(new_states)
+    check(p3c9_previous(new) == old, "P3C9 definition changes beyond the reviewed states")
+
+
+def validate_p3c9(plan, rendered, grants, read_back, ignores=None):
+    """0 add / 1 change / 0 destroy on the state P3-c7 left: od_standby alone updates in place, definition only, from exactly
+    the definition P3-c6 applied (kept by P3-c7) to the reviewed source. origin_guard must be the one P3-c7 applied. Every
+    other resource and output no-op, and no drift beyond the allow-list except the desired image parameter written again
+    with the same SHA it was read back with."""
+    changes, managed, prior, prior_managed = cutover_common(plan, rendered, grants, "P3C9", updating={P3C9_STANDBY})
+    actions = {address: value.get("change", {}).get("actions") for address, value in managed.items()}
+    changed = {address for address, action in actions.items() if action != ["no-op"]}
+    check(changed == {P3C9_STANDBY}, "P3C9 exact updates")
+    check(set(managed) == set(prior_managed), "P3C9 all prior resources represented")
+    for address, resource in prior_managed.items():
+        if address in changed:
+            continue
+        change = managed[address]["change"]
+        check(change.get("before") == change.get("after") == resource.get("values"), "P3C9 existing changed " + address)
+        check(not change.get("after_unknown") and not managed[address].get("previous_address") and not change.get("importing"), "P3C9 existing unknown/moved")
+    p3c_state(prior_managed, rendered, ignores, "P3C9")
+    before, after = p3a3_update(managed, prior, P3C9_STANDBY, set())
+    check(p3a2_changed_keys(before, after) == {"definition"}, "P3C9 machine changed fields")
+    old, new = strict_json(before["definition"]), strict_json(after["definition"])
+    check(new == strict_json(rendered["resources"][P3C9_STANDBY]["definition"]), "P3C9 machine reviewed definition")
+    p3c9_definition(old, new)
+    cutover_tail(plan, managed, "P3C9")
+    settled = p3c1_desired(plan, prior_managed, read_back)
+    drift_check(settled)
+    desired = prior_managed[P3C1_DESIRED]["values"]
+    return {"result": "PASS", "mode": "p3c9", "creates": 0, "changes": len(changed), "destroys": 0,
+            "desired_image_sha": desired["value"], "desired_version": desired["version"],
+            "scope": "saved-plan gate only; apply still requires separate approval"}
+
+
+# P3-c8, on the state P3-c9 left. Five changes of day_open and od_standby in one apply, because they change the same two
+# definitions. #205: every Spot attestation sets the holder's failed-refresh count back to 0 in the transaction that writes
+# its ready#. #214: a prepare that read the mode before another prepare moved it reads it again before it is refused, and
+# ends prepare-owned-by-peer on the conditions of the existing peer check; it never leads to a start. #213: day_open polls
+# again while the database is upgrading after its start. #220: a stop is accepted only from origin_guard's two child starts
+# or from an operator who names the holder this run reads, never the On-Demand host, and the address is read again under the
+# lease. #222: a requested stop reads the mode again under the lease and does not stop the host a failover or a failback uses;
+# the supervision's own stop keeps its path. The other three machines are the ones P3-c7 and P3-c9 left, and every other resource stays as it was.
+P3C8_OPEN, P3C8_STANDBY = 'aws_sfn_state_machine.runtime["day_open"]', P3C1_STANDBY
+P3C8_ADDED = {P3C8_OPEN: frozenset(), P3C8_STANDBY: frozenset({"ReadGateMode", "GatePeerChoice", "ReadStopMode", "StopModeChoice"})}
+P3C8_CHANGED = {P3C8_OPEN: frozenset({"AttestSpot", "RdsAvailable", "RefreshReadyAttest"}),
+                P3C8_STANDBY: frozenset({"ActionChoice", "AttestFailback", "PathChoice", "PlannedHolderChoice", "PrepareGate"})}
+P3C8_ATTESTED = {P3C8_OPEN: ("AttestSpot", "RefreshReadyAttest"), P3C8_STANDBY: ("AttestFailback",)}
+P3C8_PROVED = {"S": "{% 'ready#' & $target %}"}
+P3C8_RESET = {"Key": {"pk": {"S": "{% 'instance#' & $target %}"}}, "UpdateExpression": "SET healthFailures=:none", "ExpressionAttributeValues": {":none": {"N": "0"}}}
+P3C8_PENDING = ("['starting','stopped','configuring-enhanced-monitoring','backing-up']",
+                "['starting','stopped','configuring-enhanced-monitoring','backing-up','upgrading']")
+P3C8_POLLS = "{% $dbStatus in <pending> and $polls<40 and $millis()<$rdsWaitUntil %}"
+P3C8_PEER_MODES = ("$mode.state.S='failover-prep'", "$mode.state.S in ['spot-active','degraded']")
+P3C8_READ = (("$peerMode", "$gateMode"), ("$peerDay", "$day"))
+# The stop input: the two child starts of origin_guard by reason and scheduledTime, or an operator's four fields.
+P3C8_STOP = ("{% ($request.trigger='manual' and $request.action='stop' and $not($exists($request.expectedHolder)) and (($request.reason='guard-signal' and $contains($request.scheduledTime, /^manual-arn:[^:]+:states:[^:]+:[^:]+:execution:[^:]+:[^:]+-StopStray$/))"
+             " or ($request.reason='spot-recovered' and $contains($request.scheduledTime, /^manual-arn:[^:]+:states:[^:]+:[^:]+:execution:[^:]+:[^:]+-StopPreparedOd$/))))"
+             " or ($request.trigger='manual' and $request.action='stop' and $count($keys($request))=4 and $request.expectedHolder=($holder='' ? 'none' : $holder)"
+             " and $request.expectedHolder!='<host>') %}")
+# #222: the supervision's own stop goes on to its writes; a requested one, with the condition every stop had before, reads the
+# mode again: stopped where nothing uses the host, released while a failover or a failback does, an operator's stop refused then.
+P3C8_SUPERVISED, P3C8_REQUESTED = "{% $path='stop' and $request.action='supervise' %}", "{% $path='stop' %}"
+P3C8_IDLE, P3C8_BUSY = "$stopMode.state.S in ['off','spot-active','day-close','degraded']", "$stopMode.state.S in ['failover-prep','od-active','failback']"
+P3C8_STOP_MODES = {"Type": "Choice", "Choices": [{"Condition": "{% " + P3C8_IDLE + " and $not($exists($request.expectedHolder)) %}", "Next": "FenceStopOd"},
+                                                 {"Condition": "{% " + P3C8_IDLE + " %}", "Next": "ReadPlannedHolder"},
+                                                 {"Condition": "{% " + P3C8_BUSY + " and $not($exists($request.expectedHolder)) %}", "Next": "Release"}],
+                   "Default": "Failure"}
+# The second reads of the mode: ReadPeerMode under another variable, before another choice.
+P3C8_MODE_READS = {"ReadGateMode": ("gateMode", "GatePeerChoice"), "ReadStopMode": ("stopMode", "StopModeChoice")}
+P3C8_HOLDER = {"Type": "Choice", "Choices": [{"Condition": "{% $path='prepare' and $plannedHolder=$request.expectedHolder %}", "Next": "PlannedFailoverMode"},
+                                             {"Condition": "{% $path='stop' and ($plannedHolder='' ? 'none' : $plannedHolder)=$request.expectedHolder %}", "Next": "FenceStopOd"}],
+               "Default": "Failure"}
+
+
+def p3c8_host(states):
+    """The On-Demand host, from PrepareGate's own test of it (the branch to PreparePath, which this change leaves as it was)."""
+    host = [found for choice in p3c7_branches(states, "PrepareGate", "PreparePath") for found in P3C9_HOST.findall(choice.get("Condition", ""))]
+    check(len(host) == 1, "P3C8 host")
+    return host[0]
+
+
+def p3c8_open_reviewed(states):
+    """#213: the one branch of RdsAvailable that polls again names the five statuses inside the bounds it had."""
+    check(p3c7_branches(states, "RdsAvailable", "WaitRds") == [{"Condition": P3C8_POLLS.replace("<pending>", P3C8_PENDING[1]), "Next": "WaitRds"}], "P3C8 database statuses")
+
+
+def p3c8_standby_reviewed(states):
+    """#214: PrepareGate's last branch is its peer branch for a mode read before a prepare, the read is ReadPeerMode's under
+    another variable, and the choice on it is PeerPrepareChoice's with this run's own day, Failed otherwise. #220: the stop
+    input and the choice on the second address read. #222: the same read again before a requested stop, the choice on it, and
+    PathChoice's branches to a stop and to the address read, each once and the supervision's first."""
+    peer = p3c7_branches(states, "PrepareGate", "PrepareOwnedByPeer")
+    check(len(peer) == 1 and isinstance(peer[0].get("Condition"), str) and peer[0]["Condition"].count(P3C8_PEER_MODES[0]) == 1, "P3C8 peer branch")
+    check(states["PrepareGate"]["Choices"][-1] == {"Condition": peer[0]["Condition"].replace(*P3C8_PEER_MODES), "Next": "ReadGateMode"}
+          and states["PrepareGate"].get("Default") == "Failed", "P3C8 gate branch")
+    for name, (kept, follow) in P3C8_MODE_READS.items():
+        read = json.loads(json.dumps(states["ReadPeerMode"]))
+        read["Assign"], read["Next"] = {kept: read["Assign"]["peerMode"]}, follow
+        check(states[name] == read, "P3C8 mode read " + name)
+    condition = states["PeerPrepareChoice"]["Choices"][0]["Condition"]
+    for old, new in P3C8_READ:
+        condition = condition.replace(old, new)
+    check(states["GatePeerChoice"] == {"Type": "Choice", "Choices": [{"Condition": condition, "Next": "PrepareOwnedByPeer"}], "Default": "Failed"}, "P3C8 gate peer")
+    host = p3c8_host(states)
+    stop = {"Condition": P3C8_STOP.replace("<host>", host), "Next": "BootstrapStop"}
+    check(states["ActionChoice"] == {**P3C9_ACTION, "Choices": [stop, *P3C9_ACTION["Choices"][1:]]}, "P3C8 stop input")
+    paths = [{"Condition": P3C8_SUPERVISED, "Next": "FenceStopOd"}, {"Condition": P3C8_REQUESTED, "Next": "ReadStopMode"},
+             {**P3C9_PLANNED, "Condition": P3C9_PLANNED["Condition"].replace("<host>", host)}]
+    targets = {path["Next"] for path in paths}
+    check([choice for choice in states["PathChoice"]["Choices"] if choice.get("Next") in targets] == paths, "P3C8 stop paths")
+    check(states["StopModeChoice"] == P3C8_STOP_MODES, "P3C8 stop modes")
+    check(states["PlannedHolderChoice"] == P3C8_HOLDER, "P3C8 planned holder")
+
+
+def p3c8_reviewed(address, states):
+    """What the gate reads in the new content itself. #205: each Spot attestation is the proof of $target and, last, the
+    reset of that instance's count, in the same table; then what each machine alone changes."""
+    for name in P3C8_ATTESTED[address]:
+        items = states[name].get("Arguments", {}).get("TransactItems")
+        check(isinstance(items, list) and len(items) == 5 and items[3].get("Put", {}).get("Item", {}).get("pk") == P3C8_PROVED
+              and items[4] == {"Update": {"TableName": items[3]["Put"].get("TableName"), **P3C8_RESET}}, "P3C8 count reset " + name)
+    (p3c8_open_reviewed if address == P3C8_OPEN else p3c8_standby_reviewed)(states)
+
+
+def p3c8_previous(address, definition):
+    """The definition the reviewed one replaces, as P3-c9 left it (day_open as it was before P3-c1, which no step since has changed): the resets, the fifth
+    status, the added states and the branches to them, the stop input, the condition of every stop and the choice taken back."""
+    document = json.loads(json.dumps(definition))
+    states = document["States"]
+    for name in P3C8_ATTESTED[address]:
+        states[name]["Arguments"]["TransactItems"].pop()
+    if address == P3C8_OPEN:
+        polls = p3c7_branches(states, "RdsAvailable", "WaitRds")[0]
+        polls["Condition"] = polls["Condition"].replace(P3C8_PENDING[1], P3C8_PENDING[0])
+        return document
+    states["PrepareGate"]["Choices"].pop()
+    states["ActionChoice"] = json.loads(json.dumps(P3C9_ACTION))
+    p3c7_branches(states, "PathChoice", "FenceStopOd")[0]["Condition"] = P3C8_REQUESTED
+    states["PathChoice"]["Choices"].remove(p3c7_branches(states, "PathChoice", "ReadStopMode")[0])
+    states["PlannedHolderChoice"] = json.loads(json.dumps(P3C9_HOLDER))
+    for name in P3C8_ADDED[address]:
+        del states[name]
+    return document
+
+
+def p3c8_definition(address, old, new):
+    """The change of one definition: the added states exactly, the changed ones exactly, their reviewed content, and nothing
+    else once the reviewed change is taken back."""
+    old_states, new_states = p3c1_states(old, "before"), p3c1_states(new, "after")
+    check(set(new_states) - set(old_states) == P3C8_ADDED[address] and set(old_states) <= set(new_states), "P3C8 added states " + address)
+    check({name for name in old_states if old_states[name] != new_states[name]} == P3C8_CHANGED[address], "P3C8 changed states " + address)
+    p3c8_reviewed(address, new_states)
+    check(p3c8_previous(address, new) == old, "P3C8 definition changes beyond the reviewed states " + address)
+
+
+def validate_p3c8(plan, rendered, grants, read_back, ignores=None):
+    """0 add / 2 change / 0 destroy on the state P3-c9 left: day_open and od_standby alone update in place, definition only,
+    each from exactly the definition P3-c9 left to the reviewed source. The other three machines must be the reviewed ones
+    already. Every other resource and output no-op, and no drift beyond the allow-list except the desired image parameter
+    written again with the same SHA it was read back with."""
+    machines = set(P3C8_CHANGED)
+    changes, managed, prior, prior_managed = cutover_common(plan, rendered, grants, "P3C8", updating=machines)
+    actions = {address: value.get("change", {}).get("actions") for address, value in managed.items()}
+    changed = {address for address, action in actions.items() if action != ["no-op"]}
+    check(changed == machines, "P3C8 exact updates")
+    check(set(managed) == set(prior_managed), "P3C8 all prior resources represented")
+    for address, resource in prior_managed.items():
+        if address in changed:
+            continue
+        change = managed[address]["change"]
+        check(change.get("before") == change.get("after") == resource.get("values"), "P3C8 existing changed " + address)
+        check(not change.get("after_unknown") and not managed[address].get("previous_address") and not change.get("importing"), "P3C8 existing unknown/moved")
+    p3c_state(prior_managed, rendered, ignores, "P3C8")
+    for address in sorted(machines):
+        before, after = p3a3_update(managed, prior, address, set())
+        check(p3a2_changed_keys(before, after) == {"definition"}, "P3C8 machine changed fields " + address)
+        old, new = strict_json(before["definition"]), strict_json(after["definition"])
+        check(new == strict_json(rendered["resources"][address]["definition"]), "P3C8 machine reviewed definition " + address)
+        p3c8_definition(address, old, new)
+    cutover_tail(plan, managed, "P3C8")
+    settled = p3c1_desired(plan, prior_managed, read_back)
+    drift_check(settled)
+    desired = prior_managed[P3C1_DESIRED]["values"]
+    return {"result": "PASS", "mode": "p3c8", "creates": 0, "changes": len(changed), "destroys": 0,
+            "desired_image_sha": desired["value"], "desired_version": desired["version"],
+            "scope": "saved-plan gate only; apply still requires separate approval"}
+
+
 def cognito_planned(owner):
     """Every value the plan knows for each Cognito create; the unknown ones are COGNITO_COMPUTED and COGNITO_REFERENCES.
     The pool: Essentials tier, deletion protection, email as the sign-in name, self sign-up closed, MFA required with
@@ -1828,6 +2976,329 @@ def validate_cognito(plan, rendered, grants, read_back, source, ignores=None):
             "scope": "saved-plan gate only; apply still requires separate approval"}
 
 
+# Backend release (an API image): the pin PR moves local.ecs_api_image_sha, so the plan replaces the API and the
+# measurement task definitions (container_definitions, the api image tag alone) and updates their two DAEMON services
+# (task_definition alone): 2 add / 2 change / 2 destroy on the state P3-c left, nothing else. The shapes are those AWS
+# provider 6.62.0 / Terraform 1.16.0 gave for both task definitions in the real saved plan of 2026-12-07; a first real
+# plan that differs is a STOP, never a reason to widen this. The order the apply replaces them in is not part of the
+# contract (that apply created the new revisions first and left one old revision registered): the post-check reads it.
+API_TASKS = {"aws_ecs_task_definition.api": "aws_ecs_service.api", "aws_ecs_task_definition.measurement[0]": "aws_ecs_service.measurement[0]"}
+API_ACTIONS = {**{task: ["delete", "create"] for task in API_TASKS}, **{service: ["update"] for service in API_TASKS.values()}}
+API_PENDING = "aws_ssm_parameter.deploy_pending_migration_image_sha"
+API_SHA = re.compile(r"[0-9a-f]{40}")
+API_READ_BACK = re.compile(r"([0-9a-f]{40}|none)@([1-9][0-9]{0,9})")
+# The pin line publish-api-image.sh reads too (#197): exactly one in ecs_application.tf.
+API_PIN = re.compile(r'^  ecs_api_image_sha = "([0-9a-f]{40})"$', re.M)
+API_TASK_AFTER = frozenset({"container_definitions", "cpu", "ephemeral_storage", "execution_role_arn", "family", "ipc_mode", "memory", "network_mode",
+                            "pid_mode", "placement_constraints", "proxy_configuration", "region", "requires_compatibilities", "runtime_platform",
+                            "skip_destroy", "tags", "tags_all", "task_role_arn", "track_latest", "volume"})
+API_TASK_COMPUTED = frozenset({"arn", "arn_without_revision", "enable_fault_injection", "id", "revision"})
+API_TASK_UNKNOWN = {"arn": True, "arn_without_revision": True, "enable_fault_injection": True, "ephemeral_storage": [], "id": True,
+                    "placement_constraints": [], "proxy_configuration": [], "requires_compatibilities": [False], "revision": True,
+                    "runtime_platform": [], "tags": {}, "tags_all": {}, "volume": []}
+# AWS returns "" where the configuration leaves these unset; the planned replacement has null.
+API_TASK_EMPTY_TO_NULL = frozenset({"cpu", "ipc_mode", "memory", "pid_mode", "task_role_arn"})
+# Container keys AWS fills with [] when it describes a task definition and the configuration leaves out.
+API_AWS_DEFAULTS = frozenset({"mountPoints", "systemControls", "volumesFrom", "environment"})
+API_SERVICE_UNKNOWN = {"alarms": [], "capacity_provider_strategy": [], "deployment_circuit_breaker": [{}],
+                       "deployment_configuration": [{"canary_configuration": [], "lifecycle_hook": [], "linear_configuration": []}],
+                       "deployment_controller": [{}], "load_balancer": [], "network_configuration": [], "ordered_placement_strategy": [],
+                       "placement_constraints": [], "service_connect_configuration": [], "service_registries": [], "tags": {}, "tags_all": {},
+                       "task_definition": True, "triggers": {}, "volume_configuration": [], "vpc_lattice_configurations": []}
+# The extra arguments of each backend release mode, read back right before the plan (api-settle: the previous image
+# SHA first): the desired image, the last-known-good image and the pending migration marker as <value>@<version>.
+API_ARGUMENTS = {"api-release": ("desired", "pending"), "api-converged": ("desired", "pending"), "api-rollback": ("desired", "pending"),
+                 "api-settle": ("previous", "desired", "last-known-good", "pending")}
+
+
+def api_source_pin(text):
+    """The API image SHA the reviewed source pins: the one local.ecs_api_image_sha line of ecs_application.tf."""
+    pins = API_PIN.findall(text)
+    check(len(pins) == 1, "API source pin")
+    return pins[0]
+
+
+def api_parameter(prior_managed, address, read_back, label):
+    """A deploy parameter in the refreshed state: exactly the value and version read back from AWS right before the plan."""
+    match = API_READ_BACK.fullmatch(read_back) if isinstance(read_back, str) else None
+    check(match is not None, label + " read-back format")
+    stored = prior_managed[address].get("values", {})
+    check(stored.get("value") == match[1] and type(stored.get("version")) is int and stored["version"] == int(match[2]), label + " read-back")
+    return stored
+
+
+def api_containers(text, label):
+    definitions = strict_json(text or "null")
+    check(isinstance(definitions, list) and definitions and all(isinstance(c, dict) and isinstance(c.get("name"), str) for c in definitions), label + " container shape")
+    names = [c["name"] for c in definitions]
+    check(len(names) == len(set(names)), label + " container names")
+    return definitions
+
+
+def api_image(definitions, label):
+    """(repository, tag) of the one api container: an image tag that is a commit SHA, no digest."""
+    images = [c.get("image") for c in definitions if c["name"] == "api"]
+    check(len(images) == 1 and isinstance(images[0], str) and re.fullmatch(r"[^:@]+:[0-9a-f]{40}", images[0]) is not None, label + " api image")
+    return images[0].rsplit(":", 1)
+
+
+def api_canonical(container, defaults=frozenset()):
+    """A container as the configuration states it: the AWS-filled empty defaults dropped, name/value lists in one order."""
+    value = {k: v for k, v in container.items() if not (k in defaults and v == [])}
+    for key in ("environment", "secrets"):
+        if isinstance(value.get(key), list):
+            value[key] = sorted(value[key], key=lambda item: json.dumps(item, sort_keys=True))
+    return value
+
+
+def api_task(managed, prior_managed, address, old_sha, new_sha, label):
+    """One task definition replaced for a container_definitions change alone, and within it the api image tag alone:
+    old_sha -> new_sha in the same repository. Every other attribute and container as the refreshed state has it.
+    Returns the refreshed state (its arn is what the service runs)."""
+    entry, stored = managed[address], prior_managed[address].get("values", {})
+    change = entry.get("change", {})
+    check(entry.get("action_reason") == "replace_because_cannot_update" and change.get("replace_paths") == [["container_definitions"]], label + " replace reason")
+    check(not entry.get("previous_address") and not change.get("importing") and "deposed" not in entry, label + " moved/imported/deposed")
+    before, after = change.get("before"), change.get("after")
+    check(isinstance(before, dict) and isinstance(after, dict) and before == stored, label + " before is the refreshed state")
+    check(set(after) == API_TASK_AFTER and set(before) == API_TASK_AFTER | API_TASK_COMPUTED, label + " keys")
+    check(change.get("after_unknown") == API_TASK_UNKNOWN, label + " unknown shape")
+    check(before.get("skip_destroy") is False and before.get("track_latest") is False and isinstance(before.get("revision"), int), label + " revision handling")
+    for key in sorted(API_TASK_AFTER - {"container_definitions"}):
+        if key in API_TASK_EMPTY_TO_NULL:
+            check(before.get(key) == "" and after.get(key) is None, label + " normalization " + key)
+        else:
+            check(after.get(key) == before.get(key), label + " attribute " + key)
+    old, new = api_containers(before.get("container_definitions"), label), api_containers(after.get("container_definitions"), label)
+    check([c["name"] for c in old] == [c["name"] for c in new], label + " containers")
+    (old_repository, old_tag), (new_repository, new_tag) = api_image(old, label + " before"), api_image(new, label + " after")
+    check(old_repository == new_repository and old_tag == old_sha and new_tag == new_sha and old_sha != new_sha, label + " image tag")
+    for previous, planned in zip(old, new):
+        check(set(previous) - set(planned) <= API_AWS_DEFAULTS and set(planned) <= set(previous), label + " container keys " + planned["name"])
+        if planned["name"] == "api":
+            previous, planned = {**previous, "image": None}, {**planned, "image": None}
+        check(api_canonical(previous, API_AWS_DEFAULTS - set(planned)) == api_canonical(planned), label + " container " + planned["name"])
+    return before
+
+
+def api_service(managed, prior_managed, address, task_before, label):
+    """One DAEMON service updated for its task_definition alone, from the replaced task definition."""
+    entry, stored = managed[address], prior_managed[address].get("values", {})
+    change = entry.get("change", {})
+    check(not entry.get("previous_address") and not change.get("importing") and "deposed" not in entry, label + " moved/imported/deposed")
+    before, after = change.get("before"), change.get("after")
+    check(isinstance(before, dict) and isinstance(after, dict) and before == stored, label + " before is the refreshed state")
+    check(change.get("after_unknown") == API_SERVICE_UNKNOWN, label + " unknown shape")
+    check(set(after) == set(before) - {"task_definition"} and all(after[k] == before[k] for k in after), label + " only task_definition")
+    check(before.get("task_definition") == task_before.get("arn") and before.get("scheduling_strategy") == "DAEMON"
+          and before.get("wait_for_steady_state") is False, label + " runs the replaced task definition")
+
+
+def api_take_drift(plan, address, label):
+    """The one drift of `address` (or None) and the plan without it."""
+    drifts = [d for d in plan.get("resource_drift", []) if isinstance(d, dict) and d.get("address") == address]
+    check(len(drifts) <= 1, label + " drift duplicate")
+    return (drifts[0] if drifts else None), {**plan, "resource_drift": [d for d in plan.get("resource_drift", []) if not any(d is x for x in drifts)]}
+
+
+def api_parameter_drift(drift, stored, before_value, after_value, label):
+    """One drift of a deploy parameter: before_value -> after_value with the version up and nothing else, bound to the
+    refreshed state. Its planned change is the refreshed no-op every mode here requires of an unchanged resource."""
+    change = drift.get("change", {})
+    before, after = change.get("before"), change.get("after")
+    check(change.get("actions") == ["update"] and not drift.get("previous_address") and not change.get("importing") and not change.get("after_unknown")
+          and isinstance(before, dict) and isinstance(after, dict) and set(before) == set(after), label + " drift action")
+    changed = {key for key in before if before[key] != after[key]}
+    check(changed == ({"value", "version"} if before_value != after_value else {"version"}), label + " drift fields")
+    check(before.get("value") == before_value and after == stored and after.get("value") == after_value
+          and type(before.get("version")) is int and before["version"] < after["version"], label + " drift values")
+
+
+def api_release_posture(plan, posture):
+    """The posture drift of the API service in a plan that updates the service itself (api-release, api-rollback):
+    runtime_posture binds a capacity drift to a no-op, so here, first, the one drift of the service must be exactly its
+    desired_count in the posture's direction, bound to the refreshed state and to the planned update's before (the
+    update itself is judged by api_service). runtime_posture then takes the group's drift as for every mode."""
+    if posture is None:
+        return plan
+    check(posture in RUNTIME_POSTURES, "POSTURE release unknown")
+    service, capacity = "aws_ecs_service.api", RUNTIME_OWNED["aws_ecs_service.api"]
+    drifts = [d for d in plan.get("resource_drift", []) if isinstance(d, dict) and d.get("address") == service]
+    check(len(drifts) <= 1, "POSTURE release service duplicate")
+    prior = indexed(resources(plan.get("prior_state", {}).get("values", {}).get("root_module", {})), "POSTURE prior")
+    planned = indexed(plan.get("resource_changes", []), "POSTURE changes").get(service, {}).get("change", {})
+    for drift in drifts:
+        change = drift.get("change", {})
+        before, after = change.get("before"), change.get("after")
+        check(change.get("actions") == ["update"] and not drift.get("previous_address") and not change.get("importing") and not change.get("after_unknown")
+              and isinstance(before, dict) and isinstance(after, dict) and prior.get(service, {}).get("values") == after
+              and planned.get("actions") == ["update"] and planned.get("before") == after, "POSTURE release service binding")
+        changed = {key for key in set(before) | set(after) if before.get(key) != after.get(key)}
+        check(changed == {capacity} and (before.get(capacity), after.get(capacity)) == RUNTIME_POSTURES[posture], "POSTURE release service drift")
+    return {**plan, "resource_drift": [d for d in plan.get("resource_drift", []) if not any(d is x for x in drifts)]}
+
+
+def api_refresh_view(plan):
+    """A refresh-only plan as the other modes read a plan. Terraform writes neither resource_changes nor a planned
+    resource for one (so the real refresh-only plan of 2026-12-04): that is the proof, and a normal plan, even with
+    no change, has both. Every refreshed managed resource then reads as a no-op with its refreshed values, which is
+    what the drift and posture checks bind each drift to."""
+    check("resource_changes" not in plan and plan.get("planned_values", {}).get("root_module") == {}, "API settle not a refresh-only plan")
+    prior = indexed(resources(plan.get("prior_state", {}).get("values", {}).get("root_module", {})), "API settle prior")
+    return {**plan, "resource_changes": [{"address": address, "mode": "managed", "type": value.get("type"), "change": {
+        "actions": ["no-op"], "before": value.get("values"), "after": value.get("values"), "after_unknown": {}}}
+        for address, value in prior.items() if value.get("mode") == "managed"]}
+
+
+def api_posture_view(plan, mode, posture):
+    """The plan the posture is taken from: the refresh-only view for api-settle, the service's own posture drift taken
+    out first for api-release and api-rollback, the plan itself for every other mode."""
+    if mode == "api-settle":
+        return api_refresh_view(plan)
+    if mode in ("api-release", "api-rollback"):
+        return api_release_posture(plan, posture)
+    return plan
+
+
+def api_replacements(plan, rendered, grants, label, ignores):
+    """The common part of a release and a rollback: exactly the two replacements and the two service updates on the
+    state P3-c left; every other resource no-op with its refreshed state."""
+    changes, managed, prior, prior_managed = cutover_common(plan, rendered, grants, label)
+    actions = {address: value.get("change", {}).get("actions") for address, value in managed.items()}
+    check({address: action for address, action in actions.items() if action != ["no-op"]} == API_ACTIONS, label + " exact replacements and updates")
+    check(set(managed) == set(prior_managed), label + " all prior resources represented")
+    for address, resource in prior_managed.items():
+        if address in API_ACTIONS:
+            continue
+        change = managed[address]["change"]
+        check(change.get("before") == change.get("after") == resource.get("values"), label + " existing changed " + address)
+        check(not change.get("after_unknown") and not managed[address].get("previous_address") and not change.get("importing")
+              and "deposed" not in managed[address], label + " existing unknown/moved")
+    p3c_state(prior_managed, rendered, ignores, label)
+    return managed, prior_managed
+
+
+def validate_api_release(plan, rendered, grants, read_back, release_sha, ignores=None):
+    """2 add / 2 change / 2 destroy, made right after the Publish of the release SHA: the two task definitions from the
+    previous SHA (desired == last-known-good == the running task, read back) to the pinned one, the services to them.
+    The pending migration marker the Publish wrote (none -> release SHA, read back) is the one drift beyond the
+    allow-list and a same-SHA rewrite of the desired image."""
+    check(isinstance(release_sha, str) and API_SHA.fullmatch(release_sha) is not None, "API release SHA format")
+    managed, prior_managed = api_replacements(plan, rendered, grants, "API release", ignores)
+    settled = p3c1_desired(plan, prior_managed, read_back[0])
+    previous = prior_managed[P3C1_DESIRED]["values"]["value"]
+    for task, service in API_TASKS.items():
+        task_before = api_task(managed, prior_managed, task, previous, release_sha, "API release task " + task)
+        api_service(managed, prior_managed, service, task_before, "API release service " + service)
+    cutover_tail(plan, managed, "API release")
+    pending = api_parameter(prior_managed, API_PENDING, read_back[1], "API release pending")
+    drift, settled = api_take_drift(settled, API_PENDING, "API release pending")
+    check(drift is not None, "API release pending drift missing")
+    api_parameter_drift(drift, pending, "none", release_sha, "API release pending")
+    drift_check(settled)
+    return {"result": "PASS", "mode": "api-release", "creates": 2, "changes": 2, "destroys": 2, "image_sha_before": previous, "image_sha_after": release_sha,
+            "task_revisions_before": {task: prior_managed[task]["values"]["revision"] for task in API_TASKS},
+            "desired": read_back[0], "pending": read_back[1],
+            "scope": "saved-plan gate only; apply still requires separate approval; the post-check reads every task definition revision"}
+
+
+def validate_api_rollback(plan, rendered, grants, read_back, rollback_sha, ignores=None):
+    """2 add / 2 change / 2 destroy back to the pinned previous SHA after a release that did not finish (R6 or R7
+    failed): the task definitions from the release SHA the pending marker still holds (read back, no drift) to the pin,
+    which desired and last-known-good already hold (read back). desired may drift only as the same SHA written again
+    (an od-standby run that wrote the release SHA must be undone by its own approved step first); nothing else beyond
+    the allow-list. The marker stays: the database keeps the release's migrations."""
+    check(isinstance(rollback_sha, str) and API_SHA.fullmatch(rollback_sha) is not None, "API rollback SHA format")
+    managed, prior_managed = api_replacements(plan, rendered, grants, "API rollback", ignores)
+    desired = api_parameter(prior_managed, P3C1_DESIRED, read_back[0], "API rollback desired")
+    pending = api_parameter(prior_managed, API_PENDING, read_back[1], "API rollback pending")
+    abandoned = pending["value"]
+    check(desired["value"] == prior_managed[P3C1_LAST_GOOD].get("values", {}).get("value") == rollback_sha
+          and API_SHA.fullmatch(abandoned) is not None and abandoned != rollback_sha, "API rollback parameters")
+    for task, service in API_TASKS.items():
+        task_before = api_task(managed, prior_managed, task, abandoned, rollback_sha, "API rollback task " + task)
+        api_service(managed, prior_managed, service, task_before, "API rollback service " + service)
+    cutover_tail(plan, managed, "API rollback")
+    drift, settled = api_take_drift(plan, P3C1_DESIRED, "API rollback desired")
+    if drift is not None:
+        api_parameter_drift(drift, desired, rollback_sha, rollback_sha, "API rollback desired")
+    drift_check(settled)
+    return {"result": "PASS", "mode": "api-rollback", "creates": 2, "changes": 2, "destroys": 2, "image_sha_before": abandoned, "image_sha_after": rollback_sha,
+            "task_revisions_before": {task: prior_managed[task]["values"]["revision"] for task in API_TASKS},
+            "desired": read_back[0], "pending": read_back[1],
+            "scope": "saved-plan gate only; apply still requires separate approval; the pending marker is left as it is"}
+
+
+def validate_api_converged(plan, rendered, grants, read_back, pin, ignores=None):
+    """The convergence plan right after a release or rollback apply: every resource no-op with its refreshed state,
+    every output no-op, no drift beyond the allow-list (no parameter drift at all). Both task definitions hold the
+    pinned image and the services run them. After a release, desired == last-known-good is still the previous SHA
+    and the marker the pinned one; after a rollback, desired == last-known-good is the pin and the marker the release
+    that was abandoned. The two read the same states differently, so a plan passes as at most one of them."""
+    changes, managed, prior, prior_managed = cutover_common(plan, rendered, grants, "API converged")
+    check(all(value.get("change", {}).get("actions") == ["no-op"] for value in managed.values()), "API converged changes")
+    check(set(managed) == set(prior_managed), "API converged all prior resources represented")
+    for address, resource in prior_managed.items():
+        change = managed[address]["change"]
+        check(change.get("before") == change.get("after") == resource.get("values") and not change.get("after_unknown")
+              and not managed[address].get("previous_address") and "deposed" not in managed[address], "API converged existing changed " + address)
+    p3c_state(prior_managed, rendered, ignores, "API converged")
+    cutover_tail(plan, managed, "API converged")
+    desired = api_parameter(prior_managed, P3C1_DESIRED, read_back[0], "API converged desired")
+    pending = api_parameter(prior_managed, API_PENDING, read_back[1], "API converged pending")
+    last_good = prior_managed[P3C1_LAST_GOOD].get("values", {}).get("value")
+    for task, service in API_TASKS.items():
+        values = prior_managed[task].get("values", {})
+        image = api_image(api_containers(values.get("container_definitions"), "API converged " + task), "API converged " + task)[1]
+        check(image == pin, "API converged image " + task)
+        check(prior_managed[service].get("values", {}).get("task_definition") == values.get("arn"), "API converged service " + service)
+    if desired["value"] != pin:
+        check(desired["value"] == last_good and pending["value"] == pin, "API converged release parameters")
+        direction = "release"
+    else:
+        check(last_good == pin and API_SHA.fullmatch(pending["value"]) is not None and pending["value"] != pin, "API converged rollback parameters")
+        direction = "rollback"
+    drift_check(plan)  # nothing beyond the allow-list: no parameter drifts here
+    return {"result": "PASS", "mode": "api-converged", "direction": direction, "image_sha": pin, "desired": read_back[0], "pending": read_back[1],
+            "task_revisions": {task: prior_managed[task]["values"].get("revision") for task in API_TASKS}}
+
+
+def validate_api_settle(plan, rendered, grants, read_back, release_sha, ignores=None):
+    """The refresh-only plan (api_refresh_view) after the release finished: the On-Demand standby converged on the
+    release SHA (R7: desired and last-known-good previous -> release) and the Publish cleared the marker (R8: release ->
+    none). Both task definitions hold the release image and the services run them. The drift beyond the allow-list is
+    exactly those three transitions, value and version only, from the previous SHA given; no resource or output
+    changes. A marker still open is not a settled release: it is refused."""
+    check(isinstance(release_sha, str) and API_SHA.fullmatch(release_sha) is not None, "API settle SHA format")
+    previous = read_back[0]
+    check(isinstance(previous, str) and API_SHA.fullmatch(previous) is not None and previous != release_sha, "API settle previous SHA")
+    changes, managed, prior, prior_managed = cutover_common(plan, rendered, grants, "API settle")
+    p3c_state(prior_managed, rendered, ignores, "API settle")
+    outputs = plan.get("output_changes")
+    check(isinstance(outputs, dict) and all(isinstance(value, dict) and value.get("actions") == ["no-op"] and value.get("before") == value.get("after")
+                                            and not value.get("after_unknown") for value in outputs.values()), "API settle output changed")
+    check(plan.get("planned_values", {}).get("outputs", {}) == plan.get("prior_state", {}).get("values", {}).get("outputs", {}), "API settle output snapshot changed")
+    desired = api_parameter(prior_managed, P3C1_DESIRED, read_back[1], "API settle desired")
+    last_good = api_parameter(prior_managed, P3C1_LAST_GOOD, read_back[2], "API settle last-known-good")
+    pending = api_parameter(prior_managed, API_PENDING, read_back[3], "API settle pending")
+    check(desired["value"] == last_good["value"] == release_sha, "API settle image parameters")
+    check(pending["value"] == "none", "API settle pending marker open")
+    for task, service in API_TASKS.items():
+        values = prior_managed[task].get("values", {})
+        image = api_image(api_containers(values.get("container_definitions"), "API settle " + task), "API settle " + task)[1]
+        check(image == release_sha, "API settle image " + task)
+        check(prior_managed[service].get("values", {}).get("task_definition") == values.get("arn"), "API settle service " + service)
+    rest = plan
+    for address, stored, before_value in ((P3C1_DESIRED, desired, previous), (P3C1_LAST_GOOD, last_good, previous), (API_PENDING, pending, release_sha)):
+        drift, rest = api_take_drift(rest, address, "API settle " + address)
+        check(drift is not None, "API settle drift missing " + address)
+        api_parameter_drift(drift, stored, before_value, stored["value"], "API settle " + address)
+    drift_check(rest)
+    return {"result": "PASS", "mode": "api-settle", "image_sha_before": previous, "image_sha": release_sha, "desired": read_back[1],
+            "last_known_good": read_back[2], "pending": read_back[3],
+            "scope": "refresh-only saved-plan gate; its apply records the three parameters in the state and still requires separate approval"}
+
+
 def regular_file(value, code):
     path = Path(value)
     check(path.is_file() and not path.is_symlink(), code)
@@ -1848,7 +3319,8 @@ def saved_plan_json(saved_plan):
 
 
 def source_commit():
-    """The commit the plan was made from. The Demo root must have no uncommitted change."""
+    """The commit the plan was made from. The Demo root and the runtime directory it reads must have no uncommitted
+    change: tracked, staged or untracked."""
     def git(*arguments):
         result = subprocess.run(["git", "-C", str(exporter.ROOT), *arguments], stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
@@ -1856,18 +3328,51 @@ def source_commit():
         return result.stdout.decode()
     commit = git("rev-parse", "HEAD").strip()
     check(re.fullmatch(r"[0-9a-f]{40}", commit), "PG0 source commit")
-    check(git("status", "--porcelain=v1", "--untracked-files=all", "--", DEMO_PATH) == "", "PG0 uncommitted Demo source")
+    check(git("status", "--porcelain=v1", "--untracked-files=all", "--", DEMO_PATH, RUNTIME_PATH) == "", "PG0 uncommitted Demo source")
     return commit
 
 
-def gate(saved_value, plan_value, approved_account_sha, mode="p3a", read_back=None):
+def runtime_posture(plan, posture):
+    """The plan without the drift of the two capacities the runtime owns, once each is checked against the posture the
+    plan was made in: at most one entry per address, an update with no unknown, import or move, bound to the refreshed
+    state and to a no-op planned change, exactly that one field, from the other posture's value to this one's. A drift of
+    either address that is anything else is refused here. Every other drift is left in the plan for the mode's own
+    check, which still refuses these two addresses. Without a posture the plan is returned as it is."""
+    if posture is None:
+        return plan
+    check(posture in RUNTIME_POSTURES, "POSTURE unknown")
+    drifts = plan.get("resource_drift", [])
+    check(isinstance(drifts, list), "POSTURE drift shape")
+    owned = [drift for drift in drifts if isinstance(drift, dict) and drift.get("address") in RUNTIME_OWNED]
+    prior = indexed(resources(plan.get("prior_state", {}).get("values", {}).get("root_module", {})), "POSTURE prior")
+    changes = indexed(plan.get("resource_changes", []), "POSTURE changes")
+    for address, field in RUNTIME_OWNED.items():
+        entries = [drift for drift in owned if drift.get("address") == address]
+        check(len(entries) <= 1, "POSTURE drift duplicate")
+        for drift in entries:
+            change = drift.get("change", {})
+            check(change.get("actions") == ["update"] and not change.get("after_unknown") and not change.get("importing") and not drift.get("previous_address"),
+                  "POSTURE drift action/unknown")
+            before, after = change.get("before"), change.get("after")
+            planned = changes.get(address, {}).get("change", {})
+            check(isinstance(before, dict) and isinstance(after, dict) and prior.get(address, {}).get("values") == after and
+                  planned.get("actions") == ["no-op"] and planned.get("before") == planned.get("after") == after, "POSTURE drift refreshed no-op binding")
+            changed = {key for key in set(before) | set(after) if before.get(key) != after.get(key)}
+            check(changed == {field} and (before.get(field), after.get(field)) == RUNTIME_POSTURES[posture], "POSTURE drift " + field)
+    return {**plan, "resource_drift": [drift for drift in drifts if not any(drift is entry for entry in owned)]}
+
+
+def gate(saved_value, plan_value, approved_account_sha, mode="p3a", read_back=None, posture=None):
     saved = regular_file(saved_value, "PG0 saved plan is not a regular file")
     path = regular_file(plan_value, "PG0 plan JSON is not a regular file")
     saved_sha, plan_sha = sha(saved), sha(path)
     commit = source_commit()
-    plan = load(path)
-    check(saved_plan_json(saved) == plan, "PG0 plan JSON is not the saved plan")
-    context = context_from_plan(plan, approved_account_sha)
+    shown = load(path)
+    check(saved_plan_json(saved) == shown, "PG0 plan JSON is not the saved plan")
+    context = context_from_plan(shown, approved_account_sha)
+    # Every mode judges the plan with the posture drift taken out, and only that (api_posture_view: the backend release
+    # modes read the plan as every other mode before that).
+    plan = runtime_posture(api_posture_view(shown, mode, posture), posture)
     if mode == "p3a2":
         result = validate_p3a2(plan)
     elif mode == "p3a3":
@@ -1894,15 +3399,38 @@ def gate(saved_value, plan_value, approved_account_sha, mode="p3a", read_back=No
         result = validate_p3c2(plan, exporter.export(context), exporter.export_grants(context), read_back)
     elif mode == "p3c3":
         result = validate_p3c3(plan, exporter.export(context), exporter.export_grants(context), read_back)
+    elif mode == "spot-mixed":
+        result = validate_spot_mixed(plan, exporter.export(context), exporter.export_grants(context), read_back)
+    elif mode == "p3c4":
+        result = validate_p3c4(plan, exporter.export(context), exporter.export_grants(context), read_back)
+    elif mode == "p3c5":
+        result = validate_p3c5(plan, exporter.export(context), exporter.export_grants(context), read_back)
+    elif mode == "spot-bundle":
+        result = validate_spot_bundle(plan, exporter.export(context), exporter.export_grants(context), read_back)
+    elif mode == "p3c6":
+        result = validate_p3c6(plan, exporter.export(context), exporter.export_grants(context), read_back)
+    elif mode == "p3c7":
+        result = validate_p3c7(plan, exporter.export(context), exporter.export_grants(context), read_back)
+    elif mode == "p3c9":
+        result = validate_p3c9(plan, exporter.export(context), exporter.export_grants(context), read_back)
+    elif mode == "p3c8":
+        result = validate_p3c8(plan, exporter.export(context), exporter.export_grants(context), read_back)
     elif mode == "cognito":
         result = validate_cognito(plan, exporter.export(context), exporter.export_grants(context), read_back, cognito_contract.real_inputs())
+    elif mode in API_ARGUMENTS:
+        validator = {"api-release": validate_api_release, "api-rollback": validate_api_rollback, "api-converged": validate_api_converged,
+                     "api-settle": validate_api_settle}[mode]
+        result = validator(plan, exporter.export(context), exporter.export_grants(context), read_back,
+                           api_source_pin((exporter.DEMO / "ecs_application.tf").read_text()))
     else:
         result = validate(plan, exporter.export(context))
     check(sha(saved) == saved_sha and sha(path) == plan_sha, "PG0 plan changed during the gate")
     check(source_commit() == commit, "PG0 source changed during the gate")
     result.update(saved_plan_sha256=saved_sha, plan_json_sha256=plan_sha, source_commit=commit,
-                  approved_account_sha256=approved_account_sha, terraform_version=plan["terraform_version"],
+                  approved_account_sha256=approved_account_sha, terraform_version=shown["terraform_version"],
                   next_step="before apply: cold-standby-plan-gate.sh verify <saved.tfplan> <saved_plan_sha256> <source_commit>")
+    if posture is not None:
+        result.update(runtime_posture=posture)
     return result
 
 
@@ -1916,19 +3444,25 @@ def verify(saved_value, saved_sha, commit):
 
 
 def main(argv):
-    # p3c1, p3c2, p3c3 and cognito alone take a fifth argument: the desired image parameter read back right before the plan.
-    read_back_modes = ("p3c1", "p3c2", "p3c3", "cognito")
-    if len(argv) < 2 or argv[1] not in ("p3a", "p3a2", "p3a3", "p3a4", "p3a5", "p3a6", "p3c0", "p3a7", "p3a8", "p3c", "p3r", "p3c1", "p3c2", "p3c3", "cognito", "verify") \
-            or len(argv) != (6 if argv[1] in read_back_modes else 5):
+    # p3c1 to p3c9, spot-mixed, spot-bundle and cognito alone take a fifth argument: the desired image parameter read back right before the plan.
+    # The backend release modes take the arguments API_ARGUMENTS names.
+    read_back_modes = ("p3c1", "p3c2", "p3c3", "p3c4", "p3c5", "spot-mixed", "spot-bundle", "p3c6", "p3c7", "p3c9", "p3c8", "cognito")
+    posture = None
+    if len(argv) > 3 and argv[1] != "verify" and argv[2] == "--runtime-posture":
+        posture, argv = argv[3], argv[:2] + argv[4:]
+    if len(argv) < 2 or argv[1] not in ("p3a", "p3a2", "p3a3", "p3a4", "p3a5", "p3a6", "p3c0", "p3a7", "p3a8", "p3c", "p3r", "p3c1", "p3c2", "p3c3", "p3c4", "p3c5", "spot-mixed", "spot-bundle", "p3c6", "p3c7", "p3c9", "p3c8", "cognito", *API_ARGUMENTS, "verify") \
+            or len(argv) != (6 if argv[1] in read_back_modes else 5 + len(API_ARGUMENTS.get(argv[1], ()))) or posture not in (None, *RUNTIME_POSTURES):
         print(USAGE, file=sys.stderr)
         return 2
     try:
         if argv[1] == "verify":
             result = verify(*argv[2:])
         elif argv[1] in read_back_modes:
-            result = gate(*argv[2:5], mode=argv[1], read_back=argv[5])
+            result = gate(*argv[2:5], mode=argv[1], read_back=argv[5], posture=posture)
+        elif argv[1] in API_ARGUMENTS:
+            result = gate(*argv[2:5], mode=argv[1], read_back=tuple(argv[5:]), posture=posture)
         else:
-            result = gate(*argv[2:], mode=argv[1])
+            result = gate(*argv[2:], mode=argv[1], posture=posture)
         print(json.dumps(result, sort_keys=True))
         return 0
     except (Rejected, ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as error:

@@ -2,7 +2,10 @@
 """The saved plan of one PAY.JP stage step on the Demo (payjp.tf), judged before its apply.
 
     terraform show -json <saved plan> > plan.json
-    python3 -I -B payjp-plan-gate.py plan.json
+    python3 -I -B payjp-plan-gate.py plan.json [<SHA>@<version>]
+
+The second argument is the desired image parameter as read from AWS right before the plan, as for mode p3c1 of
+cold-standby-plan-gate.py. It is needed only when the plan shows that parameter's version moved.
 
 Offline and pure: no AWS, no Terraform, no provider. PASS prints a JSON summary and exits 0; anything else
 prints "REFUSED: <code>" and exits 1. A refusal is a stop, never a reason to edit the plan or this gate.
@@ -19,17 +22,28 @@ What a plan must be:
   - the API origin request policy changed only by the webhook token header;
   - the API task definition replaced only for the APP_PAYMENT_ environment and the two PAY.JP secrets, the
     API service updated only for the new task definition;
-  - nothing else changed, moved or imported, and no drift but the two fields the runtime owns (#161);
+  - nothing else changed, moved or imported, and no drift but the two capacities the runtime owns (#161) and
+    what SHARED_DRIFT names, by the rules of cold-standby-plan-gate.py: the next occurrence of the Spot and the
+    measurement backstop, the origin address's association, the standby's state and public address, the
+    database's status and latest restorable time, and the desired image parameter written again with the same SHA;
   - no PAY.JP secret key anywhere in the plan.
 The provider shapes are those of AWS provider 6.62 and Terraform 1.16 (README, "PAY.JP test mode"); the
 fixtures of payjp-plan-gate.test.py are synthetic, so the first real plan of each step is checked here
 offline before anything is applied.
 """
+import importlib.util
 import json
 import re
 import sys
+from pathlib import Path
 
 sys.dont_write_bytecode = True
+# The gate of every other Demo plan. What may move between two plans is judged by its allow-list and its functions,
+# so the two gates cannot disagree on it.
+spec = importlib.util.spec_from_file_location("cold_standby_plan_gate", Path(__file__).resolve().parent / "cold-standby-plan-gate.py")
+COLD = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(COLD)
+Rejected, check = COLD.Rejected, COLD.check
 
 STAGES = ["off", "parameters", "on"]
 PARAMETERS = {
@@ -62,19 +76,15 @@ TASK_SETTINGS = ["family", "network_mode", "requires_compatibilities", "executio
 PAYMENT_PREFIX = "APP_PAYMENT_"
 SECRET_NAMES = {"APP_PAYMENT_PAYJP_SECRETKEY": "aws_ssm_parameter.payjp_secret_key[0]",
                 "APP_PAYMENT_PAYJP_WEBHOOKTOKEN": "aws_ssm_parameter.payjp_webhook_token[0]"}
-RUNTIME_OWNED = {"aws_autoscaling_group.ecs_spot": "desired_capacity", "aws_ecs_service.api": "desired_count"}
+# The drifts judged by the cold standby gate's rules. Its allow-list names more addresses; those are refused here.
+DATABASE = "aws_db_instance.demo"
+SHARED_DRIFT = {"aws_autoscaling_schedule.ecs_spot_backstop", "aws_autoscaling_schedule.ecs_spot_measurement_backstop[0]",
+                "aws_eip.ec2_origin", "aws_instance.demo", DATABASE, COLD.P3C1_DESIRED}
+# The database's engine version stays refused here, also once the cold standby gate accepts a minor upgrade (#213).
+DATABASE_DRIFT = {"latest_restorable_time", "status"}
 TOUCHED = set(PARAMETERS) | set(POLICIES) | {ORIGIN_POLICY, TASK, SERVICE}
 SECRET_KEY = re.compile(r"sk_(test|live)_")
 PUBLIC_KEY = re.compile(r"^pk_test_[A-Za-z0-9]+$")
-
-
-class Rejected(Exception):
-    pass
-
-
-def check(condition, code):
-    if not condition:
-        raise Rejected(code)
 
 
 def at(stage, first):
@@ -263,17 +273,28 @@ def judge_task(task_change, service_change, prior, after_stage, variables, arns)
     return "replace"
 
 
-def judge_drift(plan):
+def judge_drift(plan, read_back):
+    shared = []
     for drift in plan.get("resource_drift", []) or []:
-        address = drift.get("address")
-        change = drift.get("change") or {}
-        field = RUNTIME_OWNED.get(address)
-        check(field is not None and change.get("actions") == ["update"], "PJ drift " + str(address))
-        before, after = change.get("before") or {}, change.get("after") or {}
-        check({key for key in set(before) | set(after) if before.get(key) != after.get(key)} == {field}, "PJ drift fields " + address)
+        address, change = drift.get("address"), drift.get("change") or {}
+        moved = COLD.p3a2_changed_keys(change.get("before") or {}, change.get("after") or {})
+        if address in COLD.RUNTIME_OWNED:
+            # Not runtime_posture(): it wants the service unchanged by the plan, and the step to or from on changes it.
+            check(change.get("actions") == ["update"], "PJ drift " + address)
+            check(moved == {COLD.RUNTIME_OWNED[address]}, "PJ drift fields " + address)
+            continue
+        check(address in SHARED_DRIFT, "PJ drift " + str(address))
+        check(address != DATABASE or moved <= DATABASE_DRIFT, "PJ drift fields " + address)
+        shared.append(drift)
+    rest = {**plan, "resource_drift": shared}
+    if read_back is not None or any(drift["address"] == COLD.P3C1_DESIRED for drift in shared):
+        prior = COLD.indexed(COLD.resources(plan["prior_state"]["values"]["root_module"]), "PJ prior")
+        check({COLD.P3C1_DESIRED, COLD.P3C1_LAST_GOOD, TASK} <= set(prior), "PJ desired image state")
+        rest = COLD.p3c1_desired(rest, prior, read_back)
+    COLD.drift_check(rest)
 
 
-def gate(plan):
+def gate(plan, read_back=None):
     check(isinstance(plan, dict) and plan.get("format_version"), "PJ plan shape")
     check(plan.get("errored") is False and plan.get("complete", True) is True, "PJ plan errored")
     text = json.dumps(plan)
@@ -306,7 +327,7 @@ def gate(plan):
     for address, change in changes.items():
         if address not in TOUCHED:
             check(change.get("actions") == ["no-op"], "PJ unexpected change " + address)
-    judge_drift(plan)
+    judge_drift(plan, read_back)
 
     prefix = None
     for address in POLICIES:
@@ -334,13 +355,13 @@ def gate(plan):
 
 
 def main(argv):
-    if len(argv) != 2:
-        print("usage: payjp-plan-gate.py <terraform show -json of the saved plan>", file=sys.stderr)
+    if len(argv) not in (2, 3):
+        print("usage: payjp-plan-gate.py <terraform show -json of the saved plan> [<desired image SHA>@<version>]", file=sys.stderr)
         return 2
     try:
         with open(argv[1], encoding="utf-8") as stream:
             plan = json.load(stream)
-        print(json.dumps(gate(plan), sort_keys=True))
+        print(json.dumps(gate(plan, *argv[2:]), sort_keys=True))
         return 0
     except Rejected as error:
         print("REFUSED: %s" % error, file=sys.stderr)

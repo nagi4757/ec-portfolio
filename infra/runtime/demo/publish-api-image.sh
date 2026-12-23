@@ -23,6 +23,12 @@ readonly FLYWAY_ENABLED_LINE="spring.flyway.enabled=true"
 readonly FLYWAY_LOCATIONS_LINE="spring.flyway.locations=classpath:db/migration"
 readonly FLYWAY_CONFIGURATION_PATTERN='spring[.]flyway[.]|org[.]flywaydb|flyway-core|flyway-mysql'
 
+# The reviewed API release: the Terraform pin of the release commit. A manual
+# migration release is complete only when the pin, the desired image and the
+# last known good image all name the marked image.
+readonly RELEASE_PIN_PATH="infra/terraform/demo/ecs_application.tf"
+readonly RELEASE_PIN_PATTERN='^  ecs_api_image_sha = "([0-9a-f]{40})"$'
+
 # Where the host runtime artifacts live in the repository. deploy-runtime.sh
 # owns their names; release-scope reads them from it instead of restating them.
 readonly RUNTIME_SOURCE_PATH="infra/runtime/demo"
@@ -352,6 +358,11 @@ migration_guard() {
         return 0
     fi
 
+    # release-scope stops while a release is pending and clear-pending runs
+    # first, so the marker is none here. Read it again rather than assume it:
+    # the marker of a release in progress is never overwritten.
+    [[ "$(read_pending_marker)" == "none" ]] ||
+        fail "A manual migration release is already pending. The pending migration marker is left unchanged."
     write_state_parameter "$PENDING_MIGRATION_IMAGE_SHA_PARAMETER" "$IMAGE_TAG"
 
     printf '[api-publish] ERROR: %s\n' \
@@ -368,9 +379,9 @@ migration_guard() {
     printf '[api-publish] ERROR: %s\n' \
         "  1. Review the migration for backward compatibility." >&2
     printf '[api-publish] ERROR: %s\n' \
-        "  2. Take an RDS snapshot and deploy the reviewed image manually." >&2
+        "  2. Take an RDS snapshot and release the reviewed image by pinning ecs_api_image_sha in Terraform." >&2
     printf '[api-publish] ERROR: %s\n' \
-        "  3. Update the desired and last known good image parameters after verification." >&2
+        "  3. The marker clears on the first publication after the image is pinned, desired and last known good." >&2
     printf '[api-publish] ERROR: %s\n' \
         "The image for $IMAGE_TAG is preserved in ECR and the desired image SHA is unchanged." >&2
     exit 1
@@ -396,6 +407,36 @@ assert_rollback_image() {
     fi
 
     fail "The last known good image $last_known_good is no longer published in ECR, so a rollback would be impossible. The desired image SHA is left unchanged. Restore that image or promote a verified replacement before deploying again."
+}
+
+# Resets the marker of a completed manual migration release to none. It decides
+# again from fresh reads rather than trusting release-scope's output, requires
+# the release (the last known good image, the rollback target of the next
+# release) to be published in ECR, writes only the pending marker and only
+# reports success after reading none back.
+clear_pending() {
+    local desired last_known_good pending pending_release
+
+    require_command git
+    require_environment PENDING_MIGRATION_IMAGE_SHA_PARAMETER
+    git rev-parse --verify --quiet "${IMAGE_TAG}^{commit}" >/dev/null ||
+        fail "The release commit $IMAGE_TAG is not present."
+
+    desired="$(read_deployment_sha DESIRED_IMAGE_SHA_PARAMETER "desired image SHA")"
+    last_known_good="$(read_deployment_sha LAST_KNOWN_GOOD_IMAGE_SHA_PARAMETER "last known good image SHA")"
+    pending="$(read_pending_marker)" || exit 1
+    [[ "$pending" != "none" ]] || fail "No manual migration release is pending; there is nothing to clear."
+    pending_release="$(pending_release_state "$pending" "$desired" "$last_known_good")" || exit 1
+    [[ "$pending_release" == "complete" ]] || fail "Unexpected pending release state: $pending_release"
+
+    inspect_published_image "$last_known_good" ||
+        fail "The released image $last_known_good is not published in ECR. The pending migration marker is left unchanged."
+
+    write_state_parameter "$PENDING_MIGRATION_IMAGE_SHA_PARAMETER" "none" \
+        "The pending migration marker of $pending could not be cleared."
+    [[ "$(read_pending_marker)" == "none" ]] ||
+        fail "The cleared pending migration marker of $pending could not be confirmed. Read the parameter before the next publication."
+    log "The manual migration release of $pending is complete (pinned, desired and last known good). The pending migration marker is cleared."
 }
 
 record_desired() {
@@ -504,6 +545,57 @@ read_deployment_sha() {
     printf '%s' "$value"
 }
 
+# Prints the pending migration marker: none, or the full lowercase Git SHA of a
+# commit present in this checkout. Anything else stops the script.
+read_pending_marker() {
+    local value
+
+    validate_parameter_name PENDING_MIGRATION_IMAGE_SHA_PARAMETER
+    value="$(read_state_parameter "$PENDING_MIGRATION_IMAGE_SHA_PARAMETER")" ||
+        fail "Unable to read the pending migration image SHA."
+    if [[ "$value" != "none" ]]; then
+        [[ "$value" =~ ^[0-9a-f]{40}$ ]] ||
+            fail "The pending migration image SHA is neither none nor a full lowercase Git SHA."
+        git rev-parse --verify --quiet "${value}^{commit}" >/dev/null ||
+            fail "The pending migration image SHA $value is not present. Fetch the full history."
+    fi
+    printf '%s' "$value"
+}
+
+# Prints the API image the release commit pins in Terraform: exactly one pin
+# line holding a full lowercase Git SHA, or the script stops.
+read_release_pin() {
+    local listing pins
+
+    listing="$(git show "$IMAGE_TAG:$RELEASE_PIN_PATH")" ||
+        fail "The release commit does not contain $RELEASE_PIN_PATH."
+    pins="$(printf '%s\n' "$listing" | sed -n -E "s/$RELEASE_PIN_PATTERN/\\1/p")"
+    [[ "$pins" =~ ^[0-9a-f]{40}$ ]] ||
+        fail "The release commit does not pin exactly one API image SHA in $RELEASE_PIN_PATH."
+    printf '%s' "$pins"
+}
+
+# Decides the pending migration marker against the reviewed release and the
+# runtime: none (nothing to settle) or complete (the marked release is pinned,
+# desired and verified on the host). Any other marker is a manual migration
+# release still in progress: the script stops, so nothing is published or
+# recorded and the marker is never overwritten.
+pending_release_state() {
+    local pending="$1"
+    local desired="$2"
+    local last_known_good="$3"
+    local pin
+
+    if [[ "$pending" == "none" ]]; then
+        printf 'none'
+        return 0
+    fi
+    pin="$(read_release_pin)" || exit 1
+    [[ "$pending" == "$pin" && "$pending" == "$desired" && "$pending" == "$last_known_good" ]] ||
+        fail "The manual migration release of $pending is not complete (release pin $pin, desired image $desired, last known good image $last_known_good). Nothing is published or recorded and the pending migration marker is left unchanged."
+    printf 'complete'
+}
+
 # changed_between <from> <to> <path>...: prints true when the paths differ
 # between the two commits and false when they do not. A git failure is neither
 # and stops the script.
@@ -550,7 +642,7 @@ runtime_artifact_files_of_deploy_script() {
 }
 
 # Decides, before anything is published or recorded, what this main push has to
-# release. Three outputs go to GITHUB_OUTPUT:
+# release. Four outputs go to GITHUB_OUTPUT:
 #
 #   api_changed      the API build context differs between the desired image
 #                    and this commit: publish and guard a new image, which
@@ -560,6 +652,10 @@ runtime_artifact_files_of_deploy_script() {
 #                    desired image SHA alone.
 #   api_converge     api_changed, or the host has not yet verified the desired
 #                    image (the last known good differs): converge the host.
+#   pending_release  none, or complete: the manual migration release the
+#                    pending marker names is pinned by this commit, desired and
+#                    verified (last known good), so clear-pending resets the
+#                    marker. Any other marker stops the job here.
 #   runtime_pending  a host runtime artifact was changed after the last known
 #                    good image: the host may run other artifacts than this
 #                    commit's and needs an install, which compares the host's
@@ -583,12 +679,13 @@ runtime_artifact_files_of_deploy_script() {
 # commit missing from the checkout or a git failure stops the job before any
 # step that could publish or record anything.
 release_scope() {
-    local desired last_known_good api_changed api_converge runtime_pending
+    local desired last_known_good pending pending_release api_changed api_converge runtime_pending
     local variable_name listing name
     local runtime_paths=()
 
     require_command git
-    for variable_name in BUILD_CONTEXT DESIRED_IMAGE_SHA_PARAMETER LAST_KNOWN_GOOD_IMAGE_SHA_PARAMETER GITHUB_OUTPUT; do
+    for variable_name in BUILD_CONTEXT DESIRED_IMAGE_SHA_PARAMETER LAST_KNOWN_GOOD_IMAGE_SHA_PARAMETER \
+        PENDING_MIGRATION_IMAGE_SHA_PARAMETER GITHUB_OUTPUT; do
         require_environment "$variable_name"
     done
     [[ -d "$BUILD_CONTEXT" ]] || fail "BUILD_CONTEXT is not a directory: $BUILD_CONTEXT"
@@ -606,6 +703,8 @@ release_scope() {
 
     desired="$(read_deployment_sha DESIRED_IMAGE_SHA_PARAMETER "desired image SHA")"
     last_known_good="$(read_deployment_sha LAST_KNOWN_GOOD_IMAGE_SHA_PARAMETER "last known good image SHA")"
+    pending="$(read_pending_marker)" || exit 1
+    pending_release="$(pending_release_state "$pending" "$desired" "$last_known_good")" || exit 1
 
     api_changed="$(changed_between "$desired" "$IMAGE_TAG" "$BUILD_CONTEXT")"
     runtime_pending="$(touched_since "$last_known_good" "$IMAGE_TAG" "${runtime_paths[@]}")"
@@ -613,13 +712,14 @@ release_scope() {
     [[ "$desired" == "$last_known_good" ]] || api_converge="true"
 
     log "Desired image $desired, last known good $last_known_good, release commit $IMAGE_TAG."
-    log "api_changed=$api_changed api_converge=$api_converge runtime_pending=$runtime_pending"
+    log "api_changed=$api_changed api_converge=$api_converge runtime_pending=$runtime_pending pending_release=$pending_release"
     [[ "$api_changed" == "true" ]] ||
         log "The API build context is unchanged since the desired image: nothing is published and the desired image SHA is left as it is."
     {
         printf 'api_changed=%s\n' "$api_changed"
         printf 'api_converge=%s\n' "$api_converge"
         printf 'runtime_pending=%s\n' "$runtime_pending"
+        printf 'pending_release=%s\n' "$pending_release"
     } >>"$GITHUB_OUTPUT"
 }
 
@@ -628,11 +728,11 @@ main() {
     local command_name
 
     (( $# == 1 )) ||
-        fail "Usage: publish-api-image.sh release-scope|ensure-image|migration-guard|assert-rollback-image|read-desired|record-desired|restore-desired"
+        fail "Usage: publish-api-image.sh release-scope|clear-pending|ensure-image|migration-guard|assert-rollback-image|read-desired|record-desired|restore-desired"
     case "$mode" in
-        release-scope | ensure-image | migration-guard | assert-rollback-image | read-desired | record-desired | restore-desired) ;;
+        release-scope | clear-pending | ensure-image | migration-guard | assert-rollback-image | read-desired | record-desired | restore-desired) ;;
         *)
-            fail "Usage: publish-api-image.sh release-scope|ensure-image|migration-guard|assert-rollback-image|read-desired|record-desired|restore-desired"
+            fail "Usage: publish-api-image.sh release-scope|clear-pending|ensure-image|migration-guard|assert-rollback-image|read-desired|record-desired|restore-desired"
             ;;
     esac
 
@@ -649,6 +749,7 @@ main() {
 
     case "$mode" in
         release-scope) release_scope ;;
+        clear-pending) clear_pending ;;
         ensure-image) ensure_image ;;
         migration-guard) migration_guard ;;
         assert-rollback-image) assert_rollback_image ;;

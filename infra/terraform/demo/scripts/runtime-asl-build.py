@@ -12,6 +12,8 @@ S = lambda x: {'S': x}
 N = lambda x: {'N': E('$string(' + x + ')')}
 TABLE = '${table_name}'
 MODE_STATES = ['off','spot-active','failover-prep','od-active','failback','day-close','degraded']
+# The modes in which a failover or a failback uses the On-Demand host.
+FAILOVER_STATES = ['failover-prep','od-active','failback']
 ARM = "$exists($mode.pk.S) and $mode.enabled.BOOL = true and $mode.scope.S in ['production','rehearsal'] and $type($mode.approvalRef.S) = 'string' and $length($trim($mode.approvalRef.S)) > 0 and $maintenance = false and (($mode.scope.S = 'production' and $request.trigger in ['scheduler','event','manual'] and $not($exists($mode.armedUntil))) or ($mode.scope.S = 'rehearsal' and $request.trigger = 'manual' and $type($mode.armedUntil.S) = 'string' and $contains($mode.armedUntil.S, /^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$/) and $toMillis($mode.armedUntil.S) > $millis() and $toMillis($mode.armedUntil.S) - $millis() <= ${rehearsal_arming_max_ms}))"
 ARM_COND = 'attribute_exists(enabled) AND enabled = :yes AND #scope = :scope AND approvalRef = :approval AND (#scope = :production OR (#scope = :rehearsal AND armedUntil = :armedUntil AND armedUntil > :nowUtc)) AND #state IN ('
 LEASE_COND = '#owner = :owner AND lockToken = :token AND expiresAt > :minExpiry AND writeUntil = :writeUntil AND writeUntil > :now AND redriveCount = :zero'
@@ -31,6 +33,14 @@ TXN_RETRY = [{'ErrorEquals':['DynamoDb.TransactionCanceledException'],'IntervalS
 # A refresh of the Spot holder that fails this soon after its Spot interruption notice was recorded is explained by the notice:
 # the host is going away (two minutes after the notice), and the holder-loss prepare replaces it.
 HOLDER_LEAVING_MS = 600000
+# #204: the Spot holder failed its refresh at least twice since its last passing smoke (instance#.healthFailures, counted
+# by od-standby's RecordHealthFailure; 2 is where its HealthFailureChoice asks for a prepare, RequestHealthFailover). Such a
+# guard-health prepare has no notice on the holder, and no Spot ready# is written while the mode is failover-prep (every
+# Spot attestation runs under a lease its run took in spot-active, or in od-active for a failback), so a holder ready# that
+# is still valid then predates the failures. Every Spot attestation sets the count back to 0: a passing refresh
+# (ResetHealthFailures), and since #205 the day-open and failback ones, so a count does not outlast a recovery. Read on the
+# holder record of the same run (the snapshot in Reconcile, ReadHolderRecord under the lease).
+HOLDER_HEALTH_FAILED = "($exists($holderRecord.healthFailures.N) and $number($holderRecord.healthFailures.N)>=2)"
 # A caught error's Error or Cause as a string, '' when the output has none: a classifier matches the text, never its absence.
 ERROR_FIELD = lambda k: E(f"$type($states.errorOutput.{k})='string' ? $states.errorOutput.{k} : ''")
 # 2026-12-10 12:05 (#152). A refresh of the Spot holder failed 17 s after its interruption notice, while origin-guard's
@@ -40,7 +50,29 @@ ERROR_FIELD = lambda k: E(f"$type($states.errorOutput.{k})='string' ? $states.er
 #   Transaction cancelled, please refer cancellation reasons for specific reasons [None, ConditionalCheckFailed, None, None] (Service: DynamoDb, Status Code: 400, Request ID: <52 characters>) (SDK Attempt Count: 1)
 # Only that Cause, the mode alone refused, goes on to the fresh reads of SupersededChoice. A refusal of the maintenance or
 # the lease, a conflict and every other error fail as before.
-MODE_ONLY_CANCEL_CAUSE = r"/^Transaction cancelled, please refer cancellation reasons for specific reasons \[None, ConditionalCheckFailed, None, None\] \(Service: DynamoDb, Status Code: 400, Request ID: [A-Z0-9]{52}\)( \(SDK Attempt Count: [0-9]+\))?$/"
+mode_only_cancel = lambda items: r"/^Transaction cancelled, please refer cancellation reasons for specific reasons \[" + ', '.join(['None','ConditionalCheckFailed']+['None']*(items-2)) + r"\] \(Service: DynamoDb, Status Code: 400, Request ID: [A-Z0-9]{52}\)( \(SDK Attempt Count: [0-9]+\))?$/"
+MODE_ONLY_CANCEL_CAUSE = mode_only_cancel(4)
+# The same refusal at the fence of the refresh smoke, whose transaction has no instance record (P3-c9, F1).
+FENCE_MODE_CANCEL_CAUSE = mode_only_cancel(3)
+# Who may start a prepare (P3-c9, F2), judged before the lease. An event run is judged by PrepareGate, as before. The three
+# child starts of the definitions are known by their reason and by the scheduledTime Build.child gives them
+# (manual-<execution ARN>-<state>). Everything else that asks for a prepare is an operator's, and has exactly trigger, scheduledTime,
+# action and expectedHolder: the instance the operator checked, or 'none' for an address no instance holds. It must name the
+# holder this run reads (a string, so no other type equals it). A missing or mistyped field, an extra one (a reason included), another trigger and another holder
+# end in BadInput with no write, so a prepare never runs as an automatic one because its input was wrong.
+AUTOMATIC_PREPARES = (('guard-signal','Prepare'),('health-failed-twice','RequestHealthFailover'),('open-missed','OpenMissed'))
+child_start = lambda action,starts: (f"$request.trigger='manual' and $request.action='{action}' and $not($exists($request.expectedHolder)) and ("
+ + ' or '.join(f"($request.reason='{reason}' and $contains($request.scheduledTime, /^manual-arn:[^:]+:states:[^:]+:[^:]+:execution:[^:]+:[^:]+-{state}$/))" for reason,state in starts)+")")
+AUTOMATIC_PREPARE = child_start('prepare',AUTOMATIC_PREPARES)
+OPERATOR_PREPARE = ("$request.trigger='manual' and $request.action='prepare' and $count($keys($request))=4"
+ " and $request.expectedHolder=($holder='' ? 'none' : $holder)")
+# #220: who may start a stop, by the same rule. origin-guard's two children stop a stray host and, in degraded, one that holds
+# the address, as before. An operator names the holder too, and never the On-Demand host: stopping it would stop the service.
+AUTOMATIC_STOPS = (('guard-signal','StopStray'),('spot-recovered','StopPreparedOd'))
+OPERATOR_STOP = ("$request.trigger='manual' and $request.action='stop' and $count($keys($request))=4"
+ " and $request.expectedHolder=($holder='' ? 'none' : $holder) and $request.expectedHolder!='${od_instance_id}'")
+STOP_INPUT = "("+child_start('stop',AUTOMATIC_STOPS)+") or ("+OPERATOR_STOP+")"
+PREPARE_INPUT = "($request.trigger='event' and ($not($exists($request.action)) or $request.action='prepare')) or ("+AUTOMATIC_PREPARE+") or ("+OPERATOR_PREPARE+")"
 # The exact document version each command runs, kept per document because they can diverge. Never $LATEST or $DEFAULT.
 DOCUMENT_VERSIONS = {'${od_readiness_document_name}':'2','${spot_smoke_document_name}':'2'}
 # What a start of the database reports before it is available. A read just after the request can still return stopped. On
@@ -48,7 +80,9 @@ DOCUMENT_VERSIONS = {'${od_readiness_document_name}':'2','${spot_smoke_document_
 # Monitoring is off: the start passed through that status all the same), and the database was backing-up three minutes
 # later. Only these are polled again, inside the same 40 polls and 20 minutes; only available goes on, and every other
 # status fails at once.
-RDS_START_PENDING = "['starting','stopped','configuring-enhanced-monitoring','backing-up']"
+# #213: upgrading is a minor version upgrade that begins after the start (a stopped database is not upgraded). maintenance,
+# modifying and rebooting have not been observed there and still fail at once; NightGate still refuses a database found upgrading.
+RDS_START_PENDING = "['starting','stopped','configuring-enhanced-monitoring','backing-up','upgrading']"
 # The On-Demand boot race: the contract of ssm_runtime.py main() for a boot that is still converging.
 NOT_READY_EXIT = 75
 NOT_READY_OUTPUT = "['NOT_READY convergence-in-progress','NOT_READY convergence-start-queued']"
@@ -79,7 +113,9 @@ PREPARE_WINDOW = "($mode.scope.S='rehearsal' or ($number($fromMillis($millis(),'
 # no instance (StableSnapshot), so AssociateAddress (AllowReassociation) failed on that interface, with this exact Cause:
 #   The networkInterface ID 'eni-…' does not exist (Service: Ec2, Status Code: 400, Request ID: <uuid>) (SDK Attempt Count: 1)
 # Only that message, for the interface the address names in the latest snapshot, held by no instance or by a Spot host that
-# is going away, and for no interface of the target or the On-Demand host, goes back to the existing bounded retry
+# is going away (shutting down or terminated; or, after a skipped WaitStable (#124), a Spot of the group whose interruption
+# notice or terminate hook is recorded, which the snapshot may still show running), and for no interface of the target or the
+# On-Demand host, goes back to the existing bounded retry
 # (AssociateFailure: attempts < 8, StableSnapshot, AssociationNeeded, FenceAssociate). Every other Cause, an access error or an
 # invalid request among them, fails as before. Retrying is not widened to any other EC2 error.
 STALE_HOLDER_ENI_CAUSE = r"/^The networkInterface ID 'eni-[0-9a-f]{8,17}' does not exist \(Service: Ec2, Status Code: 400, Request ID: [0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\)( \(SDK Attempt Count: [0-9]+\))?$/"
@@ -88,7 +124,11 @@ STALE_HOLDER_ENI = ("($eni := $substringBefore($substringAfter($associateCause, 
                     " and $count($addresses) = 1 and $addresses[0].NetworkInterfaceId = $eni and $eni != '${od_eni_id}'"
                     " and $not($eni in $instances[InstanceId=$target].NetworkInterfaces.NetworkInterfaceId)"
                     " and $holder != $target and $holder != '${od_instance_id}'"
-                    " and ($holder = '' or $instances[InstanceId=$holder][0].State.Name in ['shutting-down','terminated']))")
+                    " and (($holder = '' or $instances[InstanceId=$holder][0].State.Name in ['shutting-down','terminated'])"
+                    # #124: after a skipped WaitStable the snapshot may still show the doomed Spot running when it ends. The
+                    # P3-c1 clause above is kept as it was reviewed; this one is added beside it.
+                    " or ($stableSkip = 'confirmed' and $holder in $group.Instances.InstanceId and $instances[InstanceId=$holder][0].InstanceLifecycle = 'spot'"
+                    " and ($exists($holderRecord.interruptionAt.N) or $exists($holderRecord.terminatingAt.N)))))")
 # 2026-12-09 13:30. After that failure the mode was degraded, the address held by no instance, and the On-Demand host running
 # with a proof of this start; Reconcile stopped it (BootstrapStop) and the next prepare spent another start. An adoption takes
 # such a host back into failover-prep without starting it, at most once a day and only while the day has this much time left.
@@ -96,14 +136,41 @@ ADOPT_REASON = 'unheld-od-adopt'
 ADOPTS_PER_DAY = 1
 ADOPT_DEADLINE_MARGIN_MS = 1200000
 # The lease hand-off with an origin-guard child (P3-a6). The parent releases its lease, the child takes it at Bootstrap and keeps
-# it through WaitStable (60 s) and, when it moves the address, WaitAddress (10 s); the parent sees the holder before the child
-# releases. Each re-acquire below then waits for that child only: (re-acquire, the state that started the child).
+# it through WaitStable (60 s, unless STABLE_SKIP skips it) and, when it moves the address, WaitAddress (10 s); the parent sees
+# the holder before the child releases. Each re-acquire below then waits for that child only: (re-acquire, the state that started the child).
 LEASE_HANDOFF = {
  'day-open':[('ReacquireSmoke','PromoteSpot')],
  'od-standby':[('ReacquireEarly','EarlyParking'),('ReacquireE2e','PromoteOd'),('ReacquireFailback','RequestFailback'),('ReacquireRestore','RestoreRequest')],
  'day-close':[('ReacquireClose','ParkEip'),('ReacquireFinal','ParkEip')],
 }
 LEASE_HANDOFF_WAITS = 6
+# #124: WaitStable is skipped only where it cannot change the outcome. Its one use is StablePromotionPolicy's recovered branch,
+# which keeps a Spot holder that is healthy again, and that branch needs a holder record with neither interruptionAt nor
+# terminatingAt; neither is ever removed. 2026-12-10 12:05: the API task drained at 12:05:36, the promote-od child waited
+# 12:07:09-12:08:10 with interruptionAt already on the holder, the Spot ended inside the wait, and Associate first met its
+# deleted interface (P0 retry, 12:08:29). Only a promote-od child of a prepare, on all of these, skips the 60 s:
+#  - mode failover-prep, the target the On-Demand host, running, on its own interface, the one address of the allocation;
+#  - the holder a running Spot of the group (lifecycle spot, the Spot profile), whose record has interruptionAt or
+#    terminatingAt, at or before now and less than STABLE_SKIP_SIGNAL_MS ago (rebalanceAt alone is not enough);
+#  - the API service desired, running and pending all 0: the On-Demand host is not in the cluster, so no API task runs
+#    anywhere (a late count only keeps the wait);
+#  - ready#OD for this image and task definition, unexpired, and recorded at or after today's odStartedAt.
+# It is judged on the snapshot before the lease (StableSkipChoice) and again on the first one under it (StableSkipConfirm,
+# once per run); if either fails, the run waits the 60 s as before. Everything after the wait is unchanged: the full re-read,
+# StablePromotionPolicy, StableTarget, FenceAssociate (lease, mode, arming, maintenance, ready#), the P0 retry, WaitAddress.
+STABLE_SKIP_SIGNAL_MS = 600000
+STABLE_SKIP = ("$request.intent='promote-od' and $mode.state.S='failover-prep' and $target='${od_instance_id}'"
+  " and $instances[InstanceId='${od_instance_id}'][0].State.Name='running' and $count($instances[InstanceId='${od_instance_id}'][0].NetworkInterfaces)=1"
+  " and $instances[InstanceId='${od_instance_id}'][0].NetworkInterfaces[0].NetworkInterfaceId='${od_eni_id}'"
+  " and $count($addresses)=1 and $addresses[0].AllocationId='${eip_allocation_id}'"
+  " and $holder!='' and $holder!='${od_instance_id}' and $holder in $group.Instances.InstanceId"
+  " and $instances[InstanceId=$holder][0].State.Name='running' and $instances[InstanceId=$holder][0].InstanceLifecycle='spot'"
+  " and $instances[InstanceId=$holder][0].IamInstanceProfile.Arn='${spot_instance_profile_arn}'"
+  " and ($signalAt:=$max([$exists($holderRecord.interruptionAt.N) ? $number($holderRecord.interruptionAt.N) : 0, $exists($holderRecord.terminatingAt.N) ? $number($holderRecord.terminatingAt.N) : 0]);"
+  f" $signalAt>0 and $signalAt<=$millis() and $millis()-$signalAt<{STABLE_SKIP_SIGNAL_MS})"
+  " and $service.DesiredCount=0 and $service.RunningCount=0 and $service.PendingCount=0"
+  " and $ready.instanceId.S='${od_instance_id}' and $ready.sha.S=$liveSha and $ready.taskDefinition.S=$tdArn and $number($ready.validUntil.N)>$millis()"
+  " and $exists($ready.readyAt.N) and $exists($tickDay.odStartedAt.N) and $number($ready.readyAt.N)>=$number($tickDay.odStartedAt.N)")
 LEASE_HANDOFF_WAIT_SECONDS = 20
 # A refused transaction. Every other error, an access error included, keeps the re-acquire's own failure path.
 LEASE_HANDOFF_ERRORS = ['DynamoDb.TransactionCanceledException']
@@ -271,8 +338,11 @@ class Build:
   self.wait(n+'Wait',10,n+'Read')
   self.read(n+'Read','ssm','getCommandInvocation',{'CommandId':E('$commandId'),'InstanceId':E(target)},n+'Choice',{'commandStatus':E('$states.result.Status'),'commandCode':E('$states.result.ResponseCode'),'polls':E('$polls+1')})
   self.choice(n+'Choice',[("$commandStatus = 'Success' and $commandCode = 0",nxt),("$commandStatus in ['Pending','InProgress','Delayed'] and $polls < 36",n+'Wait')],'Failure')
- def attest(self,n,nxt):
-  self.control(n,{'Put':{'TableName':TABLE,'Item':{'pk':S(E("'ready#' & $target")),'instanceId':S(E('$target')),'sha':S(E('$liveSha')),'taskDefinition':S(E('$tdArn')),'readyAt':N('$millis()'),'validUntil':N('$millis()+600000'),'ttl':N('$floor($millis()/1000)+86400')}}},nxt)
+ def attest(self,n,nxt,modes=MODE_STATES,spot=False):
+  self.control(n,{'Put':{'TableName':TABLE,'Item':{'pk':S(E("'ready#' & $target")),'instanceId':S(E('$target')),'sha':S(E('$liveSha')),'taskDefinition':S(E('$tdArn')),'readyAt':N('$millis()'),'validUntil':N('$millis()+600000'),'ttl':N('$floor($millis()/1000)+86400')}}},nxt,modes)
+  # #205: a Spot that just passed its smoke has no failure left to count. In the same transaction as its ready#, so the two
+  # cannot disagree. Not for the On-Demand host, whose refresh counts nothing.
+  if spot:self.s[n]['Arguments']['TransactItems'].append({'Update':{'TableName':TABLE,'Key':{'pk':S(E("'instance#' & $target"))},'UpdateExpression':'SET healthFailures=:none','ExpressionAttributeValues':{':none':{'N':'0'}}}})
  def child(self,n,arn,payload,nxt,modes=MODE_STATES):
   inp={'trigger':'manual','scheduledTime':E("'manual-' & $states.context.Execution.Id & '-"+n+"'"),**payload}
   self.write(n,'sfn','startExecution',{'StateMachineArn':arn,'Input':E('$string('+json.dumps(inp,separators=(',',':'))+')') if False else inp},nxt,modes)
@@ -323,7 +393,7 @@ def harden(b):
   # The mode condition is read fresh in ReacquireRefresh, not the initial mode variable.
   b.reacquire('ReacquireRefresh','RefreshReadySmoke',['spot-active'])
   b.local_smoke('RefreshReadySmoke','$target','${spot_smoke_document_name}','RefreshReadyAttest')
-  b.attest('RefreshReadyAttest','Release')
+  b.attest('RefreshReadyAttest','Release',spot=True)
   # Every successful smoke still has to fit the original 07:50 opening deadline.
   s['SpotSmokeChoice']['Choices'][0]['Next']='OpeningDeadline'
   b.choice('OpeningDeadline',[("$mode.scope.S='rehearsal' or $fromMillis($millis(),'[H01]:[m01]','+0900')<'07:50'",'AttestSpot')],'OpenMissed')
@@ -350,7 +420,19 @@ def harden(b):
   b.read('ReadHolderReady','dynamodb','getItem',{'TableName':TABLE,'Key':{'pk':S(E("'ready#' & $holder"))},'ConsistentRead':True},'ReadHolderRecord',{'holderReady':E('$exists($states.result.Item) ? $states.result.Item : {}')})
   b.read('ReadHolderRecord','dynamodb','getItem',{'TableName':TABLE,'Key':{'pk':S(E("'instance#' & $holder"))},'ConsistentRead':True},'StablePromotionPolicy',{'holderRecord':E('$exists($states.result.Item) ? $states.result.Item : {}')})
   recovered="$request.intent='promote-od' and $holder in $group.Instances[LifecycleState='InService' and HealthStatus='Healthy'].InstanceId and $instances[InstanceId=$holder][0].State.Name='running' and $holderReady.instanceId.S=$holder and $holderReady.sha.S=$liveSha and $holderReady.taskDefinition.S=$tdArn and $number($holderReady.validUntil.N)>$millis() and $instances[InstanceId=$holder][0].InstanceLifecycle='spot' and $instances[InstanceId=$holder][0].IamInstanceProfile.Arn='${spot_instance_profile_arn}' and $exists($holderRecord.firstInServiceAt.N) and $millis()-$number($holderRecord.firstInServiceAt.N)>=60000 and $not($exists($holderRecord.interruptionAt)) and $not($exists($holderRecord.terminatingAt)) and ($not($exists($holderRecord.rebalanceAt.N)) or $number($holderRecord.rebalanceAt.N)<$millis()-1800000)"
+  # #204: a holder that failed its refresh twice is not healthy again on a ready# from before the failures. Without this the
+  # child of a guard-health prepare kept the failing Spot (AbortOdMode) and the next failures prepared again, each prepare one
+  # of the day's three On-Demand starts.
+  recovered+=" and $not("+HOLDER_HEALTH_FAILED+")"
   b.choice('StablePromotionPolicy',[(recovered,'AbortOdMode'),(s['PromotionPolicy']['Choices'][0]['Condition'][3:-3],'StableTarget')],'Failure')
+  # #124 (STABLE_SKIP): skip the wait on the snapshot before the lease, then confirm on the first snapshot under it.
+  s['Dispatch']['Default']='StableSkipChoice'
+  b.choice('StableSkipChoice',[(STABLE_SKIP,'SkipStable')],'WaitStable')
+  b.add('SkipStable',{'Type':'Pass','Assign':{'stableSkip':'pending'},'Next':'ReReadTarget'})
+  s['ReadHolderRecord']['Next']='StableSkipConfirm'
+  b.choice('StableSkipConfirm',[("$stableSkip!='pending'",'StablePromotionPolicy'),(STABLE_SKIP,'StableSkipConfirmed')],'StableSkipRevoked')
+  b.add('StableSkipConfirmed',{'Type':'Pass','Assign':{'stableSkip':'confirmed'},'Next':'StablePromotionPolicy'})
+  b.add('StableSkipRevoked',{'Type':'Pass','Assign':{'stableSkip':'revoked'},'Next':'WaitStable'})
   b.modewrite('AbortOdMode','spot-active','StopPreparedOd',['failover-prep'])
   b.child('StopPreparedOd','${od_standby_arn}',{'action':'stop','reason':'spot-recovered'},'Release',['spot-active'])
   # Promotion counts cannot be overwritten from a stale read or a failed prior writer.
@@ -372,8 +454,11 @@ def harden(b):
   s['Supervision']['Choices'].insert(0,{'Condition':E("$mode.state.S='spot-active' and $holder in $group.Instances[LifecycleState='InService' and HealthStatus='Healthy'].InstanceId and $instances[InstanceId=$holder][0].InstanceLifecycle='spot' and $instances[InstanceId=$holder][0].IamInstanceProfile.Arn='${spot_instance_profile_arn}' and $instances[InstanceId=$holder][0].State.Name='running'"),'Next':'RefreshSpotPath'})
   b.add('RefreshSpotPath',{'Type':'Pass','Assign':{'path':'refresh','target':E('$holder')},'Next':'BootstrapGate'})
   s['PathChoice']['Choices'].insert(0,{'Condition':E("$path='refresh'"),'Next':'RefreshSpotSmoke'})
-  b.local_smoke('RefreshSpotSmoke','$target','${spot_smoke_document_name}','RefreshSpotAttest')
-  b.attest('RefreshSpotAttest','ResetHealthFailures')
+  # P3-c9 (F1): RefreshSpotPath is chosen in spot-active, but the lease may come after another run's prepare moved the mode. A
+  # Spot ready# written then lets origin-guard move that prepare back (AbortOdMode, or RecoverObserved in its boot wait). So
+  # the smoke and the proof are fenced on spot-active, like the counts below.
+  b.local_smoke('RefreshSpotSmoke','$target','${spot_smoke_document_name}','RefreshSpotAttest',modes=['spot-active'])
+  b.attest('RefreshSpotAttest','ResetHealthFailures',['spot-active'])
   b.control('ResetHealthFailures',{'Update':{'TableName':TABLE,'Key':{'pk':S(E("'instance#' & $target"))},'UpdateExpression':'SET healthFailures=:zero','ExpressionAttributeValues':{':zero':{'N':'0'}}}},'Release',['spot-active'])
   s['RefreshSpotSmokeChoice']['Default']='RecordHealthFailure'
   b.control('RecordHealthFailure',{'Update':{'TableName':TABLE,'Key':{'pk':S(E("'instance#' & $target"))},'UpdateExpression':'ADD healthFailures :one','ExpressionAttributeValues':{':one':{'N':'1'}}}},'ReadHealthFailures',['spot-active'])
@@ -396,6 +481,11 @@ def harden(b):
   # Anything else, an unassociated address included, fails as before.
   s['RecordHealthFailure']['Catch']=[{'ErrorEquals':['DynamoDb.TransactionCanceledException'],'Assign':{'refreshError':ERROR_FIELD('Error'),'refreshCause':ERROR_FIELD('Cause')},'Next':'ClassifyRefreshConflict'},{'ErrorEquals':['States.ALL'],'Next':'Failure'}]
   b.choice('ClassifyRefreshConflict',[(f"$refreshError = 'DynamoDb.TransactionCanceledException' and $contains($refreshCause, {MODE_ONLY_CANCEL_CAUSE})",'ReadSupersedeMode')],'Failure')
+  # P3-c9 (F1): that move is now met at the fence of the smoke, before anything ran on the host. Under a holder-loss failover
+  # the same fresh reads end the run refresh-superseded, as before; any other refusal fails.
+  s['FenceRefreshSpotSmoke']['Catch']=copy.deepcopy(s['RecordHealthFailure']['Catch'])
+  s['FenceRefreshSpotSmoke']['Catch'][0]['Next']='ClassifyRefreshFence'
+  b.choice('ClassifyRefreshFence',[(f"$refreshError = 'DynamoDb.TransactionCanceledException' and $contains($refreshCause, {FENCE_MODE_CANCEL_CAUSE})",'ReadSupersedeMode')],'Failure')
   b.read('ReadSupersedeMode','dynamodb','getItem',{'TableName':TABLE,'Key':{'pk':S('mode')},'ConsistentRead':True},'ReadSupersedeMaintenance',{'supersedeMode':E('$exists($states.result.Item) ? $states.result.Item : {}')})
   b.read('ReadSupersedeMaintenance','dynamodb','getItem',{'TableName':TABLE,'Key':{'pk':S('maintenance')},'ConsistentRead':True},'ReadSupersedeRecord',{'supersedeMaintenance':E('$exists($states.result.Item.pk.S)')})
   b.read('ReadSupersedeRecord','dynamodb','getItem',{'TableName':TABLE,'Key':{'pk':S(E("'instance#' & $target"))},'ConsistentRead':True},'ReadSupersedeAddress',{'supersedeRecord':E('$exists($states.result.Item) ? $states.result.Item : {}')})
@@ -671,10 +761,29 @@ def harden(b):
   # the On-Demand host's pending and running notices) reached RecoverObserved, which offers that holder back as promote-spot
   # and PromotionPolicy refuses it (interruptionAt). While the holder is a Spot of the group marked by its interruption notice
   # or terminate hook, and a start recorded today is inside the orphan window, the run ends with no lease and no write.
-  leaving=f"$mode.state.S='failover-prep' and $holder!='' and $holder!={od} and $holder in $group.Instances.InstanceId and ($exists($holderRecord.interruptionAt.N) or $exists($holderRecord.terminatingAt.N)) and $exists($tickDay.odStartedAt.N) and $millis()<$number($tickDay.odStartedAt.N)+{ORPHAN_QUIESCE_MS}"
+  # #204: the same for a holder that failed its refresh twice (HOLDER_HEALTH_FAILED), which a guard-health prepare replaces
+  # with no notice: RecoverObserved moved it back to spot-active on the ready# from before the failures, and each such revert
+  # counted as a promotion, so a third prepare met the 30-minute limit and stayed in failover-prep with the address on the
+  # failing Spot. A prepare with neither (manual) still reaches RecoverObserved.
+  leaving=f"$mode.state.S='failover-prep' and $holder!='' and $holder!={od} and $holder in $group.Instances.InstanceId and ($exists($holderRecord.interruptionAt.N) or $exists($holderRecord.terminatingAt.N) or {HOLDER_HEALTH_FAILED}) and $exists($tickDay.odStartedAt.N) and $millis()<$number($tickDay.odStartedAt.N)+{ORPHAN_QUIESCE_MS}"
   i=next(i for i,c in enumerate(s['Reconcile']['Choices']) if c['Next']=='RecoverObserved')
   s['Reconcile']['Choices'].insert(i,{'Condition':E(leaving),'Next':'PrepareOwnsFailover'})
-  b.add('PrepareOwnsFailover',{'Type':'Succeed','Comment':'A prepare is replacing a Spot holder that is going away; nothing is recovered to it. No lease, no write.','Output':{'outcome':'prepare-owns-failover'}})
+  b.add('PrepareOwnsFailover',{'Type':'Succeed','Comment':'A prepare is replacing a Spot holder that is going away or failed its refresh twice; nothing is recovered to it. No lease, no write.','Output':{'outcome':'prepare-owns-failover'}})
+  # #204: Reconcile reads the mode and the day before the lease. A run that read the mode after a prepare's FailoverMode and
+  # the day before its RecordStart saw no start, reached RecoverObserved, waited for the prepare's lease (BootstrapBusy) and
+  # then moved the mode back to spot-active and stopped the host the prepare had just started; one that read degraded just
+  # before the prepare, or the holder before its notice, did the same or marked the prepare degraded. Under the lease the
+  # mode and the day are read again and the branch above is taken on them (the holder and its record are the snapshot under
+  # the lease): no write, the lease released. Only a promote-spot reads them; the intent is decided first, so every other
+  # intent (a prepare's own promote-od child, its #124 SkipStable path) goes on to ReadHolderRecord with no read added. The
+  # bound and every other branch stay as they were.
+  fresh=leaving.replace("$mode.state.S","$stableMode.state.S").replace("$tickDay.","$stableDay.")
+  b.read('ReadStableMode','dynamodb','getItem',{'TableName':TABLE,'Key':{'pk':S('mode')},'ConsistentRead':True},'ReadStableDay',{'stableMode':E('$exists($states.result.Item) ? $states.result.Item : {}')})
+  b.read('ReadStableDay','dynamodb','getItem',{'TableName':TABLE,'Key':{'pk':S(E('$dayKey'))},'ConsistentRead':True},'StablePrepareChoice',{'stableDay':E('$exists($states.result.Item) ? $states.result.Item : {}')})
+  s['ReadHolderReady']['Next']='StableIntentChoice'
+  b.choice('StableIntentChoice',[("$request.intent='promote-spot'",'ReadStableMode')],'ReadHolderRecord')
+  b.choice('StablePrepareChoice',[(fresh,'StablePrepareOwns')],'ReadHolderRecord')
+  b.add('StablePrepareOwns',{'Type':'Pass','Comment':'A prepare that started after this run read the day is replacing the Spot holder, which is going away or failed its refresh twice; nothing is recovered to it. No write; the lease is released.','Next':'Release'})
  # A failback parent owns the OD from RecordFailback, which stores the parent's writeUntil as failbackUntil: its child moves the
  # address and sets spot-active, then the parent runs the Spot end-to-end smoke and stops the OD (StopOd) or restores to it
  # (RestoreRequest). Until then spot-active with a running OD is not a stray host, and the lease is free between the child's
@@ -690,12 +799,13 @@ def harden(b):
   b.add('FailbackOwnsOd',{'Type':'Succeed','Comment':'A failback parent may still stop the On-Demand host or restore to it. No lease, no write.','Output':{'outcome':'failback-owns-od'}})
  if b.name=='origin-guard':orphan_cleanup(b)
  if b.name in ['origin-guard','od-standby']:adopt_unheld_od(b)
+ if b.name=='origin-guard':promote_unheld_spot(b)
  if b.name=='day-close':close_ownership(b)
  # Failure ownership. The variables exist from Init, so every failure path can read them.
- if b.name=='origin-guard':s['Init']['Assign']['dispatch']=''
+ if b.name=='origin-guard':s['Init']['Assign']['dispatch']='';s['Init']['Assign']['stableSkip']=''
  if b.name=='od-standby':
   s['Init']['Assign']['ownsMode']=False
-  for n in ['FailoverMode','FailbackMode','AdoptMode']:s[n].setdefault('Assign',{})['ownsMode']=True
+  for n in ['FailoverMode','PlannedFailoverMode','FailbackMode','AdoptMode']:s[n].setdefault('Assign',{})['ownsMode']=True
  if b.name!='ready-check':
   for n,state in s.items():
    if state['Type']=='Task' and state['Resource'].split(':')[-1].startswith(('describe','get')) and not n.startswith('Orphan') and n not in ['ReadMode','ReadMaintenance','ReadFailureMode','ReadFailureLease'] and b.name!='day-close':
@@ -717,18 +827,40 @@ def harden(b):
   # (2026-12-08). The second ends SUCCEEDED with no write only while the first can still write: failover-prep under the
   # same arming, with a start recorded today inside the orphan window, for a prepare request (an event only for the holder's
   # loss). Past the window, origin-guard's orphan cleanup takes over. Anything else keeps its path to Failed.
-  peer=lambda m,d:(f"($not($exists($request.action)) or $request.action='prepare') and ($request.trigger!='event' or {HOLDER_LOSS_EVENT})"
-                   f" and {m}.state.S='failover-prep' and $exists({d}.odStartedAt.N) and $millis()<$number({d}.odStartedAt.N)+{ORPHAN_QUIESCE_MS}"
+  prepare_request=f"($not($exists($request.action)) or $request.action='prepare') and ($request.trigger!='event' or {HOLDER_LOSS_EVENT})"
+  recent_start=lambda d:f"$exists({d}.odStartedAt.N) and $millis()<$number({d}.odStartedAt.N)+{ORPHAN_QUIESCE_MS}"
+  peer=lambda m,d:(f"{prepare_request} and {m}.state.S='failover-prep' and {recent_start(d)}"
                    +('' if m=='$mode' else f" and {m}.enabled.BOOL=true and {m}.scope.S=$mode.scope.S and {m}.approvalRef.S=$mode.approvalRef.S and ($mode.scope.S='production' or {m}.armedUntil.S=$mode.armedUntil.S)"))
   s['PrepareGate']['Choices'].append({'Condition':E(peer('$mode','$day')),'Next':'PrepareOwnedByPeer'})
+  # 2026-12-22 16:05 (#214): the mode is the run's first read and the day one of its last. The duplicate read spot-active, the
+  # other prepare moved the mode and recorded the third start of the day, and the duplicate then read starts=3: no choice
+  # above fits, and it ended Failed. A start recorded inside the orphan window with a mode read before a prepare is the one
+  # refusal that reads the mode again, to tell that order from a spent day. No lease, no write, and no prepare starts from
+  # it: it ends PrepareOwnedByPeer on the same terms, or Failed as before.
+  s['PrepareGate']['Choices'].append({'Condition':E(prepare_request+" and $mode.state.S in ['spot-active','degraded'] and "+recent_start('$day')),'Next':'ReadGateMode'})
+  b.read('ReadGateMode','dynamodb','getItem',{'TableName':TABLE,'Key':{'pk':S('mode')},'ConsistentRead':True},'GatePeerChoice',{'gateMode':E('$exists($states.result.Item) ? $states.result.Item : {}')})
+  s['ReadGateMode']['Catch']=[{'ErrorEquals':['States.ALL'],'Next':'Failure'}]
+  b.choice('GatePeerChoice',[(peer('$gateMode','$day'),'PrepareOwnedByPeer')],'Failed')
   # After its Bootstrap the run holds the lease: it reads the mode and the day again, and releases before it ends.
-  s['FailoverMode']['Catch']=[{'ErrorEquals':['DynamoDb.TransactionCanceledException'],'Next':'ReadPeerMode'},{'ErrorEquals':['States.ALL'],'Next':'Failure'}]
+  for n in ['FailoverMode','PlannedFailoverMode']:s[n]['Catch']=[{'ErrorEquals':['DynamoDb.TransactionCanceledException'],'Next':'ReadPeerMode'},{'ErrorEquals':['States.ALL'],'Next':'Failure'}]
   b.read('ReadPeerMode','dynamodb','getItem',{'TableName':TABLE,'Key':{'pk':S('mode')},'ConsistentRead':True},'ReadPeerDay',{'peerMode':E('$exists($states.result.Item) ? $states.result.Item : {}')})
   b.read('ReadPeerDay','dynamodb','getItem',{'TableName':TABLE,'Key':{'pk':S(E('$dayKey'))},'ConsistentRead':True},'PeerPrepareChoice',{'peerDay':E('$exists($states.result.Item) ? $states.result.Item : {}')})
   for n in ['ReadPeerMode','ReadPeerDay']:s[n]['Catch']=[{'ErrorEquals':['States.ALL'],'Next':'Failure'}]
   b.choice('PeerPrepareChoice',[(peer('$peerMode','$peerDay'),'ReleasePeerPrepare')],'Failure')
   b.release('ReleasePeerPrepare','PrepareOwnedByPeer')
   b.add('PrepareOwnedByPeer',{'Type':'Succeed','Comment':'Another prepare owns this failover and can still write. No write; a lease taken is released.','Output':{'outcome':'prepare-owned-by-peer'}})
+  # 2026-12-21 (N1): this run moved the mode to failover-prep on the holder's interruption notice it received itself,
+  # while origin-guard's run for the same notice waited for the lease (WaitLease) before RecordSignal. For 21 s an
+  # origin-guard tick or event saw failover-prep with no notice on the holder, missed PrepareOwnsFailover and offered the
+  # leaving holder back at RecoverObserved; with its ready still valid and no rebalanceAt (refused only by those on
+  # 12-21) that run moves the mode to spot-active and stops the prepared OD. On its own holder-loss event this run
+  # records the notice first, then moves the mode, so failover-prep is never read without it. A notice already recorded
+  # is kept (if_not_exists). A manual prepare is unchanged: guard-signal records its notice before its request,
+  # guard-health has none by design. Rebalance never prepares (EventIgnored). Refused like FailoverMode (peer check).
+  loss="$path='prepare' and $request.trigger='event' and ("+HOLDER_LOSS_EVENT+")"
+  s['PathChoice']['Choices'].append({'Condition':E(loss),'Next':'RecordHolderLoss'})
+  b.control('RecordHolderLoss',{'Update':{'TableName':TABLE,'Key':{'pk':S(E("'instance#' & $holder"))},'UpdateExpression':'SET #signal = if_not_exists(#signal, :now)','ExpressionAttributeNames':{'#signal':E("$event.source='aws.ec2' ? 'interruptionAt' : 'terminatingAt'")},'ExpressionAttributeValues':{':now':N('$millis()')}}},'FailoverMode',['spot-active','degraded'])
+  s['RecordHolderLoss']['Catch']=copy.deepcopy(s['FailoverMode']['Catch'])
  if b.name=='origin-guard':
   # day-close holds the lease from its scale-in to the address parking, so a Spot notice for the hosts it is terminating
   # could only wait at BootstrapBusy and fail. The close owns those hosts; nothing reads their records again. Not in off:
@@ -845,6 +977,39 @@ def adopt_unheld_od(b):
   # OD_BOOT_DEADLINE bounds the new proof from the adoption, as StartOd does from the start.
   s['AdoptMode']['Assign']={'odBootAt':E('$millis()'),'polls':0,'attempts':0,'odReadinessRechecks':0,'odReadinessLeaseRetries':0}
 
+def promote_unheld_spot(b):
+ # #141. With the address held by no instance, Reconcile asked for a prepare even when the group had a healthy Spot that
+ # could serve: its own promotion (ec-portfolio-spot-eip-promotion.service) runs once after InService and is never retried,
+ # so when it failed the address stayed unheld until a prepare, a manual promotion or day-close, and with the day's starts
+ # spent (PrepareGate) until day-close. Now, just before that prepare, in the prepare window, the one InService and Healthy
+ # Spot of the group, running with the Spot profile, is promoted instead when PromotionPolicy accepts it: its attestation
+ # for the live image and task definition, no interruption, terminating or recent rebalance record, a launch at least 60 s
+ # ago, and the promotion limits (2 in 30 minutes, 6 a day). The policy is evaluated on the same reads before the lease, so
+ # a Spot it refuses keeps the prepare; the promotion then takes the existing path (PromotionPolicy, Bootstrap, the stable
+ # snapshot, StablePromotionPolicy, FenceAssociate with the attestation, the instance record and the promotion count).
+ # Starts are not used. Holding the lease, if the address has meanwhile been taken by another instance (anything but this
+ # Spot), the run releases with no move: the Spot host's own promotion only ever takes it for itself, and then no second
+ # association is made (AssociationNeeded).
+ s=b.s
+ # An interruption notice for a Spot of the group never reaches Reconcile: SignalChoice records it (interruptionAt), which
+ # the policy refuses.
+ healthy="$group.Instances[LifecycleState='InService' and HealthStatus='Healthy']"
+ first=healthy+"[0].InstanceId"
+ spot=f"$instances[InstanceId={first}][0]"
+ eligible=(f"$mode.state.S in ['spot-active','degraded'] and $holder='' and $count({healthy})=1 and {spot}.State.Name='running'"
+           f" and {spot}.InstanceLifecycle='spot' and {spot}.IamInstanceProfile.Arn='${{spot_instance_profile_arn}}' and "+PREPARE_WINDOW)
+ i=next(i for i,c in enumerate(s['Reconcile']['Choices']) if c['Next']=='BootstrapPrepare')
+ s['Reconcile']['Choices'].insert(i,{'Condition':E(eligible),'Next':'UnheldSpot'})
+ b.add('UnheldSpot',{'Type':'Pass','Assign':{'target':E(first)},'Next':'ReadUnheldReady'})
+ b.read('ReadUnheldReady','dynamodb','getItem',{'TableName':TABLE,'Key':{'pk':S(E("'ready#' & $target"))},'ConsistentRead':True},'ReadUnheldRecord',{'ready':E('$exists($states.result.Item) ? $states.result.Item : {}')})
+ b.read('ReadUnheldRecord','dynamodb','getItem',{'TableName':TABLE,'Key':{'pk':S(E("'instance#' & $target"))},'ConsistentRead':True},'ReadUnheldPromotion',{'instanceRecord':E('$exists($states.result.Item) ? $states.result.Item : {}')})
+ b.read('ReadUnheldPromotion','dynamodb','getItem',{'TableName':TABLE,'Key':{'pk':S('promotion')},'ConsistentRead':True},'UnheldSpotPolicy',{'promotion':E('$exists($states.result.Item) ? $states.result.Item : {}')})
+ # The request has no promotion intent yet, so only the Spot terms of the policy can hold; the test keeps the two equal.
+ b.choice('UnheldSpotPolicy',[(s['PromotionPolicy']['Choices'][0]['Condition'][3:-3],'RecoverUnheld')],'BootstrapPrepare')
+ b.add('RecoverUnheld',{'Type':'Pass','Assign':{'request':E("$merge([$request, {'intent':'promote-spot','target':$target,'recovery':'unheld-spot'}])"),'dispatch':'associate'},'Next':'PromotionPolicy'})
+ # After the promote-od recovery (AbortOdMode), which needs another intent, and before the policy.
+ s['StablePromotionPolicy']['Choices'].insert(1,{'Condition':E("$request.recovery='unheld-spot' and $not($holder in ['', $target])"),'Next':'Release'})
+
 def orphan_cleanup(b):
  # A prepare that ended without Failure leaves failover-prep, and Reconcile has no branch for it. See "Orphaned failover-prep"
  # in the README. Evidence is what the run can no longer do, because no runtime role can read an execution's status.
@@ -880,7 +1045,7 @@ def day_open():
  b.add('PickSpot',{'Type':'Pass','Assign':{'target':E("$group.Instances[LifecycleState='InService' and HealthStatus='Healthy'][0].InstanceId")},'Next':'ReadSpotInstance'})
  b.read('ReadSpotInstance','ec2','describeInstances',{'InstanceIds':[E('$target')]},'SpotIdentity',{'spot':E('$states.result.Reservations[0].Instances[0]')})
  b.choice('SpotIdentity',[("$spot.InstanceId=$target and $spot.State.Name='running' and $spot.InstanceLifecycle='spot' and $spot.IamInstanceProfile.Arn='${spot_instance_profile_arn}'",'SpotSmoke')],'Failure')
- b.local_smoke('SpotSmoke','$target','${spot_smoke_document_name}','AttestSpot');b.attest('AttestSpot','PromoteSpot')
+ b.local_smoke('SpotSmoke','$target','${spot_smoke_document_name}','AttestSpot');b.attest('AttestSpot','PromoteSpot',spot=True)
  b.child('PromoteSpot','${origin_guard_arn}',{'intent':'promote-spot','target':E('$target')},'ReleasePromotion',['spot-active']);b.release('ReleasePromotion','WaitPromotion')
  b.wait('WaitPromotion',15,'PollPromotion');b.read('PollPromotion','ec2','describeAddresses',{'AllocationIds':['${eip_allocation_id}']},'Promoted',{'newHolder':E(ADDRESS_HOLDER),'attempts':E('$attempts+1')})
  b.choice('Promoted',[("$newHolder=$target",'ReacquireSmoke'),("$attempts<8",'WaitPromotion')],'Failed');b.reacquire('ReacquireSmoke','SpotEndToEnd',['spot-active'])
@@ -948,7 +1113,7 @@ def od_standby():
  b.read('ReadHold','dynamodb','getItem',{'TableName':TABLE,'Key':{'pk':S('standby-hold')},'ConsistentRead':True},'ReadCandidateRecord',{'hold':E('$exists($states.result.Item.pk)')})
  # The record of the one healthy Spot, if any, for its readiness grace (#154).
  b.read('ReadCandidateRecord','dynamodb','getItem',{'TableName':TABLE,'Key':{'pk':S(E(CANDIDATE_KEY))},'ConsistentRead':True},'ActionChoice',{'candidateRecord':E('$exists($states.result.Item) ? $states.result.Item : {}')})
- b.choice('ActionChoice',[("$request.action='stop'",'BootstrapStop'),("$request.action='supervise'",'Supervision'),("$not($exists($request.action)) or $request.action='prepare'",'PrepareGate')],'Failed')
+ b.choice('ActionChoice',[(STOP_INPUT,'BootstrapStop'),("$request.action='supervise'",'Supervision'),(PREPARE_INPUT,'PrepareGate')],'BadInput')
  b.add('BootstrapStop',{'Type':'Pass','Assign':{'path':'stop'},'Next':'BootstrapGate'})
  b.choice('Supervision',[("$instances[InstanceId='${od_instance_id}'][0].State.Name='running' and ($not($mode.state.S in ['failover-prep','od-active','failback']) or $not($exists($day.odDeadline.N)) or $number($day.odDeadline.N)<=$millis())",'BootstrapStop'),("$mode.state.S='od-active' and $holder='${od_instance_id}' and $exists($day.odStartedAt.N) and $millis()-$number($day.odStartedAt.N)>=3600000 and ($not($exists($day.failbacks.N)) or $number($day.failbacks.N)<2) and $fromMillis($millis(),'[H01]:[m01]','+0900')<'21:00' and $count($group.Instances[LifecycleState='InService' and HealthStatus='Healthy'])=1 and $hold=false",'SelectFailback')],'Done')
  b.add('SelectFailback',{'Type':'Pass','Assign':{'target':E("$group.Instances[LifecycleState='InService' and HealthStatus='Healthy'][0].InstanceId"),'path':'failback'},'Next':'FailbackIdentityRead'})
@@ -957,8 +1122,27 @@ def od_standby():
  b.choice('PrepareGate',[("$hold=false and $db.DbInstanceStatus='available' and $mode.state.S in ['spot-active','degraded'] and $instances[InstanceId='${od_instance_id}'][0].State.Name='stopped' and ($not($exists($day.starts.N)) or $number($day.starts.N)<3) and "+PREPARE_WINDOW,'PreparePath')],'Failed')
  b.add('PreparePath',{'Type':'Pass','Assign':{'path':'prepare','target':'${od_instance_id}'},'Next':'BootstrapGate'})
  b.bootstrap('PathChoice')
- b.choice('PathChoice',[("$path='stop'",'StopOd'),("$path='failback'",'FailbackSmoke')],'FailoverMode')
+ b.choice('PathChoice',[("$path='stop' and $request.action='supervise'",'StopOd'),("$path='failback'",'FailbackSmoke'),("$path='stop'",'ReadStopMode'),("$path='prepare' and $exists($request.expectedHolder) and $not($request.expectedHolder in ['none','${od_instance_id}'])",'ReadPlannedHolder')],'FailoverMode')
+ # #222: a requested stop was decided on a mode read before it, by an origin-guard whose later reads may have taken seconds. The
+ # On-Demand host it saw running can be the one a prepare started since. Read the mode again under the lease (every writer of
+ # the mode needs it): while a failover or a failback uses the host, an automatic stop ends with no write and an operator's
+ # is refused. The supervision's own stop keeps its path: past the deadline it stops the host in od-active on purpose.
+ b.read('ReadStopMode','dynamodb','getItem',{'TableName':TABLE,'Key':{'pk':S('mode')},'ConsistentRead':True},'StopModeChoice',{'stopMode':E('$exists($states.result.Item) ? $states.result.Item : {}')})
+ stoppable='$stopMode.state.S in '+repr([m for m in MODE_STATES if m not in FAILOVER_STATES]).replace(' ','')
+ b.choice('StopModeChoice',[(stoppable+' and $not($exists($request.expectedHolder))','StopOd'),(stoppable,'ReadPlannedHolder'),('$stopMode.state.S in '+repr(FAILOVER_STATES).replace(' ','')+' and $not($exists($request.expectedHolder))','Release')],'Failure')
  b.modewrite('FailoverMode','failover-prep','RecordStart',['spot-active','degraded'])
+ # P3-c9 (F2): an operator's prepare on a Spot holder. While that Spot has a valid ready#, origin-guard moves the prepare back
+ # after it spent a start of the day. The address is read again under the lease (only a run with the lease moves it), then
+ # the mode moves in one transaction with the Spot's own ready# present and lapsed; an absent record, another instance's, a
+ # validUntil that is missing or no number, and one not yet past all refuse it. Refused: no mode, day, parameter or host
+ # write, and the lease is released. After it, F1 keeps a refresh from writing a new one; day-open's proofs still accept every
+ # mode, so an operator's prepare is not started while a day-open runs.
+ b.read('ReadPlannedHolder','ec2','describeAddresses',{'AllocationIds':['${eip_allocation_id}']},'PlannedHolderChoice',{'plannedHolder':E(ADDRESS_HOLDER)})
+ # #220: an operator's stop takes the same second read. The address moved to the On-Demand host, or anywhere else, since the
+ # input was checked: refused, no host write and the lease is released.
+ b.choice('PlannedHolderChoice',[("$path='prepare' and $plannedHolder=$request.expectedHolder",'PlannedFailoverMode'),("$path='stop' and ($plannedHolder='' ? 'none' : $plannedHolder)=$request.expectedHolder",'StopOd')],'Failure')
+ b.modewrite('PlannedFailoverMode','failover-prep','RecordStart',['spot-active','degraded'])
+ b.s['PlannedFailoverMode']['Arguments']['TransactItems'].append({'ConditionCheck':{'TableName':TABLE,'Key':{'pk':S(E("'ready#' & $request.expectedHolder"))},'ConditionExpression':'instanceId = :expected AND validUntil < :now','ExpressionAttributeValues':{':expected':S(E('$request.expectedHolder')),':now':N('$millis()')}}})
  b.control('RecordStart',{'Update':{'TableName':TABLE,'Key':{'pk':S(E('$dayKey'))},'UpdateExpression':'SET odStartedAt=:started, odDeadline=:deadline, #ttl=:ttl ADD starts :one','ConditionExpression':'attribute_not_exists(starts) OR starts < :max','ExpressionAttributeNames':{'#ttl':'ttl'},'ExpressionAttributeValues':{':started':N('$millis()'),':deadline':N("$min([$millis()+54000000,$toMillis($fromMillis($millis(),'[Y0001]-[M01]-[D01]','+0900') & 'T22:00:00+09:00')])"),':ttl':N('$floor($millis()/1000)+172800'),':one':{'N':'1'},':max':{'N':'3'}}}},'SetDesiredSha',['failover-prep'],True)
  b.write('SetDesiredSha','ssm','putParameter',{'Name':'${desired_image_parameter}','Value':E('$liveSha'),'Type':'String','Overwrite':True},'EnableOdPublic',['failover-prep'],True)
  b.write('EnableOdPublic','ec2','modifyNetworkInterfaceAttribute',{'NetworkInterfaceId':'${od_eni_id}','AssociatePublicIpAddress':True},'StartOd',['failover-prep'],True,catch='A1Check')
@@ -1001,7 +1185,7 @@ def od_standby():
  b.add('SpotRecovered',{'Type':'Succeed','Comment':'The promote-od child kept the healthy Spot holder (spot-recovered) and the prepared OD is stopped again. No failover took place.','Output':{'outcome':'spot-recovered','holder':E('$holder')}})
  b.local_smoke('OdEndToEnd',"'${od_instance_id}'",'${od_readiness_document_name}','Release',mode='endToEnd')
  b.local_smoke('RefreshOdReadiness',"'${od_instance_id}'",'${od_readiness_document_name}','RefreshOdTarget');b.add('RefreshOdTarget',{'Type':'Pass','Assign':{'failbackTarget':E('$target'),'target':'${od_instance_id}'},'Next':'RefreshOdAttestation'});b.attest('RefreshOdAttestation','RestoreFailbackTarget');b.add('RestoreFailbackTarget',{'Type':'Pass','Assign':{'target':E('$failbackTarget')},'Next':'FailbackSmoke'});b.s['PathChoice']['Choices'][1]['Next']='RefreshOdReadiness'
- b.local_smoke('FailbackSmoke','$target','${spot_smoke_document_name}','AttestFailback');b.attest('AttestFailback','FailbackMode')
+ b.local_smoke('FailbackSmoke','$target','${spot_smoke_document_name}','AttestFailback');b.attest('AttestFailback','FailbackMode',spot=True)
  b.modewrite('FailbackMode','failback','RecordFailback',['od-active'])
  b.control('RecordFailback',{'Update':{'TableName':TABLE,'Key':{'pk':S(E('$dayKey'))},'UpdateExpression':'SET failbackUntil = :until ADD failbacks :one','ConditionExpression':'attribute_not_exists(failbacks) OR failbacks < :max','ExpressionAttributeValues':{':one':{'N':'1'},':max':{'N':'2'},':until':N('$writeUntil')}}},'DisableOdPublic',['failback'])
  b.write('DisableOdPublic','ec2','modifyNetworkInterfaceAttribute',{'NetworkInterfaceId':'${od_eni_id}','AssociatePublicIpAddress':False},'RequestFailback',['failback'],True)

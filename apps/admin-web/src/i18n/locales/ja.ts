@@ -5,6 +5,18 @@ export const adminJa = {
             categories: 'カテゴリー',
             orders: '注文',
         },
+        cognito: {
+            signIn: {
+                description: '管理者アカウントでログインします。認証画面でメールアドレス、パスワード、認証アプリのコードを入力してください。',
+                button: 'ログイン画面へ進む',
+            },
+            signInAgain: '別のアカウントでログインする',
+            errors: {
+                startFailed: 'ログイン画面を開けませんでした。時間をおいて再度お試しください。',
+                callbackFailed: 'ログインを完了できませんでした。もう一度ログインしてください。',
+                sessionExpired: 'ログインの有効期限が切れました。もう一度ログインしてください。',
+            },
+        },
         auth: {
             title: '管理者ログイン',
             email: 'メールアドレス',

@@ -26,4 +26,8 @@ class MyBatisUserRepository(
         mapper.insert(row)
         return row.id ?: error("Failed to get generated id")
     }
+
+    override fun updateEmail(id: Long, email: String) {
+        check(mapper.updateEmail(id, email) == 1) { "No user $id to update" }
+    }
 }

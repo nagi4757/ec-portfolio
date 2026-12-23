@@ -53,20 +53,40 @@ describe('the client secret and the card stay out of reach', () => {
 })
 
 describe('the demo build', () => {
-    // payjp_demo_stage=on comes first; the two repository variables then switch the
-    // store on (infra/terraform/demo/README.md). Unset, both are empty: the mock payment.
-    const STORE_BUILD_SETTINGS = [
-        'VITE_PAYJP_DEMO_TEST_ENABLED: ${{ vars.PAYJP_DEMO_TEST_ENABLED }}',
-        'VITE_PAYJP_PUBLIC_KEY: ${{ vars.PAYJP_PUBLIC_KEY }}',
-    ]
+    // payjp_demo_stage=on comes first; a reviewed change of the two literals in ci.yml
+    // then switches the store on, and that change starts the store release (#195,
+    // infra/terraform/demo/README.md). A repository variable or a secret would not.
+    const ENABLED = /^ci\.yml: VITE_PAYJP_DEMO_TEST_ENABLED: '(true|false)'$/
+    const PUBLIC_KEY = /^ci\.yml: VITE_PAYJP_PUBLIC_KEY: '(pk_test_[A-Za-z0-9]+)?'$/
 
-    it('switches PAY.JP on only from the two repository variables, never from a literal or a secret', () => {
+    function payjpLines(): string[] {
         const workflows = join(REPOSITORY_ROOT, '.github', 'workflows')
-        const lines = readdirSync(workflows).flatMap((name) =>
+        return readdirSync(workflows).flatMap((name) =>
             readFileSync(join(workflows, name), 'utf8').split('\n')
                 .filter((line) => line.includes('PAYJP'))
                 .map((line) => `${name}: ${line.trim()}`))
-        expect(lines).toEqual(STORE_BUILD_SETTINGS.map((setting) => `ci.yml: ${setting}`))
+    }
+
+    it('switches PAY.JP only through two literals in ci.yml, never a variable or a secret', () => {
+        const lines = payjpLines()
+        expect(lines).toHaveLength(2)
+        expect(lines[0]).toMatch(ENABLED)
+        expect(lines[1]).toMatch(PUBLIC_KEY)
+    })
+
+    it('names a test public key whenever it is on, and none while it is off', () => {
+        const [enabled, publicKey] = payjpLines()
+        const on = enabled.match(ENABLED)?.[1] === 'true'
+        const key = publicKey.match(PUBLIC_KEY)?.[1] ?? ''
+        expect(key !== '').toBe(on)
+    })
+
+    it('keeps PAY.JP off in this revision', () => {
+        // The change that turns it on edits this expectation with the two literals.
+        expect(payjpLines()).toEqual([
+            "ci.yml: VITE_PAYJP_DEMO_TEST_ENABLED: 'false'",
+            "ci.yml: VITE_PAYJP_PUBLIC_KEY: ''",
+        ])
     })
 
     it('gives them to the Store build step alone', () => {
@@ -108,5 +128,28 @@ describe('the PAY.JP calls', () => {
             expect(call.init.method).toBe('POST')
             expect(call.init.body).toBeUndefined()
         }
+    })
+})
+
+describe('a signed-out return from 3-D Secure (#169)', () => {
+    const page = () => read('features/checkout/pages/PayjpPaymentPage.tsx')
+
+    it('offers a Cognito sign-in that comes back to this payment, only for a checked order id', () => {
+        const gate = page().slice(page().indexOf('if (!authStore.isLoggedIn()) {'), page().indexOf('if (!config || !validOrder) {'))
+        expect(gate).toContain('const resumable = cognitoSession !== null && validOrder')
+        expect(gate).toContain("navigate(resumable ? signInPath(orderId, returned) : '/login')")
+    })
+
+    it('never sends the customer to sign in by itself', () => {
+        // Only a click leaves for the sign-in, so a failed sign-in cannot loop.
+        const effects = page().split('useEffect(').slice(1).map((effect) => effect.slice(0, effect.indexOf('}, [')))
+        for (const effect of effects) {
+            expect(effect).not.toMatch(/signInPath|navigate\(['`]\/login/)
+        }
+    })
+
+    it('asks the server before anything else once signed in, and never checks out again', () => {
+        expect(page()).toContain('returned ? CheckoutAPI.paymentStatus(orderId) : CheckoutAPI.resume(orderId)')
+        expect(page()).not.toContain('CheckoutAPI.submit')
     })
 })

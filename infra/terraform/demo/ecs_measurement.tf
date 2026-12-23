@@ -20,7 +20,7 @@ locals {
   # The switch, as code rather than a variable: turning the stack on, switching
   # the instance type and turning it off are each a reviewed change, so main
   # always matches what exists and nobody's plan removes the stack by leaving a
-  # -var out. Off on main.
+  # -var out. On on main.
   measurement_stack_enabled = true
 
   # t3a.medium for the baseline runs, then t3a.small. Same CPU, half the memory.
