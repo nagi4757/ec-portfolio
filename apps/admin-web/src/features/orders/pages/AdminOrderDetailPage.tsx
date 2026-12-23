@@ -253,39 +253,40 @@ export default function AdminOrderDetailPage() {
                 {order.status === 'PAYMENT_PENDING' && (
                     <div>
                         <div style={label}>{t('admin.order.paymentCheck.title')}</div>
-                        <button
-                            type="button"
-                            disabled={checkingPayment || updating}
-                            onClick={checkPayment}
-                            style={{
-                                border: '1px solid #0369a1',
-                                borderRadius: 6,
-                                padding: '8px 14px',
-                                background: checkingPayment ? '#e2e8f0' : '#fff',
-                                color: '#0369a1',
-                                cursor: checkingPayment ? 'not-allowed' : 'pointer',
-                                fontWeight: 600,
-                            }}
-                        >
-                            {checkingPayment ? t('admin.order.paymentCheck.checking') : t('admin.order.paymentCheck.action')}
-                        </button>
-                        <button
-                            type="button"
-                            disabled={checkingPayment || updating}
-                            onClick={closePayment}
-                            style={{
-                                marginLeft: 8,
-                                border: '1px solid #c53030',
-                                borderRadius: 6,
-                                padding: '8px 14px',
-                                background: checkingPayment ? '#e2e8f0' : '#fff',
-                                color: '#c53030',
-                                cursor: checkingPayment ? 'not-allowed' : 'pointer',
-                                fontWeight: 600,
-                            }}
-                        >
-                            {t('admin.order.paymentCheck.closeAction')}
-                        </button>
+                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+                            <button
+                                type="button"
+                                disabled={checkingPayment || updating}
+                                onClick={checkPayment}
+                                style={{
+                                    border: '1px solid #0369a1',
+                                    borderRadius: 6,
+                                    padding: '8px 14px',
+                                    background: checkingPayment ? '#e2e8f0' : '#fff',
+                                    color: '#0369a1',
+                                    cursor: checkingPayment ? 'not-allowed' : 'pointer',
+                                    fontWeight: 600,
+                                }}
+                            >
+                                {checkingPayment ? t('admin.order.paymentCheck.checking') : t('admin.order.paymentCheck.action')}
+                            </button>
+                            <button
+                                type="button"
+                                disabled={checkingPayment || updating}
+                                onClick={closePayment}
+                                style={{
+                                    border: '1px solid #c53030',
+                                    borderRadius: 6,
+                                    padding: '8px 14px',
+                                    background: checkingPayment ? '#e2e8f0' : '#fff',
+                                    color: '#c53030',
+                                    cursor: checkingPayment ? 'not-allowed' : 'pointer',
+                                    fontWeight: 600,
+                                }}
+                            >
+                                {t('admin.order.paymentCheck.closeAction')}
+                            </button>
+                        </div>
                     </div>
                 )}
 
