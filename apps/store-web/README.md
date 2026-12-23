@@ -67,7 +67,7 @@ The shared package `packages/auth` (`@ec/auth`) does the OIDC work for both apps
   2. it clears the tokens in memory;
   3. it leaves for managed login's `/logout`, which comes back to `/`.
 
-## PAY.JP test mode (local only)
+## PAY.JP test mode
 
 By default the checkout offers the demo (mock) payment methods. A local build given
 `VITE_PAYJP_LOCAL_TEST_ENABLED=true` and a `pk_test_` key in `VITE_PAYJP_PUBLIC_KEY`
@@ -77,7 +77,17 @@ and `/checkout/payment/:orderId/return` receives the browser back from 3-D Secur
 - Only the API's payment status settles an order; the browser's answer never does.
 - The client secret stays in memory. Only the open order id is kept in `sessionStorage`.
 - The build refuses a secret key or a live key in any `VITE_*` value.
-- The demo build sets no `VITE_PAYJP_*` variable.
+- The Demo build takes `VITE_PAYJP_DEMO_TEST_ENABLED` and `VITE_PAYJP_PUBLIC_KEY` only from two
+  literals in the "Build Store for production" step of `.github/workflows/ci.yml` (#195). Turning
+  them on is a reviewed change of that file, made only after the API is at `payjp_demo_stage=on`
+  ([infra/terraform/demo/README.md](../../infra/terraform/demo/README.md)); the push that merges
+  it starts the store release. `contract.test.ts` refuses any other source, a value that is not
+  `'true'`/`'false'` or a `pk_test_` key, and a key without the switch. No stage is applied yet:
+  the literals are `'false'` and `''`, and the Demo build keeps the mock payment.
+- The API refuses a new checkout whose payment method belongs to the other provider (400
+  `VALIDATION_FAILED`, nothing reserved): a mock method while the API runs PAY.JP, or `payjp`
+  while it runs the mock. While PAY.JP drains, a new checkout gets 503 `NEW_PAYMENTS_SUSPENDED`
+  whatever its method.
 
 Starting the API and the store with the out-of-repo test keys, the bundle check, and the
 real-API E2E scenarios are in [docs/payjp-local-test-mode.md](../../docs/payjp-local-test-mode.md).

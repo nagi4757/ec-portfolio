@@ -77,7 +77,7 @@ class PaymentGatewayConfigTest {
     }
 
     @Test
-    fun `with payjp, the demo profile does not start`() {
+    fun `with payjp, the demo profile does not start without its own switch`() {
         runner.withUserConfiguration(PayjpConfig::class.java)
             .withInitializer { it.environment.setActiveProfiles("demo") }
             .withPropertyValues(
@@ -89,7 +89,7 @@ class PaymentGatewayConfigTest {
             .run { context ->
                 assertThat(context).hasFailed()
                 assertThat(generateSequence(context.startupFailure) { it.cause }.joinToString { it.message.orEmpty() })
-                    .contains("not enabled for the demo or prod profile")
+                    .contains("not enabled for the demo profile without app.payment.payjp.demo-test-enabled=true")
             }
     }
 

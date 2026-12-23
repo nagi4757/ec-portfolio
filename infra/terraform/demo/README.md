@@ -3246,6 +3246,138 @@ The gate changes no plan and upgrades nothing; the next apply stores the new ver
 
 Tests: `DatabasePatchTests` in `scripts/cold-standby-plan-test.py` (6 tests), with `p3c9`, `p3c8` and `cognito` as the modes still ahead. Mutants: the check, and 10 for the rule, the direction, the number, the family on each side and the shape of the version.
 
+## PAY.JP test mode (`payjp_demo_stage`, code only)
+
+The Demo keeps the mock payment provider until PAY.JP test mode is switched on
+in reviewed steps (`payjp.tf`; design: `docs/payjp-demo-activation.md`,
+ADR-004). Nothing here is applied yet: the default stage is `off`, and a plan
+of a merged build has no change. Live mode is never accepted: the variables
+take only `sk_test_` and `pk_test_` keys, the API refuses anything but mode
+`test`, and the `prod` profile refuses PAY.JP altogether.
+
+| Stage | What exists |
+| --- | --- |
+| `off` (default) | Nothing PAY.JP. Every list, map and header it would extend is today's. |
+| `parameters` | The SecureString parameters `/ec-portfolio/demo/payjp/secret-key` and `/ec-portfolio/demo/payjp/webhook-token` (`alias/aws/ssm`, values write-only), the ECS execution role's read of exactly those two ARNs, and `X-Payjp-Webhook-Token` in the API origin request policy. The API is unchanged. |
+| `on` | Also the API settings on both serving paths. The Spot task gets `APP_PAYMENT_PROVIDER=payjp`, mode `test`, `APP_PAYMENT_PAYJP_DEMOTESTENABLED=true`, the public key and the new-checkout switch as environment, and the two secrets as parameter references. The On-Demand standby gets the same through the runtime parameters `payment-provider`, `payjp-public-key` and `payjp-new-checkouts-enabled`, and its host role reads those three and the two secrets. |
+
+The secret values are ephemeral variables (`payjp_secret_key`,
+`payjp_webhook_token`), written through `value_wo` and raised by their
+`*_version` variables: never in the state, never in a plan file. They are
+supplied from a protected local source for an approved plan or apply only,
+never on the command line, in a log or in a workflow. The policies and the
+task definition name the parameters by ARNs built from the names, so the plan
+shows them in full; a postcondition on each parameter checks the ARN AWS
+returns against the built one.
+
+### Steps, each approved and applied on its own
+
+1. Access (#216): the Apply role's grants for the five parameter names, as a
+   new version of its existing customer managed policy
+   `ECPortfolioTerraformApplyPhase5F2a`, written by an administrator. The
+   inline policy has no room, and a new policy would take the last of the 20
+   the "Managed policies per role" quota allows. Create, read, update and tag
+   on all five; delete only on `payjp-public-key` and
+   `payjp-new-checkouts-enabled` (see "Drain and back"). Then the Plan role's
+   tag read of the same names.
+2. Install the reviewed `deploy-api-from-ssm.sh` and `deploy-api.sh` on the
+   On-Demand standby (no CI job delivers them), so a failover after step 5
+   serves the same setting.
+3. `payjp_demo_stage=parameters`. `payjp-plan-gate.py` must PASS with
+   `add 2 / change 2 / destroy 0`.
+4. PAY.JP dashboard (test mode): the webhook URL
+   `https://api.yoonec.dev/api/webhooks/payjp`; its token goes into step 3's
+   variable (raise `payjp_webhook_token_version` when it changes).
+5. `payjp_demo_stage=on` with `payjp_public_key`. The gate must PASS with
+   `add 4 / change 3 / destroy 1`: the three runtime parameters, a new task
+   definition revision (the old one deregistered), the service update, and the
+   two host role policies. The standby takes the setting only with a new API
+   container: a restart, or a boot with the same image, keeps the old one
+   (#196, fixed before this step).
+6. The store build: a reviewed PR that sets the two literals of the "Build
+   Store for production" step in `ci.yml` (`VITE_PAYJP_DEMO_TEST_ENABLED:
+   'true'` and the `pk_test_` public key) and the expectation in
+   `apps/store-web/.../payjp/contract.test.ts`. Its push starts the store
+   release, then the frontend deploy with its `demo-frontend` approval
+   (`ci.yml` is a backend release path too, so a Publish wait with no API
+   change comes with it). The store's build guard still refuses a secret or
+   live key. Between step 5 and this deploy, the API refuses the store's mock
+   payment methods with 400 `VALIDATION_FAILED` before anything is reserved
+   (#195): keep the gap short.
+
+### Drain and back
+
+- **Drain**: `payjp_new_checkouts_enabled=false` at stage `on`. Gate:
+  `add 1 / change 2 / destroy 1` (a new revision, the standby's switch, the
+  service). New checkouts get 503 `NEW_PAYMENTS_SUSPENDED`; open orders keep
+  every other path. Undoing it is the same step with `true`.
+- **Back to the mock**, after the drain is complete (design, section 6): set
+  the two `ci.yml` literals back to `'false'` and `''` and deploy the store
+  first (the drained API answers its mock methods with 503
+  `NEW_PAYMENTS_SUSPENDED`, as before), remove the
+  dashboard webhook URL, then `on -> parameters` (gate:
+  `add 1 / change 3 / destroy 4`), then `parameters -> off` (gate:
+  `add 0 / change 2 / destroy 2`). The gate refuses `off -> on` and
+  `on -> off` in one plan.
+- **Who may delete**: the Apply role may delete only the standby's public key
+  and new-checkout switch (#216).
+  - `on -> parameters` ends the fallback to the mock and is within that grant
+    once `payment-provider` stays at stage `parameters` as an explicit `mock`
+    (#217). Until then this step also deletes `payment-provider` and would
+    stop with AccessDenied, so #217 comes before stage `on`.
+  - `parameters -> off` deletes the two secrets, which the Apply role may not
+    do. It is an administrator's separate operation, approved on its own.
+
+### Checks
+
+- `scripts/payjp-plan-gate.py`: every saved plan of a step, before its apply.
+  It judges the step from the prior state and `payjp_demo_stage`: the
+  parameters created, kept or deleted with their reviewed name, type and key,
+  the secrets write-only, the three policy statements extended by exactly the
+  stage's ARNs, only the webhook header in the origin request policy, the task
+  definition replaced only for the `APP_PAYMENT_` environment and the two
+  secrets, nothing else changed, moved or imported, no drift beyond the ones
+  below, and no secret key anywhere in the plan.
+  `scripts/payjp-plan-gate.test.py --mutation`: 35 tests, and each of the 68
+  `check()` calls and the two shared drift rules disabled in turn fails them.
+- Drift: the two runtime-owned capacities (#161), and what the runtime, the
+  backups or AWS move with no Terraform change, judged by the allow-list and
+  the functions of `scripts/cold-standby-plan-gate.py` itself: the next
+  occurrence in the `start_time` of the Spot and the measurement backstop, the
+  origin address's association, the standby's state and public address, the
+  database's `status` and `latest_restorable_time`, and the desired image
+  parameter written again with the same SHA. The database's engine version is
+  refused here (#213), and so is every other address of that allow-list.
+  `day-open` writes the desired image parameter again, so most plans
+  need the gate's second argument, `<SHA>@<version>` of that parameter as read
+  right before the plan (the read-back argument of `p3c1`).
+- `tests/payjp.tftest.hcl`: each stage, the drain and 8 refused inputs,
+  planned and applied by `terraform test` against mock providers (no
+  credential, no AWS call): 13 runs.
+- `infra/runtime/demo/deploy-api-payjp.test.sh` and
+  `deploy-api-from-ssm.test.sh`: the host path, including the IAM contract
+  that the parameters the wrapper reads and the host role's grants match
+  exactly.
+
+### Remaining limits
+
+- The gate's plans are synthetic (the SecureString shapes were taken from a
+  provider-local plan of the same arguments). The first real plan of each step
+  goes through the gate before anything is applied; a refusal is a stop, not
+  an edit to the gate.
+- The standby reads "no provider parameter" and "no permission to read it"
+  as the mock provider, so that stage `off` needs no new grant. If the host
+  role lost that grant while PAY.JP is on, a standby would serve the mock and
+  log that PAY.JP is not configured; check that line after a failover.
+- The delete limit of step 1 is not a guard against a wrong plan: a refused
+  delete stops the apply after other changes of the same plan may already be
+  made. The gate and the reviewed stage are.
+- From step 3 on, every plan and apply of this root needs the applied
+  `payjp_demo_stage` and the two secrets, not only the PAY.JP steps: the cold
+  standby, bundle and convergence plans too. The secret variables refuse to be
+  unset while the stage is not `off`, and a plan left at the default `off`
+  deletes what the stage created. Update every local wrapper before step 3.
+
 ## Local validation
 
 Run static checks in the isolated code worktree without AWS credentials or runtime input files:

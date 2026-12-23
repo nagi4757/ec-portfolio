@@ -47,6 +47,12 @@ readonly RUNTIME_DB_PORT_PARAMETER="/ec-portfolio/demo/runtime/db-port"
 readonly RUNTIME_DB_NAME_PARAMETER="/ec-portfolio/demo/runtime/db-name"
 readonly RUNTIME_DB_USERNAME_PARAMETER="/ec-portfolio/demo/runtime/db-username"
 readonly RUNTIME_CORS_PARAMETER="/ec-portfolio/demo/runtime/cors-allowed-origins"
+# PAY.JP test mode on the Demo (docs/payjp-demo-activation.md). Terraform creates
+# these parameters, and grants this host's role their ARNs, by stage. A provider
+# this host may not read, or that is mock, keeps the API on the mock provider.
+readonly RUNTIME_PAYMENT_PROVIDER_PARAMETER="/ec-portfolio/demo/runtime/payment-provider"
+readonly RUNTIME_PAYJP_PUBLIC_KEY_PARAMETER="/ec-portfolio/demo/runtime/payjp-public-key"
+readonly RUNTIME_PAYJP_NEW_CHECKOUTS_PARAMETER="/ec-portfolio/demo/runtime/payjp-new-checkouts-enabled"
 
 readonly SHA_PATTERN='^[0-9a-f]{40}$'
 readonly ACCOUNT_PATTERN='^[0-9]{12}$'
@@ -54,6 +60,8 @@ readonly DB_HOST_PATTERN='^[A-Za-z0-9.-]{1,255}$'
 readonly DB_PORT_PATTERN='^[0-9]{1,5}$'
 readonly DB_IDENTIFIER_PATTERN='^[A-Za-z0-9_]{1,64}$'
 readonly CORS_PATTERN='^https?://[A-Za-z0-9.:-]+(,https?://[A-Za-z0-9.:-]+)*$'
+readonly PAYJP_PUBLIC_KEY_PATTERN='^pk_test_[A-Za-z0-9]+$'
+readonly BOOLEAN_PATTERN='^(true|false)$'
 
 converged_readiness_attempts=""
 converged_readiness_interval_seconds=""
@@ -65,6 +73,9 @@ db_port=""
 db_name=""
 db_username=""
 cors_allowed_origins=""
+payment_provider=""
+payjp_public_key=""
+payjp_new_checkouts_enabled=""
 
 log() {
     printf '[deploy-from-ssm] %s\n' "$*"
@@ -111,6 +122,30 @@ read_required_parameter() {
 
     value="$(read_parameter "$parameter_name")" ||
         fail "Unable to read $parameter_name."
+    [[ -n "$value" && "$value" != "None" ]] ||
+        fail "$parameter_name returned no value."
+    printf '%s' "$value"
+}
+
+# A parameter that may be absent or withheld from this host: prints nothing
+# for ParameterNotFound or AccessDeniedException, the value otherwise, and
+# fails on any other error, so a throttled or broken read never passes as
+# "absent".
+read_optional_parameter() {
+    local parameter_name="$1"
+    local error_file value status=0
+
+    error_file="$(mktemp)"
+    value="$(read_parameter "$parameter_name" 2>"$error_file")" || status=$?
+    if (( status != 0 )); then
+        if grep -Eq '\((ParameterNotFound|AccessDeniedException)\)' "$error_file"; then
+            rm -f -- "$error_file"
+            return 0
+        fi
+        rm -f -- "$error_file"
+        fail "Unable to read $parameter_name."
+    fi
+    rm -f -- "$error_file"
     [[ -n "$value" && "$value" != "None" ]] ||
         fail "$parameter_name returned no value."
     printf '%s' "$value"
@@ -227,6 +262,38 @@ load_runtime_configuration() {
 
     (( 10#$db_port >= 1 && 10#$db_port <= 65535 )) ||
         fail "The database port must be between 1 and 65535."
+
+    load_payment_configuration
+}
+
+# The payment provider of this host. payjp: the public key and the new-checkout
+# switch are required. mock, or no provider parameter this host may read (the
+# read is refused or finds nothing): the API keeps the mock provider, and
+# deploy-api.sh gets the same empty value either way. Any other value and any
+# other failure stop the run.
+load_payment_configuration() {
+    payjp_public_key=""
+    payjp_new_checkouts_enabled=""
+
+    payment_provider="$(read_optional_parameter "$RUNTIME_PAYMENT_PROVIDER_PARAMETER")"
+    case "$payment_provider" in
+        payjp) ;;
+        mock)
+            payment_provider=""
+            log "The Demo uses the mock payment provider."
+            return 0
+            ;;
+        "")
+            log "PAY.JP is not configured for the Demo; the API keeps the mock provider."
+            return 0
+            ;;
+        *) fail "$RUNTIME_PAYMENT_PROVIDER_PARAMETER must be mock or payjp when it exists." ;;
+    esac
+    payjp_public_key="$(read_required_parameter "$RUNTIME_PAYJP_PUBLIC_KEY_PARAMETER")"
+    payjp_new_checkouts_enabled="$(read_required_parameter "$RUNTIME_PAYJP_NEW_CHECKOUTS_PARAMETER")"
+    validate_value "The PAY.JP public key" "$PAYJP_PUBLIC_KEY_PATTERN" "$payjp_public_key"
+    validate_value "The PAY.JP new-checkout switch" "$BOOLEAN_PATTERN" "$payjp_new_checkouts_enabled"
+    log "PAY.JP test mode is on for the Demo (new checkouts: $payjp_new_checkouts_enabled)."
 }
 
 run_deployment() {
@@ -243,6 +310,9 @@ run_deployment() {
         DB_NAME="$db_name" \
         DB_USERNAME="$db_username" \
         APP_CORS_ALLOWED_ORIGINS="$cors_allowed_origins" \
+        PAYMENT_PROVIDER="$payment_provider" \
+        PAYJP_PUBLIC_KEY="$payjp_public_key" \
+        PAYJP_NEW_CHECKOUTS_ENABLED="$payjp_new_checkouts_enabled" \
         "$deploy_script" || status=$?
 
     if (( status != 0 )); then

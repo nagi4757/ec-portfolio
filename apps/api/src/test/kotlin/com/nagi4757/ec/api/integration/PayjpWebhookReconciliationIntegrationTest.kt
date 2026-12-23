@@ -839,6 +839,10 @@ class PayjpWebhookReconciliationIntegrationTest @Autowired constructor(
             val drainedJobs = drained.getBean(ReconciliationJobs::class.java)
 
             assertThrows<NewPaymentsSuspendedException> { drainedCheckout.start(command(newcomer)) }
+            // A store already switched back to the mock gets the same answer (#195).
+            assertThrows<NewPaymentsSuspendedException> {
+                drainedCheckout.start(command(newcomer).copy(paymentMethodId = "mock:success"))
+            }
             assertThat(jdbcTemplate.queryForObject("SELECT COUNT(*) FROM orders WHERE user_id = ?", Int::class.java, newcomer)).isZero()
             assertThat(stockOf(newcomerProduct)).isEqualTo(5)
             assertThat(provider.creates).hasSize(creates)

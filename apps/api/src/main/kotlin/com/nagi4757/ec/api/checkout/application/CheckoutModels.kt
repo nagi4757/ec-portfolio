@@ -11,6 +11,14 @@ const val CHECKOUT_CURRENCY = "JPY"
  * from the cart and the product snapshot on the server, so a client cannot choose
  * what it pays.
  */
+/**
+ * The payment method id of a checkout paid in the browser through PAY.JP, as the
+ * store sends it when it is built with PAY.JP on (apps/store-web
+ * `PAYJP_PAYMENT_METHOD_ID`). With the mock provider a new checkout may not name it,
+ * and with PAY.JP a new checkout may name nothing else.
+ */
+const val PAYJP_PAYMENT_METHOD_ID = "payjp"
+
 data class CheckoutCommand(
     val userId: Long,
     val shippingAddress: ShippingAddress,

@@ -312,7 +312,7 @@ docs              アーキテクチャ設計、ADR、構成図
 
 ### 計画
 
-- PAY.JP test mode の Demo での有効化。PAY.JP API v2 の Payment Flow の status lookup に基づく 2 段階の checkout（全額返金と結果不明の解消、Webhook と自動 reconciliation、新規 checkout の停止を含む）は 2026-12-16 に main に Merge しました。provider の既定は mock で、PAY.JP は開発者マシンの test mode でだけ有効にできます。段階 1〜3 は test mode で実 API の E2E を確認し、Webhook は stub での確認だけです（[ADR-004](docs/adr/ADR-004-payjp-v2-payment-provider.md)、[docs/payjp-local-test-mode.md](docs/payjp-local-test-mode.md)）。Demo は mock gateway のままで、Demo での有効化は未実施です。有効化の前に解決する条件があります（[docs/payjp-demo-activation.md](docs/payjp-demo-activation.md)）
+- PAY.JP test mode の Demo での有効化。PAY.JP API v2 の Payment Flow の status lookup に基づく 2 段階の checkout（全額返金と結果不明の解消、Webhook と自動 reconciliation、新規 checkout の停止を含む）は 2026-12-16 に main に Merge しました。provider の既定は mock です。PAY.JP は test mode でだけ動き、開発者マシンでは明示的な切り替えで有効にできます。段階 1〜3 は test mode で実 API の E2E を確認し、Webhook は stub での確認だけです（[ADR-004](docs/adr/ADR-004-payjp-v2-payment-provider.md)、[docs/payjp-local-test-mode.md](docs/payjp-local-test-mode.md)）。Demo 向けには `payjp_demo_stage`（`off` / `parameters` / `on`）による段階的な Terraform 変更と専用の plan gate を実装しましたが（既定 `off`）、AWS には未適用で、Demo は mock gateway のままです。有効化の前に解決する条件があります（[docs/payjp-demo-activation.md](docs/payjp-demo-activation.md)）
 - Valkey の永続化方針の見直し。現在の sidecar は永続化しないため、host の置き換えと夜間停止でカートの内容は失われます（Demo として許容している制約）
 
 ### 既知の課題

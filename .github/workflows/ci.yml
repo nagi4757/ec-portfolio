@@ -172,6 +172,7 @@ jobs:
         run: |
           set -euo pipefail
           infra/runtime/demo/deploy-api.test.sh
+          infra/runtime/demo/deploy-api-payjp.test.sh
           infra/runtime/demo/deploy-api-from-ssm.test.sh
           infra/runtime/demo/install-api-convergence.test.sh
 
@@ -470,6 +471,37 @@ jobs:
       - name: Cancel superseded runs waiting for approval
         run: infra/runtime/demo/ci-supersede-waiting-releases.sh
 
+  # PAY.JP test mode on the Demo (payjp.tf): the gate every saved plan of a
+  # stage step must pass, with its mutants, and each stage planned and applied
+  # by `terraform test` against mock providers. Unlike the cold standby suite,
+  # this downloads the locked providers; it needs no credential and makes no
+  # AWS call.
+  payjp-offline-tests:
+    name: PAY.JP offline tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      TERRAFORM_VERSION: "1.16.0"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - *install-terraform
+
+      - name: Test the PAY.JP plan gate
+        run: python3 -I -B infra/terraform/demo/scripts/payjp-plan-gate.test.py --mutation
+
+      - name: Test the PAY.JP stages against mock providers
+        working-directory: infra/terraform/demo
+        env:
+          AWS_EC2_METADATA_DISABLED: "true"
+        run: |
+          set -euo pipefail
+          "$COLD_STANDBY_TERRAFORM" init -backend=false -input=false -lockfile=readonly
+          "$COLD_STANDBY_TERRAFORM" test -filter=tests/payjp.tftest.hcl
+
   # Each environment has its own last successful main deployment. Decide before
   # acquiring either protected environment or its concurrency slot.
   release-scope:
@@ -562,6 +594,14 @@ jobs:
         run: npm ci
 
       - name: Build Store for production
+        # PAY.JP test mode only after payjp_demo_stage=on, by a reviewed change of
+        # these two literals (#195, infra/terraform/demo/README.md). A change of
+        # this file starts the store release and its demo-frontend approval, which
+        # a repository variable could not. The public key is public; the build
+        # refuses a secret or live key. Off: the mock payment.
+        env:
+          VITE_PAYJP_DEMO_TEST_ENABLED: 'false'
+          VITE_PAYJP_PUBLIC_KEY: ''
         run: npm run build --workspace=store-web
 
       - name: Build Admin for production

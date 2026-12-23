@@ -11,7 +11,9 @@ import com.nagi4757.ec.api.checkout.application.CheckoutSettlement
 import com.nagi4757.ec.api.checkout.application.PaymentFlowCheckout
 import com.nagi4757.ec.api.checkout.application.PaymentFlowCheckoutService
 import com.nagi4757.ec.api.checkout.application.PaymentResultService
+import com.nagi4757.ec.api.common.error.ApiErrorCode
 import com.nagi4757.ec.api.common.error.PaymentIdempotencyConflictException
+import com.nagi4757.ec.api.common.error.PaymentMethodProviderMismatchException
 import com.nagi4757.ec.api.common.error.ResourceNotFoundException
 import com.nagi4757.ec.api.payment.application.PaymentGateway
 import com.nagi4757.ec.api.payment.infra.MockPaymentGateway
@@ -558,6 +560,33 @@ class PaymentFlowCheckoutIntegrationTest @Autowired constructor(
         assertThat(result.result.outcome).isEqualTo(CheckoutOutcome.FAILED)
         assertThat(attemptRow(orderIdOf(command.idempotencyKey))["status"]).isEqualTo("FAILED")
         assertThat(stockOf(productId)).isEqualTo(5)
+
+        cleanup(userId, productId)
+    }
+
+    @Test
+    fun `a new key with a mock method is refused before anything is reserved or sent`() {
+        val (userId, productId) = customerWithCart(stock = 5, quantity = 1)
+        val command = command(userId)
+
+        // A store built for the mock payment, against an API at PAY.JP (#195).
+        val refused = assertThrows<PaymentMethodProviderMismatchException> {
+            checkout.start(command.copy(paymentMethodId = "mock:success"))
+        }
+        assertThat(refused.errorCode).isEqualTo(ApiErrorCode.VALIDATION_FAILED)
+        assertThat(refused.errorCode.status.value()).isEqualTo(400)
+        assertThat(jdbcTemplate.queryForObject("SELECT COUNT(*) FROM payment_attempts WHERE idempotency_key = ?",
+            Int::class.java, command.idempotencyKey)).isZero()
+        assertThat(jdbcTemplate.queryForObject("SELECT COUNT(*) FROM orders WHERE user_id = ?", Int::class.java, userId))
+            .isZero()
+        assertThat(stockOf(productId)).isEqualTo(5)
+        assertThat(provider.creates).isEmpty()
+        assertThat(provider.gets).isEmpty()
+
+        // Nothing was stored under the key: the PAY.JP method then starts the payment.
+        val started = checkout.start(command) as PaymentFlowCheckout.AwaitingPayment
+        assertThat(attemptRow(requireNotNull(started.order.id))["provider"]).isEqualTo("payjp")
+        assertThat(provider.creates).hasSize(1)
 
         cleanup(userId, productId)
     }

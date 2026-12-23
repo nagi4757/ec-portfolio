@@ -2,10 +2,11 @@
 
 <!-- markdownlint-configure-file { "MD013": { "tables": false } } -->
 
-Status: **design only**. Nothing here has been applied. The Demo keeps the mock
-provider. Every step below needs its own approval: the code changes, each
-Terraform plan and apply, the SSM values, the PAY.JP dashboard, and the first
-run. Live mode and the `prod` profile stay refused.
+Status: **not applied**. The code of section 1 is on main (#170, #194 and
+#179, stage `off`); nothing here has been applied on AWS, and the Demo keeps
+the mock provider. Every step below needs its own approval: the remaining code
+changes, each Terraform plan and apply, the SSM values, the PAY.JP dashboard,
+and the first run. Live mode and the `prod` profile stay refused.
 
 Read with [ADR-004](adr/ADR-004-payjp-v2-payment-provider.md) (B5 to B7) and the
 local runbook [payjp-local-test-mode.md](payjp-local-test-mode.md). The facts
@@ -18,8 +19,8 @@ GitHub workflows at main `95ce286` (2026-12-13). No AWS call was made.
   #147, #148, #144, #149 (with #164; flags off); then PAY.JP #162, #165, #166,
   #167, #168; then the #169 fix (#194, cut from main once both #144 and #167
   were in); then #170 (drain and admin button). Each merged on its own CI run
-  against the latest main. None of it is deployed to the Demo. Next is the
-  activation code of section 1 (Draft PR #179, not merged).
+  against the latest main. None of it is deployed to the Demo. The activation
+  code of section 1 is #179; its default stage `off` changes nothing on AWS.
 - The Flyway numbers settled with Cognito: PAY.JP uses V16 to V18, and
   Cognito's V14 and V15 are on main since 2026-12-16. Flyway refuses a lower
   version after a higher one has been applied, so the PAY.JP migrations keep
@@ -44,6 +45,19 @@ All must hold before step 1 of section 5. Any one missing is a stop.
   open them.
 - #193 is resolved: a drain can finish even with flows left at
   `requires_payment_method` and attempts never sent.
+- #196 is fixed: the On-Demand standby replaces its API container when the
+  runtime settings differ, not only when the image does, so a failover serves
+  the current stage and drain setting.
+- #195 is fixed: the store's PAY.JP switch reaches a Demo build through a
+  reviewed change that starts the store release, and the API refuses a
+  checkout whose payment method does not match the provider before it
+  reserves anything.
+- Every local plan and apply wrapper supplies the stage and the two secrets.
+  Once `payjp_demo_stage` is not `off`, every plan of the Demo root needs
+  `payjp_secret_key` and `payjp_webhook_token` (their validation refuses them
+  unset), the cold standby, bundle and convergence plans included, and must
+  state the applied stage: a plan left at the default `off` deletes what the
+  stage created.
 - No secret enters the Terraform state, a plan or a log (section 2).
 - The night and weekend stop, the Spot / On-Demand failover and the existing
   deploy approvals (`demo-backend`, `demo-frontend`) are unchanged.
@@ -67,15 +81,18 @@ All must hold before step 1 of section 5. Any one missing is a stop.
 
 ## 1. Code changes before activation (one PR, its own review)
 
-- **Demo test-mode switch.** `PayjpProperties.checked` today allows PAY.JP only
-  with the `local` profile. Add an explicit switch for the `demo` profile that
-  still requires mode `test`, `sk_test_` and `pk_test_` keys and the default
-  base URL, and keeps refusing `prod` and any live key. The switch is off by
-  default, so a merged build changes nothing.
-- **Store switch.** The store shows PAY.JP only with
-  `VITE_PAYJP_LOCAL_TEST_ENABLED=true` and a `pk_test_` key. A Demo build needs
-  a switch of its own name, with the same guard: the build still refuses any
-  `VITE_*` value that looks like a secret key or a live public key.
+- **Demo test-mode switch** (#179). `PayjpProperties.checked` allowed PAY.JP
+  only with the `local` profile. #179 adds an explicit switch for the `demo`
+  profile that still requires mode `test`, `sk_test_` and `pk_test_` keys and
+  the default base URL, and keeps refusing `prod` and any live key. The switch
+  is off by default, so a merged build changes nothing.
+- **Store switch** (#179). Locally the store shows PAY.JP only with
+  `VITE_PAYJP_LOCAL_TEST_ENABLED=true` and a `pk_test_` key. The Demo build has
+  a switch of its own name, `VITE_PAYJP_DEMO_TEST_ENABLED`, with the same guard:
+  the build still refuses any `VITE_*` value that looks like a secret key or a
+  live public key. The switch reaches a Demo build as two reviewed literals in
+  the store build step of `ci.yml`; changing them is a change of that file,
+  so its push starts the store release (#195).
 - **Drain switch** for the fallback in section 6 (#170):
   `app.payment.payjp.new-checkouts-enabled=false` refuses new PAY.JP checkouts
   while the provider stays `payjp`, so that payment-status, resume, cancel,
@@ -106,7 +123,7 @@ All must hold before step 1 of section 5. Any one missing is a stop.
 | `APP_PAYMENT_PAYJP_WEBHOOKTOKEN` | secret | SSM SecureString `/ec-portfolio/demo/payjp/webhook-token`, task definition `secrets` |
 | `APP_PAYMENT_PAYJP_PUBLICKEY` | public (`pk_test_`) | task definition `environment` |
 | `APP_PAYMENT_PROVIDER`, mode, Demo switch | public | task definition `environment` |
-| Store public key and switch | public | GitHub Actions variables on the store build step only |
+| Store public key and switch | public | two reviewed literals in `ci.yml`, on the store build step only (#195) |
 
 ### Keeping secrets out of the state and the plan
 
@@ -155,10 +172,10 @@ All must hold before step 1 of section 5. Any one missing is a stop.
 
 ### The store's public key
 
-- The store build reads its PAY.JP switch and `pk_test_` key from GitHub
-  Actions **variables** (they are public, so not secrets), set only in the
-  store build step's `env` of the existing frontend workflow. The admin build
-  gets neither.
+- The store build takes its PAY.JP switch and `pk_test_` key from two literals
+  in `ci.yml` (they are public, so not secrets), set only in the store build
+  step's `env` and changed by a reviewed PR, which starts the store release
+  (#195). The admin build gets neither.
 - The build guard stays: any `VITE_*` value that looks like a secret key or a
   live public key fails the build. The published bundle carries the `pk_test_`
   key and nothing else of PAY.JP.
@@ -222,8 +239,18 @@ Each numbered step is approved and checked on its own.
 
 1. Merge the PRs (preconditions), and the code changes of section 1, with the
    switches off. The Demo behaves exactly as today.
-2. Access: allow the two parameter names for the apply role. Plan, review,
-   apply, convergence `No changes`.
+2. Access: allow the five parameter names, each by its exact ARN: the two
+   SecureStrings of step 3 (`payjp/secret-key`, `payjp/webhook-token`) and the
+   standby's three runtime parameters of step 5 (`runtime/payment-provider`,
+   `runtime/payjp-public-key`, `runtime/payjp-new-checkouts-enabled`).
+   - Apply role: `ssm:PutParameter`, `ssm:GetParameter`,
+     `ssm:AddTagsToResource` and `ssm:ListTagsForResource` on all five.
+     `ssm:DeleteParameter` only on `runtime/payjp-public-key` and
+     `runtime/payjp-new-checkouts-enabled` (section 9, going back a stage).
+   - Plan role: `ssm:ListTagsForResource`, which every refresh makes once a
+     parameter exists. Its other reads of these names are granted already.
+
+   Review, apply, convergence `No changes`.
 3. Demo, plan A: the two parameters, the execution role ARNs, and the origin
    request policy header. Expected: 2 to add, 2 to change (the role policy and
    the origin request policy), 0 to destroy. Stop on anything else.
@@ -254,8 +281,8 @@ So the fallback is in two steps (#170):
 
 1. **Drain.** Set `APP_PAYMENT_PAYJP_NEWCHECKOUTSENABLED=false` in the task
    definition's `environment` and in the standby's runtime parameter (a
-   reviewed plan: a new revision and the parameter, nothing else). A running
-   standby takes the setting only when its container restarts (step 2).
+   reviewed plan: a new revision and the parameter, nothing else). The
+   standby takes the setting only with a new API container (step 2, #196).
    - A checkout with a new key gets 503 `NEW_PAYMENTS_SUSPENDED` before
      anything is reserved; the store says payments are paused. A checkout whose
      key is stored continues its own order.
@@ -283,15 +310,15 @@ So the fallback is in two steps (#170):
        `ecs_api_image_sha`), so a rollback through the same configuration
        keeps the setting. Nothing may register or pin an older revision while
        draining.
-     - The On-Demand standby runs the host deploy path, not the task. It reads
-       the drain setting from its runtime parameter when its container starts
-       (`deploy-api-from-ssm.sh`, at boot and at each deployment), so a
-       running standby keeps the old setting until its container is
-       restarted. The standby counts as drained when it is stopped, or when
-       its API container started after the runtime parameter was changed
-       (container start time against the parameter's `LastModifiedDate`). A
-       standby started later by the od-standby workflow reads the parameter at
-       boot and is drained.
+     - The On-Demand standby runs the host deploy path, not the task. Its API
+       container keeps the environment it was created with: a restart, or a
+       boot with the same image, does not read the runtime parameters again,
+       because `deploy-api-from-ssm.sh` compares the image only (#196, to be
+       fixed before activation). The standby counts as drained when its API
+       container was created after the runtime parameter was changed
+       (container creation time against the parameter's `LastModifiedDate`).
+       A stopped standby whose container is older serves the old setting
+       whenever it starts.
    - **Then the counts.** The latest drain line of every serving task is
      `PAY.JP drain: no open payment or refund attempt is left`, logged at least
      one reconcile interval (60 s) after the last task of an older revision
@@ -414,8 +441,8 @@ section 6. Remove the dashboard webhook URL when the trial ends.
 
 ## 9. Expected Terraform change scope
 
-The code for this is in Draft PR #179 (`payjp.tf`, not merged). Its default
-is `off`, so merging it changes nothing on AWS. `payjp_demo_stage` moves
+The code for this is #179 (`payjp.tf`). Its default is `off`, so merging it
+changes nothing on AWS. `payjp_demo_stage` moves
 `off` -> `parameters` -> `on`,
 and each step is its own approved saved plan and apply
 (`infra/terraform/demo/README.md`, "PAY.JP test mode"). Until a step is
@@ -445,14 +472,29 @@ judges the step from the prior state and `payjp_demo_stage` and refuses
 | `on` -> `parameters` | 1 / 3 / 4 |
 | `parameters` -> `off` | 0 / 2 / 2 |
 
-- Access root (`infra/terraform/access`): the Apply role's grants for the five
-  parameter names, as a customer managed policy because the Apply inline
-  policy has no room left. It takes the last of the 20 managed policy slots
-  the role may have, so it needs its own decision before it is written. Then
-  the Plan role's tag read of the same names. Not part of #179.
-- Workflows: the store build step reads `VITE_PAYJP_DEMO_TEST_ENABLED` and
-  `VITE_PAYJP_PUBLIC_KEY` from the repository variables `PAYJP_DEMO_TEST_ENABLED`
-  and `PAYJP_PUBLIC_KEY`, set only after stage `on`.
+Going back a stage deletes parameters, and the Apply role may delete only the
+standby's public key and new-checkout switch (#216):
+
+- `on` -> `parameters` ends the fallback to the mock and is within that grant
+  once the provider parameter stays at stage `parameters` as an explicit
+  `mock` (#217). Until then this step also deletes `runtime/payment-provider`
+  and would stop with AccessDenied, so #217 comes before stage `on`.
+- `parameters` -> `off` deletes the two secrets, which the Apply role may not
+  do. It is an administrator's separate operation, approved on its own.
+
+Outside the Demo root:
+
+- Access (#216): the Apply role's grants for the five parameter names go into
+  a new version of its existing customer managed policy
+  `ECPortfolioTerraformApplyPhase5F2a`, written by an administrator. The Apply
+  inline policy has no room left, and a new policy would take the last of the
+  20 managed policy slots the role may have. Then the Plan role's tag read of
+  the same names, in the Access root. Not part of #179.
+- Workflows: the store build step sets `VITE_PAYJP_DEMO_TEST_ENABLED` and
+  `VITE_PAYJP_PUBLIC_KEY` as literals in `ci.yml` (`'false'` and `''`), changed
+  in a reviewed PR only after stage `on`. A change of `ci.yml` starts the store
+  release, and the backend release as well (a Publish wait with no API change)
+  (#195).
 - Runtime scripts: `deploy-api-from-ssm.sh` reads and validates the three
   runtime parameters; `deploy-api.sh` reads the two secrets with the host role
   and adds the variables to the env file. No CI job delivers these scripts to

@@ -312,7 +312,7 @@ docs              아키텍처 설계, ADR, 구성도
 
 ### 계획
 
-- Demo에서 PAY.JP test mode 활성화. PAY.JP API v2 Payment Flow의 status lookup에 기반한 2단계 checkout(전액 환불과 결과 불명 해소, webhook과 자동 reconciliation, 신규 checkout 중지 포함)은 2026-12-16에 main에 Merge했습니다. provider 기본값은 mock이며, PAY.JP는 개발자 머신의 test mode에서만 켤 수 있습니다. 1~3단계는 test mode에서 실제 API로 E2E를 확인했고, webhook은 stub으로만 확인했습니다([ADR-004](adr/ADR-004-payjp-v2-payment-provider.md), [docs/payjp-local-test-mode.md](payjp-local-test-mode.md)). Demo는 여전히 mock gateway이며, Demo에서의 활성화는 하지 않았습니다. 활성화 전에 해결할 조건이 있습니다([docs/payjp-demo-activation.md](payjp-demo-activation.md))
+- Demo에서 PAY.JP test mode 활성화. PAY.JP API v2 Payment Flow의 status lookup에 기반한 2단계 checkout(전액 환불과 결과 불명 해소, webhook과 자동 reconciliation, 신규 checkout 중지 포함)은 2026-12-16에 main에 Merge했습니다. provider 기본값은 mock입니다. PAY.JP는 test mode에서만 동작하며, 개발자 머신에서는 명시적인 스위치로 켤 수 있습니다. 1~3단계는 test mode에서 실제 API로 E2E를 확인했고, webhook은 stub으로만 확인했습니다([ADR-004](adr/ADR-004-payjp-v2-payment-provider.md), [docs/payjp-local-test-mode.md](payjp-local-test-mode.md)). Demo용으로 `payjp_demo_stage`(`off` / `parameters` / `on`)에 따른 단계적 Terraform 변경과 전용 plan gate를 구현했지만(기본값 `off`) AWS에는 적용하지 않았으며, Demo는 여전히 mock gateway입니다. 활성화 전에 해결할 조건이 있습니다([docs/payjp-demo-activation.md](payjp-demo-activation.md))
 - Valkey 영속화 방침 재검토. 현재 sidecar는 영속화하지 않으므로 host 교체와 야간 정지 시 장바구니 내용이 사라집니다(Demo로서 허용한 제약)
 
 ### 알려진 문제

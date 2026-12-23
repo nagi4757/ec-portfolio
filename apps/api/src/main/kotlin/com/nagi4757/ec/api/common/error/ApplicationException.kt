@@ -107,3 +107,13 @@ class IdentityAlreadyLinkedException : ApplicationException(ApiErrorCode.IDENTIT
  * open keep their payment-status, resume, cancel and refunds.
  */
 class NewPaymentsSuspendedException : ApplicationException(ApiErrorCode.NEW_PAYMENTS_SUSPENDED)
+
+/**
+ * A new checkout names a payment method of another provider than the one this API
+ * runs: a store built for PAY.JP against the mock, or the reverse. Refused before
+ * anything is reserved, so the same key can be sent again once the two agree.
+ */
+class PaymentMethodProviderMismatchException : ApplicationException(
+    ApiErrorCode.VALIDATION_FAILED,
+    "paymentMethodId does not belong to the configured payment provider"
+)
