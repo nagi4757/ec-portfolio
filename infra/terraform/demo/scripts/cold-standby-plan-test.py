@@ -1203,7 +1203,7 @@ class EntryTests(unittest.TestCase):
 
     def call(self, *argv, demo=None):
         """Every mode before the cutover is judged against the source it was planned from, where the new schedules
-        and rules are DISABLED; p3c, p3c1 to p3c9 and cognito against today's. demo= runs the gate on another source tree instead."""
+        and rules are DISABLED; p3c, p3c1 to p3c9, cognito and the backend release modes against today's. demo= runs the gate on another source tree instead."""
         stdout, stderr = io.StringIO(), io.StringIO()
         live_export = G.exporter.export
         with contextlib.ExitStack() as stack:
@@ -1212,7 +1212,7 @@ class EntryTests(unittest.TestCase):
             stack.enter_context(mock.patch.object(sys, "stderr", stderr))
             if demo is not None:
                 stack.enter_context(mock.patch.object(G.exporter, "DEMO", demo))
-            elif argv[:1] not in (("p3c",), ("p3c1",), ("p3c2",), ("p3c3",), ("p3c4",), ("p3c5",), ("p3c6",), ("p3c7",), ("p3c9",), ("p3c8",), ("cognito",)):
+            elif argv[:1] not in (("p3c",), ("p3c1",), ("p3c2",), ("p3c3",), ("p3c4",), ("p3c5",), ("p3c6",), ("p3c7",), ("p3c9",), ("p3c8",), ("cognito",), *((mode,) for mode in G.API_ARGUMENTS)):
                 planned_from = p3a7_reviewed if argv[:1] == ("p3a7",) else (lambda rendered: rendered)
                 stack.enter_context(mock.patch.object(G.exporter, "export", side_effect=lambda *a, **k: planned_from(inert(live_export(*a, **k)))))
             code = G.main(["cold-standby-plan-gate.py", *argv])
@@ -2826,6 +2826,11 @@ def suite():
                                unittest.defaultTestLoader.loadTestsFromTestCase(CutoverDriftTests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(DatabasePatchTests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(CognitoTests),
+                               unittest.defaultTestLoader.loadTestsFromTestCase(ApiReleaseTests),
+                               unittest.defaultTestLoader.loadTestsFromTestCase(ApiConvergedTests),
+                               unittest.defaultTestLoader.loadTestsFromTestCase(ApiRollbackTests),
+                               unittest.defaultTestLoader.loadTestsFromTestCase(ApiSettleTests),
+                               unittest.defaultTestLoader.loadTestsFromTestCase(ApiEntryTests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(RuntimePostureTests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(EntryTests)])
 
@@ -8111,6 +8116,775 @@ class CognitoTests(CutoverCase):
         self.assertIn("cold-standby-plan-gate.sh cognito <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>", G.USAGE)
 
 
+# -- Backend release modes (api-release / api-converged / api-rollback / api-settle) --------------------------------
+API_TD, API_TD_MEASURE = "aws_ecs_task_definition.api", "aws_ecs_task_definition.measurement[0]"
+API_SERVICE, API_SERVICE_MEASURE = "aws_ecs_service.api", "aws_ecs_service.measurement[0]"
+API_PENDING = "aws_ssm_parameter.deploy_pending_migration_image_sha"
+API_OLD = P3C1_SHA
+# The release SHA is the pin of the source under test, as the entry point reads it; any pin other than API_OLD works.
+API_NEW = ORIGINAL.api_source_pin((ORIGINAL.exporter.DEMO / "ecs_application.tf").read_text())
+API_OTHER = "abcdef0123456789abcdef0123456789abcdef01"
+API_REPO = "000000000000.dkr.ecr.ap-northeast-1.amazonaws.com/ec-portfolio-demo-api"
+API_ARN = "arn:aws:ecs:ap-northeast-1:000000000000:"
+
+
+def api_container(sha, java=None):
+    """The api container in the key set of the real 2026-12-07 plan, MOCK values."""
+    env = [{"name": "SPRING_PROFILES_ACTIVE", "value": "demo"}, {"name": "APP_CORS_ALLOWED_ORIGINS", "value": "https://demo.example"},
+           {"name": "DB_HOST", "value": "db.example.internal"}]
+    if java:
+        env.append({"name": "JAVA_TOOL_OPTIONS", "value": java})
+    return {"name": "api", "image": API_REPO + ":" + sha, "essential": True, "environment": env,
+            "secrets": [{"name": "DB_PASSWORD", "valueFrom": "arn:aws:ssm:ap-northeast-1:000000000000:parameter/MOCK/db"},
+                        {"name": "APP_AUTH_JWT_SECRET", "valueFrom": "arn:aws:ssm:ap-northeast-1:000000000000:parameter/MOCK/jwt"}],
+            "dependsOn": [{"condition": "HEALTHY", "containerName": "valkey"}], "dockerSecurityOptions": ["no-new-privileges"],
+            "logConfiguration": {"logDriver": "awslogs", "options": {"awslogs-group": "/MOCK", "awslogs-region": "ap-northeast-1", "awslogs-stream-prefix": "api"}},
+            "memoryReservation": 768, "portMappings": [{"containerPort": 8080, "hostPort": 8080, "protocol": "tcp"}], "privileged": False,
+            "stopTimeout": 30, "user": "10001"}
+
+
+def api_helper(name):
+    return {"name": name, "image": "public.ecr.aws/MOCK/" + name + "@sha256:" + "1" * 64, "essential": name == "valkey", "command": ["MOCK"],
+            "dockerSecurityOptions": ["no-new-privileges"], "logConfiguration": {"logDriver": "awslogs", "options": {"awslogs-group": "/MOCK"}},
+            "memoryReservation": 64, "portMappings": [], "privileged": False, "user": "999"}
+
+
+def api_configured(address, sha):
+    if address == API_TD:
+        return [api_container(sha), api_helper("valkey")]
+    return [api_container(sha, "-XX:MaxRAMPercentage=60 -Xlog:gc*"), api_helper("load-driver"), api_helper("memory-probe"), api_helper("valkey")]
+
+
+def api_described(containers):
+    """As AWS describes them: the empty defaults filled, the environment in another order."""
+    result = []
+    for container in copy.deepcopy(containers):
+        container.update(mountPoints=[], systemControls=[], volumesFrom=[])
+        container.setdefault("environment", [])
+        container["environment"] = list(reversed(container["environment"]))
+        result.append(container)
+    return result
+
+
+def api_td_values(address, sha, revision):
+    name = "ec-portfolio-demo-api" if address == API_TD else "ec-portfolio-demo-api-measure"
+    return {"arn": API_ARN + "task-definition/" + name + ":" + str(revision), "arn_without_revision": API_ARN + "task-definition/" + name,
+            "container_definitions": json.dumps(api_described(api_configured(address, sha))), "cpu": "", "enable_fault_injection": False,
+            "ephemeral_storage": [], "execution_role_arn": "arn:aws:iam::000000000000:role/MOCK-execution", "family": name, "id": name,
+            "ipc_mode": "", "memory": "", "network_mode": "host", "pid_mode": "", "placement_constraints": [], "proxy_configuration": [],
+            "region": "ap-northeast-1", "requires_compatibilities": ["EC2"], "revision": revision, "runtime_platform": [], "skip_destroy": False,
+            "tags": {"Name": name}, "tags_all": {"Name": name, "Project": "ec-portfolio"}, "task_role_arn": "", "track_latest": False, "volume": []}
+
+
+def api_service_values(address, task_arn, desired):
+    name = "ec-portfolio-demo-api" if address == API_SERVICE else "ec-portfolio-demo-api-measure"
+    cluster = API_ARN + "cluster/" + ("ec-portfolio-demo" if address == API_SERVICE else "ec-portfolio-demo-measure")
+    return {"alarms": [], "arn": API_ARN + "service/MOCK/" + name, "availability_zone_rebalancing": "DISABLED", "capacity_provider_strategy": [],
+            "cluster": cluster, "deployment_circuit_breaker": [{"enable": False, "rollback": False}],
+            "deployment_configuration": [{"bake_time_in_minutes": "", "canary_configuration": [], "lifecycle_hook": [], "linear_configuration": [], "strategy": "ROLLING"}],
+            "deployment_controller": [{"type": "ECS"}], "deployment_maximum_percent": 100, "deployment_minimum_healthy_percent": 0,
+            "desired_count": desired, "enable_ecs_managed_tags": False, "enable_execute_command": False, "force_delete": None,
+            "force_new_deployment": None, "health_check_grace_period_seconds": 0, "iam_role": "/aws-service-role/ecs.amazonaws.com/MOCK",
+            "id": API_ARN + "service/MOCK/" + name, "launch_type": "EC2", "load_balancer": [], "name": name, "network_configuration": [],
+            "ordered_placement_strategy": [], "placement_constraints": [], "platform_version": "", "propagate_tags": "NONE", "region": "ap-northeast-1",
+            "scheduling_strategy": "DAEMON", "service_connect_configuration": [], "service_registries": [], "sigint_rollback": None,
+            "tags": {"Name": name}, "tags_all": {"Name": name}, "task_definition": task_arn, "timeouts": None, "triggers": {},
+            "volume_configuration": [], "vpc_lattice_configurations": [], "wait_for_steady_state": False}
+
+
+def api_parameter_values(address, value, version):
+    names = {DESIRED: "desired-image-sha", LAST_GOOD: "last-known-good-image-sha", API_PENDING: "pending-migration-image-sha"}
+    values = ssm_values("/ec-portfolio/demo/deploy/" + names[address], value, version)
+    if address == API_PENDING:
+        values["allowed_pattern"] = "^([0-9a-f]{40}|none)$"
+    return values
+
+
+def api_parameter_drift(plan, address, before_value, before_version):
+    stored = prior_entry(plan, address)["values"]
+    return {"address": address, "mode": "managed", "type": "aws_ssm_parameter", "change": {
+        "actions": ["update"], "before": {**copy.deepcopy(stored), "value": before_value, "version": before_version}, "after": copy.deepcopy(stored), "after_unknown": {}}}
+
+
+def api_state(plan, sha, revision=2, desired=(API_OLD, 31), last_good=(API_OLD, 12), pending=("none", 3)):
+    """The refreshed state: both task definitions on `sha` at `revision`, the services on them, the three parameters."""
+    for address, service in ((API_TD, API_SERVICE), (API_TD_MEASURE, API_SERVICE_MEASURE)):
+        values = api_td_values(address, sha, revision)
+        bind_refreshed(plan, address, values)
+        identity = {k: v for k, v in after(plan, service).items() if k in ("arn", "cluster", "id", "name")}
+        bind_refreshed(plan, service, {**api_service_values(service, values["arn"], 0), **identity})
+    for address, (value, version) in ((DESIRED, desired), (LAST_GOOD, last_good), (API_PENDING, pending)):
+        bind_refreshed(plan, address, api_parameter_values(address, value, version))
+    return plan
+
+
+def api_base():
+    """The state P3-c8 leaves (day_open and od_standby applied, every resource no-op), before any release."""
+    plan = p3c8_plan()
+    for address in P3C8_MACHINES:
+        bind_refreshed(plan, address, after(plan, address))
+        noop(plan, address)
+    return plan
+
+
+def api_replace(plan, sha):
+    """Both task definitions replaced to `sha` (container_definitions alone), both services updated (task_definition alone)."""
+    for address, service in ((API_TD, API_SERVICE), (API_TD_MEASURE, API_SERVICE_MEASURE)):
+        before = after(plan, address)
+        planned = {k: copy.deepcopy(v) for k, v in before.items() if k in G.API_TASK_AFTER}
+        planned.update({k: None for k in G.API_TASK_EMPTY_TO_NULL}, container_definitions=json.dumps(api_configured(address, sha)))
+        entry = resource(plan, address)
+        entry["action_reason"] = "replace_because_cannot_update"
+        entry["change"].update(actions=["delete", "create"], after=planned, after_unknown=copy.deepcopy(G.API_TASK_UNKNOWN), replace_paths=[["container_definitions"]])
+        before = after(plan, service)
+        resource(plan, service)["change"].update(actions=["update"], after={k: copy.deepcopy(v) for k, v in before.items() if k != "task_definition"},
+                                                 after_unknown=copy.deepcopy(G.API_SERVICE_UNKNOWN))
+    return plan
+
+
+def api_release_plan():
+    """The pin PR's saved plan at rest: OLD -> NEW, the marker none@3 -> NEW@4 written by the Publish of NEW."""
+    plan = api_replace(api_state(api_base(), API_OLD, pending=(API_NEW, 4)), API_NEW)
+    plan["resource_drift"].append(api_parameter_drift(plan, API_PENDING, "none", 3))
+    p3a3_sync(plan)
+    return plan
+
+
+def api_converged_plan():
+    """Right after the release apply: revision 3 on NEW, the services on it; desired / last-known-good OLD, marker NEW."""
+    plan = api_state(api_base(), API_NEW, revision=3, pending=(API_NEW, 4))
+    p3a3_sync(plan)
+    return plan
+
+
+def api_rollback_plan(desired_rewrite=False):
+    """The pin reverted to NEW after a release of OTHER failed at R6/R7: OTHER -> NEW; desired / last-known-good NEW, the
+    marker OTHER (no drift). With desired_rewrite, desired NEW@31 -> NEW@33 (an od-standby run wrote OTHER, its own
+    approved step wrote NEW again)."""
+    plan = api_state(api_base(), API_OTHER, revision=3, desired=(API_NEW, 33 if desired_rewrite else 31), last_good=(API_NEW, 12), pending=(API_OTHER, 4))
+    api_replace(plan, API_NEW)
+    if desired_rewrite:
+        plan["resource_drift"].append(api_parameter_drift(plan, DESIRED, API_NEW, 31))
+    p3a3_sync(plan)
+    return plan
+
+
+def api_rolled_back_plan():
+    """Right after the rollback apply: revision 4 on NEW; desired / last-known-good NEW, the marker OTHER."""
+    plan = api_state(api_base(), API_NEW, revision=4, desired=(API_NEW, 33), last_good=(API_NEW, 12), pending=(API_OTHER, 4))
+    p3a3_sync(plan)
+    return plan
+
+
+def api_settle_plan(clear=True, edit=None):
+    """The refresh-only plan after R7 and R8: the state recorded at the release apply (desired OLD@31, last-known-good
+    OLD@12, marker NEW@4), refreshed as desired NEW@32, last-known-good NEW@13, marker none@5 (NEW@4 without R8)."""
+    plan = api_state(api_base(), API_NEW, revision=3, desired=(API_NEW, 32), last_good=(API_NEW, 13), pending=("none", 5) if clear else (API_NEW, 4))
+    plan["resource_drift"] = [api_parameter_drift(plan, DESIRED, API_OLD, 31), api_parameter_drift(plan, LAST_GOOD, API_OLD, 12)]
+    if clear:
+        plan["resource_drift"].append(api_parameter_drift(plan, API_PENDING, API_NEW, 4))
+    if edit:
+        edit(plan)
+    p3a3_sync(plan)
+    return api_refresh_only(plan)
+
+
+def api_refresh_only(plan):
+    """A plan as Terraform writes a refresh-only one (the real plan of 2026-12-04): no resource_changes, no planned
+    resource, every output no-op."""
+    del plan["resource_changes"]
+    plan["planned_values"]["root_module"] = {}
+    plan["output_changes"] = {name: {"actions": ["no-op"], "before": value.get("value"), "after": value.get("value"), "after_unknown": False,
+                                     "before_sensitive": False, "after_sensitive": False}
+                              for name, value in plan["prior_state"]["values"]["outputs"].items()}
+    return plan
+
+
+API_VALIDATORS = {"api-release": lambda: G.validate_api_release, "api-converged": lambda: G.validate_api_converged,
+                  "api-rollback": lambda: G.validate_api_rollback, "api-settle": lambda: G.validate_api_settle}
+API_READ_BACKS = {"api-release": (API_OLD + "@31", API_NEW + "@4"), "api-converged": (API_OLD + "@31", API_NEW + "@4"),
+                  "api-rollback": (API_NEW + "@31", API_OTHER + "@4"), "api-settle": (API_OLD, API_NEW + "@32", API_NEW + "@13", "none@5")}
+
+
+def api_judge(mode, plan, read_back=None, sha=API_NEW, posture=None, ignores=None):
+    """A backend release mode as gate() runs it: the posture view, the posture, then the mode."""
+    view = G.runtime_posture(G.api_posture_view(plan, mode, posture), posture)
+    return API_VALIDATORS[mode]()(view, RENDERED_LIVE, GRANTS, API_READ_BACKS[mode] if read_back is None else read_back, sha, ignores)
+
+
+def api_restate(plan, address, edit):
+    """Edits the refreshed state of one resource (prior state and the planned change's before), not its planned after."""
+    values = copy.deepcopy(prior_entry(plan, address)["values"])
+    edit(values)
+    prior_entry(plan, address)["values"] = values
+    resource(plan, address)["change"]["before"] = copy.deepcopy(values)
+
+
+def api_rebind(plan, address, edit):
+    """Edits the refreshed state of one unchanged resource: prior state, and its no-op change's before and after."""
+    values = copy.deepcopy(prior_entry(plan, address)["values"])
+    edit(values)
+    bind_refreshed(plan, address, values)
+
+
+def api_both_containers(address, edit):
+    """The same container edit in the refreshed state and in the planned replacement."""
+    def apply(plan):
+        def state(values):
+            containers = json.loads(values["container_definitions"])
+            edit(containers)
+            values["container_definitions"] = json.dumps(containers)
+        api_restate(plan, address, state)
+        change = resource(plan, address)["change"]
+        containers = json.loads(change["after"]["container_definitions"])
+        edit(containers)
+        change["after"]["container_definitions"] = json.dumps(containers)
+    return apply
+
+
+def api_planned_containers(address, edit):
+    def apply(plan):
+        change = resource(plan, address)["change"]
+        containers = json.loads(change["after"]["container_definitions"])
+        edit(containers)
+        change["after"]["container_definitions"] = json.dumps(containers)
+    return apply
+
+
+class ApiCase(CutoverCase):
+    MODE = None
+    PLAN = None
+
+    def passes(self, plan, **keywords):
+        """A positive case: a refusal fails the test, so a mutant that refuses the exact plan is killed too."""
+        try:
+            return api_judge(self.MODE, plan, **keywords)
+        except G.Rejected as error:
+            self.fail("the exact plan was refused: %s" % error)
+
+    def reject(self, mutate, prefix, sync=True, **keywords):
+        plan = type(self).PLAN()
+        mutate(plan)
+        if sync and "resource_changes" in plan:
+            p3a3_sync(plan)
+        self.judge(lambda: api_judge(self.MODE, plan, **keywords), prefix)
+
+
+class ApiReleaseTests(ApiCase):
+    """validate_api_release on the exact 2 / 2 / 2 plan of a pin PR (#179 and every later API image release)."""
+    MODE, PLAN = "api-release", staticmethod(api_release_plan)
+
+    def test_the_exact_plan(self):
+        result = self.passes(api_release_plan())
+        self.assertEqual({k: result[k] for k in ("mode", "creates", "changes", "destroys", "image_sha_before", "image_sha_after", "task_revisions_before")},
+                         {"mode": "api-release", "creates": 2, "changes": 2, "destroys": 2, "image_sha_before": API_OLD, "image_sha_after": API_NEW,
+                          "task_revisions_before": {API_TD: 2, API_TD_MEASURE: 2}})
+        plan = api_release_plan()
+        plan["resource_drift"].append(api_parameter_drift(plan, DESIRED, API_OLD, 30))
+        self.passes(plan)
+
+    def test_after_the_database_upgrade(self):
+        """The upgrade comes before the first release (#213), so its plan is the one that shows the new version."""
+        def upgraded(old, new):
+            plan = DatabasePatchTests.drifted(api_release_plan(), old, new, {"status": "available"})
+            p3a3_sync(plan)
+            return plan
+        self.assertEqual(self.passes(upgraded("10.11.18", "10.11.19"))["changes"], 2)
+        self.judge(lambda: api_judge("api-release", upgraded("10.11.19", "10.11.18")), "PG4 database patch upgrade")
+        self.judge(lambda: api_judge("api-release", upgraded("10.11.18", "11.4.3")), "PG4 database patch upgrade")
+
+    def test_the_source_pin(self):
+        line = '  ecs_api_image_sha = "%s"\n'
+        self.assertEqual(G.api_source_pin("locals {\n" + line % API_NEW + "}\n"), API_NEW)
+        for text in ("locals {\n}\n", line % API_NEW + line % API_OTHER, line % API_NEW.upper(), ' ' + line % API_NEW, (line % API_NEW).replace('"', "'"),
+                     line % API_NEW[:39]):
+            self.judge(lambda: G.api_source_pin(text), "API source pin")
+        self.judge(lambda: api_judge("api-release", api_release_plan(), sha="NEW"), "API release SHA format")
+
+    def test_rest_posture(self):
+        """Made at rest after a daytime apply: both runtime-owned capacities drift, and the service is the one updated."""
+        def drifted():
+            plan = api_release_plan()
+            plan["resource_drift"].append(posture_drift(plan, POSTURE_GROUP, 1, 0))
+            plan["resource_drift"].append(posture_drift(plan, POSTURE_SERVICE, 1, 0))
+            p3a3_sync(plan)
+            return plan
+        self.passes(drifted(), posture="rest")
+        self.judge(lambda: G.validate_api_release(G.runtime_posture(drifted(), "rest"), RENDERED_LIVE, GRANTS, API_READ_BACKS[self.MODE], API_NEW),
+                   "POSTURE drift refreshed no-op binding")
+        self.judge(lambda: api_judge(self.MODE, drifted()), "PG4 unexpected drift")
+        self.judge(lambda: api_judge(self.MODE, drifted(), posture="day"), "POSTURE release service drift")
+        self.judge(lambda: api_judge(self.MODE, drifted(), posture="night"), "POSTURE release unknown")
+        for edit, prefix in ((lambda d: d["change"]["before"].update(force_new_deployment=True), "POSTURE release service drift"),
+                             (lambda d: d["change"]["after"].update(desired_count=5), "POSTURE release service binding"),
+                             (lambda d: d["change"].update(actions=["delete"]), "POSTURE release service binding"),
+                             (lambda d: d["change"].update(after_unknown={"desired_count": True}), "POSTURE release service binding"),
+                             (lambda d: d["change"].update(importing={"id": "MOCK"}), "POSTURE release service binding"),
+                             (lambda d: d.update(previous_address="aws_ecs_service.old"), "POSTURE release service binding")):
+            plan = drifted()
+            edit(plan["resource_drift"][-1])
+            self.judge(lambda: api_judge(self.MODE, plan, posture="rest"), prefix)
+        plan = drifted()
+        plan["resource_drift"].append(copy.deepcopy(plan["resource_drift"][-1]))
+        self.judge(lambda: api_judge(self.MODE, plan, posture="rest"), "POSTURE release service duplicate")
+        plan = drifted()
+        resource(plan, POSTURE_SERVICE)["change"]["before"]["desired_count"] = 1
+        self.judge(lambda: api_judge(self.MODE, plan, posture="rest"), "POSTURE release service binding")
+        plan = drifted()
+        prior_entry(plan, POSTURE_SERVICE)["values"]["desired_count"] = 1
+        self.judge(lambda: api_judge(self.MODE, plan, posture="rest"), "POSTURE release service binding")
+        plan = drifted()
+        plan["prior_state"]["values"]["root_module"]["resources"].append(copy.deepcopy(prior_entry(plan, POSTURE_SERVICE)))
+        self.judge(lambda: api_judge(self.MODE, plan, posture="rest"), "POSTURE prior")
+        plan = drifted()
+        plan["resource_changes"].append(copy.deepcopy(resource(plan, POSTURE_SERVICE)))
+        self.judge(lambda: api_judge(self.MODE, plan, posture="rest"), "POSTURE changes")
+        # No posture: the plan itself, untouched.
+        plan = api_release_plan()
+        self.assertIs(G.api_release_posture(plan, None), plan)
+
+    def test_scope(self):
+        self.reject(lambda p: resource(p, GUARD)["change"].update(actions=["update"]), "API release exact replacements and updates")
+        self.reject(lambda p: resource(p, API_SERVICE_MEASURE)["change"].update(actions=["no-op"]), "API release exact replacements and updates")
+        self.reject(lambda p: resource(p, API_TD)["change"].update(actions=["create", "delete"]), "API release exact replacements and updates")
+        self.reject(lambda p: p["resource_changes"].append({"address": "aws_ssm_parameter.extra", "mode": "managed", "type": "aws_ssm_parameter",
+                                                            "change": {"actions": ["create"], "before": None, "after": {}, "after_unknown": {}}}),
+                    "API release exact replacements and updates")
+        self.reject(lambda p: p["resource_changes"].remove(resource(p, "aws_db_instance.demo")), "API release all prior resources represented")
+        self.reject(lambda p: resource(p, "aws_db_instance.demo")["change"].update(after={**after(p, "aws_db_instance.demo"), "MOCK": "changed"}),
+                    "API release existing changed aws_db_instance.demo")
+        self.reject(lambda p: resource(p, "aws_db_instance.demo")["change"].update(before={**after(p, "aws_db_instance.demo"), "MOCK": "changed"},
+                                                                                 after={**after(p, "aws_db_instance.demo"), "MOCK": "changed"}),
+                    "API release existing changed aws_db_instance.demo")
+        for edit in (lambda p: resource(p, "aws_db_instance.demo").update(deposed="00000001"),
+                     lambda p: resource(p, "aws_db_instance.demo").update(previous_address="aws_db_instance.old"),
+                     lambda p: resource(p, "aws_db_instance.demo")["change"].update(importing={"id": "MOCK"}),
+                     lambda p: resource(p, "aws_db_instance.demo")["change"].update(after_unknown={"MOCK": True})):
+            self.reject(edit, "API release existing unknown/moved")
+        self.judge(lambda: api_judge(self.MODE, api_release_plan(), ignores=["[desired_capacity]", "[min_size]"]), "API release group desired owner")
+        # The common cutover checks run on this mode too.
+        self.reject(lambda p: prior_entry(p, GUARD)["values"].update(definition=without_stable_skip(GUARD, RENDERED_LIVE["resources"][GUARD]["definition"])),
+                    "API release machine definition " + GUARD, sync=False)
+
+    def test_the_task_definitions_change_the_api_image_alone(self):
+        td, measure = "API release task " + API_TD, "API release task " + API_TD_MEASURE
+        self.reject(api_planned_containers(API_TD, lambda c: c[0]["environment"].append({"name": "APP_PAYMENT_PROVIDER", "value": "payjp"})), td + " container api")
+        self.reject(api_planned_containers(API_TD, lambda c: c[0]["secrets"].pop()), td + " container api")
+        self.reject(api_planned_containers(API_TD, lambda c: c[0].update(memoryReservation=1024)), td + " container api")
+        self.reject(api_planned_containers(API_TD, lambda c: c[1].update(image="public.ecr.aws/MOCK/valkey@sha256:" + "2" * 64)), td + " container valkey")
+        self.reject(api_planned_containers(API_TD_MEASURE, lambda c: c[2].update(command=["other"])), measure + " container memory-probe")
+        self.reject(api_planned_containers(API_TD, lambda c: c[0].update(image="000000000000.dkr.ecr.ap-northeast-1.amazonaws.com/other:" + API_NEW)), td + " image tag")
+        self.reject(api_planned_containers(API_TD, lambda c: c[0].update(image=API_REPO + ":" + API_OLD)), td + " image tag")
+        self.reject(api_planned_containers(API_TD_MEASURE, lambda c: c[0].update(image=API_REPO + ":" + "f" * 40)), measure + " image tag")
+        self.reject(api_planned_containers(API_TD, lambda c: c.pop()), td + " containers")
+        self.reject(api_planned_containers(API_TD, lambda c: c.reverse()), td + " containers")
+        self.reject(api_planned_containers(API_TD, lambda c: c[0].update(volumesFrom=[{"sourceContainer": "valkey"}])), td + " container api")
+        self.reject(api_planned_containers(API_TD, lambda c: c[1].update(links=["api"])), td + " container keys valkey")
+        self.reject(api_planned_containers(API_TD, lambda c: c[1].pop("command")), td + " container keys valkey")
+        self.reject(lambda p: after(p, API_TD).update(memory="512"), td + " normalization memory")
+        self.reject(lambda p: api_restate(p, API_TD, lambda v: v.update(cpu=None)), td + " normalization cpu")
+        self.reject(lambda p: after(p, API_TD).update(execution_role_arn="arn:aws:iam::000000000000:role/other"), td + " attribute execution_role_arn")
+        self.reject(lambda p: after(p, API_TD_MEASURE).update(network_mode="bridge"), measure + " attribute network_mode")
+        self.reject(lambda p: after(p, API_TD).update(skip_destroy=True), td + " attribute skip_destroy")
+        self.reject(lambda p: resource(p, API_TD)["change"]["after_unknown"].update(container_definitions=True), td + " unknown shape")
+        self.reject(lambda p: resource(p, API_TD)["change"].update(replace_paths=[["container_definitions"], ["family"]]), td + " replace reason")
+        self.reject(lambda p: resource(p, API_TD).update(action_reason="replace_by_triggers"), td + " replace reason")
+        self.reject(lambda p: after(p, API_TD).pop("volume"), td + " keys")
+        self.reject(lambda p: api_restate(p, API_TD, lambda v: v.pop("revision")), td + " keys")
+
+    def test_the_task_definition_shapes_and_bindings(self):
+        td, measure = "API release task " + API_TD, "API release task " + API_TD_MEASURE
+        self.reject(lambda p: after(p, API_TD).update(container_definitions="{}"), td + " container shape")
+        self.reject(lambda p: after(p, API_TD).update(container_definitions="[]"), td + " container shape")
+        self.reject(api_planned_containers(API_TD, lambda c: c[1].pop("name")), td + " container shape")
+        self.reject(api_both_containers(API_TD, lambda c: c.append(copy.deepcopy(c[1]))), td + " container names")
+        self.reject(api_both_containers(API_TD_MEASURE, lambda c: c[0].update(image=API_REPO + "@sha256:" + "3" * 64)), measure + " before api image")
+        self.reject(api_both_containers(API_TD_MEASURE, lambda c: c.append({**copy.deepcopy(c[0]), "name": "api"})), measure + " container names")
+        self.reject(api_planned_containers(API_TD, lambda c: c[0].update(image=API_REPO + ":" + API_NEW + "@sha256:" + "3" * 64)), td + " after api image")
+        self.reject(api_both_containers(API_TD, lambda c: c[0].update(name="app")), "P3C1 running image")
+
+        def state_only_links(plan):  # an empty "links" in the AWS state that the configuration leaves out: not one of the four defaults
+            def state(values):
+                containers = json.loads(values["container_definitions"])
+                containers[1]["links"] = []
+                values["container_definitions"] = json.dumps(containers)
+            api_restate(plan, API_TD, state)
+        self.reject(state_only_links, td + " container keys valkey")
+        self.reject(lambda p: resource(p, API_TD).update(previous_address="aws_ecs_task_definition.old"), td + " moved/imported/deposed")
+        self.reject(lambda p: resource(p, API_TD)["change"].update(importing={"id": "MOCK"}), td + " moved/imported/deposed")
+        self.reject(lambda p: resource(p, API_TD).update(deposed="00000001"), td + " moved/imported/deposed")
+        self.reject(lambda p: resource(p, API_TD)["change"]["before"].update(revision=1), td + " before is the refreshed state")
+        self.reject(lambda p: resource(p, API_TD)["change"].update(after=None), td + " before is the refreshed state")
+
+        def skip_destroy(plan):  # an old revision kept registered (skip_destroy) in the state and the plan alike
+            api_restate(plan, API_TD, lambda v: v.update(skip_destroy=True))
+            after(plan, API_TD)["skip_destroy"] = True
+        self.reject(skip_destroy, td + " revision handling")
+
+        def track_latest(plan):
+            api_restate(plan, API_TD_MEASURE, lambda v: v.update(track_latest=True))
+            after(plan, API_TD_MEASURE)["track_latest"] = True
+        self.reject(track_latest, measure + " revision handling")
+        self.reject(lambda p: api_restate(p, API_TD, lambda v: v.update(revision="2")), td + " revision handling")
+
+    def test_the_services_change_the_task_definition_alone(self):
+        service, measure = "API release service " + API_SERVICE, "API release service " + API_SERVICE_MEASURE
+        self.reject(lambda p: after(p, API_SERVICE).update(force_new_deployment=True), service + " only task_definition")
+        self.reject(lambda p: after(p, API_SERVICE).update(desired_count=1), service + " only task_definition")
+        self.reject(lambda p: after(p, API_SERVICE_MEASURE).update(wait_for_steady_state=True), measure + " only task_definition")
+        self.reject(lambda p: after(p, API_SERVICE).update(task_definition=API_ARN + "task-definition/x:9"), service + " only task_definition")
+        self.reject(lambda p: after(p, API_SERVICE).pop("cluster"), service + " only task_definition")
+        self.reject(lambda p: resource(p, API_SERVICE)["change"]["after_unknown"].update(desired_count=True), service + " unknown shape")
+        self.reject(lambda p: resource(p, API_SERVICE).update(previous_address="aws_ecs_service.old"), service + " moved/imported/deposed")
+        self.reject(lambda p: resource(p, API_SERVICE_MEASURE)["change"].update(importing={"id": "MOCK"}), measure + " moved/imported/deposed")
+        self.reject(lambda p: resource(p, API_SERVICE).update(deposed="00000001"), service + " moved/imported/deposed")
+        self.reject(lambda p: resource(p, API_SERVICE_MEASURE)["change"]["before"].update(desired_count=7), measure + " before is the refreshed state")
+        self.reject(lambda p: resource(p, API_SERVICE)["change"].update(after=None), service + " before is the refreshed state")
+
+        def other_task(plan):  # the service runs another revision than the one replaced
+            api_restate(plan, API_SERVICE, lambda v: v.update(task_definition=API_ARN + "task-definition/ec-portfolio-demo-api:1"))
+        self.reject(other_task, service + " runs the replaced task definition")
+
+        def replica(plan):
+            api_restate(plan, API_SERVICE_MEASURE, lambda v: v.update(scheduling_strategy="REPLICA"))
+            after(plan, API_SERVICE_MEASURE)["scheduling_strategy"] = "REPLICA"
+        self.reject(replica, measure + " runs the replaced task definition")
+
+        def waits(plan):
+            api_restate(plan, API_SERVICE, lambda v: v.update(wait_for_steady_state=True))
+            after(plan, API_SERVICE)["wait_for_steady_state"] = True
+        self.reject(waits, service + " runs the replaced task definition")
+
+    def test_the_parameters(self):
+        self.judge(lambda: api_judge(self.MODE, api_release_plan(), read_back=(API_OLD + "@31", API_NEW + "@5")), "API release pending read-back")
+        self.judge(lambda: api_judge(self.MODE, api_release_plan(), read_back=(API_OLD + "@31", "none@3")), "API release pending read-back")
+        self.judge(lambda: api_judge(self.MODE, api_release_plan(), read_back=(API_OLD + "@31", API_NEW)), "API release pending read-back format")
+        self.judge(lambda: api_judge(self.MODE, api_release_plan(), read_back=(API_OLD + "@31", None)), "API release pending read-back format")
+        self.judge(lambda: api_judge(self.MODE, api_release_plan(), sha="f" * 40), "API release task " + API_TD + " image tag")
+        self.judge(lambda: api_judge(self.MODE, api_release_plan(), read_back=(API_OLD + "@30", API_NEW + "@4")), "P3C1 desired read-back")
+        self.reject(lambda p: bind_refreshed(p, API_PENDING, {**prior_entry(p, API_PENDING)["values"], "version": "4"}), "API release pending read-back")
+
+        def no_publish(plan):  # the Publish of NEW never ran: the marker still none, nothing proves the image was pushed
+            bind_refreshed(plan, API_PENDING, api_parameter_values(API_PENDING, "none", 3))
+            plan["resource_drift"] = [d for d in plan["resource_drift"] if d["address"] != API_PENDING]
+        self.reject(no_publish, "API release pending drift missing", read_back=(API_OLD + "@31", "none@3"))
+
+        def other_pending(plan):  # a later Publish wrote another SHA
+            bind_refreshed(plan, API_PENDING, api_parameter_values(API_PENDING, API_OTHER, 5))
+            plan["resource_drift"] = [d for d in plan["resource_drift"] if d["address"] != API_PENDING] + [api_parameter_drift(plan, API_PENDING, "none", 3)]
+        self.reject(other_pending, "API release pending drift values", read_back=(API_OLD + "@31", API_OTHER + "@5"))
+        self.reject(lambda p: p["resource_drift"][-1]["change"]["before"].update(value=API_OTHER), "API release pending drift values")
+        self.reject(lambda p: p["resource_drift"][-1]["change"]["before"].update(version=5), "API release pending drift values")
+        self.reject(lambda p: p["resource_drift"][-1]["change"]["before"].update(version="3"), "API release pending drift values")
+        self.reject(lambda p: [p["resource_drift"][-1]["change"][side].update(description="other") for side in ("before", "after")], "API release pending drift values")
+        self.reject(lambda p: p["resource_drift"][-1]["change"]["before"].update(description="other"), "API release pending drift fields")
+        self.reject(lambda p: p["resource_drift"][-1]["change"]["before"].update(version=4, value="none"), "API release pending drift fields")
+        for edit in (lambda d: d["change"].update(actions=["delete", "create"]), lambda d: d["change"].update(after_unknown={"value": True}),
+                     lambda d: d["change"].update(importing={"id": "MOCK"}), lambda d: d.update(previous_address="aws_ssm_parameter.old"),
+                     lambda d: d["change"]["before"].pop("tier"), lambda d: d["change"].update(before=None)):
+            self.reject(lambda p: edit(p["resource_drift"][-1]), "API release pending drift action")
+        self.reject(lambda p: p["resource_drift"].append(copy.deepcopy(p["resource_drift"][-1])), "API release pending drift duplicate")
+
+        def desired_moved(plan):  # desired already NEW: not the previous SHA of the running task
+            bind_refreshed(plan, DESIRED, api_parameter_values(DESIRED, API_NEW, 32))
+        self.reject(desired_moved, "P3C1 desired image", read_back=(API_NEW + "@32", API_NEW + "@4"))
+        self.reject(lambda p: p["resource_drift"].append(api_parameter_drift(p, LAST_GOOD, API_OTHER, 11)), "PG4 unexpected drift")
+        self.reject(lambda p: p["resource_drift"].append(api_parameter_drift(p, DESIRED, API_OTHER, 30)), "P3C1 desired drift")
+        self.reject(lambda p: p["resource_drift"].append(other_drift(p, "aws_iam_role.ecs_spot")), "PG4 unexpected drift")
+
+    def test_the_outputs_and_planned_values(self):
+        def output_change(plan):
+            plan["output_changes"]["deploy_pending_migration_image_sha_parameter_name"] = {"actions": ["update"], "before": "a", "after": "b", "after_unknown": False}
+        self.reject(output_change, "API release output changed")
+        self.reject(lambda p: p["prior_state"]["values"]["outputs"].update(MOCK={"value": 1}), "API release output snapshot changed", sync=False)
+        self.reject(lambda p: p["planned_values"]["root_module"]["resources"].pop(), "API release planned resource coverage", sync=False)
+
+
+class ApiConvergedTests(ApiCase):
+    """validate_api_converged: the convergence plan right after a release or a rollback apply."""
+    MODE, PLAN = "api-converged", staticmethod(api_converged_plan)
+
+    def test_after_the_release(self):
+        result = self.passes(api_converged_plan())
+        self.assertEqual((result["direction"], result["image_sha"], result["task_revisions"]), ("release", API_NEW, {API_TD: 3, API_TD_MEASURE: 3}))
+        plan = api_converged_plan()
+        plan["resource_drift"].append(posture_drift(plan, POSTURE_SERVICE, 0, 1))
+        p3a3_sync(plan)
+        self.passes(plan, posture="day")
+
+    def test_after_the_rollback(self):
+        result = self.passes(api_rolled_back_plan(), read_back=(API_NEW + "@33", API_OTHER + "@4"))
+        self.assertEqual(result["direction"], "rollback")
+        plan = api_rolled_back_plan()
+        api_rebind(plan, LAST_GOOD, lambda v: v.update(value=API_OTHER))
+        self.judge(lambda: api_judge(self.MODE, plan, read_back=(API_NEW + "@33", API_OTHER + "@4")), "API converged rollback parameters")
+        plan = api_rolled_back_plan()
+        bind_refreshed(plan, API_PENDING, api_parameter_values(API_PENDING, "none", 5))
+        self.judge(lambda: api_judge(self.MODE, plan, read_back=(API_NEW + "@33", "none@5")), "API converged rollback parameters")
+        plan = api_rolled_back_plan()
+        bind_refreshed(plan, API_PENDING, api_parameter_values(API_PENDING, API_NEW, 5))
+        self.judge(lambda: api_judge(self.MODE, plan, read_back=(API_NEW + "@33", API_NEW + "@5")), "API converged rollback parameters")
+        # The release's states are not the rollback's: after R7 desired == last-known-good == NEW but the marker is NEW.
+        plan = api_state(api_base(), API_NEW, revision=3, desired=(API_NEW, 32), last_good=(API_NEW, 13), pending=(API_NEW, 4))
+        p3a3_sync(plan)
+        self.judge(lambda: api_judge(self.MODE, plan, read_back=(API_NEW + "@32", API_NEW + "@4")), "API converged rollback parameters")
+
+    def test_the_rejections(self):
+        self.reject(lambda p: resource(p, API_TD)["change"].update(actions=["update"]), "API converged changes")
+        self.reject(lambda p: resource(p, API_TD).update(deposed="00000001"), "API converged existing changed " + API_TD)
+        self.reject(lambda p: resource(p, API_TD).update(previous_address="aws_ecs_task_definition.old"), "API converged existing changed " + API_TD)
+        self.reject(lambda p: resource(p, API_TD)["change"].update(after_unknown={"arn": True}), "API converged existing changed " + API_TD)
+        self.reject(lambda p: resource(p, API_SERVICE)["change"].update(before={**after(p, API_SERVICE), "desired_count": 1},
+                                                                         after={**after(p, API_SERVICE), "desired_count": 1}), "API converged existing changed " + API_SERVICE)
+        self.reject(lambda p: p["resource_changes"].remove(resource(p, "aws_db_instance.demo")), "API converged all prior resources represented")
+        self.reject(lambda p: p["prior_state"]["values"]["outputs"].update(MOCK={"value": 1}), "API converged output snapshot changed", sync=False)
+        self.judge(lambda: api_judge(self.MODE, api_converged_plan(), ignores=["[min_size]"]), "API converged group desired owner")
+        self.reject(lambda p: api_state(p, API_OLD, revision=3, pending=(API_NEW, 4)), "API converged image " + API_TD)
+        self.reject(lambda p: api_rebind(p, API_TD_MEASURE, lambda v: v.update(container_definitions=json.dumps(api_described(api_configured(API_TD_MEASURE, API_OLD))))),
+                    "API converged image " + API_TD_MEASURE)
+        self.reject(lambda p: api_rebind(p, API_TD, lambda v: v.update(container_definitions="[]")), "API converged " + API_TD + " container shape")
+        self.reject(lambda p: api_rebind(p, API_SERVICE_MEASURE, lambda v: v.update(task_definition=API_ARN + "task-definition/ec-portfolio-demo-api-measure:2")),
+                    "API converged service " + API_SERVICE_MEASURE)
+        self.judge(lambda: api_judge(self.MODE, api_converged_plan(), read_back=(API_OLD + "@31", "none@3")), "API converged pending read-back")
+        self.judge(lambda: api_judge(self.MODE, api_converged_plan(), read_back=(API_OLD + "@32", API_NEW + "@4")), "API converged desired read-back")
+        self.judge(lambda: api_judge(self.MODE, api_converged_plan(), read_back=("x", API_NEW + "@4")), "API converged desired read-back format")
+        self.reject(lambda p: api_rebind(p, LAST_GOOD, lambda v: v.update(value=API_OTHER)), "API converged release parameters")
+        self.reject(lambda p: bind_refreshed(p, API_PENDING, api_parameter_values(API_PENDING, API_OTHER, 4)), "API converged release parameters",
+                    read_back=(API_OLD + "@31", API_OTHER + "@4"))
+        # Nothing may drift: a same-SHA rewrite of desired, the marker or last-known-good are all refused.
+        self.reject(lambda p: p["resource_drift"].append(api_parameter_drift(p, DESIRED, API_OLD, 30)), "PG4 unexpected drift")
+        self.reject(lambda p: p["resource_drift"].append(api_parameter_drift(p, API_PENDING, "none", 3)), "PG4 unexpected drift")
+        self.reject(lambda p: p["resource_drift"].append(api_parameter_drift(p, LAST_GOOD, API_OLD, 11)), "PG4 unexpected drift")
+
+
+class ApiRollbackTests(ApiCase):
+    """validate_api_rollback: the pin reverted after a release that did not finish."""
+    MODE, PLAN = "api-rollback", staticmethod(api_rollback_plan)
+
+    def test_the_exact_plan(self):
+        result = self.passes(api_rollback_plan())
+        self.assertEqual((result["mode"], result["image_sha_before"], result["image_sha_after"]), ("api-rollback", API_OTHER, API_NEW))
+        self.passes(api_rollback_plan(desired_rewrite=True), read_back=(API_NEW + "@33", API_OTHER + "@4"))
+        plan = api_rollback_plan()
+        plan["resource_drift"].append(posture_drift(plan, POSTURE_SERVICE, 0, 1))
+        p3a3_sync(plan)
+        self.passes(plan, posture="day")
+
+    def test_the_parameters(self):
+        self.judge(lambda: api_judge(self.MODE, api_rollback_plan(), sha="NEW"), "API rollback SHA format")
+        self.judge(lambda: api_judge(self.MODE, api_rollback_plan(), read_back=(API_NEW + "@30", API_OTHER + "@4")), "API rollback desired read-back")
+        self.judge(lambda: api_judge(self.MODE, api_rollback_plan(), read_back=(API_NEW + "@31", API_OTHER + "@5")), "API rollback pending read-back")
+        self.judge(lambda: api_judge(self.MODE, api_rollback_plan(), read_back=(API_NEW, API_OTHER + "@4")), "API rollback desired read-back format")
+        # desired still the release SHA an od-standby run wrote: its own approved step must write the pin again first.
+        self.reject(lambda p: bind_refreshed(p, DESIRED, api_parameter_values(DESIRED, API_OTHER, 32)), "API rollback parameters",
+                    read_back=(API_OTHER + "@32", API_OTHER + "@4"))
+        self.reject(lambda p: api_rebind(p, LAST_GOOD, lambda v: v.update(value=API_OTHER)), "API rollback parameters")
+        self.reject(lambda p: bind_refreshed(p, API_PENDING, api_parameter_values(API_PENDING, "none", 5)), "API rollback parameters",
+                    read_back=(API_NEW + "@31", "none@5"))
+        self.reject(lambda p: bind_refreshed(p, API_PENDING, api_parameter_values(API_PENDING, API_NEW, 5)), "API rollback parameters",
+                    read_back=(API_NEW + "@31", API_NEW + "@5"))
+        self.judge(lambda: api_judge(self.MODE, api_rollback_plan(), sha=API_OTHER), "API rollback parameters")
+        # The task definitions run the release SHA the marker holds.
+        plan = api_state(api_base(), API_OLD, revision=3, desired=(API_NEW, 31), last_good=(API_NEW, 12), pending=(API_OTHER, 4))
+        api_replace(plan, API_NEW)
+        p3a3_sync(plan)
+        self.judge(lambda: api_judge(self.MODE, plan), "API rollback task " + API_TD + " image tag")
+        self.reject(lambda p: after(p, API_SERVICE).update(force_new_deployment=True), "API rollback service " + API_SERVICE + " only task_definition")
+        self.reject(lambda p: resource(p, GUARD)["change"].update(actions=["update"]), "API rollback exact replacements and updates")
+
+    def test_the_drift(self):
+        rewritten = (API_NEW + "@33", API_OTHER + "@4")
+        plan = api_rollback_plan(desired_rewrite=True)
+        plan["resource_drift"][-1]["change"]["before"]["value"] = API_OTHER
+        self.judge(lambda: api_judge(self.MODE, plan, read_back=rewritten), "API rollback desired drift fields")
+        plan = api_rollback_plan(desired_rewrite=True)
+        plan["resource_drift"].append(copy.deepcopy(plan["resource_drift"][-1]))
+        self.judge(lambda: api_judge(self.MODE, plan, read_back=rewritten), "API rollback desired drift duplicate")
+        self.reject(lambda p: p["resource_drift"].append(api_parameter_drift(p, API_PENDING, "none", 3)), "PG4 unexpected drift")
+        self.reject(lambda p: p["resource_drift"].append(api_parameter_drift(p, LAST_GOOD, API_OTHER, 11)), "PG4 unexpected drift")
+        self.reject(lambda p: p["resource_drift"].append(other_drift(p, "aws_iam_role.ecs_spot")), "PG4 unexpected drift")
+        self.reject(lambda p: p["output_changes"].update(MOCK={"actions": ["update"], "before": 1, "after": 2, "after_unknown": False}), "API rollback output changed")
+
+
+class ApiSettleTests(ApiCase):
+    """validate_api_settle: the refresh-only plan after R7 and R8. The marker must be cleared."""
+    MODE, PLAN = "api-settle", staticmethod(api_settle_plan)
+
+    def test_the_settled_plan(self):
+        result = self.passes(api_settle_plan())
+        self.assertEqual((result["mode"], result["image_sha_before"], result["image_sha"], result["pending"]), ("api-settle", API_OLD, API_NEW, "none@5"))
+        plan = api_settle_plan(edit=lambda p: p["resource_drift"].append(posture_drift(p, POSTURE_SERVICE, 0, 1)))
+        self.passes(plan, posture="day")
+        self.judge(lambda: api_judge(self.MODE, plan), "PG4 unexpected drift")
+        self.judge(lambda: api_judge(self.MODE, plan, posture="rest"), "POSTURE drift desired_count")
+        def restorable(plan):  # an allow-listed drift beside the three transitions
+            api_rebind(plan, "aws_db_instance.demo", lambda v: v.update(latest_restorable_time="2026-12-21T13:05:00Z"))
+            plan["resource_drift"].append(other_drift(plan, "aws_db_instance.demo"))
+            plan["resource_drift"][-1]["change"]["before"]["latest_restorable_time"] = "2026-12-21T12:05:00Z"
+        self.passes(api_settle_plan(edit=restorable))
+
+    def test_an_open_marker_is_not_settled(self):
+        """R8 did not clear the marker (or another Publish wrote one): never a final PASS."""
+        self.judge(lambda: api_judge(self.MODE, api_settle_plan(clear=False), read_back=(API_OLD, API_NEW + "@32", API_NEW + "@13", API_NEW + "@4")),
+                   "API settle pending marker open")
+        plan = api_state(api_base(), API_NEW, revision=3, desired=(API_NEW, 32), last_good=(API_NEW, 13), pending=(API_OTHER, 6))
+        plan["resource_drift"] = [api_parameter_drift(plan, DESIRED, API_OLD, 31), api_parameter_drift(plan, LAST_GOOD, API_OLD, 12),
+                                  api_parameter_drift(plan, API_PENDING, API_NEW, 4)]
+        p3a3_sync(plan)
+        api_refresh_only(plan)
+        self.judge(lambda: api_judge(self.MODE, plan, read_back=(API_OLD, API_NEW + "@32", API_NEW + "@13", API_OTHER + "@6")), "API settle pending marker open")
+        self.reject(lambda p: p.update(resource_drift=[d for d in p["resource_drift"] if d["address"] != API_PENDING]), "API settle drift missing " + API_PENDING)
+
+    def test_only_a_refresh_only_plan(self):
+        plan = api_settle_plan()
+        plan["resource_changes"] = []
+        self.judge(lambda: api_judge(self.MODE, plan), "API settle not a refresh-only plan")
+        plan = api_settle_plan()
+        plan["planned_values"]["root_module"] = {"resources": []}
+        self.judge(lambda: api_judge(self.MODE, plan), "API settle not a refresh-only plan")
+        plan = api_settle_plan()
+        del plan["planned_values"]
+        self.judge(lambda: api_judge(self.MODE, plan), "API settle not a refresh-only plan")
+        # A normal plan of the same states, every change no-op, is not one either.
+        plan = api_state(api_base(), API_NEW, revision=3, desired=(API_NEW, 32), last_good=(API_NEW, 13), pending=("none", 5))
+        plan["resource_drift"] = [api_parameter_drift(plan, DESIRED, API_OLD, 31), api_parameter_drift(plan, LAST_GOOD, API_OLD, 12),
+                                  api_parameter_drift(plan, API_PENDING, API_NEW, 4)]
+        p3a3_sync(plan)
+        self.judge(lambda: api_judge(self.MODE, plan), "API settle not a refresh-only plan")
+        plan = api_settle_plan()
+        plan["prior_state"]["values"]["root_module"]["resources"].append(copy.deepcopy(prior_entry(plan, API_TD)))
+        self.judge(lambda: api_judge(self.MODE, plan), "API settle prior")
+
+    def test_the_images_and_parameters(self):
+        self.judge(lambda: api_judge(self.MODE, api_settle_plan(), sha="NEW"), "API settle SHA format")
+        for previous in (API_NEW, "x", None, API_OLD.upper()):
+            self.judge(lambda: api_judge(self.MODE, api_settle_plan(), read_back=(previous, API_NEW + "@32", API_NEW + "@13", "none@5")), "API settle previous SHA")
+        self.judge(lambda: api_judge(self.MODE, api_settle_plan(), read_back=(API_OTHER, API_NEW + "@32", API_NEW + "@13", "none@5")),
+                   "API settle " + DESIRED + " drift values")
+        self.judge(lambda: api_judge(self.MODE, api_settle_plan(), read_back=(API_OLD, API_NEW + "@31", API_NEW + "@13", "none@5")), "API settle desired read-back")
+        self.judge(lambda: api_judge(self.MODE, api_settle_plan(), read_back=(API_OLD, API_NEW + "@32", API_NEW + "@12", "none@5")), "API settle last-known-good read-back")
+        self.judge(lambda: api_judge(self.MODE, api_settle_plan(), read_back=(API_OLD, API_NEW + "@32", API_NEW + "@13", "none@4")), "API settle pending read-back")
+        self.judge(lambda: api_judge(self.MODE, api_settle_plan(), read_back=(API_OLD, API_NEW + "@32", API_NEW + "@13", "none")), "API settle pending read-back format")
+        # R7 incomplete: the On-Demand standby did not converge (last-known-good still the previous SHA).
+        plan = api_state(api_base(), API_NEW, revision=3, desired=(API_NEW, 32), last_good=(API_OLD, 12), pending=("none", 5))
+        plan["resource_drift"] = [api_parameter_drift(plan, DESIRED, API_OLD, 31), api_parameter_drift(plan, API_PENDING, API_NEW, 4)]
+        p3a3_sync(plan)
+        api_refresh_only(plan)
+        self.judge(lambda: api_judge(self.MODE, plan, read_back=(API_OLD, API_NEW + "@32", API_OLD + "@12", "none@5")), "API settle image parameters")
+        # The running task definitions are not the release image, or the services do not run them.
+        self.reject(lambda p: api_restate_settle(p, API_TD_MEASURE, container_definitions=json.dumps(api_described(api_configured(API_TD_MEASURE, API_OLD))),
+                                                 ), "API settle image " + API_TD_MEASURE)
+        self.reject(lambda p: api_restate_settle(p, API_TD, container_definitions="[]"), "API settle " + API_TD + " container shape")
+        self.reject(lambda p: api_restate_settle(p, API_SERVICE, task_definition=API_ARN + "task-definition/ec-portfolio-demo-api:2"), "API settle service " + API_SERVICE)
+
+    def test_the_drift_is_exactly_the_three_transitions(self):
+        for address in (DESIRED, LAST_GOOD):
+            self.reject(lambda p: p.update(resource_drift=[d for d in p["resource_drift"] if d["address"] != address]), "API settle drift missing " + address)
+        self.reject(lambda p: p["resource_drift"][0]["change"]["before"].update(value=API_OTHER), "API settle " + DESIRED + " drift values")
+        self.reject(lambda p: p["resource_drift"][1]["change"]["before"].update(version=14), "API settle " + LAST_GOOD + " drift values")
+        self.reject(lambda p: p["resource_drift"][2]["change"]["before"].update(value=API_OTHER), "API settle " + API_PENDING + " drift values")
+        self.reject(lambda p: p["resource_drift"][2]["change"]["before"].update(description="other"), "API settle " + API_PENDING + " drift fields")
+        self.reject(lambda p: p["resource_drift"][0]["change"].update(actions=["create"]), "API settle " + DESIRED + " drift action")
+        self.reject(lambda p: p["resource_drift"].append(copy.deepcopy(p["resource_drift"][1])), "API settle " + LAST_GOOD + " drift duplicate")
+        self.reject(lambda p: p["resource_drift"].append(other_drift(p, "aws_iam_role.ecs_spot")), "PG4 unexpected drift")
+
+    def test_no_resource_or_output_changes(self):
+        self.reject(lambda p: p["output_changes"].update(MOCK={"actions": ["update"], "before": 1, "after": 2, "after_unknown": False}), "API settle output changed")
+        self.reject(lambda p: p["output_changes"].update(MOCK={"actions": ["no-op"], "before": 1, "after": 1, "after_unknown": True}), "API settle output changed")
+        self.reject(lambda p: p["output_changes"].update(MOCK="no-op"), "API settle output changed")
+        self.reject(lambda p: p.pop("output_changes"), "API settle output changed")
+        self.reject(lambda p: p["planned_values"]["outputs"].update(MOCK={"value": 1}), "API settle output snapshot changed")
+        self.judge(lambda: api_judge(self.MODE, api_settle_plan(), ignores=["[min_size]"]), "API settle group desired owner")
+        plan = api_settle_plan()
+        guard = prior_entry(plan, GUARD)["values"]
+        guard["definition"] = without_stable_skip(GUARD, guard["definition"])
+        self.judge(lambda: api_judge(self.MODE, plan), "API settle machine definition " + GUARD)
+
+
+def api_restate_settle(plan, address, **values):
+    """Edits the refreshed state of one resource of a refresh-only plan."""
+    prior_entry(plan, address)["values"].update(values)
+
+
+class ApiEntryTests(CutoverCase):
+    """The four modes through the command line: arguments, the source pin, the posture, and mode separation."""
+
+    def entry(self):
+        entry = EntryTests("test_p3a3_mode_runs_its_own_validation")
+        entry.setUp()
+        return entry
+
+    def run_mode(self, entry, temporary, plan, *argv):
+        entry.show_plan = plan
+        saved, path = entry.files(temporary, plan)
+        mode, options = argv[0], [a for a in argv[1:] if a.startswith("--") or a in ("day", "rest")]
+        rest = [a for a in argv[1:] if a not in options]
+        return entry.call(mode, *options, str(saved), str(path), ACCOUNT_SHA, *rest)
+
+    def usage_code(self, *arguments):
+        """The exit code of a call that must be refused as usage: anything raised instead is a failure here."""
+        try:
+            return self.run_mode(*arguments)[0]
+        except Exception as error:  # noqa: BLE001 - see the docstring
+            self.fail("not a usage refusal: %r" % (error,))
+
+    def test_each_mode(self):
+        entry = self.entry()
+        cases = (("api-release", api_release_plan, API_READ_BACKS["api-release"], {"mode": "api-release", "image_sha_after": API_NEW}),
+                 ("api-converged", api_converged_plan, API_READ_BACKS["api-converged"], {"mode": "api-converged", "direction": "release"}),
+                 ("api-rollback", api_rollback_plan, API_READ_BACKS["api-rollback"], {"mode": "api-rollback", "image_sha_after": API_NEW}),
+                 ("api-settle", api_settle_plan, API_READ_BACKS["api-settle"], {"mode": "api-settle", "image_sha": API_NEW}))
+        for mode, factory, read_back, expected in cases:
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as temporary:
+                code, out, err = self.run_mode(entry, temporary, factory(), mode, *read_back)
+                self.assertEqual(code, 0, err)
+                self.assertEqual({k: json.loads(out)[k] for k in expected}, expected)
+                self.assertEqual(self.usage_code(entry, temporary, factory(), mode, *read_back[:-1]), 2)
+                self.assertEqual(self.usage_code(entry, temporary, factory(), mode, *read_back, "x"), 2)
+                for other, _, other_read_back, _ in cases:
+                    if other != mode:
+                        code, out, err = self.run_mode(entry, temporary, factory(), other, *other_read_back)
+                        self.assertEqual((code, out), (1, ""), (mode, other))
+                        self.assertIn("REJECT ", err)
+                # The cold-standby modes refuse every backend release plan.
+                code, out, err = self.run_mode(entry, temporary, factory(), "p3c5", read_back[0] if "@" in read_back[0] else read_back[1])
+                self.assertEqual(code, 1, mode)
+        for mode in G.API_ARGUMENTS:
+            self.assertIn("cold-standby-plan-gate.sh " + mode + " <saved", G.USAGE)
+
+    def test_the_source_pin_is_the_release_sha(self):
+        """The gate reads the pin of the checked-out source: a plan to another SHA is refused."""
+        entry = self.entry()
+        with tempfile.TemporaryDirectory() as temporary:
+            plan = api_replace(api_state(api_base(), API_OLD, pending=(API_OTHER, 4)), API_OTHER)
+            plan["resource_drift"].append(api_parameter_drift(plan, API_PENDING, "none", 3))
+            p3a3_sync(plan)
+            code, out, err = self.run_mode(entry, temporary, plan, "api-release", API_OLD + "@31", API_OTHER + "@4")
+            self.assertEqual(code, 1)
+            self.assertIn("REJECT API release task " + API_TD + " image tag", err)
+            source = (G.exporter.DEMO / "ecs_application.tf").read_text()
+            with mock.patch.object(G, "api_source_pin", side_effect=lambda text: self.assertEqual(text, source) or API_OTHER):
+                code, out, err = self.run_mode(entry, temporary, plan, "api-release", API_OLD + "@31", API_OTHER + "@4")
+            self.assertEqual(code, 0, err)
+
+    def test_the_posture(self):
+        entry = self.entry()
+        with tempfile.TemporaryDirectory() as temporary:
+            plan = api_release_plan()
+            plan["resource_drift"].append(posture_drift(plan, POSTURE_GROUP, 1, 0))
+            plan["resource_drift"].append(posture_drift(plan, POSTURE_SERVICE, 1, 0))
+            p3a3_sync(plan)
+            code, out, err = self.run_mode(entry, temporary, plan, "api-release", "--runtime-posture", "rest", *API_READ_BACKS["api-release"])
+            self.assertEqual((code, json.loads(out or "{}").get("runtime_posture")), (0, "rest"), err)
+            code, out, err = self.run_mode(entry, temporary, plan, "api-release", *API_READ_BACKS["api-release"])
+            self.assertIn("REJECT PG4 unexpected drift", err)
+            plan = api_settle_plan(edit=lambda p: p["resource_drift"].append(posture_drift(p, POSTURE_SERVICE, 0, 1)))
+            code, out, err = self.run_mode(entry, temporary, plan, "api-settle", "--runtime-posture", "day", *API_READ_BACKS["api-settle"])
+            self.assertEqual((code, json.loads(out or "{}").get("runtime_posture")), (0, "day"), err)
+            code, out, err = self.run_mode(entry, temporary, plan, "api-settle", *API_READ_BACKS["api-settle"])
+            self.assertIn("REJECT PG4 unexpected drift", err)
+
+
 SCOPE_MUTATIONS = [
     ("database: the patch rule not read", '**ADDRESSES["DATABASE_DRIFT_RULES"], ', ''),
     ("database: a version required to move", 'check(field not in changed or patch_raised(', 'check(patch_raised('),
@@ -8122,7 +8896,7 @@ SCOPE_MUTATIONS = [
     ("database: the family's dot as any character", 're.escape(family)', 'family'),
     ("database: text after the patch", 're.fullmatch(re.escape(family)', 're.match(re.escape(family)'),
     ("database: a patch with a leading zero", '(0|[1-9][0-9]*)", version)', '([0-9]+)", version)'),
-    ("posture: the modes judge the plan as shown", 'plan = runtime_posture(shown, posture)', 'plan = shown'),
+    ("posture: the modes judge the plan as shown", 'plan = runtime_posture(api_posture_view(shown, mode, posture), posture)', 'plan = shown'),
     ("posture: the result without the posture", '        result.update(runtime_posture=posture)\n', '        pass\n'),
     ("posture: day and rest swapped", 'RUNTIME_POSTURES = {"day": (0, 1), "rest": (1, 0)}', 'RUNTIME_POSTURES = {"day": (1, 0), "rest": (0, 1)}'),
     ("posture: either direction", '(before.get(field), after.get(field)) == RUNTIME_POSTURES[posture]', '(before.get(field), after.get(field)) in RUNTIME_POSTURES.values()'),
@@ -8739,6 +9513,31 @@ SCOPE_MUTATIONS = [
      'check(value.get("actions") == ["no-op"] and not value.get("after_unknown"), "COGNITO existing'),
     ("cognito: an existing output may turn unknown", ' and not value.get("after_unknown"), "COGNITO existing output changed "', ', "COGNITO existing output changed "'),
     ("PG0: the runtime directory left out of the uncommitted source check", '"--", DEMO_PATH, RUNTIME_PATH) == ""', '"--", DEMO_PATH) == ""'),
+    ("api: the modes have no entry", '    elif mode in API_ARGUMENTS:\n        validator', '    elif mode == "never":\n        validator'),
+    ("api: the read-backs not taken", '        elif argv[1] in API_ARGUMENTS:\n            result = gate(', '        elif argv[1] == "never":\n            result = gate('),
+    ("api: the argument count not checked", ' or len(argv) != (6 if argv[1] in read_back_modes else 5 + len(API_ARGUMENTS.get(argv[1], ())))',
+     ' or (argv[1] not in API_ARGUMENTS and len(argv) != (6 if argv[1] in read_back_modes else 5))'),
+    ("api: the release service posture not bound to its update", '        return api_release_posture(plan, posture)\n', '        return plan\n'),
+    ("api: the service posture taken out for every mode", 'if mode in ("api-release", "api-rollback"):', 'if True:'),
+    ("api: settle judged without the refresh-only view", '        return api_refresh_view(plan)\n', '        return plan\n'),
+    ("api: the state P3-c left not read", '    p3c_state(prior_managed, rendered, ignores, label)\n    return managed, prior_managed\n', '    return managed, prior_managed\n'),
+    ("api: the release desired drift not taken out", '    settled = p3c1_desired(plan, prior_managed, read_back[0])\n', '    settled = plan\n    p3c1_desired(plan, prior_managed, read_back[0])\n'),
+    ("api: the release marker drift not taken out", 'drift, settled = api_take_drift(settled, API_PENDING, "API release pending")', 'drift, _ = api_take_drift(settled, API_PENDING, "API release pending")'),
+    ("api: the release drift check skipped", '    api_parameter_drift(drift, pending, "none", release_sha, "API release pending")\n    drift_check(settled)\n',
+     '    api_parameter_drift(drift, pending, "none", release_sha, "API release pending")\n'),
+    ("api: the release tail not checked", '    cutover_tail(plan, managed, "API release")\n', ''),
+    ("api: the rollback tail not checked", '    cutover_tail(plan, managed, "API rollback")\n', ''),
+    ("api: the rollback desired drift may change its SHA", 'api_parameter_drift(drift, desired, rollback_sha, rollback_sha, "API rollback desired")',
+     'api_parameter_drift(drift, desired, drift.get("change", {}).get("before", {}).get("value"), rollback_sha, "API rollback desired")'),
+    ("api: the rollback drift check skipped", '        api_parameter_drift(drift, desired, rollback_sha, rollback_sha, "API rollback desired")\n    drift_check(settled)\n',
+     '        api_parameter_drift(drift, desired, rollback_sha, rollback_sha, "API rollback desired")\n'),
+    ("api: the converged state P3-c left not read", '    p3c_state(prior_managed, rendered, ignores, "API converged")\n', ''),
+    ("api: the converged tail not checked", '    cutover_tail(plan, managed, "API converged")\n', ''),
+    ("api: the converged drift check skipped", '    drift_check(plan)  # nothing beyond the allow-list: no parameter drifts here\n', '\n'),
+    ("api: the settle state P3-c left not read", '    p3c_state(prior_managed, rendered, ignores, "API settle")\n', ''),
+    ("api: the settle marker transition not required", '((P3C1_DESIRED, desired, previous), (P3C1_LAST_GOOD, last_good, previous), (API_PENDING, pending, release_sha))',
+     '((P3C1_DESIRED, desired, previous), (P3C1_LAST_GOOD, last_good, previous))'),
+    ("api: the settle drift check skipped", '    drift_check(rest)\n    return {"result": "PASS", "mode": "api-settle"', '    return {"result": "PASS", "mode": "api-settle"'),
 ]
 
 
@@ -9181,7 +9980,7 @@ def mutation_runs(source):
         if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name) or call.func.id != "check" or len(call.args) != 2:
             continue
         code = message_code(call.args[1])
-        if code in selected or code in prefixes or (code or "").startswith(("P3A2 ", "P3A3 ", "P3A6 ", "P3C0 ", "P3A7 ", "P3A8 ", "P3C ", "P3R ", "P3C1 ", "P3C2 ", "P3C3 ", "P3C4 ", "P3C5 ", "P3C6 ", "P3C7 ", "P3C9 ", "P3C8 ", "SPOTMIX ", "BUNDLE ", "COGNITO ", "POSTURE ", "<label> ", "PG4 removed inline")):
+        if code in selected or code in prefixes or (code or "").startswith(("P3A2 ", "P3A3 ", "P3A6 ", "P3C0 ", "P3A7 ", "P3A8 ", "P3C ", "P3R ", "P3C1 ", "P3C2 ", "P3C3 ", "P3C4 ", "P3C5 ", "P3C6 ", "P3C7 ", "P3C9 ", "P3C8 ", "SPOTMIX ", "BUNDLE ", "COGNITO ", "API ", "POSTURE ", "<label> ", "PG4 removed inline")):
             chosen.append((call, code))
     lines = source.splitlines(keepends=True)
     runs = []

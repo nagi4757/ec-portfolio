@@ -649,7 +649,7 @@ The bundle contract can also be exercised end to end without AWS: build the arch
 
 ## Phase 6C-4a Spot host bootstrap hardening
 
-Code only; not applied. Two problems are fixed before any Spot host is launched.
+Applied since: it is part of the runtime in production since 2026-12-07 ([status](../../../docs/architecture/aws-demo.md#status)). The text below describes the change as it was reviewed. Two problems are fixed before any Spot host is launched.
 
 **The bootstrap no longer waits for the ECS agent from inside user data.** The Amazon Linux ECS AMI packaging of `ecs.service` (`amazon-linux-ami-integrated`) carries `After=cloud-final.service`. On such an AMI an agent started from user data cannot come up until user data has finished, so the Phase 6C-3 bootstrap — which started the agent and then waited for registration and API readiness inside user data — would time out on every launch and abandon the host. Whether the pinned AMI carries that ordering was not verified against a live instance; the structure below is correct either way.
 
@@ -702,7 +702,7 @@ infra/runtime/demo/spot-runtime-bundle.test.sh
 
 ## Phase 6C-4 ECS application layer
 
-Code only; not applied. `ecs_application.tf` defines what runs on the Spot capacity: one task per container instance, API and Valkey side by side on the host network.
+Applied since: it is part of the runtime in production since 2026-12-07 ([status](../../../docs/architecture/aws-demo.md#status)). `ecs_application.tf` defines what runs on the Spot capacity: one task per container instance, API and Valkey side by side on the host network.
 
 | Resource | Name | Notes |
 | --- | --- | --- |
@@ -1027,6 +1027,7 @@ No state machine is started by hand and no rehearsal runs after this apply. The 
   - #208 (P3-c9) adds 56 mutants (17 checks, 39 scope) and records them in the same change: 1037 records, the 981 above unchanged and none missing. A full local run with the new record killed all 1037 by their recorded killer alone.
   - #213 (the database's patch version) adds 11 mutants (1 check, 10 scope) and records them in the same change: 1048 records, the 1037 above unchanged and none missing. The local run that recorded them killed all 1048: the 1037 by their recorded killer alone, the 11 new ones by the whole suite.
   - P3-c8 (#205, #213, #214, #220, #222) adds 76 mutants (20 checks, 56 scope) and records them in the same change: 1124 records, the 1048 above unchanged and none missing.
+  - The backend release modes add 76 mutants (56 checks, 20 scope) and record them in the same change: 1200 records, the 1124 above unchanged and none missing.
   - `scripts/cold-standby-plan-gate.scope.sh` skips the mutants for a change whose every path is known not to be read by the gate or its suite. The Demo files it skips are listed one by one, so a new Demo file is unknown. Gate paths, unknown paths, schedules and manual runs run all of them. `scope.test.sh` checks the scope's gate list against what the exporter, the gate and the suite read (`scope.references.py`).
 
 ### Open points
@@ -1418,7 +1419,7 @@ Applied on top of the converged P3-c0 state. One defect, found by the rehearsal 
 | any other status, or none | `Failure` | the same |
 | anything after 40 polls or 20 minutes | `Failure` | the same |
 
-The statuses are `RDS_START_PENDING` in `scripts/runtime-asl-build.py` (P3-c8, #213, not applied, adds `upgrading`). Only `available` goes on, the start is still sent once, and nothing is written while the run waits. `NightGate` and `RdsChoice` do not change: a database found in any of these statuses before the start is not waited for. The other four workflows, the documents, `*.tf` and IAM do not change; no new API is called.
+The statuses are `RDS_START_PENDING` in `scripts/runtime-asl-build.py` (P3-c8, #213, added `upgrading`). Only `available` goes on, the start is still sent once, and nothing is written while the run waits. `NightGate` and `RdsChoice` do not change: a database found in any of these statuses before the start is not waited for. The other four workflows, the documents, `*.tf` and IAM do not change; no new API is called.
 
 `scripts/runtime-asl.test.mjs` replays the statuses of 2026-11-15, each status that never ends, the deadline, unexpected statuses, and a disarm, maintenance, approval change, mode change, lost lease or redrive during the wait. `runtime-asl.mutation.mjs` removes each status and each bound in turn.
 
@@ -1665,7 +1666,7 @@ Plan: 0 to add, 3 to change, 0 to destroy.
 
 ### Not verified
 
-- In production. A new interruption is needed; no rehearsal is planned for it.
+- In production, all but two paths: the duplicate prepare and the recovery during a prepare ran in the interruption of 2026-12-08 at 18:08 and ended `SUCCEEDED`. No rehearsal is planned for the others.
 - The time without the address on a host does not change: the waits that make it (the lease wait, the readiness rechecks, the promote-od child's stability wait) are a separate decision.
 - `prepare-owns-failover` needs the holder still in the group. If the group has already removed the interrupted host, the run ends `Failed` as before.
 - The 10-minute window of `holder-leaving` is a choice: the host is reclaimed two minutes after the notice.
@@ -1775,7 +1776,7 @@ Plan: 0 to add, 2 to change, 0 to destroy.
 
 ### Not verified
 
-- In production. No interruption is forced.
+- The reuse of the ready On-Demand host in production. The association retry ran in the interruption of 2026-12-10 at 12:05. No interruption is forced.
 - The cause format comes from one observation (2026-12-09 13:24). Any other format fails closed, as before.
 - Whether the three kept named catches ever match.
 - With P0, the time without the address depends on how long the interrupted host's interface takes to go. The retries cover at most about 2 minutes (8 attempts, 15 s apart).
@@ -1862,11 +1863,10 @@ After the apply, the state holds this definition, and `cognito` and the later mo
 
 A credentialed saved plan with the Plan role, `p3c2` above, `verify` right before the apply, then the apply and a convergence plan (`No changes`). Each step needs its own approval. The other modes refuse this plan: `p3c1` (exact updates) and `cognito` (the stored `od_standby` is not the source).
 
-Applied on 2026-12-10: the saved plan from main `bd338ff` passed `p3c2`, the apply at 20:40 JST updated `od_standby` only (0 / 1 / 0), and the convergence plan at 21:40 JST was `No changes`. The state compare after the apply also saw the computed `revision_id` change with the definition, equal to the live `revisionId`; later compares allow exactly that on the updated machines. The new path has not run in production yet ([#152](https://github.com/nagi4757/ec-portfolio/issues/152) stays open).
+Applied on 2026-12-10: the saved plan from main `bd338ff` passed `p3c2`, the apply at 20:40 JST updated `od_standby` only (0 / 1 / 0), and the convergence plan at 21:40 JST was `No changes`. The state compare after the apply also saw the computed `revision_id` change with the definition, equal to the live `revisionId`; later compares allow exactly that on the updated machines. The new path ran in production in the interruption of 2026-12-14 at 11:05, and the run ended `SUCCEEDED` ([#152](https://github.com/nagi4757/ec-portfolio/issues/152)).
 
 ### Not verified
 
-- In production. It needs another interruption whose holder refresh races the prepare; no interruption is forced.
 - The cause format comes from one execution of 2026-12-10 (its three attempts of this transaction). Any other format fails closed, as before.
 - A race while the address is between hosts (unassociated) still ends `Failed`.
 - The refresh smoke still runs on the leaving holder after the mode moved (`FenceRefreshSpotSmoke` accepts every mode); unchanged here.
@@ -1952,7 +1952,7 @@ The saved plan step also sends the two final rendered definitions of the plan (f
 
 ### Not verified
 
-- In production. It needs Spot launch failures or churn during an On-Demand day; none is forced.
+- In production: the grace for the readiness after InService, `CooldownSuperseded`, a cooldown for another reason than launch failures, and a resume put off by the limits of the day. The cooldown after launch failures and its resume ran on 2026-12-14 (11:30 and 12:30).
 - A Spot that turns InService after the reads under the lease, a few hundred milliseconds before `CoolSpot`, is still scaled in: Auto Scaling has no conditional desired capacity. The cooldown is then the one those reads justify, and the next tick after it resumes. Before this change the same window was the whole decision, up to the lease wait.
 - After the grace, a supervise inside a launch window that is still current cools a healthy Spot down before `SelectFailback`. In `od-active` the supervise runs at the 30-minute ticks, the grace starts at the tick that observes the Spot, and the window starts before that, so the first tick after the grace finds the window expired; only a supervise between the ticks (a manual run, or an event that starts one) can meet it. A Spot whose record is never written is held from its `LaunchTime` only, and a tick after that bound can meet a current window: that is the bound working. It is shown by a test and not changed: the grace is not lengthened.
 - The window of `launchCount`, `abandonCount` and `launchSuccesses` is still a fixed 60 minutes from its start.
@@ -2029,7 +2029,7 @@ After the apply the state recorded the at-rest posture. A later plan in the othe
 - The plan representation is now from a real plan: the saved plan of 2026-12-15 02:25 JST was refused by the gate as first merged (`SPOTMIX group changed fields`: it expected `launch_template` to become none, and the three settings AWS fills unknown), the run stopped there, and the gate was corrected to that plan. The refresh after the apply has since been seen: the convergence plan showed `No changes`.
 - A `t3.medium` launch: the first day-open after the apply launched `t3a.medium` (Spot, readiness and the origin address as designed).
 - The JVM performance of `t3.medium` against `t3a.medium` (not measured).
-- A capacity shortage of the whole Availability Zone: both pools are in ap-northeast-1a (Stage 2).
+- A capacity shortage of the whole Availability Zone: both pools are in ap-northeast-1a. Stage 2, another zone, will not be done (decided on 2026-12-23).
 
 ### Rollback
 
@@ -2165,8 +2165,8 @@ and one `associateAddress` that succeeded:
 | 2026-12-22 11:47 | 6.8 s | about 92 s |
 
 The first column is the difference of recorded times. The second is an estimate: it takes the stop of the old Spot's API task as
-the start of the absence and the association as its end, and nothing measured it from the user's side
-([#185](https://github.com/nagi4757/ec-portfolio/issues/185)). The time the address had no association was not observed
+the start of the absence and the association as its end, and nothing measured it from the user's side.
+The time the address had no association was not observed
 continuously, so it stays undetermined; the reads before and after the move saw a holder, and on 2026-12-22 the association
 succeeded about 26 s and 27 s before the old Spot's recorded end. Most of the remaining absence is the On-Demand host's start and
 readiness (about 82 s at 10:17). `StableSkipRevoked` and the added retry have not run in production.
@@ -2246,11 +2246,15 @@ Revert the change and apply the previous definition: the wait is back for every 
 - The two Spot hosts launched from version 7 so far (10:20 and 11:53, after the two interruptions of that day) completed their bootstrap, which verifies the bundle digest, and became InService. Both interruptions were AWS capacity reclaims; the first took a host launched before the apply.
 - Failovers rewrite the desired image parameter with the same SHA ([#183](https://github.com/nagi4757/ec-portfolio/issues/183)), so the convergence plan refreshed its version from 40 to 42 as allowed drift.
 
+Confirmed on 2026-12-23:
+
+- the scheduled ready-check at 08:00 ended `SUCCEEDED`;
+- at 11:10 the public URL, served by a Spot host of version 7, returned `200` and `429` as designed: 45 and 15 of 60 product requests in 0.6 s, `Retry-After: 10`, and the sign-in limited on its own ([#121](https://github.com/nagi4757/ec-portfolio/issues/121)).
+
 Still open:
 
-- no scheduled ready-check (weekdays 08:00) has run since the apply;
-- the On-Demand host does not have the limits (see Apply below);
-- the limits themselves have not been checked in production: no request has been driven to a `429` on a Demo host ([#121](https://github.com/nagi4757/ec-portfolio/issues/121)).
+- the On-Demand host does not have the limits (see Apply below; [#187](https://github.com/nagi4757/ec-portfolio/issues/187));
+- the limit of 20 requests in progress is confirmed by local tests only.
 
 `configure-origin.sh` is one of the files of the Spot runtime bundle, so the per-viewer limits ([aws-demo.md](../../../docs/architecture/aws-demo.md)) reach a Spot host only through a new bundle: a new S3 object version, a new launch template version whose loader pins it, and the group naming that template version. The measurement stack ([ecs_measurement.tf](ecs_measurement.tf), on) runs the same loader, so its template and group follow the bundle too. It was applied with the `spot-bundle` gate mode below, after #155 Stage 1, P3-c4 and P3-c5 were each applied and converged (state serial 76).
 
@@ -2485,7 +2489,7 @@ day), the lease, the fences and the orphan bound are unchanged.
 
 ### Safety review (replay, before and after)
 
-- (P3-c8, #205, not applied, resets the count at each of these attestations.) Only a passing refresh resets the count (`ResetHealthFailures`). A failback (`AttestFailback`) and day-open's attestations
+- (Before P3-c8: since then, #205, each of these attestations resets the count.) Only a passing refresh resets the count (`ResetHealthFailures`). A failback (`AttestFailback`) and day-open's attestations
   (its start and the 07:55 `RefreshReadyAttest`) write a Spot `ready#` and leave the count, so a count can outlast a recovery
   until the next passing refresh. It cannot outlast a day: `day-close` sets the group to 0 every night, and each day's Spot is
   a new instance.
@@ -2634,8 +2638,10 @@ writes nothing.
 
 ## Phase 6C-5c P3-c9: a refresh and an operator's prepare on a healthy Spot (#208)
 
-**Not applied.** Applied after P3-c7 (#204, applied and converged on 2026-12-22), never in the same apply, and before the P3-c8
-change (#205, #213, #214) in spite of its number.
+**Applied on 2026-12-23 at 08:40 JST** (0 added, 1 changed, 0 destroyed; state serial 79 to 80), after P3-c7 above and, in spite of
+its number, before the P3-c8 change. The convergence plan at 08:42 reported `No changes`. In the refresh of the Spot holder at 10:32
+that day, `FenceRefreshSpotSmoke` and `RefreshSpotAttest` succeeded with the check that accepts `spot-active` only. A refresh refused by
+that check and an operator's prepare are not confirmed in production.
 
 An operator's prepare on a healthy Spot is a planned switch to the On-Demand host. While the On-Demand host boots,
 origin-guard moves the mode back to `spot-active` if the Spot's `ready#` is valid (`RecoverObserved`, or the promote-od child's
@@ -2711,7 +2717,7 @@ host running), with the real definitions of both machines:
 
 ### Plan delta
 
-Expected, not from a real plan:
+The real saved plan of 2026-12-23:
 
 ```
 Plan: 0 to add, 1 to change, 0 to destroy.
@@ -2750,9 +2756,16 @@ P3-c7, without `--runtime-posture`. A credentialed saved plan with the Plan role
 final definition, `verify` right before the apply, then the apply and a convergence plan (`No changes`), each with its own
 approval. No operator's prepare is started between the merge and the convergence.
 
+Result (2026-12-23, JST):
+
+| Step | Time | Result |
+|---|---|---|
+| Apply | 08:39:49-08:40:59 | 0 added, 1 changed, 0 destroyed; state serial 80 |
+| Convergence plan | 08:41:18-08:42:22 | `No changes` |
+
 ### Not verified
 
-- A real refresh refused by F1, a real operator's prepare with this input, and a real plan.
+- A real refresh refused by F1 and a real operator's prepare with this input (replay only).
 - DynamoDB's own answer for a `validUntil` of another type (the mock refuses it).
 
 ### Rollback
@@ -2762,7 +2775,8 @@ no record. An operator's input with `expectedHolder` is accepted by the previous
 
 ## Phase 6C-5c P3-c8: failure counts, a duplicate prepare, a database upgrade and the stops of the On-Demand host (#205, #214, #213, #220, #222)
 
-**Not applied.** After P3-c9 (#208) is applied and converged. Five changes of `day-open` and `od-standby` in one apply,
+**Applied on 2026-12-23 at 13:40 JST** (0 added, 2 changed, 0 destroyed; state serial 80 to 81), after P3-c9 above. The
+convergence plan at 13:42 reported `No changes`. Five changes of `day-open` and `od-standby` in one apply,
 because they change the same two definitions. The plan gate mode is `p3c8` (below).
 
 ### The change (`runtime-asl-build.py`)
@@ -2848,13 +2862,20 @@ hours, with the workflows idle.
 
 ### Plan delta
 
-Expected, not from a real plan:
+The real saved plan of 2026-12-23:
 
 ```
 Plan: 0 to add, 2 to change, 0 to destroy.
 ```
 
 `aws_sfn_state_machine.runtime["day_open"]` and `["od_standby"]`, in place, in `definition` only.
+
+Result (2026-12-23, JST):
+
+| Step | Time | Result |
+|---|---|---|
+| Apply | 13:39:57-13:41:14 | 0 added, 2 changed, 0 destroyed; state serial 81 |
+| Convergence plan | 13:41:33-13:42:46 | `No changes` |
 
 ### Plan gate (`p3c8`)
 
@@ -2923,8 +2944,8 @@ A prepare whose promote-od child is refused by the limit of two promotions in 30
 It ends without an operator when the Spot leaves (origin-guard adopts the running On-Demand host) or at `day-close` (22:00). To
 recover earlier, an operator runs the two executions below. **Each needs its own approval**: a start of `od-standby` by hand is not
 part of the scheduled operation. Confirmed by replay only, not on AWS. The mode item is never edited by hand. The inputs are those of
-P3-c9 and P3-c8. **Until P3-c8 is applied, the stop checks neither the address nor the mode**: with the On-Demand host as the holder
-it stops the serving host (#220).
+P3-c9 and P3-c8. Since P3-c8 the stop checks the address and the mode, so it refuses to stop the On-Demand host while it is the
+holder (#220).
 
 **1. Check, read-only.** Go on only when all of these hold.
 
@@ -2963,6 +2984,51 @@ healthy.
 - The procedure takes at least 80 minutes. When the Spot leaves in that time, the running On-Demand host is adopted only after them.
 - `stuckFailoverTests` in `runtime-asl.test.mjs` replays the procedure, each unmet condition and the ends without an operator.
 
+## Backend release: the API image pin
+
+**Not applied.** The API release is a pull request that changes only `local.ecs_api_image_sha` in `ecs_application.tf` to an image the Publish job has already pushed, then a saved plan, gate, apply and convergence plan, each with its own approval. A release whose migrations differ from the running image's is a manual migration release (the [Flyway migration gate](#flyway-migration-gate)): the Publish of its commit records the SHA as `pending-migration-image-sha`, and the Publish of a later `main` commit clears it once the release is complete (#197, a change of its own). Four gate modes check the plans of that sequence; the other modes are unchanged and refuse these plans.
+
+### Plan delta
+
+From the shapes of the real saved plan of 2026-12-07 (AWS provider 6.62.0, Terraform 1.16.0), not from a plan of this release:
+
+```
+Plan: 2 to add, 2 to change, 2 to destroy.
+```
+
+`aws_ecs_task_definition.api` and `aws_ecs_task_definition.measurement[0]` are replaced (`container_definitions`: the `api` container's image tag alone), and `aws_ecs_service.api` and `aws_ecs_service.measurement[0]` are updated in place (`task_definition` alone). A first real plan with any other shape is a STOP, not a reason to widen the gate.
+
+The order the apply replaces a task definition in is **not** part of the contract. The 2026-12-07 plan said `["delete","create"]` for both task definitions; that apply created the new revisions and updated the services without deleting either old one, and a failed step left a deposed `measurement` object that only a separate recovery plan removed. That recovery order is not taken as the order of a normal release. The post-check reads every revision of both families instead (below).
+
+### Gate modes
+
+```bash
+# R4: the release plan, after the pin PR is merged and the Publish of the release commit recorded the marker
+scripts/cold-standby-plan-gate.sh api-release   <saved.tfplan> <plan.json> <account sha256> <desired SHA>@<version> <pending SHA>@<version>
+# R5: the convergence plan right after the apply (also after an api-rollback apply)
+scripts/cold-standby-plan-gate.sh api-converged <saved.tfplan> <plan.json> <account sha256> <desired SHA>@<version> <pending SHA>@<version>
+# rollback before the release finished: the pin reverted to the previous SHA
+scripts/cold-standby-plan-gate.sh api-rollback  <saved.tfplan> <plan.json> <account sha256> <desired SHA>@<version> <pending SHA>@<version>
+# R9: the refresh-only plan after od-standby (R7) and the marker clear (R8)
+scripts/cold-standby-plan-gate.sh api-settle    <saved-refresh-only.tfplan> <plan.json> <account sha256> <previous SHA> <desired SHA>@<version> <last-known-good SHA>@<version> none@<version>
+scripts/cold-standby-plan-gate.sh verify        <saved.tfplan> <saved_plan_sha256> <source_commit>
+```
+
+Each read-back is the value and version read from Parameter Store right before the plan, and the release SHA is always the one line of `ecs_application.tf` in the committed source the plan was made from, never an argument. `--runtime-posture` is accepted as in every mode.
+
+- `api-release`: exactly the two replacements and two updates above, on the state the earlier applies left (every definition and document the reviewed source, the P3-c schedules on), from the SHA `desired-image-sha` and `last-known-good-image-sha` both hold (the running image) to the pinned SHA, in the same repository; every other attribute and container as refreshed. Beyond the allow-list, exactly one drift: the marker `none` → the pinned SHA (value and version only). `desired-image-sha` may drift only as the same SHA written again. The allow-list holds a higher patch of the database (#213): when the database is upgraded before a release, that release's plan shows it and its apply stores it.
+- `api-converged`: every resource and output no-op, both task definitions hold the pinned image and the services run them, and no drift beyond the allow-list. After a release, `desired-image-sha` and `last-known-good-image-sha` are still the previous SHA and the marker is the pin; after a rollback, both are the pin and the marker is the abandoned release. A plan passes as at most one of the two (`direction` in the result).
+- `api-rollback`: the same two replacements and updates, from the SHA the marker holds back to the pin, which `desired-image-sha` and `last-known-good-image-sha` already hold. The marker stays as it is: the database keeps the release's migrations.
+- `api-settle`: a refresh-only plan. Terraform writes no `resource_changes` and no planned resource for one, and a normal plan, even with no change, has both: the mode refuses a plan with either. `desired-image-sha` and `last-known-good-image-sha` both name the release, the marker is `none` (an open marker is refused, not settled), both task definitions hold the release image and the services run them, every output is unchanged, and the drift beyond the allow-list is exactly three transitions with the version up: `desired-image-sha` and `last-known-good-image-sha` from the previous SHA to the release, the marker from the release to `none`. The runner also requires `This is a refresh-only plan` in the plan output.
+
+### Post-check after an apply
+
+Read both families' revisions and the services: the services run the new revision; a previous revision that is `INACTIVE` is the expected end, one still `ACTIVE` is recorded (it costs nothing and runs nothing, but it is not removed by hand), and a deposed object in the state or a failed apply is a STOP. Nothing is retried: each partial state (nothing changed; old revision deregistered and the new one not created; the new one created and the service not updated; a deposed object) gets its own reviewed recovery plan and approval.
+
+### Tests
+
+`scripts/cold-standby-plan-test.py`: 385 tests (360 before). `ApiReleaseTests`, `ApiConvergedTests`, `ApiRollbackTests`, `ApiSettleTests` and `ApiEntryTests` check the modes on synthetic plans on the state P3-c8 leaves, in the shapes of the 2026-12-07 plan and the refresh-only plan of 2026-12-04, one violation at a time, with the release SHA read from the real `ecs_application.tf`. The modes' 56 checks and 20 scope mutants are in the mutation run (1200 mutants, 1124 before), and `cold-standby-plan-gate.killers.json` is recorded again with them.
+
 ## Cognito user pool (code only)
 
 `deferred/cognito.tf` defines the Amazon Cognito user pool that Store and Admin sign-in
@@ -2972,8 +3038,8 @@ frontends keep the current JWT sign-in until later changes, each with its own
 approval.
 
 **Deferred.** `cognito.tf` and its four outputs are kept in
-[`deferred/`](deferred/README.md), outside the root, until the runtime fix of
-#138 is applied. Every plan of the root from main would otherwise create the
+[`deferred/`](deferred/README.md), outside the root, until right before the pool
+is created. Every plan of the root from main would otherwise create the
 pool, which is on hold, and `-target` is not used. The files are unchanged and
 the addresses below stay the same; reverting the commit that moved them
 restores them before the steps under Apply.
@@ -3216,4 +3282,4 @@ The independent [bootstrap root](../bootstrap/README.md) owns the S3 bucket and 
 
 Phase 5E's apply is complete and converged; its plan, exact OIDC trust, and object-only permissions were reviewed before it ran. In any later Terraform operation, all existing resources, especially the API and frontend CloudFront distributions, S3 bucket configuration, DNS/SSM/runtime IAM, EC2/EIP/network/SG, RDS, Scheduler/SNS/Alarm/Budget, Phase 4, and the Phase 5E identity resources, must remain `no-op`. Any change/replacement/destroy, unexpected address, or secret rotation requires stopping for Architecture review; never hide drift with a targeted or refresh-disabled plan.
 
-Terraform apply, GitHub Environment configuration, and the first automated frontend deployment are complete for Phase 5E. Phase 5F-1 is code only: its Terraform apply, the `demo-backend` GitHub Environment, the first API image publication, and commit/push each still need explicit approval.
+Terraform apply, GitHub Environment configuration, and the first automated frontend deployment are complete for Phase 5E. Phase 5F-1 is applied too ([record](../../../docs/architecture/aws-demo.md#phase-5f-1-and-5f-2a-records-history)); each later apply and each image publication still needs its own approval.

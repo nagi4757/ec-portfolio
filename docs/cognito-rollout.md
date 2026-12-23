@@ -2,7 +2,7 @@
 
 <!-- markdownlint-disable MD013 MD060 -->
 
-Status: updated 2026-12-16. The code of stages 4 to 6 is merged to `main` with every flag off (section 2). Nothing is applied to AWS or deployed: the user pool does not exist, the Demo database has not run V14 / V15, and the Demo E2E (section 5) has not been carried out. Each remaining step needs its own approval, and the conditions in section 4 come before any flag is turned on. This document was first written as a plan on 2026-12-12; where the plan and what was done differ, both are stated. Design: [ADR-002](adr/ADR-002-cognito-authentication.md); tracking: #131.
+Status: updated 2026-12-16. The code of stages 4 to 6 is merged to `main` with every flag off (section 2). Apart from the IAM permissions (stage 2, applied on 2026-12-10), nothing is applied to AWS or deployed: the user pool does not exist, the Demo database has not run V14 / V15, and the Demo E2E (section 5) has not been carried out. Each remaining step needs its own approval, and the conditions in section 4 come before any flag is turned on. This document was first written as a plan on 2026-12-12; where the plan and what was done differ, both are stated. Design: [ADR-002](adr/ADR-002-cognito-authentication.md); tracking: #131.
 
 ## 1. Where things stand
 
