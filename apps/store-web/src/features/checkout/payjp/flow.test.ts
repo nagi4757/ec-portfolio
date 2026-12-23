@@ -97,6 +97,18 @@ describe('status checks', () => {
         expect(check).toHaveBeenCalledTimes(2)
     })
 
+    it('stop before any check that proceed refuses, the first one included', async () => {
+        const check = vi.fn(async (): Promise<PaymentView> => ({ kind: 'processing' }))
+        const answers = [true, true, false]
+
+        const view = await pollWhileProcessing(check, { attempts: 5, intervalMs: 1, sleep: async () => {}, proceed: () => answers.shift() ?? true })
+        expect(view).toEqual({ kind: 'processing' })
+        expect(check).toHaveBeenCalledTimes(2)
+
+        await expect(pollWhileProcessing(check, { attempts: 5, intervalMs: 1, proceed: () => false })).resolves.toEqual({ kind: 'processing' })
+        expect(check).toHaveBeenCalledTimes(2)
+    })
+
     it('are a handful, seconds apart', () => {
         expect(STATUS_CHECKS.attempts).toBeLessThanOrEqual(5)
         expect(STATUS_CHECKS.intervalMs).toBeGreaterThanOrEqual(1000)

@@ -15,6 +15,7 @@ import PayjpPaymentPage from '@/features/checkout/pages/PayjpPaymentPage';
 import OrderListPage from '@/features/orders/pages/OrderListPage';
 import OrderDetailPage from '@/features/orders/pages/OrderDetailPage';
 import { CartAPI } from '@/features/cart/api';
+import { forgetCheckoutState } from '@/features/checkout/payjp/openPayment';
 import { authStore } from '@/lib/authStore';
 import { cartStore } from '@/lib/cartStore';
 import { cognitoMember, cognitoSession } from '@/lib/cognitoAuth';
@@ -34,6 +35,15 @@ function Header() {
         return cartStore.subscribe(setTotalQuantity);
     }, []);
 
+    // Every tab shares the legacy sign-in, and only another tab's change fires `storage`:
+    // render again, so the previous member's name does not stay here (#192).
+    const [, setOtherTabChanges] = useState(0);
+    useEffect(() => {
+        const changed = () => setOtherTabChanges((count) => count + 1);
+        window.addEventListener('storage', changed);
+        return () => window.removeEventListener('storage', changed);
+    }, []);
+
     useEffect(() => {
         if (!authStore.isLoggedIn()) {
             cartStore.setTotalQuantity(0);
@@ -46,10 +56,12 @@ function Header() {
             .catch(() => {
                 // 장바구니 조회 실패 시 기존 배지 값을 유지한다.
             });
-    }, [location.pathname]);
+    }, [location.pathname, user?.id]);
 
     function handleLogout() {
         cartStore.setTotalQuantity(0);
+        // The next customer of this tab must not continue this customer's checkout.
+        forgetCheckoutState();
         // A Cognito sign-out leaves for the managed login logout and comes back to '/'.
         void authStore.signOut();
         navigate('/', { replace: true });

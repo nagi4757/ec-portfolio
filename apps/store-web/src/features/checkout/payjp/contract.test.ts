@@ -47,8 +47,49 @@ describe('the client secret and the card stay out of reach', () => {
 
     it('the payment page polls only through the bounded checks', () => {
         const page = read('features/checkout/pages/PayjpPaymentPage.tsx')
+        const answers = read('features/checkout/payjp/paymentAnswer.ts')
         expect(page).not.toMatch(/setInterval|setTimeout\s*\(/)
-        expect(page).toContain('pollWhileProcessing(checkStatus, STATUS_CHECKS)')
+        expect(answers).not.toMatch(/setInterval|setTimeout\s*\(/)
+        // The checks are STATUS_CHECKS, for the session that asked while the page is shown (#192).
+        expect(page).toContain('checkWhileProcessing(checkStatus, session, () => active)')
+        expect(page).not.toContain('pollWhileProcessing')
+        expect(answers).toContain('options: PollOptions = STATUS_CHECKS')
+    })
+
+    it('signing out forgets the checkout before either sign-in ends (#192)', () => {
+        const logout = /function handleLogout\(\) \{([\s\S]*?)\n {4}\}/.exec(read('App.tsx'))?.[1] ?? ''
+        const forget = logout.indexOf('forgetCheckoutState();')
+        expect(forget).toBeGreaterThan(-1)
+        // A Cognito sign-out leaves the page: anything after it may never run.
+        expect(forget).toBeLessThan(logout.indexOf('authStore.signOut()'))
+    })
+})
+
+describe('a payment page whose sign-in has ended (#192)', () => {
+    const page = () => read('features/checkout/pages/PayjpPaymentPage.tsx')
+
+    it('takes the first look for the session too, and ends unless the page is gone', () => {
+        const look = page().slice(page().indexOf('// First look'), page().indexOf('// The PAY.JP widget'))
+        expect(look).toContain('actFor(session, async () => {')
+        expect(look).toContain('if (active) show(view, session)')
+        expect(look).toContain('if (active) end()')
+    })
+
+    it('drops the payment and says how to go on, not that the page is loading or unavailable', () => {
+        const end = page().slice(page().indexOf('const end = useCallback'), page().indexOf('// PAY.JP returns here'))
+        expect(end).toContain('setView(null)')
+        expect(end).toContain('setEnded(true)')
+        const gate = page().slice(page().indexOf('if (!config || !validOrder || ended) {'), page().indexOf('const settled ='))
+        expect(gate).toContain("t(ended ? 'store.payjp.sessionChanged' : 'store.payjp.unavailable')")
+        expect(gate).toContain('<Link to="/orders">')
+        expect(gate).not.toMatch(/orderId|view\b/)
+    })
+
+    it('shows the member signed in now in the header after another tab changed the sign-in', () => {
+        const header = read('App.tsx').slice(0, read('App.tsx').indexOf('function CognitoSessionWatcher'))
+        expect(header).toContain("window.addEventListener('storage', changed)")
+        expect(header).toContain("window.removeEventListener('storage', changed)")
+        expect(header).toContain('[location.pathname, user?.id]')
     })
 })
 
@@ -135,7 +176,7 @@ describe('a signed-out return from 3-D Secure (#169)', () => {
     const page = () => read('features/checkout/pages/PayjpPaymentPage.tsx')
 
     it('offers a Cognito sign-in that comes back to this payment, only for a checked order id', () => {
-        const gate = page().slice(page().indexOf('if (!authStore.isLoggedIn()) {'), page().indexOf('if (!config || !validOrder) {'))
+        const gate = page().slice(page().indexOf('if (!authStore.isLoggedIn()) {'), page().indexOf('if (!config || !validOrder || ended) {'))
         expect(gate).toContain('const resumable = cognitoSession !== null && validOrder')
         expect(gate).toContain("navigate(resumable ? signInPath(orderId, returned) : '/login')")
     })

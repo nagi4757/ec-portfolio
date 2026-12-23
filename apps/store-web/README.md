@@ -75,7 +75,16 @@ shows PAY.JP instead: `/checkout/payment/:orderId` takes the card in PAY.JP's ow
 and `/checkout/payment/:orderId/return` receives the browser back from 3-D Secure.
 
 - Only the API's payment status settles an order; the browser's answer never does.
-- The client secret stays in memory. Only the open order id is kept in `sessionStorage`.
+- The client secret stays in memory. Only the open order id and the id of the member who opened
+  it are kept in `sessionStorage`. Signing out forgets both and the checkout key, and a tab that
+  changed hands without a sign-out (an expired session) never offers one member's payment to
+  another (#192). An answer that arrives after the sign-in that asked for it has ended (a
+  checkout, resume, status check, confirm or cancel) changes nothing: no secret, open order, key
+  or badge. The payment page then drops the payment and says how to go on: sign in as the member
+  who ordered and open the order from the order history. The automatic status checks stop before
+  the next request once that sign-in ends or the page goes, and a late `401` for an earlier
+  sign-in does not end the current one. The header follows a legacy sign-in or sign-out made in
+  another tab.
 - The build refuses a secret key or a live key in any `VITE_*` value.
 - The Demo build takes `VITE_PAYJP_DEMO_TEST_ENABLED` and `VITE_PAYJP_PUBLIC_KEY` only from two
   literals in the "Build Store for production" step of `.github/workflows/ci.yml` (#195). Turning

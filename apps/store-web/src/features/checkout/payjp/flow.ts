@@ -91,18 +91,23 @@ export type PollOptions = {
     attempts: number
     intervalMs: number
     sleep?: (ms: number) => Promise<void>
+    /** Asked before every check; false stops the checks and the last answer is returned. */
+    proceed?: () => boolean
 }
 
 /**
  * Checks again while the payment is processing, at most `attempts` times in all. It
- * stops at the first other answer, and never runs on by itself past the limit: the
- * page then offers an explicit re-check.
+ * stops at the first other answer, or before a check that `proceed` refuses, and never
+ * runs on by itself past the limit: the page then offers an explicit re-check.
  */
 export async function pollWhileProcessing(check: () => Promise<PaymentView>, options: PollOptions): Promise<PaymentView> {
     const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)))
+    const proceed = options.proceed ?? (() => true)
+    if (!proceed()) return { kind: 'processing' }
     let view = await check()
     for (let attempt = 1; attempt < options.attempts && view.kind === 'processing'; attempt += 1) {
         await sleep(options.intervalMs)
+        if (!proceed()) break
         view = await check()
     }
     return view
