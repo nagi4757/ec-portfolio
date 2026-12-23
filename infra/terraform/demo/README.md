@@ -1026,6 +1026,7 @@ No state machine is started by hand and no rehearsal runs after this apply. The 
   - #204 (P3-c7) adds 57 mutants (15 checks, 42 scope) and records them in the same change: 981 records, the 924 above unchanged and none missing. A full local run with the new record killed all 981 by their recorded killer alone.
   - #208 (P3-c9) adds 56 mutants (17 checks, 39 scope) and records them in the same change: 1037 records, the 981 above unchanged and none missing. A full local run with the new record killed all 1037 by their recorded killer alone.
   - #213 (the database's patch version) adds 11 mutants (1 check, 10 scope) and records them in the same change: 1048 records, the 1037 above unchanged and none missing. The local run that recorded them killed all 1048: the 1037 by their recorded killer alone, the 11 new ones by the whole suite.
+  - P3-c8 (#205, #213, #214, #220, #222) adds 76 mutants (20 checks, 56 scope) and records them in the same change: 1124 records, the 1048 above unchanged and none missing.
   - `scripts/cold-standby-plan-gate.scope.sh` skips the mutants for a change whose every path is known not to be read by the gate or its suite. The Demo files it skips are listed one by one, so a new Demo file is unknown. Gate paths, unknown paths, schedules and manual runs run all of them. `scope.test.sh` checks the scope's gate list against what the exporter, the gate and the suite read (`scope.references.py`).
 
 ### Open points
@@ -1198,7 +1199,7 @@ It makes no EC2, EIP or `StartInstances` call, and no attestation is read or wri
 | State past the quiet time | Result |
 | --- | --- |
 | EIP on OD | not cleared; the existing proof path runs, OD is not stopped |
-| EIP on Spot, OD running | `degraded`, then only stopping OD is asked; the EIP stays |
+| EIP on Spot, OD running | `degraded`, then only stopping OD is asked; the EIP stays. With that Spot still `InService` nothing is asked: each tick ends `FAILED` and OD keeps running (#206, "Operator recovery" below) |
 | EIP on Spot, OD stopped | `degraded`, nothing starts |
 | no EIP holder, OD running or stopped | `degraded`, then stop and prepare, within the daily limit |
 | a live lease, of a dead or live run | nothing; the run fails in `BootstrapBusy` and a later tick retries |
@@ -1417,7 +1418,7 @@ Applied on top of the converged P3-c0 state. One defect, found by the rehearsal 
 | any other status, or none | `Failure` | the same |
 | anything after 40 polls or 20 minutes | `Failure` | the same |
 
-The statuses are `RDS_START_PENDING` in `scripts/runtime-asl-build.py`. Only `available` goes on, the start is still sent once, and nothing is written while the run waits. `NightGate` and `RdsChoice` do not change: a database found in any of these statuses before the start is not waited for. The other four workflows, the documents, `*.tf` and IAM do not change; no new API is called.
+The statuses are `RDS_START_PENDING` in `scripts/runtime-asl-build.py` (P3-c8, #213, not applied, adds `upgrading`). Only `available` goes on, the start is still sent once, and nothing is written while the run waits. `NightGate` and `RdsChoice` do not change: a database found in any of these statuses before the start is not waited for. The other four workflows, the documents, `*.tf` and IAM do not change; no new API is called.
 
 `scripts/runtime-asl.test.mjs` replays the statuses of 2026-11-15, each status that never ends, the deadline, unexpected statuses, and a disarm, maintenance, approval change, mode change, lost lease or redrive during the wait. `runtime-asl.mutation.mjs` removes each status and each bound in turn.
 
@@ -2305,7 +2306,7 @@ A revert and an apply: a new object version with the previous content and a new 
 bundle above. The convergence plan at 15:42 reported `No changes`. The interruptions at 10:17 and 11:47 that day came before the
 apply and did not hit the race: origin-guard's record came before `FailoverMode`, and no execution failed. On the first one after
 the apply (16:05), `RecordHolderLoss` succeeded before `FailoverMode`, and the od-standby run that did the failover ended `SUCCEEDED`.
-A duplicate prepare of that interruption ended `FAILED` with no write (#214; P3-c7 does not solve it).
+A duplicate prepare of that interruption ended `FAILED` with no write (#214; P3-c7 does not solve it, P3-c8 below does).
 
 On 2026-12-21, od-standby's event run moved the mode to `failover-prep` on the holder's interruption warning at 11:46:45.777 JST.
 origin-guard's run for the same warning waited for the lease (`WaitLease`) and recorded `interruptionAt` only at 11:47:07.171.
@@ -2484,7 +2485,7 @@ day), the lease, the fences and the orphan bound are unchanged.
 
 ### Safety review (replay, before and after)
 
-- Only a passing refresh resets the count (`ResetHealthFailures`). A failback (`AttestFailback`) and day-open's attestations
+- (P3-c8, #205, not applied, resets the count at each of these attestations.) Only a passing refresh resets the count (`ResetHealthFailures`). A failback (`AttestFailback`) and day-open's attestations
   (its start and the 07:55 `RefreshReadyAttest`) write a Spot `ready#` and leave the count, so a count can outlast a recovery
   until the next passing refresh. It cannot outlast a day: `day-close` sets the group to 0 every night, and each day's Spot is
   a new instance.
@@ -2524,7 +2525,8 @@ day), the lease, the fences and the orphan bound are unchanged.
     `PromotionPolicy` (the On-Demand host's `ready#` of this boot expired);
   - only with an operator's separate approval (manual `StartExecution`s, not run here): after the orphan bound, an od-standby
     stop and then a prepare (one more of the day's three starts, in the prepare window, with the limit free) completes the
-    failover; before it, a stop only stops the On-Demand host. A manual change of the mode record is no designed path.
+    failover; before it, a stop only stops the On-Demand host. A manual change of the mode record is no designed path. The steps are
+    in "Operator recovery of a failover stopped by the promotion limit" below.
   The guard cannot tell a booting prepare from one that ended before the orphan bound, since no record marks a prepare's end.
 - `RecoverObserved` from `degraded`, a notice prepare and the day's start limit (`PrepareGate`): unchanged.
 
@@ -2633,7 +2635,7 @@ writes nothing.
 ## Phase 6C-5c P3-c9: a refresh and an operator's prepare on a healthy Spot (#208)
 
 **Not applied.** Applied after P3-c7 (#204, applied and converged on 2026-12-22), never in the same apply, and before the P3-c8
-change (#205, #206) in spite of its number.
+change (#205, #213, #214) in spite of its number.
 
 An operator's prepare on a healthy Spot is a planned switch to the On-Demand host. While the On-Demand host boots,
 origin-guard moves the mode back to `spot-active` if the Spot's `ready#` is valid (`RecoverObserved`, or the promote-od child's
@@ -2757,6 +2759,209 @@ approval. No operator's prepare is started between the merge and the convergence
 
 Revert the change and apply the previous definition (a plan `p3c9` does not accept; it needs its own reviewed check). The change adds
 no record. An operator's input with `expectedHolder` is accepted by the previous definition too, without its check.
+
+## Phase 6C-5c P3-c8: failure counts, a duplicate prepare, a database upgrade and the stops of the On-Demand host (#205, #214, #213, #220, #222)
+
+**Not applied.** After P3-c9 (#208) is applied and converged. Five changes of `day-open` and `od-standby` in one apply,
+because they change the same two definitions. The plan gate mode is `p3c8` (below).
+
+### The change (`runtime-asl-build.py`)
+
+- **#205, a count that outlives a recovery (both).** `instance#<Spot>.healthFailures` was set to 0 only by a passing refresh. A Spot that
+  passed its smoke at the opening, at 07:55 or before a failback kept the count from before: its next single failed refresh
+  could reach 2 and ask for a prepare, and origin-guard read it as a failing holder (`HOLDER_HEALTH_FAILED`), so a prepare with no
+  other evidence went to the On-Demand host instead of back to the healthy Spot. `AttestSpot`, `RefreshReadyAttest` and `AttestFailback` now
+  set the count to 0 in the transaction that writes the `ready#`: both or neither. The On-Demand host's attestations do not change.
+- **#214, a duplicate prepare on the third start of the day (od-standby).** The mode is the first read of a run and the day one of the
+  last. On 2026-12-22 at 16:05 the duplicate read `spot-active`, the other prepare moved the mode and recorded the third start, and
+  the duplicate read `starts` = 3: `PrepareGate` had no branch for that and it ended `FAILED` with an alert. A new last branch of
+  `PrepareGate` takes a prepare that read `spot-active` or `degraded` with a start recorded within 80 minutes, reads the mode again
+  (`ReadGateMode`, consistent) and ends `prepare-owned-by-peer` on the conditions `PeerPrepareChoice` already uses (`GatePeerChoice`), or
+  `Failed` as before. It takes no lease, writes nothing and never leads to a start: the limit of three a day is unchanged.
+- **#213, a minor version upgrade of the database (day-open).** `RDS_START_PENDING` has `upgrading` too: an upgrade that begins after the
+  start of the database is polled again (`RdsAvailable`) instead of failing at once. Only `available` opens, and the bounds are the same
+  40 polls and 20 minutes. `backing-up` after the upgrade was already waited for. `maintenance`, `modifying` and `rebooting` have not
+  been observed there and still fail at once. `NightGate` does not change: a database found `upgrading` before the start ends `FAILED`
+  with no write. This is the second line. The first is an upgrade at a chosen time outside service hours.
+- **#220, an operator's stop of the serving host (od-standby).** `ActionChoice` took any input with `action` `stop` and nothing after it read
+  the address, so a stop by hand in `od-active` stopped the host that served and ended `SUCCEEDED`. A stop now has two forms, as a
+  prepare since P3-c9, and every other input ends in `BadInput` before the lease:
+
+  | Form | Fields |
+  | --- | --- |
+  | automatic | `trigger: manual`, `action: stop`, no `expectedHolder`, and one of origin-guard's two child starts: `guard-signal` from `StopStray`, `spot-recovered` from `StopPreparedOd`, each with the `scheduledTime` origin-guard makes |
+  | operator | exactly `trigger: manual`, `scheduledTime`, `action: stop`, `expectedHolder`; `expectedHolder` equals the holder this run reads (`none` when the address has none) and is not the On-Demand host |
+
+  Under the lease `ReadPlannedHolder` reads the address again and `PlannedHolderChoice` compares it: an address that moved since the
+  input was checked ends `FAILED` with no host write and the lease released. The automatic stops are not checked for the holder:
+  origin-guard stops an On-Demand host that holds the address on purpose in `degraded`.
+- **#222, a stop decided before a failover (od-standby).** origin-guard reads the mode first and the hosts later. When the reads between
+  them are slow (about 4 seconds or more, a retry is enough), it combines `spot-active` with an On-Demand host that a prepare has started
+  since, takes it for a stray one and asks for the stop. The transaction before the stop accepted every mode, so the stop took the
+  host from the running failover, which ended `degraded`, with no holder of the address after a Spot interruption. A requested stop
+  (`action` `stop`) now reads the mode again under the lease (`ReadStopMode`, consistent; every writer of the mode needs that lease).
+  In `failover-prep`, `od-active` and `failback` (`StopModeChoice`) an automatic stop releases the lease and ends `SUCCEEDED` with no
+  other write, and an operator's ends `FAILED`. In every other mode it goes on as before. `StopPreparedOd` is sent after the mode is
+  back in `spot-active`, so it still stops the host. The supervision's own stop keeps its path: past the deadline of the day it stops
+  the host in `od-active` on purpose.
+
+### The other workflows while the database is `upgrading` (unchanged, now pinned by a replay)
+
+| Workflow | Result |
+| --- | --- |
+| day-open, found `upgrading` before the start | `FAILED` (alert) at `NightGate`, no write |
+| ready-check | `FAILED` (alert), no write |
+| od-standby, any prepare | `FAILED` at `PrepareGate`, no write: the On-Demand host cannot serve without the database |
+| origin-guard | records an interruption notice and asks for the prepare as before; a `degraded` On-Demand holder is stopped, one in `od-active` is not |
+| day-close | closes the hosts, waits for `stopping` or `stopped` until 22:45, then `FAILED` (alert) with the mode `degraded` |
+
+An upgrade that is still running when a Spot is interrupted therefore leaves no failover: a planned upgrade belongs outside service
+hours, with the workflows idle.
+
+### Safety review (replay, before and after)
+
+- The attestation and a failing refresh both run under the lease, so they are ordered: a failure before the proof is cleared by it,
+  one after it counts 1 and two in a row still ask for a prepare. A refused attestation leaves the `ready#` and the count as they were.
+- A Spot attestation needs a smoke that passed in the same run, so a count is never cleared without a proof.
+- After a real failback of a Spot that had failed twice, a prepare with no evidence on the holder keeps that Spot (`spot-recovered`); on
+  the definitions before, it went to the On-Demand host.
+- With one or two starts the 16:05 order passes `PrepareGate`, is refused at `FailoverMode` and ends `prepare-owned-by-peer` after it
+  releases its lease, before and after. When the other prepare moved before the duplicate read the hosts (On-Demand `pending` or
+  `running`), it was `FAILED` at every count and is now `prepare-owned-by-peer`.
+- A day that is really spent, `standby-hold`, a database that is not `available` and an On-Demand host that runs in an unmoved mode keep
+  `Failed`; a start in the last 80 minutes costs one more read.
+
+- An automatic stop in `off`, `spot-active`, `day-close` and `degraded` makes the same writes as before, after one more read.
+- 3,972 replayed races of an origin-guard with a slow or a normal read against a failover, automatic and by hand: 570 ended with the
+  host stopped before #222 and none after. Of another 11,989 races of the manual switch with the other workflows, 134 did, all with a
+  slow read of an origin-guard, and none does now; the other results are the same.
+
+### Tests
+
+- `runtime-asl.test.mjs`: 1032 tests (844 with #208); 188 new, of which 19 are the recovery procedure below, 67 #220 and 30 #222. 151
+  tests fail on the definitions of P3-c9, all 30 of #222 also on those before it; the rest pin what does not change. `upgrading` moved
+  from the statuses that fail at once to the ones that are waited for. Four older tests wrote a stop by hand and now send origin-guard's
+  input.
+- `runtime-asl.mutation.mjs`: 74 new mutants, all killed; 1340/1340 (1266 with #208).
+- `runtime-schedule.test.py --mutation` and `runtime-iam.test.py` pass. No IAM change: both roles already update `instance#*` and read the
+  table.
+
+### Plan delta
+
+Expected, not from a real plan:
+
+```
+Plan: 0 to add, 2 to change, 0 to destroy.
+```
+
+`aws_sfn_state_machine.runtime["day_open"]` and `["od_standby"]`, in place, in `definition` only.
+
+### Plan gate (`p3c8`)
+
+```bash
+scripts/cold-standby-plan-gate.sh p3c8 "$PRIVATE_DIR/p3c8.tfplan" "$PRIVATE_DIR/p3c8.plan.json" <sha256 of the 12-digit account id> <desired image SHA>@<its version>
+scripts/cold-standby-plan-gate.sh verify "$PRIVATE_DIR/p3c8.tfplan" <saved_plan_sha256> <source_commit>
+```
+
+The mode accepts only the following plan, and the other modes are unchanged:
+
+- exactly two in-place updates, `aws_sfn_state_machine.runtime["day_open"]` and `["od_standby"]`, each in `definition` only; one of them
+  alone is refused;
+- each new definition is the reviewed source. `day_open`: `AttestSpot`, `RdsAvailable` and `RefreshReadyAttest` changed, nothing added.
+  `od_standby`: exactly `ReadGateMode`, `GatePeerChoice`, `ReadStopMode` and `StopModeChoice` added, and `ActionChoice`, `AttestFailback`, `PathChoice`, `PlannedHolderChoice`
+  and `PrepareGate` changed. No state removed;
+- each stored definition is the one P3-c9 left: the reviewed source with those changes undone. `day_open` is the definition every step
+  since P3-c1 kept. A plan that would apply P3-c9 and this change together is refused;
+- the new content, as the gate itself reads it: each Spot attestation is the `ready#` of its target and then the reset of that instance's
+  count in the same table; the five database statuses inside the bounds that were there; the new branch of `PrepareGate` is its last one
+  and equals the peer branch for the two modes before a prepare; `ReadGateMode` and `ReadStopMode` equal `ReadPeerMode` but for the
+  variable and the next state, and `GatePeerChoice` equals `PeerPrepareChoice` but for the variables; the stop input, the branches of
+  `PathChoice` to a stop and to the address read in their order (the supervision's stop first), the modes in which a requested stop goes
+  on, ends or is refused, and the choice on the second address read, written out in the gate, with the On-Demand host `PrepareGate` names;
+- the other three machines are the reviewed ones already; every other resource and output no-op, and no drift beyond the allow-list,
+  with the read-back argument of `p3c1`.
+
+The tests pin the digests of the fixture rendering: the stored definitions `c4dc6e6e…` (`day_open`) and P3-c9's `8144664e…` (`od_standby`),
+the new ones `d1f8ff49…` and `8a97dab9…`. `p3c9` reads states this change edits, so its own cases are judged on the source before this
+change, and `p3c9` refuses a plan made from a source that has it.
+
+`cold-standby-plan-test.py`: 360 tests (346 with the patch rule of #213; 14 new in `P3c8Tests`). Gate mutation: 1124 mutants (1048 with it), 539 checks
+and 585 scope, all killed.
+
+Drift, judged by the shared rules (`drift_check` and `p3c1_desired`); the mode adds none of its own:
+
+| Address and fields | `p3c8` |
+| --- | --- |
+| Spot and measurement backstops `start_time` | accepted: the next occurrence only |
+| `aws_eip.ec2_origin` association, `aws_instance.demo` state and public address | accepted: the listed fields only |
+| `aws_db_instance.demo` `status`, `latest_restorable_time` | accepted |
+| `aws_ssm_parameter.deploy_desired_image_sha` `version` (#183) | accepted: the same SHA written again, read back right before the plan |
+| Spot group `desired_capacity`, `aws_ecs_service.api` `desired_count` | refused without `--runtime-posture`: the plan is made in daytime with the Spot serving |
+| `aws_db_instance.demo` `engine_version_actual` | accepted: a higher patch of 10.11 only ("Plan gate: the database's patch version" below), so the upgrade may come before or after this apply |
+| Measurement group, template and roles, null to empty or the first `inline_policy` | cannot appear: the applies since then stored them |
+| A role's `inline_policy`, the alert topic's `policy` after a grant changed | cannot appear: the step before this one (P3-c9) changes a definition only. After a step that changes a role's policy (the PAY.JP stages) it would appear, and this mode refuses it |
+
+A change of another state of these machines, or of another machine, needs the lists, the content checks and the anchors of this mode
+changed with it: the mode accepts exactly the states above.
+
+### Not verified
+
+- A real upgrade: the order and the length of `upgrading` and `backing-up`, and whether 20 minutes are enough.
+- The duplicate prepare of #214, a cleared count, an operator's stop and a stop refused by the mode in production (replay only).
+
+### Rollback
+
+Revert the change and apply the previous definitions (its own reviewed check). The change adds no attribute. The previous definition
+accepts an operator's stop with `expectedHolder` too, without its check.
+
+## Operator recovery of a failover stopped by the promotion limit (#206)
+
+A prepare whose promote-od child is refused by the limit of two promotions in 30 minutes does not complete. The mode stays
+`failover-prep`, the On-Demand host runs and the Elastic IP stays on the failing Spot. No workflow completes it after the limit frees.
+80 minutes after the start, the next origin-guard run marks it `degraded` (no alert), and then each tick ends `FAILED` (alert).
+
+It ends without an operator when the Spot leaves (origin-guard adopts the running On-Demand host) or at `day-close` (22:00). To
+recover earlier, an operator runs the two executions below. **Each needs its own approval**: a start of `od-standby` by hand is not
+part of the scheduled operation. Confirmed by replay only, not on AWS. The mode item is never edited by hand. The inputs are those of
+P3-c9 and P3-c8. **Until P3-c8 is applied, the stop checks neither the address nor the mode**: with the On-Demand host as the holder
+it stops the serving host (#220).
+
+**1. Check, read-only.** Go on only when all of these hold.
+
+| Check | Required | Otherwise |
+| --- | --- | --- |
+| `mode.state` | `degraded` | in `failover-prep`, wait for the first tick after 80 minutes, or, with its own approval, run `origin-guard` once then (`{"trigger":"manual","scheduledTime":"manual-<new value>","intent":"reconcile"}`). A prepare or a stop before that changes nothing |
+| Elastic IP holder | the failing Spot | the On-Demand host: it serves, no recovery is needed and the stop is refused. No holder: origin-guard adopts the host by itself |
+| `ready#<Spot>.validUntil` | in the past | valid: the Spot is healthy again and origin-guard returns to `spot-active` |
+| `promotion.times` in the last 30 minutes, `dayMoves` | fewer than 2, fewer than 6 | the prepare is refused at the promotion again and has spent a start |
+| `day#<date>.starts` | fewer than 3 | no prepare is possible today; `day-close` ends the day |
+| Time (JST) | weekday, 07:00 to 21:40 | refused. A failover stuck after about 20:00 leaves no time for the stop and the prepare: leave it to `day-close` |
+| Database, `standby-hold` | `available`, absent | refused |
+| Running executions | none of the runtime machines | wait for it to end |
+
+**2. Stop the On-Demand host** (`od-standby`), naming the Spot that holds the address. The prepare needs it stopped. Wait for `SUCCEEDED` and the host `stopped`. When it is already
+stopped, skip this step.
+
+```json
+{"trigger":"manual","scheduledTime":"manual-<new value>","action":"stop","expectedHolder":"<the Spot holding the address>"}
+```
+
+**3. Prepare again** (`od-standby`), naming the Spot that holds the address. It uses one start and one promotion of the day. The input has
+exactly these four fields: another one, such as `reason`, is refused as `BadInput`.
+
+```json
+{"trigger":"manual","scheduledTime":"manual-<another new value>","action":"prepare","expectedHolder":"<the Spot holding the address>"}
+```
+
+**4. Confirm.** The execution `SUCCEEDED`, the mode `od-active`, the Elastic IP on the On-Demand host, no `lock#runtime`, and the public API
+healthy.
+
+- A tick (every 30 minutes) between steps 2 and 3 ends `FAILED` with one alert and writes nothing. It does not block step 3.
+- Start step 3 soon after the check: steps 2 and 3 read the holder again, and only step 3 the `ready#`. A refusal there changes no mode,
+  start or host.
+- When step 3 fails after it started the host, do not repeat it: read the state again from step 1.
+- The procedure takes at least 80 minutes. When the Spot leaves in that time, the running On-Demand host is adopted only after them.
+- `stuckFailoverTests` in `runtime-asl.test.mjs` replays the procedure, each unmet condition and the ends without an operator.
 
 ## Cognito user pool (code only)
 
@@ -2971,7 +3176,7 @@ Every mode now accepts that drift of `aws_db_instance.demo` under one rule (`DAT
 
 The gate changes no plan and upgrades nothing; the next apply stores the new version with every other refreshed value. That a real upgrade moves only this field was read in the provider's source, not observed: if another field moves with it, the gate refuses the plan and the field is reviewed then.
 
-Tests: `DatabasePatchTests` in `scripts/cold-standby-plan-test.py` (6 tests), with `p3c9` and `cognito` as the modes still ahead. Mutants: the check, and 10 for the rule, the direction, the number, the family on each side and the shape of the version.
+Tests: `DatabasePatchTests` in `scripts/cold-standby-plan-test.py` (6 tests), with `p3c9`, `p3c8` and `cognito` as the modes still ahead. Mutants: the check, and 10 for the rule, the direction, the number, the family on each side and the shape of the version.
 
 ## Local validation
 

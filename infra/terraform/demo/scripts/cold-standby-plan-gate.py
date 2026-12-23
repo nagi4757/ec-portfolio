@@ -405,6 +405,7 @@ USAGE = ("usage: cold-standby-plan-gate.sh p3a <saved.tfplan> <plan.json> <appro
          "       cold-standby-plan-gate.sh p3c6 <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>\n"
          "       cold-standby-plan-gate.sh p3c7 <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>\n"
          "       cold-standby-plan-gate.sh p3c9 <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>\n"
+         "       cold-standby-plan-gate.sh p3c8 <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>\n"
          "       cold-standby-plan-gate.sh cognito <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>\n"
          "       cold-standby-plan-gate.sh verify <saved.tfplan> <saved-plan-sha256> <source-commit>\n"
          "Every mode but verify also takes --runtime-posture day|rest right after the mode: the posture the plan was made in.\n"
@@ -2708,6 +2709,160 @@ def validate_p3c9(plan, rendered, grants, read_back, ignores=None):
             "scope": "saved-plan gate only; apply still requires separate approval"}
 
 
+# P3-c8, on the state P3-c9 left. Five changes of day_open and od_standby in one apply, because they change the same two
+# definitions. #205: every Spot attestation sets the holder's failed-refresh count back to 0 in the transaction that writes
+# its ready#. #214: a prepare that read the mode before another prepare moved it reads it again before it is refused, and
+# ends prepare-owned-by-peer on the conditions of the existing peer check; it never leads to a start. #213: day_open polls
+# again while the database is upgrading after its start. #220: a stop is accepted only from origin_guard's two child starts
+# or from an operator who names the holder this run reads, never the On-Demand host, and the address is read again under the
+# lease. #222: a requested stop reads the mode again under the lease and does not stop the host a failover or a failback uses;
+# the supervision's own stop keeps its path. The other three machines are the ones P3-c7 and P3-c9 left, and every other resource stays as it was.
+P3C8_OPEN, P3C8_STANDBY = 'aws_sfn_state_machine.runtime["day_open"]', P3C1_STANDBY
+P3C8_ADDED = {P3C8_OPEN: frozenset(), P3C8_STANDBY: frozenset({"ReadGateMode", "GatePeerChoice", "ReadStopMode", "StopModeChoice"})}
+P3C8_CHANGED = {P3C8_OPEN: frozenset({"AttestSpot", "RdsAvailable", "RefreshReadyAttest"}),
+                P3C8_STANDBY: frozenset({"ActionChoice", "AttestFailback", "PathChoice", "PlannedHolderChoice", "PrepareGate"})}
+P3C8_ATTESTED = {P3C8_OPEN: ("AttestSpot", "RefreshReadyAttest"), P3C8_STANDBY: ("AttestFailback",)}
+P3C8_PROVED = {"S": "{% 'ready#' & $target %}"}
+P3C8_RESET = {"Key": {"pk": {"S": "{% 'instance#' & $target %}"}}, "UpdateExpression": "SET healthFailures=:none", "ExpressionAttributeValues": {":none": {"N": "0"}}}
+P3C8_PENDING = ("['starting','stopped','configuring-enhanced-monitoring','backing-up']",
+                "['starting','stopped','configuring-enhanced-monitoring','backing-up','upgrading']")
+P3C8_POLLS = "{% $dbStatus in <pending> and $polls<40 and $millis()<$rdsWaitUntil %}"
+P3C8_PEER_MODES = ("$mode.state.S='failover-prep'", "$mode.state.S in ['spot-active','degraded']")
+P3C8_READ = (("$peerMode", "$gateMode"), ("$peerDay", "$day"))
+# The stop input: the two child starts of origin_guard by reason and scheduledTime, or an operator's four fields.
+P3C8_STOP = ("{% ($request.trigger='manual' and $request.action='stop' and $not($exists($request.expectedHolder)) and (($request.reason='guard-signal' and $contains($request.scheduledTime, /^manual-arn:[^:]+:states:[^:]+:[^:]+:execution:[^:]+:[^:]+-StopStray$/))"
+             " or ($request.reason='spot-recovered' and $contains($request.scheduledTime, /^manual-arn:[^:]+:states:[^:]+:[^:]+:execution:[^:]+:[^:]+-StopPreparedOd$/))))"
+             " or ($request.trigger='manual' and $request.action='stop' and $count($keys($request))=4 and $request.expectedHolder=($holder='' ? 'none' : $holder)"
+             " and $request.expectedHolder!='<host>') %}")
+# #222: the supervision's own stop goes on to its writes; a requested one, with the condition every stop had before, reads the
+# mode again: stopped where nothing uses the host, released while a failover or a failback does, an operator's stop refused then.
+P3C8_SUPERVISED, P3C8_REQUESTED = "{% $path='stop' and $request.action='supervise' %}", "{% $path='stop' %}"
+P3C8_IDLE, P3C8_BUSY = "$stopMode.state.S in ['off','spot-active','day-close','degraded']", "$stopMode.state.S in ['failover-prep','od-active','failback']"
+P3C8_STOP_MODES = {"Type": "Choice", "Choices": [{"Condition": "{% " + P3C8_IDLE + " and $not($exists($request.expectedHolder)) %}", "Next": "FenceStopOd"},
+                                                 {"Condition": "{% " + P3C8_IDLE + " %}", "Next": "ReadPlannedHolder"},
+                                                 {"Condition": "{% " + P3C8_BUSY + " and $not($exists($request.expectedHolder)) %}", "Next": "Release"}],
+                   "Default": "Failure"}
+# The second reads of the mode: ReadPeerMode under another variable, before another choice.
+P3C8_MODE_READS = {"ReadGateMode": ("gateMode", "GatePeerChoice"), "ReadStopMode": ("stopMode", "StopModeChoice")}
+P3C8_HOLDER = {"Type": "Choice", "Choices": [{"Condition": "{% $path='prepare' and $plannedHolder=$request.expectedHolder %}", "Next": "PlannedFailoverMode"},
+                                             {"Condition": "{% $path='stop' and ($plannedHolder='' ? 'none' : $plannedHolder)=$request.expectedHolder %}", "Next": "FenceStopOd"}],
+               "Default": "Failure"}
+
+
+def p3c8_host(states):
+    """The On-Demand host, from PrepareGate's own test of it (the branch to PreparePath, which this change leaves as it was)."""
+    host = [found for choice in p3c7_branches(states, "PrepareGate", "PreparePath") for found in P3C9_HOST.findall(choice.get("Condition", ""))]
+    check(len(host) == 1, "P3C8 host")
+    return host[0]
+
+
+def p3c8_open_reviewed(states):
+    """#213: the one branch of RdsAvailable that polls again names the five statuses inside the bounds it had."""
+    check(p3c7_branches(states, "RdsAvailable", "WaitRds") == [{"Condition": P3C8_POLLS.replace("<pending>", P3C8_PENDING[1]), "Next": "WaitRds"}], "P3C8 database statuses")
+
+
+def p3c8_standby_reviewed(states):
+    """#214: PrepareGate's last branch is its peer branch for a mode read before a prepare, the read is ReadPeerMode's under
+    another variable, and the choice on it is PeerPrepareChoice's with this run's own day, Failed otherwise. #220: the stop
+    input and the choice on the second address read. #222: the same read again before a requested stop, the choice on it, and
+    PathChoice's branches to a stop and to the address read, each once and the supervision's first."""
+    peer = p3c7_branches(states, "PrepareGate", "PrepareOwnedByPeer")
+    check(len(peer) == 1 and isinstance(peer[0].get("Condition"), str) and peer[0]["Condition"].count(P3C8_PEER_MODES[0]) == 1, "P3C8 peer branch")
+    check(states["PrepareGate"]["Choices"][-1] == {"Condition": peer[0]["Condition"].replace(*P3C8_PEER_MODES), "Next": "ReadGateMode"}
+          and states["PrepareGate"].get("Default") == "Failed", "P3C8 gate branch")
+    for name, (kept, follow) in P3C8_MODE_READS.items():
+        read = json.loads(json.dumps(states["ReadPeerMode"]))
+        read["Assign"], read["Next"] = {kept: read["Assign"]["peerMode"]}, follow
+        check(states[name] == read, "P3C8 mode read " + name)
+    condition = states["PeerPrepareChoice"]["Choices"][0]["Condition"]
+    for old, new in P3C8_READ:
+        condition = condition.replace(old, new)
+    check(states["GatePeerChoice"] == {"Type": "Choice", "Choices": [{"Condition": condition, "Next": "PrepareOwnedByPeer"}], "Default": "Failed"}, "P3C8 gate peer")
+    host = p3c8_host(states)
+    stop = {"Condition": P3C8_STOP.replace("<host>", host), "Next": "BootstrapStop"}
+    check(states["ActionChoice"] == {**P3C9_ACTION, "Choices": [stop, *P3C9_ACTION["Choices"][1:]]}, "P3C8 stop input")
+    paths = [{"Condition": P3C8_SUPERVISED, "Next": "FenceStopOd"}, {"Condition": P3C8_REQUESTED, "Next": "ReadStopMode"},
+             {**P3C9_PLANNED, "Condition": P3C9_PLANNED["Condition"].replace("<host>", host)}]
+    targets = {path["Next"] for path in paths}
+    check([choice for choice in states["PathChoice"]["Choices"] if choice.get("Next") in targets] == paths, "P3C8 stop paths")
+    check(states["StopModeChoice"] == P3C8_STOP_MODES, "P3C8 stop modes")
+    check(states["PlannedHolderChoice"] == P3C8_HOLDER, "P3C8 planned holder")
+
+
+def p3c8_reviewed(address, states):
+    """What the gate reads in the new content itself. #205: each Spot attestation is the proof of $target and, last, the
+    reset of that instance's count, in the same table; then what each machine alone changes."""
+    for name in P3C8_ATTESTED[address]:
+        items = states[name].get("Arguments", {}).get("TransactItems")
+        check(isinstance(items, list) and len(items) == 5 and items[3].get("Put", {}).get("Item", {}).get("pk") == P3C8_PROVED
+              and items[4] == {"Update": {"TableName": items[3]["Put"].get("TableName"), **P3C8_RESET}}, "P3C8 count reset " + name)
+    (p3c8_open_reviewed if address == P3C8_OPEN else p3c8_standby_reviewed)(states)
+
+
+def p3c8_previous(address, definition):
+    """The definition the reviewed one replaces, as P3-c9 left it (day_open as it was before P3-c1, which no step since has changed): the resets, the fifth
+    status, the added states and the branches to them, the stop input, the condition of every stop and the choice taken back."""
+    document = json.loads(json.dumps(definition))
+    states = document["States"]
+    for name in P3C8_ATTESTED[address]:
+        states[name]["Arguments"]["TransactItems"].pop()
+    if address == P3C8_OPEN:
+        polls = p3c7_branches(states, "RdsAvailable", "WaitRds")[0]
+        polls["Condition"] = polls["Condition"].replace(P3C8_PENDING[1], P3C8_PENDING[0])
+        return document
+    states["PrepareGate"]["Choices"].pop()
+    states["ActionChoice"] = json.loads(json.dumps(P3C9_ACTION))
+    p3c7_branches(states, "PathChoice", "FenceStopOd")[0]["Condition"] = P3C8_REQUESTED
+    states["PathChoice"]["Choices"].remove(p3c7_branches(states, "PathChoice", "ReadStopMode")[0])
+    states["PlannedHolderChoice"] = json.loads(json.dumps(P3C9_HOLDER))
+    for name in P3C8_ADDED[address]:
+        del states[name]
+    return document
+
+
+def p3c8_definition(address, old, new):
+    """The change of one definition: the added states exactly, the changed ones exactly, their reviewed content, and nothing
+    else once the reviewed change is taken back."""
+    old_states, new_states = p3c1_states(old, "before"), p3c1_states(new, "after")
+    check(set(new_states) - set(old_states) == P3C8_ADDED[address] and set(old_states) <= set(new_states), "P3C8 added states " + address)
+    check({name for name in old_states if old_states[name] != new_states[name]} == P3C8_CHANGED[address], "P3C8 changed states " + address)
+    p3c8_reviewed(address, new_states)
+    check(p3c8_previous(address, new) == old, "P3C8 definition changes beyond the reviewed states " + address)
+
+
+def validate_p3c8(plan, rendered, grants, read_back, ignores=None):
+    """0 add / 2 change / 0 destroy on the state P3-c9 left: day_open and od_standby alone update in place, definition only,
+    each from exactly the definition P3-c9 left to the reviewed source. The other three machines must be the reviewed ones
+    already. Every other resource and output no-op, and no drift beyond the allow-list except the desired image parameter
+    written again with the same SHA it was read back with."""
+    machines = set(P3C8_CHANGED)
+    changes, managed, prior, prior_managed = cutover_common(plan, rendered, grants, "P3C8", updating=machines)
+    actions = {address: value.get("change", {}).get("actions") for address, value in managed.items()}
+    changed = {address for address, action in actions.items() if action != ["no-op"]}
+    check(changed == machines, "P3C8 exact updates")
+    check(set(managed) == set(prior_managed), "P3C8 all prior resources represented")
+    for address, resource in prior_managed.items():
+        if address in changed:
+            continue
+        change = managed[address]["change"]
+        check(change.get("before") == change.get("after") == resource.get("values"), "P3C8 existing changed " + address)
+        check(not change.get("after_unknown") and not managed[address].get("previous_address") and not change.get("importing"), "P3C8 existing unknown/moved")
+    p3c_state(prior_managed, rendered, ignores, "P3C8")
+    for address in sorted(machines):
+        before, after = p3a3_update(managed, prior, address, set())
+        check(p3a2_changed_keys(before, after) == {"definition"}, "P3C8 machine changed fields " + address)
+        old, new = strict_json(before["definition"]), strict_json(after["definition"])
+        check(new == strict_json(rendered["resources"][address]["definition"]), "P3C8 machine reviewed definition " + address)
+        p3c8_definition(address, old, new)
+    cutover_tail(plan, managed, "P3C8")
+    settled = p3c1_desired(plan, prior_managed, read_back)
+    drift_check(settled)
+    desired = prior_managed[P3C1_DESIRED]["values"]
+    return {"result": "PASS", "mode": "p3c8", "creates": 0, "changes": len(changed), "destroys": 0,
+            "desired_image_sha": desired["value"], "desired_version": desired["version"],
+            "scope": "saved-plan gate only; apply still requires separate approval"}
+
+
 def cognito_planned(owner):
     """Every value the plan knows for each Cognito create; the unknown ones are COGNITO_COMPUTED and COGNITO_REFERENCES.
     The pool: Essentials tier, deletion protection, email as the sign-in name, self sign-up closed, MFA required with
@@ -2930,6 +3085,8 @@ def gate(saved_value, plan_value, approved_account_sha, mode="p3a", read_back=No
         result = validate_p3c7(plan, exporter.export(context), exporter.export_grants(context), read_back)
     elif mode == "p3c9":
         result = validate_p3c9(plan, exporter.export(context), exporter.export_grants(context), read_back)
+    elif mode == "p3c8":
+        result = validate_p3c8(plan, exporter.export(context), exporter.export_grants(context), read_back)
     elif mode == "cognito":
         result = validate_cognito(plan, exporter.export(context), exporter.export_grants(context), read_back, cognito_contract.real_inputs())
     else:
@@ -2954,12 +3111,12 @@ def verify(saved_value, saved_sha, commit):
 
 
 def main(argv):
-    # p3c1 to p3c7, p3c9, spot-mixed, spot-bundle and cognito alone take a fifth argument: the desired image parameter read back right before the plan.
-    read_back_modes = ("p3c1", "p3c2", "p3c3", "p3c4", "p3c5", "spot-mixed", "spot-bundle", "p3c6", "p3c7", "p3c9", "cognito")
+    # p3c1 to p3c9, spot-mixed, spot-bundle and cognito alone take a fifth argument: the desired image parameter read back right before the plan.
+    read_back_modes = ("p3c1", "p3c2", "p3c3", "p3c4", "p3c5", "spot-mixed", "spot-bundle", "p3c6", "p3c7", "p3c9", "p3c8", "cognito")
     posture = None
     if len(argv) > 3 and argv[1] != "verify" and argv[2] == "--runtime-posture":
         posture, argv = argv[3], argv[:2] + argv[4:]
-    if len(argv) < 2 or argv[1] not in ("p3a", "p3a2", "p3a3", "p3a4", "p3a5", "p3a6", "p3c0", "p3a7", "p3a8", "p3c", "p3r", "p3c1", "p3c2", "p3c3", "p3c4", "p3c5", "spot-mixed", "spot-bundle", "p3c6", "p3c7", "p3c9", "cognito", "verify") \
+    if len(argv) < 2 or argv[1] not in ("p3a", "p3a2", "p3a3", "p3a4", "p3a5", "p3a6", "p3c0", "p3a7", "p3a8", "p3c", "p3r", "p3c1", "p3c2", "p3c3", "p3c4", "p3c5", "spot-mixed", "spot-bundle", "p3c6", "p3c7", "p3c9", "p3c8", "cognito", "verify") \
             or len(argv) != (6 if argv[1] in read_back_modes else 5) or posture not in (None, *RUNTIME_POSTURES):
         print(USAGE, file=sys.stderr)
         return 2

@@ -204,6 +204,10 @@ export async function main(){
  await stableSkipTests(test);
  await guardHealthPrepareTests(test);
  await operatorPrepareTests(test);
+ await healthResetTests(test);
+ await prepareGateRereadTests(test);
+ await minorUpgradeTests(test);
+ await operatorStopTests(test);await stuckFailoverTests(test);
  console.log('RESULT: ASL STATIC/FIXTURE/MOCK PASS tests='+tests+' parsedExpressions='+expressionCount+'; real AWS calls=0; child outcomes are fixture simulations, not AWS verification');
 }
 
@@ -302,7 +306,7 @@ async function extendedTests(test,armMode,attestation){
  await test('degraded without guard recovery reason keeps stray-stop priority',async()=>{const m=await caughtResponseLossFixture();const before=m.writes.length,r=await replay(readDoc('od-standby'),m,input({action:'supervise'}));assert.equal(r.status,'PASS',m.trace.join(','));assert.equal(m.o.odState,'stopped');assert.ok(m.writes.slice(before).some(x=>x.operation==='stopInstances'));assert.ok(!m.writes.slice(before).some(x=>x.operation==='sendCommand'))});
  await test('degraded missing original OD deadline cannot use recovery exception',async()=>{const m=await caughtResponseLossFixture();m.store.delete('day#2026-10-21');const before=m.writes.length,r=await replay(readDoc('od-standby'),m,input({action:'supervise',reason:'observed-holder-proof-expired'}));assert.equal(r.status,'PASS',m.trace.join(','));assert.equal(m.o.odState,'stopped');assert.ok(!m.writes.slice(before).some(x=>x.operation==='sendCommand'))});
  await test('production day-close self RDS stop rejected before writes'    ,async()=>{const md=mode('spot-active');md.scope.S='production';delete md.armedUntil;const m=fixture({mode:md,odState:'running',desired:1,spots:[SPOT],holder:SPOT});const r=await replay(readDoc('day-close'),m,input({rdsStop:'self',parkEip:'od'}));assert.equal(r.status,'FAIL');assert.equal(m.writes.length,0)});
- await test('standby-hold cannot block OD StopInstances',async()=>{const m=fixture({mode:mode('od-active'),hold:true,odState:'running',odPublic:true});const r=await replay(readDoc('od-standby'),m,input({action:'stop'}));assert.equal(m.o.odState,'stopped');assert.ok(m.writes.some(x=>x.operation==='stopInstances'));assert.equal(r.status,'FAIL');assert.equal(m.o.odPublic,true)});
+ await test('standby-hold cannot block OD StopInstances',async()=>{const m=fixture({mode:mode('degraded'),hold:true,odState:'running',odPublic:true});const r=await replay(readDoc('od-standby'),m,guardStopAt('hold'));assert.equal(m.o.odState,'stopped');assert.ok(m.writes.some(x=>x.operation==='stopInstances'));assert.equal(r.status,'FAIL');assert.equal(m.o.odPublic,true)});
  await test('standby-hold cannot block day-close OD stop',async()=>{const m=fixture({mode:mode('spot-active'),hold:true,odState:'running',odPublic:true,desired:1,spots:[SPOT],holder:SPOT});const r=await replay(readDoc('day-close'),m,input({rdsStop:'self',parkEip:'od'}));assert.equal(m.o.odState,'stopped');assert.ok(m.writes.some(x=>x.operation==='stopInstances'));assert.equal(r.status,'FAIL')});
  await test('first host health failure records only and never cold-boots OD',async()=>{const m=fixture({mode:mode('spot-active'),desired:1,spots:[SPOT],holder:SPOT,commandFailAt:['RefreshSpotSmoke']});const r=await replay(readDoc('od-standby'),m,input({action:'supervise'}));assert.equal(r.status,'FAIL');assert.equal(m.store.get('instance#'+SPOT).healthFailures.N,'1');assert.ok(!m.writes.some(x=>x.operation==='startInstances'||x.operation==='startExecution'))});
  await test('second consecutive host health failure requests prepare once',async()=>{const m=fixture({mode:mode('spot-active'),desired:1,spots:[SPOT],holder:SPOT,commandFailAt:['RefreshSpotSmoke'],instanceRecord:{pk:{S:'instance#'+SPOT},healthFailures:{N:'1'}}});const r=await replay(readDoc('od-standby'),m,input({action:'supervise'}));assert.equal(r.status,'FAIL');assert.equal(m.store.get('instance#'+SPOT).healthFailures.N,'2');assert.equal(m.writes.filter(x=>x.operation==='startExecution'&&JSON.parse(x.args.Input).reason==='health-failed-twice').length,1)});
@@ -319,6 +323,9 @@ export const childTime=(machine,execution,state)=>`manual-arn:aws:states:ap-nort
 export const guardPrepareAt=execution=>({trigger:'manual',scheduledTime:childTime('origin-guard',execution,'Prepare'),action:'prepare',reason:'guard-signal'});
 export const operatorPrepare=(expectedHolder,scheduledTime='manual-operator')=>({trigger:'manual',scheduledTime,action:'prepare',expectedHolder});
 export const prepareInput=()=>guardPrepareAt('boot-race');
+// A stop as origin-guard starts it, and as an operator does (#220).
+export const guardStopAt=(execution,reason='guard-signal')=>({trigger:'manual',scheduledTime:childTime('origin-guard',execution,reason==='guard-signal'?'StopStray':'StopPreparedOd'),action:'stop',reason});
+export const operatorStop=(expectedHolder,scheduledTime='manual-operator-stop')=>({trigger:'manual',scheduledTime,action:'stop',expectedHolder});
 export const sent=(m,state='OdReadiness')=>m.calls.filter(x=>x.state===state).length;
 export const afterFirstRead=(fn)=>{let reads=0;return async(state,m)=>{if(state==='OdReadinessRead'&&++reads===1)fn(m)}};
 async function bootRaceTests(test,armMode){
@@ -381,9 +388,9 @@ async function leaseRaceTests(test){
   await test('lease race: '+label+' during the wait stops every write, keeps the lease, and the next tick starts nothing',async()=>{const m=raceFixture([notReady(),readyResult()],{OdReadinessRead:async m=>set(m)},{holder:''});const r=await run(m);assert.equal(r.status,'FAIL');assert.equal(sent(m),1);assert.equal(m.store.get('mode').state.S,'failover-prep');assert.equal(lockOwner(m),'test');assert.equal(m.o.holder,'');assert.equal(m.o.odState,'running');assert.equal(starts(m),'1');assert.ok(!m.store.has('ready#'+od));clear(m);const before=m.writes.length;assert.equal((await guardRun(m,{trigger:'manual',scheduledTime:'manual-race-after',intent:'reconcile'})).status,'PASS');assert.equal(m.writes.length,before);assert.equal(lockOwner(m),'test')});
  await test('lease race: the lease outlives the whole wait',async()=>{const seconds=Number(fs.readFileSync(path.join(here,'../runtime_orchestration.tf'),'utf8').match(/definition\s+= "od-standby\.asl\.json"\s+timeout_seconds = (\d+)/)[1]),margin=Number(fs.readFileSync(path.join(here,'../runtime_orchestration.tf'),'utf8').match(/runtime_lease_margin_seconds = (\d+)/)[1]);assert.ok((seconds+margin)*1000-120000>1200000)});
  await test('lease race: a lease taken from this run ends in no adoption and no further send',async()=>{const m=raceFixture([notReady(),readyResult()],{OdReadinessRead:async m=>foreignLease(m,600000)},{holder:''});const r=await run(m);assert.equal(r.status,'FAIL');assert.equal(sent(m),1);assert.equal(lockOwner(m),'guard');assert.equal(m.store.get('mode').state.S,'failover-prep')});
- await test('lease race: after the limit the lease is free, degraded, and a later run can still succeed',async()=>{const m=raceFixture([notReady()],{},{holder:'',spots:[],desired:0});let r=await run(m);assert.equal(r.status,'FAIL');assert.equal(sent(m),25);assert.equal(m.store.get('mode').state.S,'degraded');assert.equal(lockOwner(m),undefined);assert.equal(starts(m),'1');let before=m.writes.length;m.now+=60000;await guardRun(m,{trigger:'manual',scheduledTime:'manual-race-tick-1',intent:'reconcile'});assert.deepEqual(requested(m,before).map(x=>x.action),['stop']);await replay(readDoc('od-standby'),m,{trigger:'manual',scheduledTime:'manual-race-stop',action:'stop',reason:'guard-signal'},1500,'stop');assert.equal(m.o.odState,'stopped');before=m.writes.length;m.now+=60000;await guardRun(m,{trigger:'manual',scheduledTime:'manual-race-tick-2',intent:'reconcile'});assert.deepEqual(requested(m,before).map(x=>x.action),['prepare']);m.o.invocations.OdReadinessRead=[readyResult()];m.o.midHook=async(state,m)=>{if(state==='ReadOdPromotion'&&!m.promotedOnce){m.promotedOnce=true;await guardRun(m,{trigger:'manual',scheduledTime:'manual-race-promote-2',intent:'promote-od'},'guard-promote')}};r=await replay(readDoc('od-standby'),m,guardPrepareAt('second'),1500,'second');assert.equal(r.status,'PASS',m.trace.join(','));assert.equal(starts(m),'2');assert.equal(m.store.get('mode').state.S,'od-active');assert.equal(m.o.holder,od)});
+ await test('lease race: after the limit the lease is free, degraded, and a later run can still succeed',async()=>{const m=raceFixture([notReady()],{},{holder:'',spots:[],desired:0});let r=await run(m);assert.equal(r.status,'FAIL');assert.equal(sent(m),25);assert.equal(m.store.get('mode').state.S,'degraded');assert.equal(lockOwner(m),undefined);assert.equal(starts(m),'1');let before=m.writes.length;m.now+=60000;await guardRun(m,{trigger:'manual',scheduledTime:'manual-race-tick-1',intent:'reconcile'});assert.deepEqual(requested(m,before).map(x=>x.action),['stop']);await replay(readDoc('od-standby'),m,guardStopAt('race'),1500,'stop');assert.equal(m.o.odState,'stopped');before=m.writes.length;m.now+=60000;await guardRun(m,{trigger:'manual',scheduledTime:'manual-race-tick-2',intent:'reconcile'});assert.deepEqual(requested(m,before).map(x=>x.action),['prepare']);m.o.invocations.OdReadinessRead=[readyResult()];m.o.midHook=async(state,m)=>{if(state==='ReadOdPromotion'&&!m.promotedOnce){m.promotedOnce=true;await guardRun(m,{trigger:'manual',scheduledTime:'manual-race-promote-2',intent:'promote-od'},'guard-promote')}};r=await replay(readDoc('od-standby'),m,guardPrepareAt('second'),1500,'second');assert.equal(r.status,'PASS',m.trace.join(','));assert.equal(starts(m),'2');assert.equal(m.store.get('mode').state.S,'od-active');assert.equal(m.o.holder,od)});
  await test('lease race: a real SSM failure after waiting cleans up and frees the lease',async()=>{const m=raceFixture([notReady(),hostFailure()],{},{holder:''});const r=await run(m);assert.equal(r.status,'FAIL');assert.equal(m.store.get('mode').state.S,'degraded');assert.equal(lockOwner(m),undefined);assert.equal(startCalls(m),1)});
- await test('lease race: a duplicate prepare, event or stop during the wait writes nothing (the prepare and event end prepare-owned-by-peer)',async()=>{const m=raceFixture([notReady(),readyResult()],{OdReadinessRead:async m=>{const now=m.now;for(const[name,request]of[['dup-prepare',guardPrepareAt('dup')],['dup-event',guardSignal(m,'EC2 Spot Instance Interruption Warning')],['dup-stop',{trigger:'manual',scheduledTime:'manual-dup-stop',action:'stop',reason:'guard-signal'}]]){const before=m.writes.length;const r=await replay(readDoc('od-standby'),m,request,1500,name);if(name==='dup-stop')assert.equal(r.status,'FAIL',name+' '+m.trace.join(','));else assert.equal(r.status==='PASS'&&m.trace.at(-1)==='PrepareOwnedByPeer',true,name+' '+m.trace.slice(-4).join(','));assert.equal(m.writes.length,before,name);assert.equal(lockOwner(m),'test');assert.equal(m.o.odState,'running')}m.now=now},ReadOdPromotion:async m=>{m.o.spotState='shutting-down';await guardPromote(m)}});const r=await run(m);assert.equal(r.status,'PASS',m.trace.join(','));promoted(m)});
+ await test('lease race: a duplicate prepare, event or stop during the wait writes nothing (the prepare and event end prepare-owned-by-peer)',async()=>{const m=raceFixture([notReady(),readyResult()],{OdReadinessRead:async m=>{const now=m.now;for(const[name,request]of[['dup-prepare',guardPrepareAt('dup')],['dup-event',guardSignal(m,'EC2 Spot Instance Interruption Warning')],['dup-stop',guardStopAt('dup')]]){const before=m.writes.length;const r=await replay(readDoc('od-standby'),m,request,1500,name);if(name==='dup-stop')leaseBusy(r,m);else assert.equal(r.status==='PASS'&&m.trace.at(-1)==='PrepareOwnedByPeer',true,name+' '+m.trace.slice(-4).join(','));assert.equal(m.writes.length,before,name);assert.equal(lockOwner(m),'test');assert.equal(m.o.odState,'running')}m.now=now},ReadOdPromotion:async m=>{m.o.spotState='shutting-down';await guardPromote(m)}});const r=await run(m);assert.equal(r.status,'PASS',m.trace.join(','));promoted(m)});
  await test('lease collision: a brief guard lease at the re-acquire is waited out',async()=>{const m=raceFixture([readyResult()],{ReadSsmOnline:async m=>foreignLease(m,5000),ReadOdPromotion:async m=>{m.o.spotState='shutting-down';await guardPromote(m)}},{holder:''});const r=await run(m);assert.equal(r.status,'PASS',m.trace.join(','));assert.equal(m.trace.filter(x=>x==='OdReadinessLeaseWait').length,1);promoted(m)});
  await test('lease collision: the lease never adopted, no send, bounded, and the run ends without touching it',async()=>{const m=raceFixture([readyResult()],{ReadSsmOnline:async m=>foreignLease(m,3600000)},{holder:''});const r=await run(m);assert.equal(r.status,'FAIL');assert.equal(sent(m),0);assert.equal(m.trace.filter(x=>x==='OdReadinessLeaseWait').length,5);assert.equal(lockOwner(m),'guard');assert.equal(m.store.get('mode').state.S,'failover-prep');assert.equal(starts(m),'1');assert.ok(!m.store.has('ready#'+od))});
  await test('lease collision: when the lease ends just after the limit the run still cleans up',async()=>{const m=raceFixture([readyResult()],{ReadSsmOnline:async m=>foreignLease(m,120000)},{holder:''});m.o.midHook=(hook=>async(state,m)=>{await hook(state,m);if(state==='ReadFailureMode')m.store.delete('lock#runtime')})(m.o.midHook);const r=await run(m);assert.equal(r.status,'FAIL');assert.equal(sent(m),0);assert.equal(m.store.get('mode').state.S,'degraded');assert.equal(lockOwner(m),undefined);const before=m.writes.length;m.now+=60000;await guardRun(m,{trigger:'manual',scheduledTime:'manual-collision-tick',intent:'reconcile'});assert.deepEqual(requested(m,before).map(x=>x.action),['stop'])});
@@ -396,7 +403,7 @@ async function leaseRaceTests(test){
 // REHEARSAL-20261129: the promote-od child aborts for a healthy Spot holder (spot-recovered) on the real origin-guard and
 // od-standby definitions, one store and one clock. The parent ends SUCCEEDED only when the abort and the OD stop are done.
 export const recoveredPromotion=(id,at=fixed-600000)=>({pk:{S:'promotion'},holder:{S:id},target:{S:id},at:{N:String(at)},day:{S:'2026-10-21'},dayMoves:{N:'1'},times:{L:[{N:String(at)}]},ttl:{N:String(Math.floor(at/1000)+172800)}});
-export const stopChild=(m)=>replay(readDoc('od-standby'),m,{trigger:'manual',scheduledTime:'manual-race-stop',action:'stop',reason:'spot-recovered'},1500,'stop-child');
+export const stopChild=(m)=>replay(readDoc('od-standby'),m,guardStopAt('race','spot-recovered'),1500,'stop-child');
 export const spotRecovered=async(doc,{stop=true,after,hook,promotion=recoveredPromotion(raceSpot),rehearsal=false}={})=>{
  const m=raceFixture([readyResult()],{ReadOdPromotion:async m=>{if(hook){await hook(m);return}const g=await guardPromote(m);assert.equal(g.status,'PASS',m.trace.join(','));assert.ok(m.trace.includes('AbortOdMode'),'the child aborts');if(stop)assert.equal((await stopChild(m)).status,'PASS',m.trace.join(','));if(after)await after(m)}},{promotion,...(rehearsal?{mode:rehearsalMode('spot-active')}:{})});
  const r=await replay(doc,m,prepareInput(),3000);if(m.hookError)throw m.hookError;return {r,m}};
@@ -739,7 +746,7 @@ async function leaseHandoffTests(test){
 }
 // The database start as day-open's polls see it: one status per PollRds, then the last one. REHEARSAL-20261115 saw starting
 // six times and then configuring-enhanced-monitoring, where the open ended; three minutes later the database was backing-up.
-export const RDS_START_PENDING=['starting','stopped','configuring-enhanced-monitoring','backing-up'];
+export const RDS_START_PENDING=['starting','stopped','configuring-enhanced-monitoring','backing-up','upgrading'];
 export const rdsStart=(statuses,extra={})=>{let poll=0;return fixture({dbStatus:'stopped',rdsNeverReady:true,...extra,midHook:async(state,m)=>{if(state!=='PollRds'||m.inner||m.attempt)return;const n=++poll;m.o.dbStatus=statuses[Math.min(n,statuses.length)-1];if(extra.onPoll)await extra.onPoll(n,m)}})};
 export const rdsPolls=m=>m.calls.filter(x=>x.state==='PollRds'&&!x.attempt).length;
 async function rdsStartTests(test){
@@ -764,7 +771,7 @@ async function rdsStartTests(test){
  await test('RDS start: the last poll inside the 20 minutes may still open',async()=>{const m=rdsStart([...Array(39).fill('configuring-enhanced-monitoring'),'available']);opened(await open(m),m,40)});
  await test('RDS start: a status that is polled again cannot pass the 20 minutes',async()=>{const m=rdsStart(['configuring-enhanced-monitoring'],{onPoll:async(n,m)=>{m.now+=420000}});refused(await open(m),m,3)});
  await test('RDS start: available after the 20 minutes is still a failure',async()=>{const m=rdsStart(['configuring-enhanced-monitoring','backing-up','available'],{onPoll:async(n,m)=>{if(n===3)m.now+=1200001}});refused(await open(m),m,3)});
- for(const status of ['failed','stopping','rebooting','modifying','maintenance','upgrading','storage-full','configuring-log-exports','configuring-iam-database-auth','inaccessible-encryption-credentials','incompatible-restore','deleting','Available','',undefined])
+ for(const status of ['failed','stopping','rebooting','modifying','maintenance','upgrade-failed','storage-full','configuring-log-exports','configuring-iam-database-auth','inaccessible-encryption-credentials','incompatible-restore','deleting','Available','',undefined])
   await test('RDS start: an unexpected status fails at once: '+JSON.stringify(status),async()=>{const m=rdsStart(['starting',status,'available']);refused(await open(m),m,2)});
  for(const status of ['starting','configuring-enhanced-monitoring','backing-up','stopping'])
   await test('RDS start: a database found '+status+' before any start is not waited for',async()=>{const m=fixture({dbStatus:status});const r=await open(m);assert.equal(r.status,'FAIL');assert.equal(m.writes.length,0);assert.equal(rdsPolls(m),0);assert.equal(mode(m),'off')});
@@ -1726,10 +1733,10 @@ async function guardHealthPrepareTests(test){
   const m=failures(raceFixture([readyResult()],{},{holder:raceSpot}),'2');m.store.get('mode').state.S='degraded';const r=await guardRun(m,schedulerTick(m),'guard-degraded');
   assert.equal(r.status,'PASS');assert.ok(m.trace.includes('RecoverObserved')&&m.trace.includes('SpotActive'),m.trace.slice(-4).join(','));assert.equal(m.store.get('mode').state.S,'spot-active')});
 
- // The trade-off of a count that only a passing refresh resets: a Spot attested again by a failback, day-open or ready-check
- // (none resets healthFailures) with 2 left from before is replaced by a prepare, not kept, until its next passing
- // refresh sets 0. The guard cannot tell that count from a guard-health prepare's: the stored state is the same.
- for(const[hf,kept]of[['2',false],['0',true]])await test('#204 trade-off: a prepare right after a failback attestation of a Spot at healthFailures '+hf+(kept?' keeps it (spot-recovered)':' fails over to the On-Demand host'),async()=>{
+ // origin-guard cannot tell a count left from before a recovery from a guard-health prepare's: the stored state is the same, so a
+ // Spot with a new ready# and 2 left is replaced by a prepare, not kept. Since #205 every Spot attestation sets the count to 0
+ // with its ready# (healthResetTests runs the real failback before the prepare), so no definition leaves this state.
+ for(const[hf,kept]of[['2',false],['0',true]])await test('#204 trade-off: a prepare with a new ready# of a Spot at healthFailures '+hf+(kept?' keeps it (spot-recovered)':' fails over to the On-Demand host'),async()=>{
   const{r,m,children}=await prepare({hf,input:prepareInput,promotion:recoveredPromotion(raceSpot,fixed-50000),edit:x=>{const rd=x.store.get('ready#'+raceSpot);rd.readyAt={N:String(fixed-60000)};rd.validUntil={N:String(fixed+540000)}}});
   if(kept){ended(r,m,'SpotRecovered');assert.ok(children[0].trace.includes('AbortOdMode'));assert.equal(m.o.holder,raceSpot)}else{assert.ok(!children[0].trace.includes('AbortOdMode'));failedOver(r,m,'2')}});
  // The window: a run that reads the mode after FailoverMode and the day before RecordStart (no odStartedAt; 111 ms on 12-21,
@@ -1888,6 +1895,244 @@ async function operatorPrepareTests(test){
   assert.deepEqual(extra,{ConditionCheck:{TableName:vars.table_name,Key:{pk:{S:"{% 'ready#' & $request.expectedHolder %}"}},ConditionExpression:'instanceId = :expected AND validUntil < :now',ExpressionAttributeValues:{':expected':{S:'{% $request.expectedHolder %}'},':now':{N:'{% $string($millis()) %}'}}}});
   for(const n of ['FenceRefreshSpotSmoke','RefreshSpotAttest','ResetHealthFailures','RecordHealthFailure']){const mode=s[n].Arguments.TransactItems.find(x=>x.ConditionCheck?.Key.pk.S==='mode').ConditionCheck;assert.ok(mode.ConditionExpression.includes('#state IN (:s0)')&&mode.ExpressionAttributeValues[':s0'].S==='spot-active',n)}
   assert.ok(s.Supervision.Choices.find(c=>c.Next==='RefreshSpotPath').Condition.includes("$mode.state.S='spot-active'"));assert.ok(!s.PrepareGate.Choices.some(c=>c.Next==='PrepareOwnedByPeer'&&c.Condition.includes('expectedHolder')))});
+}
+// #205 (P3-c8). Every Spot attestation sets the holder record's healthFailures to 0 with its ready#. Before, only a passing refresh
+// did: a count from before a failback or the morning asked for a prepare on the next single failure, and origin-guard read it as
+// a failing holder (HOLDER_HEALTH_FAILED).
+export const spotAttestations={
+ AttestSpot:{name:'day-open',make:()=>fixture(),input:()=>({trigger:'manual',scheduledTime:'manual-open'}),target:SPOT},
+ RefreshReadyAttest:{name:'day-open',make:()=>{const md=armMode();md.scope.S='production';delete md.armedUntil;return fixture({now:Date.parse('2026-10-21T22:15:00.000Z'),mode:md})},input:m=>({trigger:'scheduler',scheduledTime:new Date(m.now).toISOString()}),target:SPOT},
+ AttestFailback:{name:'od-standby',make:()=>failbackParent('Never').m,input:()=>failbackParentInput(),target:SPOT}};
+const failuresOf=(m,id)=>m.store.get('instance#'+id)?.healthFailures?.N;
+const countTo=(m,id,n)=>{const key='instance#'+id;m.store.set(key,{...(m.store.get(key)??{pk:{S:key}}),healthFailures:{N:String(n)}})};
+// The attestation run with `left` failures on the record when it writes, and what the record and the ready# hold right after it.
+export const attestRun=async(state,left,{doc,edit=()=>{}}={})=>{const c=spotAttestations[state],m=c.make();let next=false;m.after=undefined;
+ withHook(m,async(s,x)=>{if(next&&!m.after)m.after={count:failuresOf(x,c.target),ready:x.store.has('ready#'+c.target),record:clone(x.store.get('instance#'+c.target))};if(s===state&&!x.attempt){countTo(x,c.target,left);x.store.delete('ready#'+c.target);edit(x);next=true}else if(s===state)edit(x)});
+ const r=await replay(doc??readDoc(c.name),m,c.input(m),3000,'attest');return {r,m}};
+// One failed refresh of the Spot holder after the attestation, on the same store.
+export const failOnce=async(m,label,doc=readDoc('od-standby'))=>{m.o.commandFailAt=['RefreshSpotSmoke'];const from=m.writes.length;const r=await replay(doc,m,{...guardHealth(),scheduledTime:'manual-guard-'+label},1500,label);delete m.o.commandFailAt;return {r,prepares:preparesSent(m,from)}};
+async function healthResetTests(test){
+ for(const state of Object.keys(spotAttestations))for(const left of [1,2,3])
+  await test('#205 '+state+' with '+left+' failure(s) left from before: 0 with the new ready#, and one failed refresh after it records 1 and asks for no prepare',async()=>{
+   const{r,m}=await attestRun(state,left);assert.equal(r.status,'PASS',m.trace.slice(-5).join(','));assert.equal(m.after.count,'0');assert.equal(m.after.ready,true);assert.equal(m.o.holder,SPOT);
+   const one=await failOnce(m,'one');assert.equal(one.r.status,'FAIL');assert.equal(failuresOf(m,SPOT),'1');assert.equal(one.prepares,0);
+   const two=await failOnce(m,'two');assert.equal(failuresOf(m,SPOT),'2');assert.equal(two.prepares,1,'two in a row still ask for a prepare')});
+ for(const[state,step]of[['AttestSpot','PromoteSpot'],['AttestFailback','FailbackMode']])await test('#205 '+state+': the other fields of the record are kept',async()=>{
+  const{m}=await attestRun(state,2,{edit:x=>{const r=x.store.get('instance#'+SPOT);r.rebalanceAt={N:'1'};r.asg={S:vars.asg_name}}});assert.ok(m.trace.includes(step));
+  assert.deepEqual([m.after.record.rebalanceAt,m.after.record.asg,!!m.after.record.firstInServiceAt],[{N:'1'},{S:vars.asg_name},true])});
+ for(const state of Object.keys(spotAttestations))await test('#205 '+state+' refused (its lease lost): neither the ready# nor the count is written',async()=>{
+  const{r,m}=await attestRun(state,2,{edit:x=>foreignLease(x,600000)});assert.equal(r.status,'FAIL');assert.equal(failuresOf(m,SPOT),'2');assert.equal(m.store.has('ready#'+SPOT),false)});
+ await test('#205 the morning wait: a refresh that fails between the opening and the 07:55 proof counts 1, the proof sets 0',async()=>{
+  const c=spotAttestations.RefreshReadyAttest,m=c.make();let inner=false;withHook(m,async(s,x)=>{if(s==='RefreshSnapshot'&&!inner){inner=true;const now=x.now,f=await failOnce(x,'morning');x.now=now;assert.equal(f.r.status,'FAIL');assert.equal(failuresOf(x,SPOT),'1')}});
+  const r=await replay(readDoc('day-open'),m,c.input(m),3000,'open');assert.equal(r.status,'PASS',m.trace.slice(-5).join(','));assert.ok(inner);assert.equal(failuresOf(m,SPOT),'0')});
+ // The case of the issue: a Spot that failed twice was replaced, passed again and got the address back; then a manual prepare.
+ await test('#205 after a real failback of a Spot that had failed twice, the promote-od child of a prepare with no evidence keeps that Spot (spot-recovered), not the On-Demand host',async()=>{
+  const{r:back,m}=await attestRun('AttestFailback',2);assert.equal(back.status,'PASS');assert.equal(m.o.holder,SPOT);assert.equal(m.o.odState,'stopped');
+  m.o.invocations={OdReadinessRead:[readyResult()],OdEndToEndRead:[readyResult()]};m.o.childNoChange=true;let child;m.store.set('promotion',recoveredPromotion(SPOT,m.now-1900000));m.store.get('ready#'+SPOT).validUntil={N:String(m.now+600000)};
+  withHook(m,async(s,x)=>{if(s==='ReadOdPromotion'&&!child){const from=x.trace.length;await guardPromote(x);child=x.trace.slice(from);if(child.includes('AbortOdMode'))await stopChild(x)}});
+  const r=await replay(readDoc('od-standby'),m,prepareInput(),3000,'prepare');ended(r,m,'SpotRecovered');assert.ok(child.includes('AbortOdMode'),child.slice(-4).join(','));assert.equal(m.o.holder,SPOT)});
+ await test('#205 static: the three Spot attestations of day-open and the failback carry the reset, the On-Demand ones do not, and nothing else sets or adds to the count',()=>{
+  const sets=[],attests=[];for(const name of names)for(const[n,s]of Object.entries(readDoc(name).States)){const tx=s.Arguments?.TransactItems??[];
+   if(tx.some(x=>x.Put?.Item.pk.S.includes("'ready#'")))attests.push(name+'/'+n);
+   for(const x of tx)if(x.Update?.UpdateExpression.includes('healthFailures'))sets.push([name+'/'+n,x.Update.UpdateExpression,Object.values(x.Update.ExpressionAttributeValues)[0].N,x.Update.Key.pk.S,x.Update.ConditionExpression])}
+  const key="{% 'instance#' & $target %}";
+  assert.deepEqual(sets,[['day-open/AttestSpot','SET healthFailures=:none','0',key,undefined],['day-open/RefreshReadyAttest','SET healthFailures=:none','0',key,undefined],['od-standby/AttestFailback','SET healthFailures=:none','0',key,undefined],
+   ['od-standby/ResetHealthFailures','SET healthFailures=:zero','0',key,undefined],['od-standby/RecordHealthFailure','ADD healthFailures :one','1',key,undefined]]);
+  assert.deepEqual(attests.sort(),['day-open/AttestSpot','day-open/MorningOdAttestation','day-open/RefreshReadyAttest','od-standby/AttestFailback','od-standby/AttestOd','od-standby/RefreshOdAttestation','od-standby/RefreshSpotAttest','od-standby/SuperviseOdAttestation'])});
+}
+// #214 (P3-c8). 2026-12-22 16:05: a duplicate prepare read the mode before the other prepare moved it and the day after that prepare
+// recorded the third start. `at` is the read of the duplicate before which the other prepare runs, `starts` the day's count it leaves.
+export const lateDay=({starts=3,at='ReadDay',edit=()=>{},startedAt=x=>x.now,extra={}}={})=>{const m=raceFixture([readyResult()],{},{holder:raceSpot,...extra});
+ return withHook(m,async(s,x)=>{if(s===at&&!x.attempt&&!x.moved){x.moved=true;preparing(x,startedAt(x));x.store.get('day#2026-10-21').starts.N=String(starts);edit(x)}})};
+// The same day with no other prepare: `ago` since its last start, the mode never moved.
+export const spentDay=({starts=3,ago=1800000,extra={}}={})=>{const m=raceFixture([readyResult()],{},{holder:raceSpot,...extra});m.store.set('day#2026-10-21',{pk:{S:'day#2026-10-21'},odStartedAt:{N:String(m.now-ago)},odDeadline:{N:String(m.now+7200000)},starts:{N:String(starts)}});return m};
+export const duplicatePrepares={
+ 'guard-signal':()=>guardPrepare(),
+ "event run's own":m=>guardSignal(m,'EC2 Spot Instance Interruption Warning'),
+ 'health-failed-twice':()=>({trigger:'manual',scheduledTime:childTime('od-standby','MOCK','RequestHealthFailover'),action:'prepare',reason:'health-failed-twice'})};
+async function prepareGateRereadTests(test){
+ const run=(m,input=guardPrepare())=>replay(readDoc('od-standby'),m,input,1500,'duplicate');
+ const peer=(r,m)=>{ended(r,m,'PrepareOwnedByPeer');assert.deepEqual(m.trace.slice(-4),['PrepareGate','ReadGateMode','GatePeerChoice','PrepareOwnedByPeer']);noWrites(m);assert.equal(m.store.has('lock#runtime'),false)};
+ const refused=(r,m,last)=>{assert.equal(r.status,'FAIL');assert.equal(r.error,'Runtime.Failed');assert.equal(m.trace.at(-2),last,m.trace.slice(-4).join(','));noWrites(m);assert.ok(!m.trace.includes('Bootstrap'))};
+ for(const[label,input]of Object.entries(duplicatePrepares))await test('#214 12-22 16:05 replay: the '+label+' prepare reads spot-active, then the third start of the day: the mode is read again and it ends prepare-owned-by-peer with no write',async()=>{const m=lateDay();peer(await run(m,input(m)),m);assert.equal(m.store.get('day#2026-10-21').starts.N,'3')});
+ await test('#214 the same order for an operator prepare, and from degraded',async()=>{let m=lateDay();peer(await run(m,operatorPrepare(raceSpot)),m);m=lateDay();m.store.get('mode').state.S='degraded';peer(await run(m),m)});
+ for(const starts of [1,2])await test('#214 the same order with '+starts+' start(s) of the day: the gate passes, FailoverMode refuses, and it ends prepare-owned-by-peer with the lease released and nothing started',async()=>{
+  const m=lateDay({starts});const r=await run(m);ended(r,m,'PrepareOwnedByPeer');assert.ok(m.trace.includes('FailoverMode')&&m.trace.includes('ReleasePeerPrepare')&&!m.trace.includes('ReadGateMode'));assert.deepEqual(awsWrites(m),[]);assert.equal(m.store.has('lock#runtime'),false);assert.equal(m.store.get('day#2026-10-21').starts.N,String(starts));assert.equal(m.store.get('mode').state.S,'failover-prep')});
+ for(const starts of [1,2,3])for(const od of ['pending','running'])await test('#214 the other prepare moved before the host was read ('+od+', '+starts+' start(s)): prepare-owned-by-peer with no write (before: Failed)',async()=>{const m=lateDay({starts,at:'ReadInstances',edit:x=>{x.o.odState=od}});peer(await run(m),m)});
+
+ // With no other prepare the refusals stay: the third start is the last of the day.
+ await test('#214 the day spent, the last start 30 minutes ago and no other prepare: the mode is read again and it ends Failed with no write',async()=>{const m=spentDay();refused(await run(m),m,'GatePeerChoice')});
+ await test('#214 the day spent, the last start past the orphan window, or none recorded: refused at PrepareGate, the mode not read again',async()=>{let m=spentDay({ago:QUIESCE});refused(await run(m),m,'PrepareGate');m=spentDay();delete m.store.get('day#2026-10-21').odStartedAt;refused(await run(m),m,'PrepareGate')});
+ await test('#214 the window: a start one millisecond inside it reads the mode again',async()=>{const m=spentDay({ago:QUIESCE-1});refused(await run(m),m,'GatePeerChoice')});
+ for(const[label,extra]of[['standby-hold',{hold:true}],['the database not available',{dbStatus:'stopped'}],['the On-Demand host running with the mode not moved',{odState:'running'}]])
+  await test('#214 '+label+' with a start in the window and no other prepare still ends Failed with no write',async()=>{const m=spentDay({starts:1,extra});refused(await run(m),m,'GatePeerChoice')});
+ for(const[label,edit]of[
+  ...['off','spot-active','od-active','failback','day-close','degraded'].map(s=>['the mode read again is '+s,x=>{x.store.get('mode').state.S=s}]),
+  ['the approval changed',x=>{x.store.get('mode').approvalRef.S='ANOTHER-APPROVAL'}],['the arming is withdrawn',x=>{x.store.get('mode').enabled.BOOL=false}],['the scope changed',x=>{x.store.get('mode').scope.S='rehearsal'}],['the mode item is gone',x=>{x.store.delete('mode')}]])
+  await test('#214 not a peer: '+label+': Failed with no write',async()=>{const m=lateDay({edit});refused(await run(m),m,'GatePeerChoice')});
+ await test('#214 not a peer: a rehearsal armed until another time: Failed with no write; the same arming is a peer',async()=>{
+  const rehearsal=()=>({mode:{...armMode(),state:{S:'spot-active'}}});let m=lateDay({extra:rehearsal(),edit:x=>{x.store.get('mode').armedUntil.S=new Date(fixed+3000000).toISOString()}});refused(await run(m),m,'GatePeerChoice');m=lateDay({extra:rehearsal()});peer(await run(m),m)});
+ await test('#214 a start of the other prepare past the window when the gate reads it is refused at PrepareGate',async()=>{const m=lateDay({startedAt:x=>x.now-QUIESCE});refused(await run(m),m,'PrepareGate')});
+ await test('#214 the second read failing on every attempt ends Failed with no write and no lease',async()=>{const m=lateDay({extra:{failAt:'ReadGateMode'}});const r=await run(m);assert.equal(r.status,'FAIL');assert.equal(m.calls.filter(x=>x.state==='ReadGateMode').length,3);noWrites(m);assert.ok(!m.trace.includes('PrepareOwnedByPeer'))});
+ await test('#214 requests that are not a prepare never read it: a rebalance recommendation and an event the rule cannot deliver',async()=>{
+  let m=lateDay();const r=await run(m,guardSignal(m,'EC2 Instance Rebalance Recommendation'));ended(r,m,'EventIgnored');noWrites(m);
+  m=lateDay();refused(await run(m,{trigger:'event',scheduledTime:new Date(fixed).toISOString(),event:{id:'MOCK-forged',source:'aws.evil','detail-type':'EC2 Spot Instance Interruption Warning',detail:{'instance-id':raceSpot}}}),m,'PrepareGate')});
+ await test('#214 static: the second read is a consistent read of the mode reached only from the last choice of PrepareGate; its decision is PeerPrepareChoice on the day already read; no prepare starts from it',()=>{
+  const s=readDoc('od-standby').States,into=n=>Object.entries(s).filter(([,x])=>[x.Next,x.Default,...(x.Choices??[]).map(c=>c.Next),...(x.Catch??[]).map(c=>c.Next)].includes(n)).map(([k])=>k);
+  assert.deepEqual(into('ReadGateMode'),['PrepareGate']);assert.deepEqual(into('GatePeerChoice'),['ReadGateMode']);assert.deepEqual(s.PrepareGate.Choices.map(c=>c.Next),['PreparePath','EventIgnored','PrepareOwnedByPeer','ReadGateMode']);assert.equal(s.PrepareGate.Default,'Failed');
+  assert.deepEqual(s.ReadGateMode.Arguments,{TableName:vars.table_name,Key:{pk:{S:'mode'}},ConsistentRead:true});assert.deepEqual(s.ReadGateMode.Catch,s.ReadPeerMode.Catch);
+  assert.deepEqual(s.GatePeerChoice,{Type:'Choice',Choices:[{Condition:s.PeerPrepareChoice.Choices[0].Condition.replaceAll('$peerMode','$gateMode').replaceAll('$peerDay','$day'),Next:'PrepareOwnedByPeer'}],Default:'Failed'})});
+}
+// #213 (P3-c8). A minor version upgrade of the database: day-open waits for `upgrading` inside its bounds, found before the start or
+// entered after it. Every other workflow keeps what it did, pinned here.
+async function minorUpgradeTests(test){
+ const open=(m,key='manual-upgrade-open')=>replay(readDoc('day-open'),m,{trigger:'manual',scheduledTime:key},1500,'open');
+ const count=(m,operation)=>m.writes.filter(x=>x.operation===operation).length,mode=m=>m.store.get('mode').state.S;
+ const refused=(r,m,polls)=>{assert.equal(r.status,'FAIL');assert.equal(rdsPolls(m),polls);assert.equal(count(m,'startDBInstance'),1);assert.equal(count(m,'setDesiredCapacity'),0);assert.equal(mode(m),'off')};
+ const opened=(r,m,polls)=>{assert.equal(r.status,'PASS',m.trace.slice(-5).join(','));assert.equal(rdsPolls(m),polls);assert.equal(count(m,'startDBInstance'),1);assert.equal(mode(m),'spot-active');assert.equal(m.o.holder,SPOT);assert.equal(m.store.has('lock#runtime'),false)};
+ await test('#213 the upgrade enters after the start of day-open, with the backup RDS takes after it: polled again, one start, opened at available',async()=>{const m=rdsStart(['starting','upgrading','upgrading','backing-up','available']);opened(await open(m),m,5)});
+ for(const status of ['upgrade-failed','stopping','modifying','rebooting','maintenance','failed'])await test('#213 upgrading, then '+status+': fails at once with no capacity',async()=>{const m=rdsStart(['upgrading',status,'available']);refused(await open(m),m,2);assert.equal(m.store.has('lock#runtime'),false)});
+ for(const[label,edit]of[['the arming is withdrawn',m=>{m.store.get('mode').enabled.BOOL=false}],['maintenance starts',m=>{m.store.set('maintenance',{pk:{S:'maintenance'}})}],['the lease is lost',m=>{m.store.get('lock#runtime').owner.S='FOREIGN'}]])
+  await test('#213 '+label+' during the wait for the upgrade: nothing is opened',async()=>{const m=rdsStart(['upgrading','upgrading','available'],{onPoll:async(n,x)=>{if(n===2)edit(x)}});refused(await open(m),m,3)});
+ await test('#213 a second open while the first waits for the upgrade takes no lease and writes nothing',async()=>{
+  const m=rdsStart(['upgrading','available'],{onPoll:async(n,x)=>{if(n!==1)return;const now=x.now,before=x.writes.length;x.inner=true;x.o.dbStatus='upgrading';const r=await open(x,'manual-upgrade-second');x.inner=false;assert.equal(r.status,'FAIL');assert.equal(x.writes.length,before);x.now=now}});opened(await open(m),m,2)});
+ for(const status of ['upgrading','maintenance','modifying','rebooting','upgrade-failed'])await test('#213 found '+status+' before any start: refused at NightGate with no write, as before',async()=>{const m=fixture({dbStatus:status});const r=await open(m);assert.equal(r.status,'FAIL');assert.equal(m.trace.at(-2),'NightGate');noWrites(m);assert.equal(rdsPolls(m),0)});
+
+ // The other workflows during an upgrade, unchanged.
+ const day=(extra={})=>raceFixture([readyResult()],{},{holder:raceSpot,dbStatus:'upgrading',...extra});
+ await test('#213 ready-check during an upgrade: Failed (alert), no write',async()=>{const m=day();const r=await replay(readDoc('ready-check'),m,{trigger:'manual',scheduledTime:'manual-ready'});assert.equal(r.status,'FAIL');assert.equal(m.trace.at(-2),'ReadyChoice');noWrites(m)});
+ await test('#213 od-standby during an upgrade: no prepare starts, for an interruption, a guard-signal, a health failover or an operator; the mode, the day and the On-Demand host are untouched',async()=>{
+  for(const[label,input]of[...Object.entries(duplicatePrepares),['operator',()=>operatorPrepare(raceSpot)]]){const m=day();const r=await replay(readDoc('od-standby'),m,input(m),1500);assert.equal(r.status,'FAIL',label);assert.equal(m.trace.at(-2),'PrepareGate',label);noWrites(m);assert.equal(m.o.odState,'stopped')}});
+ await test('#213 origin-guard during an upgrade: the notice is recorded and its prepare is asked for as before; od-standby refuses that prepare',async()=>{
+  const m=day();const r=await noticeRun(m);assert.equal(r.status,'PASS');assert.ok(m.store.get('instance#'+raceSpot).interruptionAt);assert.equal(preparesSent(m),1);assert.equal(m.store.get('mode').state.S,'spot-active')});
+ await test('#213 origin-guard during an upgrade: a degraded On-Demand holder is stopped, one serving in od-active is not',async()=>{
+  const asked=async mode=>{const m=orphanFixture(600000,{holder:OD,dbStatus:'upgrading',spots:[raceSpot],desired:1});m.store.get('mode').state.S=mode;m.store.set('ready#'+OD,{...ATTESTED(OD),validUntil:{N:String(m.now+500000)}});const r=await guardRun(m,reconcile(m),'tick');assert.equal(r.status,'PASS');return m.writes.filter(x=>x.operation==='startExecution').map(x=>JSON.parse(x.args.Input).action)};
+  assert.deepEqual([await asked('degraded'),await asked('od-active')],[['stop'],['supervise']])});
+ await test('#213 day-close while the database upgrades: the hosts are closed, the database is waited for until 22:45, then Failed (alert) and degraded; one that stops in time ends off',async()=>{
+  const now=Date.parse('2026-10-21T13:00:00.000Z'),close=async statuses=>{let n=0;const m=withHook(closeFixture({now,dbStatus:'upgrading'}),async(s,x)=>{if(s==='ReadNightRds'&&!x.attempt)x.o.dbStatus=statuses[Math.min(n++,statuses.length-1)]});const r=await runClose(m,'close');return {r,m}};
+  const{r,m}=await close(['upgrading']);assert.equal(r.status,'FAIL');assert.equal(m.store.get('mode').state.S,'degraded');assert.equal(m.o.odState,'stopped');assert.equal(m.o.desired,0);assert.equal(m.writes.filter(x=>x.operation==='stopDBInstance').length,0);assert.ok(m.now>=Date.parse('2026-10-21T13:45:00.000Z')&&m.now<Date.parse('2026-10-21T13:47:00.000Z'),new Date(m.now).toISOString());
+  const ok=await close(['upgrading','upgrading','available','stopping']);assert.equal(ok.r.status,'PASS',ok.m.trace.slice(-5).join(','));assert.equal(ok.m.store.get('mode').state.S,'off')});
+}
+// #220. An operator's stop names the holder of the address, as an operator's prepare does, and never stops the On-Demand host while
+// that host holds it. The stops origin-guard starts keep their path and their writes, whoever holds the address.
+export const runningOd=(state='degraded',holder=raceSpot,extra={})=>{const m=raceFixture([],{},{odState:'running',odPublic:true,holder,...extra});m.store.get('mode').state.S=state;return m};
+export const STOP_PATH=['ActionChoice','BootstrapStop','BootstrapGate','Bootstrap','PathChoice','ReadStopMode','StopModeChoice','FenceStopOd','StopOd','WaitStopped','ReadStopped','StoppedChoice','FenceEnsurePublicOff','EnsurePublicOff','Release','EndChoice','Done'];
+async function operatorStopTests(test){
+ const doc=readDoc('od-standby'),OTHER='i-0000000000000000f',mode=m=>m.store.get('mode').state.S,from=(m,state)=>m.trace.slice(m.trace.lastIndexOf(state));
+ const run=(m,input,label='stop')=>replay(doc,m,input,1500,label);
+ const snap=m=>JSON.stringify([['mode','day#2026-10-21','promotion','ready#'+raceSpot,'ready#'+OD].map(k=>m.store.get(k)??null),m.o.holder,m.o.odState,m.o.odPublic,m.o.desired]);
+ const outside=m=>m.writes.map(x=>x.operation).filter(x=>!x.startsWith('ddb:'));
+ const stopped=(r,m,state,holder)=>{assert.equal(r.status,'PASS',m.trace.slice(-6).join(','));assert.deepEqual([m.o.odState,m.o.odPublic,m.o.holder,mode(m),m.store.has('lock#runtime')],['stopped',false,holder,state,false]);assert.deepEqual(outside(m),['stopInstances','modifyNetworkInterfaceAttribute'])};
+ // What origin-guard sends stops the host as before, with the On-Demand host as the holder too (degraded). #222 adds the second read
+ // of the mode, and the three modes of a failover are below.
+ for(const reason of ['guard-signal','spot-recovered'])for(const state of ['spot-active','degraded','off','day-close'])for(const[label,holder]of[['the Spot',raceSpot],['the On-Demand host',OD],['no instance','']])
+  await test('#220 the automatic stop '+reason+' in '+state+' with '+label+' holding the address: the same writes as before',async()=>{const m=runningOd(state,holder);const r=await run(m,guardStopAt('MOCK',reason));stopped(r,m,state,holder);assert.deepEqual(from(m,'ActionChoice'),STOP_PATH)});
+ await test('#220 the inputs origin-guard really sends pass: StopStray from a tick, StopPreparedOd from an aborted promotion',async()=>{
+  const sentBy=(m,state)=>{const x=m.writes.filter(w=>w.operation==='startExecution').map(w=>JSON.parse(w.args.Input)).filter(i=>i.action==='stop');assert.equal(x.length,1);assert.ok(x[0].scheduledTime.endsWith('-'+state),x[0].scheduledTime);return x[0]};
+  const stray=runningOd('degraded',OD);assert.equal((await guardRun(stray,reconcile(stray),'tick')).status,'PASS');
+  const kept=runningOd('failover-prep');kept.store.get('ready#'+raceSpot).validUntil={N:String(kept.now+500000)};kept.store.set('ready#'+OD,ATTESTED(OD));kept.store.set('instance#'+raceSpot,{pk:{S:'instance#'+raceSpot},asg:{S:vars.asg_name},firstInServiceAt:{N:String(fixed-3600000)}});await guardPromote(kept);assert.ok(kept.trace.includes('AbortOdMode'),kept.trace.slice(-6).join(','));
+  for(const[m,state]of[[stray,'StopStray'],[kept,'StopPreparedOd']]){const input=sentBy(m,state),r=await run(m,input,'child-'+state);assert.equal(r.status,'PASS',state);assert.equal(m.o.odState,'stopped');assert.deepEqual(from(m,'ActionChoice'),STOP_PATH)}});
+ await test('#220 a stop chosen by the supervision, past the deadline of the On-Demand host, is unchanged',async()=>{const m=runningOd('od-active',OD);m.store.set('day#2026-10-21',{pk:{S:'day#2026-10-21'},odDeadline:{N:String(m.now-1)}});const r=await run(m,{...guardStopAt('MOCK'),action:'supervise'});stopped(r,m,'od-active',OD);assert.deepEqual(from(m,'BootstrapStop'),STOP_PATH.slice(1).filter(x=>!['ReadStopMode','StopModeChoice'].includes(x)))});
+
+ // An operator's stop.
+ for(const[state,holder]of[['spot-active',raceSpot],['degraded',raceSpot],['off',raceSpot],['degraded','']])await test('#220 an operator stop in '+state+' naming '+(holder?'the Spot that holds the address':"'none' for an address no instance holds")+': the same writes, after a second read of the address under the lease',async()=>{
+  const m=runningOd(state,holder);const r=await run(m,operatorStop(holder||'none'));stopped(r,m,state,holder);assert.deepEqual(from(m,'ActionChoice'),[...STOP_PATH.slice(0,7),'ReadPlannedHolder','PlannedHolderChoice',...STOP_PATH.slice(7)])});
+ for(const state of ['od-active','degraded','failback','failover-prep','spot-active'])for(const[label,expected]of[['itself',OD],['the Spot',raceSpot],["'none'",'none']])
+  await test('#220 the On-Demand host holds the address in '+state+' and the input names '+label+': BadInput before the lease, nothing written',async()=>{const m=runningOd(state,OD),before=snap(m);const r=await run(m,operatorStop(expected));assert.equal(r.error,'BadInput');assert.equal(m.trace.at(-2),'ActionChoice');noWrites(m);assert.equal(snap(m),before)});
+ const op=(over={},drop=[])=>{const x={...operatorStop(raceSpot),...over};for(const k of drop)delete x[k];return x};
+ for(const[label,input,holder=raceSpot]of[
+  ['the input before this change (no holder)',op({},['expectedHolder'])],['no holder, with a reason of origin-guard',op({reason:'guard-signal'},['expectedHolder'])],['a reason of its own',op({reason:'operator'})],
+  ['an automatic stop that names a holder',{...guardStopAt('MOCK'),expectedHolder:raceSpot}],['the reason of one child with the state of the other',{...guardStopAt('MOCK'),reason:'spot-recovered'}],['an unknown reason from a child',{...guardStopAt('MOCK'),reason:'other'}],
+  ['another instance',op({expectedHolder:OTHER})],['the On-Demand host while the Spot holds the address',op({expectedHolder:OD})],["'none' while the Spot holds the address",op({expectedHolder:'none'})],['an empty holder',op({expectedHolder:''})],['a holder of null',op({expectedHolder:null})],['a holder that is a list',op({expectedHolder:[raceSpot]})],
+  ['the Spot while no instance holds the address',op(),''],['an empty holder while no instance holds the address',op({expectedHolder:''}),''],['a scheduler trigger',{...op(),trigger:'scheduler',scheduledTime:new Date(fixed).toISOString()}],
+  ['an event that asks for a stop',{...guardSignal(raceFixture([]),'EC2 Spot Instance Interruption Warning'),action:'stop'}]])
+  await test('#220 stop input refused with no write: '+label,async()=>{const m=runningOd('degraded',holder),before=snap(m);const r=await run(m,input);assert.equal(r.error,'BadInput',m.trace.slice(-3).join(','));noWrites(m);assert.equal(snap(m),before)});
+ for(const[label,holder]of[['the On-Demand host',OD],['another instance',OTHER],['no instance','']])await test('#220 the address moved to '+label+' between the check of the input and the lease: refused under the lease, the host keeps running and the lease is free',async()=>{
+  const m=runningOd('degraded');withHook(m,async(s,x)=>{if(s==='Bootstrap')x.o.holder=holder});const before=snap(m);const r=await run(m,operatorStop(raceSpot));assert.equal(r.status,'FAIL');assert.ok(m.trace.includes('PlannedHolderChoice'));assert.ok(!m.trace.includes('FenceStopOd'));assert.deepEqual(outside(m),[]);assert.equal(m.store.has('lock#runtime'),false);m.o.holder=raceSpot;assert.equal(snap(m),before)});
+ await test('#220 the second read of the address failing on every attempt: Failed, the host keeps running and the lease is free',async()=>{const m=runningOd('degraded',raceSpot,{failAt:'ReadPlannedHolder'}),before=snap(m);const r=await run(m,operatorStop(raceSpot));assert.equal(r.status,'FAIL');assert.deepEqual(outside(m),[]);assert.equal(snap(m),before);assert.equal(m.store.has('lock#runtime'),false)});
+ await test('#220 an operator stop while another run holds the lease writes nothing',async()=>{const m=runningOd();foreignLease(m,3600000);const before=m.writes.length;leaseBusy(await run(m,operatorStop(raceSpot)),m);assert.equal(m.writes.length,before);assert.equal(m.o.odState,'running')});
+ await test('#220 static: origin-guard is the only sender of a stop, its two children are the only automatic forms, and StopOd follows only the checked paths',()=>{
+  const starts=[];for(const name of names)for(const[n,s]of Object.entries(readDoc(name).States))if(s.Resource?.endsWith(':startExecution')&&s.Arguments.Input.includes('"action":"stop"')){assert.ok(s.Arguments.Input.includes("'manual-' & $states.context.Execution.Id & '-"+n+"'"),n);starts.push([name,s.Arguments.Input.match(/"reason":"([^"]+)"/)[1],n])}
+  assert.deepEqual(starts.sort(),[['origin-guard','guard-signal','StopStray'],['origin-guard','spot-recovered','StopPreparedOd']]);
+  const c=doc.States.ActionChoice.Choices.filter(x=>x.Next==='BootstrapStop');assert.equal(c.length,1);assert.equal(c[0].Condition.split('$request.reason=').length-1,2);
+  const into=Object.entries(doc.States).filter(([,s])=>[s.Next,s.Default,...(s.Choices??[]).map(x=>x.Next)].includes('FenceStopOd')).map(([n])=>n);assert.deepEqual(into.sort(),['FailbackE2eChoice','PathChoice','PlannedHolderChoice','StopModeChoice']);
+  assert.equal(doc.States.PathChoice.Choices.find(x=>x.Next==='FenceStopOd').Condition,"{% $path='stop' and $request.action='supervise' %}")});
+
+ // #222. A stop is decided on a mode read before it. While a failover or a failback uses the On-Demand host, a stop decided earlier
+ // must not take it: the mode is read again under the lease.
+ const kept=(m,before)=>{assert.deepEqual(outside(m),[]);assert.equal(snap(m),before);assert.equal(m.store.has('lock#runtime'),false)};
+ const REFUSED=[...STOP_PATH.slice(0,7),'Release','EndChoice','Done'];
+ for(const reason of ['guard-signal','spot-recovered'])for(const state of ['failover-prep','od-active','failback'])for(const[label,holder]of[['the Spot',raceSpot],['the On-Demand host',OD],['no instance','']])
+  await test('#222 the automatic stop '+reason+' in '+state+' with '+label+' holding the address: a normal end, the host keeps running',async()=>{const m=runningOd(state,holder),before=snap(m);const r=await run(m,guardStopAt('MOCK',reason));assert.equal(r.status,'PASS');assert.deepEqual(from(m,'ActionChoice'),REFUSED);kept(m,before)});
+ for(const state of ['failover-prep','od-active','failback'])for(const holder of [raceSpot,''])
+  await test('#222 an operator stop in '+state+' naming '+(holder?'the Spot':"'none'")+': FAILED for the operator to see, the host keeps running and the mode does not move',async()=>{const m=runningOd(state,holder),before=snap(m);const r=await run(m,operatorStop(holder||'none'));assert.equal(r.status,'FAIL');assert.ok(!m.trace.includes('ReadPlannedHolder'));kept(m,before)});
+ for(const input of [guardStopAt('MOCK'),operatorStop(raceSpot)]){const who=input.reason?'automatic':'operator';
+  await test('#222 the mode read under the lease decides, not the first one: '+who+' stop',async()=>{
+   const started=runningOd('spot-active');withHook(started,async(s,x)=>{if(s==='Bootstrap')x.store.get('mode').state.S='failover-prep'});await run(started,input);assert.deepEqual(outside(started),[]);assert.equal(started.o.odState,'running');assert.equal(mode(started),'failover-prep');assert.equal(started.store.has('lock#runtime'),false);
+   const over=runningOd('failback');withHook(over,async(s,x)=>{if(s==='Bootstrap')x.store.get('mode').state.S='spot-active'});stopped(await run(over,input),over,'spot-active',raceSpot)});
+  await test('#222 the second read of the mode failing on every attempt: Failed, the host keeps running and the mode does not move: '+who+' stop',async()=>{const m=runningOd('spot-active',raceSpot,{failAt:'ReadStopMode'}),before=snap(m);const r=await run(m,input);assert.equal(r.status,'FAIL');kept(m,before)})}
+ // The race of the Issue: origin-guard reads spot-active, its next read takes seconds, and the prepare starts the host in between.
+ for(const[label,prepare]of[['a Spot interruption',m=>guardSignal(m,'EC2 Spot Instance Interruption Warning')],['two failed refreshes',()=>duplicatePrepares['health-failed-twice']()]])
+  await test('#222 race: an origin-guard that read the mode before '+label+' moved it asks for the stop of the host the failover started; the failover completes',async()=>{
+   let stale;const m=raceFixture([readyResult()],{
+    PollBoot:async x=>{const md=x.store.get('mode');assert.deepEqual([md.state.S,x.o.odState],['failover-prep','running']);
+     md.state.S='spot-active';const at=x.trace.length;withHook(x,async s=>{if(s==='Begin')x.store.get('mode').state.S='failover-prep'});
+     assert.equal((await guardRun(x,reconcile(x,'manual-stale'),'stale')).status,'PASS');const sent=x.writes.filter(w=>w.state==='StopStray');assert.equal(sent.length,1,x.trace.slice(at).join(','));
+     stale=await replay(doc,x,JSON.parse(sent[0].args.Input),1500,'stale-stop');assert.equal(x.trace.at(-4),'StopModeChoice')},
+    ReadOdPromotion:async x=>{x.o.spotState='shutting-down';assert.equal((await guardPromote(x)).status,'PASS')}});
+   const r=await replay(doc,m,prepare(m),4000,'prepare');assert.ok(!m.hookError,String(m.hookError));assert.equal(stale.status,'PASS');assert.equal(r.status,'PASS',m.trace.slice(-6).join(','));
+   assert.deepEqual([mode(m),m.o.holder,m.o.odState,m.store.has('lock#runtime')],['od-active',OD,'running',false]);assert.ok(!m.writes.some(x=>x.operation==='stopInstances'))});
+}
+// #206. A prepare whose promote-od child is refused by the promotion limit (two in 30 minutes) stays in failover-prep with the address
+// on the failing Spot. No definition completes it. These replays fix the operator's procedure of the README (README.md of this root,
+// "Operator recovery of a failover stopped by the promotion limit") on the real definitions: nothing here is a change of them.
+export const stuckFailover=(extra={})=>{const m=raceFixture([readyResult()],{},{holder:raceSpot,commandFailAt:['RefreshSpotSmoke'],promotion:{pk:{S:'promotion'},holder:{S:raceSpot},target:{S:raceSpot},at:{N:String(fixed-300000)},day:{S:'2026-10-21'},dayMoves:{N:'2'},times:{L:[{N:String(fixed-900000)},{N:String(fixed-300000)}]},ttl:{N:'1'}},...extra});
+ m.store.set('instance#'+raceSpot,{pk:{S:'instance#'+raceSpot},asg:{S:vars.asg_name},firstInServiceAt:{N:String(fixed-3600000)},healthFailures:{N:'2'}});m.store.get('ready#'+raceSpot).validUntil={N:String(fixed+60000)};m.children=[];
+ // Each prepare that asks for its promotion gets a real promote-od child of its own.
+ return withHook(m,async(s,x)=>{if(s!=='ReadOdPromotion'||x.attempt||x.promoted===x.label)return;x.promoted=x.label;const from=x.trace.length;const r=await guardRun(x,{trigger:'manual',scheduledTime:'manual-child-'+x.label,intent:'promote-od'},'child-'+x.label);x.children.push({status:r.status,trace:x.trace.slice(from)})})};
+async function stuckFailoverTests(test){
+ const minute=n=>fixed+n*60000,day=m=>m.store.get('day#2026-10-21'),mode=m=>m.store.get('mode').state.S;
+ const standby=async(m,at,label,input)=>{m.now=minute(at);m.label=label;const from=m.trace.length,w=m.writes.length;const r=await replay(readDoc('od-standby'),m,input,4000,label);return {r,trace:m.trace.slice(from),writes:m.writes.slice(w)}};
+ const tick=async(m,at)=>{m.now=minute(at);const from=m.trace.length,w=m.writes.length;const r=await guardRun(m,{trigger:'scheduler',scheduledTime:new Date(m.now).toISOString()},'tick-'+at);return {r,trace:m.trace.slice(from),writes:m.writes.slice(w)}};
+ const stop=(m,at,key='stop',holder=raceSpot)=>standby(m,at,key,operatorStop(holder,'manual-operator-'+key));
+ const prepare=(m,at,key='prepare',holder=raceSpot)=>standby(m,at,key,operatorPrepare(holder,'manual-operator-'+key));
+ // 18:00 the health prepare is refused at the limit; 19:30 the first tick past the 80 minutes marks it degraded.
+ const refusedPrepare=async()=>{const m=stuckFailover();const x=await standby(m,0,'health',duplicatePrepares['health-failed-twice']());assert.equal(x.r.status,'FAIL');assert.equal(m.children[0].status,'FAIL');assert.equal(m.children[0].trace.at(-2),'PromotionPolicy');
+  assert.deepEqual([mode(m),m.o.holder,m.o.odState,day(m).starts.N],['failover-prep',raceSpot,'running','1']);return m};
+ const degraded=async()=>{const m=await refusedPrepare();const x=await tick(m,90);assert.equal(x.r.status,'PASS');assert.ok(x.trace.includes('OrphanDegraded'));assert.deepEqual([mode(m),m.o.holder,m.o.odState],['degraded',raceSpot,'running']);return m};
+ const recovered=(x,m,starts='2')=>{assert.equal(x.r.status,'PASS',x.trace.slice(-5).join(','));assert.deepEqual([mode(m),m.o.holder,m.o.odState,day(m).starts.N,m.store.get('promotion').dayMoves.N,m.store.has('lock#runtime')],['od-active',OD,'running',starts,'3',false]);assert.ok(x.trace.includes('PlannedFailoverMode'))};
+ const nothing=(x,last)=>{assert.equal(x.r.status,'FAIL');assert.equal(x.trace.at(-2),last,x.trace.slice(-4).join(','));assert.deepEqual(x.writes,[])};
+
+ await test('#206 the stuck state: until 80 minutes the ticks and a prepare change nothing, then the tick marks it degraded; the address stays on the failing Spot',async()=>{
+  const m=await refusedPrepare();for(const at of [30,60]){const x=await tick(m,at);assert.equal(x.trace.at(-1),'PrepareOwnsFailover');assert.deepEqual(x.writes,[])}
+  const early=await prepare(m,70);assert.equal(early.r.status,'PASS');assert.equal(early.trace.at(-1),'PrepareOwnedByPeer');assert.deepEqual(early.writes,[]);assert.equal(day(m).starts.N,'1');
+  assert.ok((await tick(m,90)).trace.includes('OrphanDegraded'));assert.equal(mode(m),'degraded');assert.equal(m.o.holder,raceSpot)});
+ await test('#206 procedure: degraded, stop, then the operator prepare on the Spot holder: the On-Demand host takes the address with one more start and one more move',async()=>{
+  const m=await degraded();const s=await stop(m,95);assert.equal(s.r.status,'PASS');assert.deepEqual([mode(m),m.o.holder,m.o.odState,m.o.odPublic,m.store.has('lock#runtime')],['degraded',raceSpot,'stopped',false,false]);recovered(await prepare(m,96),m);assert.equal(m.children[1].status,'PASS')});
+ await test('#206 without waiting for the tick: an operator reconcile of origin-guard just past the 80 minutes marks it degraded too, one just before does not',async()=>{
+  const m=await refusedPrepare();const run=async(at,key)=>{m.now=minute(at);const w=m.writes.length;const r=await guardRun(m,reconcile(m,'manual-'+key),key);assert.equal(r.status,'PASS');return m.writes.length-w};
+  assert.equal(await run(79,'early'),0);assert.equal(mode(m),'failover-prep');await run(81,'late');assert.deepEqual([mode(m),m.o.holder,m.o.odState],['degraded',raceSpot,'running']);await stop(m,83);recovered(await prepare(m,84),m)});
+ await test('#206 the prepare takes exactly the four fields of the README: without the holder, or with a reason, it is BadInput before the lease with no write',async()=>{
+  const m=await degraded();await stop(m,95);const input=operatorPrepare(raceSpot,'manual-operator-x'),{expectedHolder,...old}=input;
+  for(const bad of [old,{...input,reason:'operator'}]){const x=await standby(m,96,'bad',bad);nothing(x,x.trace.at(-2));assert.equal(x.r.error,'BadInput')}recovered(await prepare(m,97),m)});
+ await test('#206 the order matters: a prepare without the stop is refused with no write (the On-Demand host runs)',async()=>{const m=await degraded();nothing(await prepare(m,93),'PrepareGate');assert.equal(day(m).starts.N,'1')});
+ await test('#206 past 80 minutes but before a tick the mode is still failover-prep: a prepare is refused with no write, and a stop is refused too (#222)',async()=>{const m=await refusedPrepare();nothing(await prepare(m,85,'a'),'PrepareGate');assert.equal((await stop(m,86,'early')).r.status,'FAIL');assert.deepEqual([mode(m),m.o.odState],['failover-prep','running']);
+  assert.ok((await tick(m,90)).trace.includes('OrphanDegraded'));assert.equal((await stop(m,91)).r.status,'PASS');recovered(await prepare(m,92,'c'),m)});
+ await test('#206 a stop before the 80 minutes is refused (#222): the host keeps running, and the procedure works once the tick marks it degraded',async()=>{
+  const m=await refusedPrepare();const x=await stop(m,20,'early');assert.equal(x.r.status,'FAIL');assert.deepEqual([mode(m),m.o.holder,m.o.odState,m.store.has('lock#runtime')],['failover-prep',raceSpot,'running',false]);assert.equal((await prepare(m,21,'a')).trace.at(-1),'PrepareOwnedByPeer');assert.ok((await tick(m,90)).trace.includes('OrphanDegraded'));assert.equal((await stop(m,91)).r.status,'PASS');recovered(await prepare(m,92,'b'),m)});
+ await test('#206 a tick between the stop and the prepare fails with an alert, writes nothing and does not block the prepare',async()=>{const m=await degraded();await stop(m,115);const x=await tick(m,120);nothing(x,'PromotionPolicy');recovered(await prepare(m,121),m)});
+
+ // What the operator checks first. Each unmet condition, and what it costs.
+ await test('#206 check the limit first: with two promotions still in the last 30 minutes the prepare spends a start and is stuck again',async()=>{const m=await degraded();await stop(m,95);m.store.get('promotion').times={L:[{N:String(minute(80))},{N:String(minute(85))}]};const x=await prepare(m,96);assert.equal(x.r.status,'FAIL');assert.deepEqual([mode(m),m.o.holder,day(m).starts.N],['failover-prep',raceSpot,'2'])});
+ for(const[label,edit,last]of[
+  ['the three starts of the day are spent',m=>{day(m).starts.N='3'},'PrepareGate'],['standby-hold is set',m=>{m.store.set('standby-hold',{pk:{S:'standby-hold'}})},'PrepareGate'],['the database is not available',m=>{m.o.dbStatus='upgrading'},'PrepareGate'],['no instance holds the address any more while the input names the Spot',m=>{m.o.holder=''},'ActionChoice'],['an instance outside the group holds the address',m=>{m.o.holder='i-0000000000000000f'},'SnapshotGate']])
+  await test('#206 refused with no write when '+label,async()=>{const m=await degraded();await stop(m,95);edit(m);nothing(await prepare(m,180),last);assert.equal(mode(m),'degraded')});
+ await test('#206 refused with no write after 21:40',async()=>{const m=await degraded();await stop(m,95);nothing(await prepare(m,221),'PrepareGate')});
+ await test('#206 a Spot healthy again (its ready# valid) needs no failover: the prepare is refused with no start, and the next tick returns to spot-active',async()=>{
+  const m=await degraded();await stop(m,95);m.store.get('ready#'+raceSpot).validUntil={N:String(minute(110))};const x=await prepare(m,96);assert.equal(x.r.status,'FAIL');assert.deepEqual([mode(m),day(m).starts.N,m.o.odState],['degraded','1','stopped']);await tick(m,100);assert.deepEqual([mode(m),m.o.holder],['spot-active',raceSpot])});
+ await test('#206 the stop names the holder too (#220): with the On-Demand host holding the address, neither the Spot nor the host as the holder stops it, and nothing is written',async()=>{const m=await degraded();m.o.holder=OD;for(const[key,holder]of[['a',raceSpot],['b',OD],['c','none']]){const x=await stop(m,95,key,holder);nothing(x,'ActionChoice');assert.equal(x.r.error,'BadInput')}assert.deepEqual([m.o.holder,m.o.odState,mode(m)],[OD,'running','degraded'])});
+ await test('#206 with no holder left the procedure is not needed: the tick after degraded asks to adopt the running On-Demand host',async()=>{const m=await degraded();Object.assign(m.o,{holder:'',spots:[],desired:0});const x=await tick(m,95);assert.equal(x.r.status,'PASS');assert.deepEqual(x.writes.filter(w=>w.operation==='startExecution').map(w=>JSON.parse(w.args.Input).reason),['unheld-od-adopt'])});
+ await test('#206 left alone, day-close ends the day off',async()=>{const m=closing(await degraded(),async(s,x)=>{if(s==='ReadPark')x.o.holder=OD});m.now=Date.parse('2026-10-21T13:00:00.000Z');const r=await runClose(m,'close');assert.equal(r.status,'PASS',m.trace.slice(-5).join(','));assert.deepEqual([mode(m),m.o.holder,m.o.odState],['off',OD,'stopped'])});
 }
 // origin-guard on the notice inside another run: conflicts apply to this run only.
 const noticeRunAt=async(m,conflicts)=>{const saved=m.o.conflicts;m.o.conflicts={...conflicts};const r=await noticeRun(m);m.o.conflicts=saved;return r};
