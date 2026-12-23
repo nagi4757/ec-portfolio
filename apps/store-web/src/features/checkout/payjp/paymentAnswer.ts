@@ -108,10 +108,11 @@ export async function confirmAndCheck(session: AuthSession | null, deps: Confirm
 }
 
 /**
- * A click on the payment page, for the session the payment on screen was opened for
- * (#192): while it is still the current one, `act` runs for it. After a sign-out or
- * another sign-in, in this tab or another, nothing is sent, not even for the member
- * signed in now, and the page is told to end.
+ * The first look of the payment page or a click on it, for the session the payment is
+ * opened for (#192): while it is still the current one, `act` runs for it. After a
+ * sign-out or another sign-in, in this tab or another, nothing is sent, not even for the
+ * member signed in now. The page is told to end then, and also when that happens while
+ * `act` waits: its answer is dropped, and nothing else would tell the customer why.
  */
 export async function actFor(
     opened: AuthSession | null,
@@ -123,4 +124,5 @@ export async function actFor(
         return
     }
     await act(opened)
+    if (!authStore.isCurrent(opened)) ended()
 }

@@ -35,6 +35,15 @@ function Header() {
         return cartStore.subscribe(setTotalQuantity);
     }, []);
 
+    // Every tab shares the legacy sign-in, and only another tab's change fires `storage`:
+    // render again, so the previous member's name does not stay here (#192).
+    const [, setOtherTabChanges] = useState(0);
+    useEffect(() => {
+        const changed = () => setOtherTabChanges((count) => count + 1);
+        window.addEventListener('storage', changed);
+        return () => window.removeEventListener('storage', changed);
+    }, []);
+
     useEffect(() => {
         if (!authStore.isLoggedIn()) {
             cartStore.setTotalQuantity(0);
@@ -47,7 +56,7 @@ function Header() {
             .catch(() => {
                 // 장바구니 조회 실패 시 기존 배지 값을 유지한다.
             });
-    }, [location.pathname]);
+    }, [location.pathname, user?.id]);
 
     function handleLogout() {
         cartStore.setTotalQuantity(0);

@@ -380,6 +380,53 @@ describe.each([LEGACY, COGNITO])('a click on a payment opened for a member who h
         expect(tab.ended).not.toHaveBeenCalled()
     })
 
+    it.each<[Click, string]>([
+        ['pay', STATUS],
+        ['payAgain', RESUME],
+        ['recheck', STATUS],
+        ['cancel', CANCEL],
+    ])('%s answered after the next member signed in shows nothing and ends the page', async (click, path) => {
+        await kind.signIn(ALICE)
+        const tab = page4(authStore.session())
+        const held = deferred<Response>()
+        answer = () => held.promise
+
+        const clicked = tab.clicks[click]()
+        await vi.waitFor(() => expect(apiCalls).toHaveLength(1))
+        await kind.signOut()
+        await kind.signIn(BOB)
+        rememberOpenPayment(BOB_ORDER, BOB.id)
+        expect(tab.ended).not.toHaveBeenCalled()
+        held.resolve(json(202, PROCESSING))
+        await clicked
+
+        expect(apiCalls).toEqual([{ path, token: kind.tokenOf(ALICE) }])
+        expect(tab.view.shown).toEqual([])
+        expect(tab.view.notices).toEqual([])
+        expect(tab.ended).toHaveBeenCalledTimes(1)
+        expect(openPaymentOrderId(BOB.id)).toBe(BOB_ORDER)
+    })
+
+    it('a confirm that returns after the next member signed in ends the page', async () => {
+        await kind.signIn(ALICE)
+        const opened = authStore.session()
+        const view = page()
+        const confirm = deferred<Confirmed>()
+        const ended = vi.fn()
+
+        const paying = actFor(opened, (session) => confirmAndCheck(session, {
+            confirm: () => confirm.promise, checkStatus, show: view.show, notice: view.notice,
+        }), ended)
+        await kind.signOut()
+        await kind.signIn(BOB)
+        confirm.resolve({ error: { type: 'payment_error' } })
+        await paying
+
+        expect(apiCalls).toEqual([])
+        expect(view.notices).toEqual([])
+        expect(ended).toHaveBeenCalledTimes(1)
+    })
+
     it('a confirm handed a session that ended before the click is never made', async () => {
         await kind.signIn(ALICE)
         const opened = authStore.session()
@@ -392,5 +439,67 @@ describe.each([LEGACY, COGNITO])('a click on a payment opened for a member who h
 
         expect(confirm).not.toHaveBeenCalled()
         expect(apiCalls).toEqual([])
+    })
+})
+
+describe.each([LEGACY, COGNITO])('the first look of the payment page, with $name', (kind) => {
+    const RESUME = `/api/user/checkout/${ALICE_ORDER}/resume`
+
+    /** Wired as the page wires it: the first answer, then the checks while it is processing. */
+    function firstLook() {
+        const view = page()
+        const ended = vi.fn()
+        const { sleep, wake } = sleeper()
+        const looked = actFor(authStore.session(), async (asked) => {
+            const first = await viewFrom(() => CheckoutAPI.resume(ALICE_ORDER))
+            view.show(first.kind === 'processing'
+                ? await checkWhileProcessing(checkStatus, asked, () => true, { attempts: 2, intervalMs: 1, sleep })
+                : first, asked)
+        }, ended)
+        return { view, ended, sleep, wake, looked }
+    }
+
+    it.each<[string, AuthUser | undefined]>([
+        ['the next member signed in', BOB],
+        ['nobody signed in', undefined],
+    ])('ends the page instead of loading for ever when the member changed between two checks, %s', async (_, next) => {
+        await kind.signIn(ALICE)
+        const look = firstLook()
+        await vi.waitFor(() => expect(look.sleep).toHaveBeenCalledTimes(1))
+        await kind.signOut()
+        if (next) await kind.signIn(next)
+        look.wake()
+        await look.looked
+
+        expect(apiCalls).toEqual([RESUME, STATUS].map((path) => ({ path, token: kind.tokenOf(ALICE) })))
+        expect(look.view.shown).toEqual([])
+        expect(look.ended).toHaveBeenCalledTimes(1)
+    })
+
+    it('ends the page when the member changed while the first answer was out', async () => {
+        await kind.signIn(ALICE)
+        const held = deferred<Response>()
+        answer = () => held.promise
+        const look = firstLook()
+        await vi.waitFor(() => expect(apiCalls).toHaveLength(1))
+        await kind.signOut()
+        await kind.signIn(BOB)
+        held.resolve(json(200, { outcome: 'PAID', order: { id: ALICE_ORDER } }))
+        await look.looked
+
+        expect(look.view.shown).toEqual([])
+        expect(look.ended).toHaveBeenCalledTimes(1)
+    })
+
+    it('shows the answer and goes on for the member who stays signed in', async () => {
+        await kind.signIn(ALICE)
+        const look = firstLook()
+        await vi.waitFor(() => expect(look.sleep).toHaveBeenCalledTimes(1))
+        look.wake()
+        await look.looked
+
+        expect(apiCalls).toEqual([RESUME, STATUS, STATUS].map((path) => ({ path, token: kind.tokenOf(ALICE) })))
+        expect(look.view.shown).toEqual([{ kind: 'processing' }])
+        expect(look.ended).not.toHaveBeenCalled()
     })
 })

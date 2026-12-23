@@ -65,6 +65,34 @@ describe('the client secret and the card stay out of reach', () => {
     })
 })
 
+describe('a payment page whose sign-in has ended (#192)', () => {
+    const page = () => read('features/checkout/pages/PayjpPaymentPage.tsx')
+
+    it('takes the first look for the session too, and ends unless the page is gone', () => {
+        const look = page().slice(page().indexOf('// First look'), page().indexOf('// The PAY.JP widget'))
+        expect(look).toContain('actFor(session, async () => {')
+        expect(look).toContain('if (active) show(view, session)')
+        expect(look).toContain('if (active) end()')
+    })
+
+    it('drops the payment and says how to go on, not that the page is loading or unavailable', () => {
+        const end = page().slice(page().indexOf('const end = useCallback'), page().indexOf('// PAY.JP returns here'))
+        expect(end).toContain('setView(null)')
+        expect(end).toContain('setEnded(true)')
+        const gate = page().slice(page().indexOf('if (!config || !validOrder || ended) {'), page().indexOf('const settled ='))
+        expect(gate).toContain("t(ended ? 'store.payjp.sessionChanged' : 'store.payjp.unavailable')")
+        expect(gate).toContain('<Link to="/orders">')
+        expect(gate).not.toMatch(/orderId|view\b/)
+    })
+
+    it('shows the member signed in now in the header after another tab changed the sign-in', () => {
+        const header = read('App.tsx').slice(0, read('App.tsx').indexOf('function CognitoSessionWatcher'))
+        expect(header).toContain("window.addEventListener('storage', changed)")
+        expect(header).toContain("window.removeEventListener('storage', changed)")
+        expect(header).toContain('[location.pathname, user?.id]')
+    })
+})
+
 describe('the demo build', () => {
     // payjp_demo_stage=on comes first; a reviewed change of the two literals in ci.yml
     // then switches the store on, and that change starts the store release (#195,

@@ -55,9 +55,13 @@ export default function PayjpPaymentPage({ returned = false }: { returned?: bool
     const formHostRef = useRef<HTMLDivElement | null>(null)
     // The session the payment on screen was opened for. Every click acts for it, never
     // for whoever is signed in at the click; once it has ended the page sends nothing
-    // more, drops the widget and says the page is unavailable (#192).
+    // more, drops the widget and the payment, and says how to go on (#192).
     const openedSessionRef = useRef<AuthSession | null>(null)
     const [ended, setEnded] = useState(false)
+    const end = useCallback(() => {
+        setView(null)
+        setEnded(true)
+    }, [])
 
     // PAY.JP returns here with its own query. It is removed before anything else
     // runs, and this page sends no referrer while it is shown.
@@ -100,18 +104,19 @@ export default function PayjpPaymentPage({ returned = false }: { returned?: bool
         let active = true
         const session = authStore.session()
         const handedOver = returned ? null : handedOffClientSecret(orderId, session?.userId ?? null)
-        const first = handedOver
-            ? Promise.resolve<PaymentView>({ kind: 'pay', clientSecret: handedOver })
-            : viewFrom(() => (returned ? CheckoutAPI.paymentStatus(orderId) : CheckoutAPI.resume(orderId)))
-        first
-            .then((view) => view.kind === 'processing' ? checkWhileProcessing(checkStatus, session, () => active) : view)
-            .then((view) => {
-                if (active) show(view, session)
-            })
+        void actFor(session, async () => {
+            const first: PaymentView = handedOver
+                ? { kind: 'pay', clientSecret: handedOver }
+                : await viewFrom(() => (returned ? CheckoutAPI.paymentStatus(orderId) : CheckoutAPI.resume(orderId)))
+            const view = first.kind === 'processing' ? await checkWhileProcessing(checkStatus, session, () => active) : first
+            if (active) show(view, session)
+        }, () => {
+            if (active) end()
+        })
         return () => {
             active = false
         }
-    }, [config, validOrder, returned, orderId, checkStatus, show])
+    }, [config, validOrder, returned, orderId, checkStatus, show, end])
 
     // The PAY.JP widget, while the flow can be paid with the secret in memory.
     const clientSecret = view?.kind === 'pay' ? view.clientSecret : null
@@ -137,11 +142,6 @@ export default function PayjpPaymentPage({ returned = false }: { returned?: bool
             form?.unmount()
         }
     }, [config, clientSecret, i18n.language])
-
-    function end() {
-        setView(null)
-        setEnded(true)
-    }
 
     async function guarded(action: () => Promise<void>) {
         if (busyRef.current) return
@@ -212,7 +212,7 @@ export default function PayjpPaymentPage({ returned = false }: { returned?: bool
     if (!config || !validOrder || ended) {
         return (
             <main style={pageStyle}>
-                <p role="alert">{t('store.payjp.unavailable')}</p>
+                <p role="alert">{t(ended ? 'store.payjp.sessionChanged' : 'store.payjp.unavailable')}</p>
                 <Link to="/orders">{t('store.order.listTitle')}</Link>
             </main>
         )

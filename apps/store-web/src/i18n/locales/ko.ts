@@ -235,6 +235,7 @@ export const storeKo = {
             unknown: '결제 상태를 확인하지 못했습니다. 통신 상태를 확인한 뒤 다시 확인해 주세요.',
             loadFailed: '결제 입력 양식을 불러오지 못했습니다. 페이지를 새로고침해 주세요.',
             unavailable: '이 결제 화면은 현재 사용할 수 없습니다.',
+            sessionChanged: '로그인 상태가 바뀌어 이 결제 화면을 계속 사용할 수 없습니다. 결제를 계속하려면 주문한 계정으로 로그인한 뒤 주문 내역에서 주문을 열어 주세요.',
             openPaymentTitle: '결제가 완료되지 않은 주문이 있습니다',
             openPaymentDescription: '새 주문을 만들기 전에 그 주문의 결제를 완료하거나 결제를 그만두어 주세요.',
             continuePayment: '결제 계속하기',
