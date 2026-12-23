@@ -2,6 +2,8 @@
 
 <!-- markdownlint-disable MD013 MD060 -->
 
+> **The state migration described below is complete.** The state of this root is in the S3 backend, under the key `bootstrap/terraform.tfstate`; a local `terraform.tfstate` is no longer authoritative. The text below is the plan as it was written before the migration, so read its "not yet" and "next" statements as of that time and do not run the migration again.
+
 This independent root module defines the dedicated S3 bucket that will store EC Portfolio Terraform state. Phase 2A is definition and static validation only: it does not connect credentials, query an AWS account, run a plan, create the bucket, or migrate state.
 
 ## Bootstrap exception

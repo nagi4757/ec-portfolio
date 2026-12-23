@@ -1419,7 +1419,7 @@ Applied on top of the converged P3-c0 state. One defect, found by the rehearsal 
 | any other status, or none | `Failure` | the same |
 | anything after 40 polls or 20 minutes | `Failure` | the same |
 
-The statuses are `RDS_START_PENDING` in `scripts/runtime-asl-build.py` (P3-c8, #213, not applied, adds `upgrading`). Only `available` goes on, the start is still sent once, and nothing is written while the run waits. `NightGate` and `RdsChoice` do not change: a database found in any of these statuses before the start is not waited for. The other four workflows, the documents, `*.tf` and IAM do not change; no new API is called.
+The statuses are `RDS_START_PENDING` in `scripts/runtime-asl-build.py` (P3-c8, #213, added `upgrading`). Only `available` goes on, the start is still sent once, and nothing is written while the run waits. `NightGate` and `RdsChoice` do not change: a database found in any of these statuses before the start is not waited for. The other four workflows, the documents, `*.tf` and IAM do not change; no new API is called.
 
 `scripts/runtime-asl.test.mjs` replays the statuses of 2026-11-15, each status that never ends, the deadline, unexpected statuses, and a disarm, maintenance, approval change, mode change, lost lease or redrive during the wait. `runtime-asl.mutation.mjs` removes each status and each bound in turn.
 
@@ -2489,7 +2489,7 @@ day), the lease, the fences and the orphan bound are unchanged.
 
 ### Safety review (replay, before and after)
 
-- (P3-c8, #205, not applied, resets the count at each of these attestations.) Only a passing refresh resets the count (`ResetHealthFailures`). A failback (`AttestFailback`) and day-open's attestations
+- (Before P3-c8: since then, #205, each of these attestations resets the count.) Only a passing refresh resets the count (`ResetHealthFailures`). A failback (`AttestFailback`) and day-open's attestations
   (its start and the 07:55 `RefreshReadyAttest`) write a Spot `ready#` and leave the count, so a count can outlast a recovery
   until the next passing refresh. It cannot outlast a day: `day-close` sets the group to 0 every night, and each day's Spot is
   a new instance.
@@ -2775,7 +2775,8 @@ no record. An operator's input with `expectedHolder` is accepted by the previous
 
 ## Phase 6C-5c P3-c8: failure counts, a duplicate prepare, a database upgrade and the stops of the On-Demand host (#205, #214, #213, #220, #222)
 
-**Not applied.** After P3-c9 (#208) is applied and converged. Five changes of `day-open` and `od-standby` in one apply,
+**Applied on 2026-12-23 at 13:40 JST** (0 added, 2 changed, 0 destroyed; state serial 80 to 81), after P3-c9 above. The
+convergence plan at 13:42 reported `No changes`. Five changes of `day-open` and `od-standby` in one apply,
 because they change the same two definitions. The plan gate mode is `p3c8` (below).
 
 ### The change (`runtime-asl-build.py`)
@@ -2861,13 +2862,20 @@ hours, with the workflows idle.
 
 ### Plan delta
 
-Expected, not from a real plan:
+The real saved plan of 2026-12-23:
 
 ```
 Plan: 0 to add, 2 to change, 0 to destroy.
 ```
 
 `aws_sfn_state_machine.runtime["day_open"]` and `["od_standby"]`, in place, in `definition` only.
+
+Result (2026-12-23, JST):
+
+| Step | Time | Result |
+|---|---|---|
+| Apply | 13:39:57-13:41:14 | 0 added, 2 changed, 0 destroyed; state serial 81 |
+| Convergence plan | 13:41:33-13:42:46 | `No changes` |
 
 ### Plan gate (`p3c8`)
 
@@ -2936,8 +2944,8 @@ A prepare whose promote-od child is refused by the limit of two promotions in 30
 It ends without an operator when the Spot leaves (origin-guard adopts the running On-Demand host) or at `day-close` (22:00). To
 recover earlier, an operator runs the two executions below. **Each needs its own approval**: a start of `od-standby` by hand is not
 part of the scheduled operation. Confirmed by replay only, not on AWS. The mode item is never edited by hand. The inputs are those of
-P3-c9 and P3-c8. **Until P3-c8 is applied, the stop checks neither the address nor the mode**: with the On-Demand host as the holder
-it stops the serving host (#220).
+P3-c9 and P3-c8. Since P3-c8 the stop checks the address and the mode, so it refuses to stop the On-Demand host while it is the
+holder (#220).
 
 **1. Check, read-only.** Go on only when all of these hold.
 
