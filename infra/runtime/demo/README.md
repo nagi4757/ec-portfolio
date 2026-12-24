@@ -254,6 +254,8 @@ CI の `Release scope` は GitHub の読み取り権限で、各 Environment の
 - Frontend のみの場合は Publish を省略し、必要なテストの成功後に配信の承認を求めます。両方に差分がある場合は Publish の成功が必要です。対象 API の新機能が必要な Frontend は、対応する image SHA を Terraform で反映してから配信を承認します。
 - `demo-backend` の成功記録は Publish ジョブの成功（公開前の確認の完了。image を公開しない no-op を含む）を示し、稼働中の Backend への配信の成功ではありません。実際の image 公開は承認後も既存の desired SHA 比較に従い、稼働中の API は Terraform の `ecs_api_image_sha` の pin で決まります。
 - 既存の Backend 互換性の確認（stale な run の拒否、Flyway migration guard、rollback image の確認）と Environment の手動承認は変更しません。
+- 上の Flyway migration guard は、release の時に migration の差分を見つけて Publish を止めます。これとは別に、PR では `Backend` job の `ci-migration-files.sh` が、main にある migration ファイルの変更・改名・削除を失敗にします（新しいファイルの追加は通ります）。Flyway は適用済みの migration の checksum をコメントも含めて照合するため、コメントを 1 か所変えただけでも、適用済みの DB では API が起動しません。修正は新しい migration で行います。
+- migration、Flyway の設定、またはこの判定自体を変える PR では、続けて `ci-migration-gate.sh` が下の「新しい migration の判定」の 2 つを確認します。結果は run の summary に表示されます。
 
 承認が滞留したときは Actions の CI run と Environment を照合します。以下は読み取り専用です。
 
@@ -264,6 +266,44 @@ gh api "repos/{owner}/{repo}/actions/runs/$RUN_ID/pending_deployments" --jq '.[]
 ```
 
 対象 SHA、承認待ちの Environment、必須 CI の成功、Publish・配信で AWS 認証以降のステップが未実行であることを確認します。対象 run のキャンセルが承認された場合に限り、その run をキャンセルします。終了後にジョブの conclusion、承認待ち 0 件、後続 run の状態を確認します。後続 run の承認は個別に判断します。
+
+#### 新しい migration の判定（PR）
+
+`Backend` job の `Judge new migrations` が、最後に成功した `demo-backend` の deployment の commit（main ではなく、反映済みの版）と比べます。AWS の権限は使いません。**現時点では判定の表示だけで、Publish の Flyway migration guard はこれまでどおりすべての migration で止まります。**
+
+| 確認 | 内容 | 満たさない場合 |
+| --- | --- | --- |
+| `ci-migration-rule.py` | 人の確認なしに反映してよい、追加だけの migration か | `stop` と行番号・理由を表示。Merge はできる |
+| `ci-migration-compat.py` | 反映済みの API が、新しい schema の上でも動くか | job が失敗し、Merge できない |
+
+`automatic` になるのは、反映済みの API に影響せず、かつ**既存の行の内容によって失敗することがない**文だけです。判定できない文はすべて `stop` です。
+
+| `automatic` | `stop` の例 |
+| --- | --- |
+| `CREATE TABLE`（制約と index を含む）、同じファイルで作った table への `ADD` | `DROP`、`RENAME`、`MODIFY`、`CHANGE`、`TRUNCATE`、`INSERT`、`UPDATE`、`DELETE` |
+| 既存 table への `ADD COLUMN`（NULL 可、または定数の default がある） | default のない `NOT NULL`、計算列、関数の default |
+| 同じファイルで追加した列だけを見る `CHECK` | 既存の列を見る `CHECK`、関数を呼ぶ `CHECK` |
+| 同じファイルで追加した NULL の列の `FOREIGN KEY` | 既存の列、default のある列、`CASCADE` の `FOREIGN KEY` |
+| `UNIQUE` でない index | 既存 table への `UNIQUE`（列が新しくても、default が同じ値になり 2 行目で失敗する） |
+| | `V<番号>__<名前>.sql` でないファイル、Flyway の設定・version・Flyway を扱うコードの変更 |
+
+V1〜V18 に当てると `automatic` は V2、V5、V8、V9、V14、V16、V17、V18 の 8 件です。
+
+`ci-migration-compat.py` は rollback 後の状態を再現します。migration は戻さないため、rollback した API は新しい schema の上で動きます。
+
+1. 反映済みの commit の統合テストを、新しい migration を加えて実行します。migration 自体を対象とするテスト（件数を数えるものなど）は `@Tag("migration")` を付けて除きます。
+2. 反映済みの API で会員、商品、注文、返金などを作り、新しい API を起動して migration を適用し、反映済みの API をもう一度起動して、前のデータの表示と新しい注文を確認します。
+3. 適用の前後で `information_schema` と既存の行を比べます。`automatic` なのに既存の列・制約・index・行が変わっていれば、判定の誤りとして失敗します。
+4. migration が変えた table には 2 行以上あることを求めます。足りない場合は失敗し、`Shop.fill` にその table の行を足します。
+
+列の削除や改名は、通常 2 で失敗します。先にその列を使わない版を反映し、次の release で削除します。
+
+ローカルでは Docker と Java 21 で実行できます（2 分前後）。
+
+```bash
+infra/runtime/demo/ci-migration-rule.py <反映済みの commit> HEAD
+MIGRATION=automatic infra/runtime/demo/ci-migration-compat.py <反映済みの commit> HEAD
+```
 
 #### 古い承認待ちの自動キャンセル（#119）
 

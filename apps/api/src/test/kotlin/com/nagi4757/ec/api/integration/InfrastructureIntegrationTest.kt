@@ -122,6 +122,7 @@ class InfrastructureIntegrationTest @Autowired constructor(
     }
 
     @Test
+    @Tag("migration")
     fun `applies Flyway migrations V1 through V18 and initializes existing products`() {
         val appliedVersions = flyway.info().applied()
             .mapNotNull { it.version?.version }
@@ -153,6 +154,7 @@ class InfrastructureIntegrationTest @Autowired constructor(
     }
 
     @Test
+    @Tag("migration")
     fun `migrates legacy unpaid orders on a database that already holds them`() {
         // The whole-history migration test runs against empty tables, so the UPDATE in
         // V11 matches nothing and the CHECK it has to satisfy is never exercised. This
@@ -238,6 +240,7 @@ class InfrastructureIntegrationTest @Autowired constructor(
     }
 
     @Test
+    @Tag("migration")
     fun `V15 keeps every stored password hash and only lets a new row omit one`() {
         val v14Database = MariaDBContainer<Nothing>("mariadb:10.11")
         v14Database.start()
@@ -273,6 +276,7 @@ class InfrastructureIntegrationTest @Autowired constructor(
     }
 
     @Test
+    @Tag("migration")
     fun `upgrades a populated V11 database through V12 and V13`() {
         // The whole-history test migrates empty tables, so V12's constraint swap and
         // V13's uniqueness index never meet rows that could violate them. This stops
@@ -429,6 +433,7 @@ class InfrastructureIntegrationTest @Autowired constructor(
     }
 
     @Test
+    @Tag("migration")
     fun `migrates existing confirmed orders to preparing before adding status constraint`() {
         val legacyDatabase = MariaDBContainer<Nothing>("mariadb:10.11")
         legacyDatabase.start()

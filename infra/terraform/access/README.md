@@ -3666,3 +3666,546 @@ Rollback: detach the policy and remove the Plan document. A Cognito resource
 the Demo root already created then fails closed with an AccessDenied on the
 next Demo plan. Removing it needs its own approved change, because the pool
 keeps deletion protection.
+
+## PAY.JP parameter permissions
+
+The Demo root creates two SSM parameters for PAY.JP test mode, the secret key
+and the webhook token (`infra/terraform/demo/payjp.tf`, `payjp_demo_stage`). This
+change lets the Apply role manage exactly these two and the Plan role read their
+tags. It creates no permission set, no policy and no resource. The other PAY.JP
+settings need no grant: they move to the task definition before the first PAY.JP
+apply.
+
+| Permission set | Change | Where |
+| --- | --- | --- |
+| `ECPortfolioTerraformApply` | one statement in the existing customer managed policy `ECPortfolioTerraformApplyPhase5F2a` | a new version, created by an administrator from the document below; this root does not manage the policy |
+| `ECPortfolioTerraformPlan` | two ARNs in `ReadDemoParameterTags`, in the inline policy | `policy_plan.tf` |
+| `ECPortfolioAccessAdmin` | none: `CustomerManagedPolicyRead` lists the policy already | - |
+
+The Apply inline policy has no room (10,180 of 10,240 non-whitespace
+characters), and a new policy would take the last of the 20 the "Managed
+policies per role" quota allows (19 are attached). `ECPortfolioTerraformApplyPhase5F2a`
+holds the Apply grants of the other runtime parameters already.
+
+### `ECPortfolioTerraformApplyPhase5F2a`
+
+Maintained by hand; this root does not manage it. `scripts/policy-gate.sh
+canonical` of this block as written (placeholder included):
+`fdf02b92849baa7dc14665632001d84d646055457e09c9678692dae915f5a4fb`.
+3 statements, 1,259 of the 6,144 non-whitespace characters a managed policy
+allows.
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "ManageDemoApiLifecyclePolicy",
+      "Effect": "Allow",
+      "Action": [
+        "ecr:GetLifecyclePolicy",
+        "ecr:PutLifecyclePolicy",
+        "ecr:DeleteLifecyclePolicy"
+      ],
+      "Resource": "arn:aws:ecr:ap-northeast-1:<ACCOUNT_ID>:repository/ec-portfolio-demo-api"
+    },
+    {
+      "Sid": "ManagePhase5F2aRuntimeParameters",
+      "Effect": "Allow",
+      "Action": [
+        "ssm:PutParameter",
+        "ssm:GetParameter",
+        "ssm:ListTagsForResource",
+        "ssm:AddTagsToResource",
+        "ssm:RemoveTagsFromResource"
+      ],
+      "Resource": [
+        "arn:aws:ssm:ap-northeast-1:<ACCOUNT_ID>:parameter/ec-portfolio/demo/runtime/db-host",
+        "arn:aws:ssm:ap-northeast-1:<ACCOUNT_ID>:parameter/ec-portfolio/demo/runtime/db-port",
+        "arn:aws:ssm:ap-northeast-1:<ACCOUNT_ID>:parameter/ec-portfolio/demo/runtime/db-name",
+        "arn:aws:ssm:ap-northeast-1:<ACCOUNT_ID>:parameter/ec-portfolio/demo/runtime/db-username",
+        "arn:aws:ssm:ap-northeast-1:<ACCOUNT_ID>:parameter/ec-portfolio/demo/runtime/cors-allowed-origins"
+      ]
+    },
+    {
+      "Sid": "ManagePayjpDemoParameters",
+      "Effect": "Allow",
+      "Action": [
+        "ssm:PutParameter",
+        "ssm:GetParameter",
+        "ssm:AddTagsToResource",
+        "ssm:ListTagsForResource"
+      ],
+      "Resource": [
+        "arn:aws:ssm:ap-northeast-1:<ACCOUNT_ID>:parameter/ec-portfolio/demo/payjp/secret-key",
+        "arn:aws:ssm:ap-northeast-1:<ACCOUNT_ID>:parameter/ec-portfolio/demo/payjp/webhook-token"
+      ]
+    }
+  ]
+}
+```
+
+- **Unchanged.** `ManageDemoApiLifecyclePolicy` and
+  `ManagePhase5F2aRuntimeParameters` are the whole previous version. The
+  canonical SHA-256 of these two alone is
+  `2d14ee38270bba4f27292f17cffbdb773346e9b8c4429881c0c4eeda50465a59`.
+- **Exact ARNs.** Each of the two parameters by its own ARN, no wildcard.
+- **No delete.** No step up to stage `on` and back to `parameters` deletes a
+  parameter. `parameters -> off` deletes both secrets and is an administrator's
+  separate operation.
+- **New values.** `ssm:PutParameter` also covers a new secret key or webhook
+  token (see "A new secret key or webhook token" in the Demo README).
+- **Not granted.** `ssm:RemoveTagsFromResource`, `ssm:DeleteParameters`,
+  `ssm:GetParametersByPath` and KMS: the SecureStrings use the AWS-managed
+  `alias/aws/ssm` key, as the existing ones do.
+
+`scripts/payjp-policy.test.sh` reads the document from this file, on every pull
+request: the pinned digests, the two unchanged statements, the exact ARNs, that
+nothing may be deleted, the same two names in `policy_plan.tf` and in the Demo root's
+plan gate, and mutants the check must reject.
+
+### Plan read (`ReadDemoParameterTags`)
+
+Every refresh reads the tags of a parameter once it exists
+(`ssm:ListTagsForResource`). The Plan role's other reads of these names are
+granted already. Rendered offline with the provider, the Plan inline policy
+keeps its 47 statements and grows from 9,516 to 9,693 of the 10,240
+non-whitespace characters. Every other statement renders unchanged.
+
+### Order after merge
+
+Before stage `parameters` of the Demo root. Each step is approved separately;
+any AccessDenied or difference is a STOP, and nothing is retried.
+
+1. Discovery: Plan carries 7 and Apply 19 customer managed policy references,
+   and the baseline equals the previous one. The policy is attached to
+   `ECPortfolioTerraformApply`, has fewer than five versions (with five the
+   change STOPs, and none is deleted to make room), and the canonical SHA-256
+   of its default version, with `<ACCOUNT_ID>` put back, is the one of the two
+   unchanged statements above.
+2. An administrator renders the document above from merged `main`, checks its
+   canonical SHA-256 against the recorded one, fills `<ACCOUNT_ID>` and creates
+   it as a new version with `--set-as-default`. The previous version is kept.
+   The policy stays attached under the same name, so no permission set
+   reference changes.
+3. Read back: the new version is the default with the recorded SHA-256, and the
+   previous one is still present with its own. Discovery: 19 / 7 again, and the
+   export differs only in this policy's row.
+4. Policy simulation (`aws iam simulate-principal-policy`, read only, by the
+   administrator), so that no parameter is needed: the four actions of
+   `ManagePayjpDemoParameters` on the two ARNs are `allowed`;
+   `ssm:DeleteParameter` on `payjp/secret-key`, `payjp/webhook-token` and
+   `app/auth-jwt-secret` is `implicitDeny`.
+5. This root: a plan that changes only
+   `aws_ssoadmin_permission_set_inline_policy.plan` (0 / 1 / 0). Then apply,
+   convergence and a discovery.
+
+### Rollback
+
+- **Before stage `parameters`.** The administrator makes the previous version
+  the default again (`iam:SetDefaultPolicyVersion`) and deletes nothing; the
+  Plan read is reverted by a pull request.
+- **After it.** Not first: without these grants the refresh of every Demo plan
+  stops with an AccessDenied. The Demo root goes back to stage `off`, which an
+  administrator does, and converges; then the grants go.
+
+## Standby bundle, API storage and API release permissions
+
+> **Not applied.** The statements below are the reviewed source. Until an
+> administrator has created the two versions, the documents of the two policies
+> above are what is live. The pull request that records the application merges
+> the statements into those documents.
+
+The Demo root is about to create three groups of resources, each in a pull
+request of its own that is merged right before its apply:
+
+- what releases the API without Terraform: the `api-release` workflow and its
+  role, the GitHub role that only publishes images, and a task definition family
+  of its own for the template of the API task (`api_release.tf`);
+
+- one parameter, `runtime/origin-bundle`, which names the approved runtime bundle
+  for the On-Demand standby (#187);
+- what the API itself calls on AWS: the cart table (#230), the receipt bucket
+  (#229) and the role both hosts give the API.
+
+This change lets the Apply role create and change exactly these, and the Plan role
+read them. It comes first and alone, because it changes no Demo plan and one
+administrator session can then cover all three. It creates no permission set and no
+policy, and this root's Terraform does not change.
+
+| Permission set | Change |
+| --- | --- |
+| `ECPortfolioTerraformApply` | ten statements more in `ECPortfolioTerraformApplyEcsApplication` |
+| `ECPortfolioTerraformPlan` | eight statements more in `ECPortfolioTerraformPlanRuntimeOrchestration` |
+| `ECPortfolioAccessAdmin` | none: `CustomerManagedPolicyRead` lists both already |
+
+Neither inline policy has room (Apply 10,180 and Plan 9,693 of 10,240
+non-whitespace characters), and Apply has 19 of the 20 managed policies the quota
+allows. Both changes go through one new version each.
+
+### Standby and storage: Apply statements
+
+Added to the end of `ECPortfolioTerraformApplyEcsApplication`, whose statements
+stay as they are.
+
+```json
+[
+  {
+    "Sid": "ManageExactCartTable",
+    "Effect": "Allow",
+    "Action": [
+      "dynamodb:CreateTable",
+      "dynamodb:DescribeTable",
+      "dynamodb:UpdateTable",
+      "dynamodb:DescribeTimeToLive",
+      "dynamodb:UpdateTimeToLive",
+      "dynamodb:DescribeContinuousBackups",
+      "dynamodb:TagResource",
+      "dynamodb:UntagResource",
+      "dynamodb:ListTagsOfResource"
+    ],
+    "Resource": "arn:aws:dynamodb:ap-northeast-1:<ACCOUNT_ID>:table/ec-portfolio-demo-cart"
+  },
+  {
+    "Sid": "ManageExactReceiptBucket",
+    "Effect": "Allow",
+    "Action": [
+      "s3:CreateBucket",
+      "s3:TagResource",
+      "s3:PutBucketTagging",
+      "s3:PutBucketPolicy",
+      "s3:PutEncryptionConfiguration",
+      "s3:PutLifecycleConfiguration",
+      "s3:PutBucketPublicAccessBlock",
+      "s3:PutBucketOwnershipControls",
+      "s3:GetAccelerateConfiguration",
+      "s3:GetBucketAcl",
+      "s3:GetBucketCORS",
+      "s3:GetBucketLogging",
+      "s3:GetBucketObjectLockConfiguration",
+      "s3:GetBucketOwnershipControls",
+      "s3:GetBucketPolicy",
+      "s3:GetBucketPublicAccessBlock",
+      "s3:GetBucketRequestPayment",
+      "s3:GetBucketTagging",
+      "s3:GetBucketVersioning",
+      "s3:GetBucketWebsite",
+      "s3:GetEncryptionConfiguration",
+      "s3:GetLifecycleConfiguration",
+      "s3:GetReplicationConfiguration",
+      "s3:ListBucket"
+    ],
+    "Resource": "arn:aws:s3:::ec-portfolio-demo-receipts-e404b47e"
+  },
+  {
+    "Sid": "ManageExactApiTaskRole",
+    "Effect": "Allow",
+    "Action": [
+      "iam:CreateRole",
+      "iam:GetRole",
+      "iam:UpdateRoleDescription",
+      "iam:UpdateAssumeRolePolicy",
+      "iam:TagRole",
+      "iam:UntagRole",
+      "iam:ListRolePolicies",
+      "iam:ListAttachedRolePolicies",
+      "iam:PutRolePolicy",
+      "iam:GetRolePolicy"
+    ],
+    "Resource": "arn:aws:iam::<ACCOUNT_ID>:role/ec-portfolio-demo-api-task"
+  },
+  {
+    "Sid": "PassApiTaskRoleToEcsTasks",
+    "Effect": "Allow",
+    "Action": [
+      "iam:PassRole"
+    ],
+    "Resource": "arn:aws:iam::<ACCOUNT_ID>:role/ec-portfolio-demo-api-task",
+    "Condition": {
+      "StringEquals": {
+        "iam:PassedToService": "ecs-tasks.amazonaws.com"
+      }
+    }
+  },
+  {
+    "Sid": "ManageStandbyRuntimeParameters",
+    "Effect": "Allow",
+    "Action": [
+      "ssm:PutParameter",
+      "ssm:GetParameter",
+      "ssm:AddTagsToResource",
+      "ssm:ListTagsForResource"
+    ],
+    "Resource": "arn:aws:ssm:ap-northeast-1:<ACCOUNT_ID>:parameter/ec-portfolio/demo/runtime/origin-bundle"
+  },
+  {
+    "Sid": "ManageExactApiReleaseWorkflow",
+    "Effect": "Allow",
+    "Action": [
+      "states:CreateStateMachine",
+      "states:DescribeStateMachine",
+      "states:UpdateStateMachine",
+      "states:ListStateMachineVersions",
+      "states:TagResource",
+      "states:UntagResource",
+      "states:ListTagsForResource"
+    ],
+    "Resource": "arn:aws:states:ap-northeast-1:<ACCOUNT_ID>:stateMachine:ec-portfolio-demo-api-release"
+  },
+  {
+    "Sid": "ManageExactApiReleaseRoles",
+    "Effect": "Allow",
+    "Action": [
+      "iam:CreateRole",
+      "iam:GetRole",
+      "iam:UpdateRoleDescription",
+      "iam:UpdateAssumeRolePolicy",
+      "iam:TagRole",
+      "iam:UntagRole",
+      "iam:ListRolePolicies",
+      "iam:ListAttachedRolePolicies",
+      "iam:PutRolePolicy",
+      "iam:GetRolePolicy"
+    ],
+    "Resource": [
+      "arn:aws:iam::<ACCOUNT_ID>:role/ec-portfolio-demo-runtime-api-release",
+      "arn:aws:iam::<ACCOUNT_ID>:role/ec-portfolio-demo-github-api-publish"
+    ]
+  },
+  {
+    "Sid": "PassApiReleaseRoleToStepFunctions",
+    "Effect": "Allow",
+    "Action": [
+      "iam:PassRole"
+    ],
+    "Resource": "arn:aws:iam::<ACCOUNT_ID>:role/ec-portfolio-demo-runtime-api-release",
+    "Condition": {
+      "StringEquals": {
+        "iam:PassedToService": "states.amazonaws.com"
+      }
+    }
+  },
+  {
+    "Sid": "ManageApiTemplateTaskDefinitionFamily",
+    "Effect": "Allow",
+    "Action": [
+      "ecs:RegisterTaskDefinition",
+      "ecs:TagResource",
+      "ecs:UntagResource"
+    ],
+    "Resource": "arn:aws:ecs:ap-northeast-1:<ACCOUNT_ID>:task-definition/ec-portfolio-demo-api-template:*"
+  },
+  {
+    "Sid": "DenyApiReleaseRedrive",
+    "Effect": "Deny",
+    "Action": "states:RedriveExecution",
+    "Resource": "arn:aws:states:ap-northeast-1:<ACCOUNT_ID>:execution:ec-portfolio-demo-api-release:*"
+  }
+]
+```
+
+- **No delete.** Not the table (members' carts), the bucket, the role or a
+  parameter. Turning a feature off changes one value and deletes nothing. A
+  resource Terraform left tainted, after a create that failed half-way, is
+  removed by an administrator.
+- **No item, no object.** The Apply role reads and writes no cart and no receipt.
+- **`iam:PassRole`.** Only the API's role, only to ECS tasks. The On-Demand host
+  takes the same role through its trust policy, which passes nothing. The role of
+  `api-release` goes to Step Functions alone.
+- **No release.** The Apply role creates the workflow and cannot start it: only
+  the GitHub release role of the Demo root can. Redrive is denied, as for the
+  other workflows: a redrive resumes a run at the state that failed, past its
+  checks.
+- **Granted already.** `states:ValidateStateMachineDefinition`,
+  `ecs:DescribeTaskDefinition` and `ecs:DeregisterTaskDefinition`, which have no
+  resource level; the update of `origin-guard` and of the failure rule; and
+  `iam:PassRole` of the task execution role. `iam:PutRolePolicy` on
+  `ec-portfolio-demo-github-backend-deploy` is in
+  `ECPortfolioTerraformApplyPhase5F1`, whose document is not in this file: an
+  apply of 2026-12-07 used it, and step 4 below reads it again.
+- **Kept.** The task definition family `ec-portfolio-demo-api`. Terraform stops
+  registering revisions of it with the same apply; a later change removes the
+  grant.
+
+### Standby and storage: Plan statements
+
+Added to `ECPortfolioTerraformPlanRuntimeOrchestration`, before its last
+statement, the redrive denial. Every refresh makes these reads once the resources
+exist.
+
+```json
+[
+  {
+    "Sid": "ReadExactCartTable",
+    "Effect": "Allow",
+    "Action": [
+      "dynamodb:DescribeTable",
+      "dynamodb:DescribeContinuousBackups",
+      "dynamodb:DescribeTimeToLive",
+      "dynamodb:ListTagsOfResource"
+    ],
+    "Resource": "arn:aws:dynamodb:ap-northeast-1:<ACCOUNT_ID>:table/ec-portfolio-demo-cart"
+  },
+  {
+    "Sid": "ReadExactReceiptBucket",
+    "Effect": "Allow",
+    "Action": [
+      "s3:GetAccelerateConfiguration",
+      "s3:GetBucketAcl",
+      "s3:GetBucketCORS",
+      "s3:GetBucketLogging",
+      "s3:GetBucketObjectLockConfiguration",
+      "s3:GetBucketOwnershipControls",
+      "s3:GetBucketPolicy",
+      "s3:GetBucketPublicAccessBlock",
+      "s3:GetBucketRequestPayment",
+      "s3:GetBucketTagging",
+      "s3:GetBucketVersioning",
+      "s3:GetBucketWebsite",
+      "s3:GetEncryptionConfiguration",
+      "s3:GetLifecycleConfiguration",
+      "s3:GetReplicationConfiguration",
+      "s3:ListBucket"
+    ],
+    "Resource": "arn:aws:s3:::ec-portfolio-demo-receipts-e404b47e"
+  },
+  {
+    "Sid": "ReadExactApiTaskRolePolicies",
+    "Effect": "Allow",
+    "Action": [
+      "iam:ListRolePolicies",
+      "iam:ListAttachedRolePolicies"
+    ],
+    "Resource": "arn:aws:iam::<ACCOUNT_ID>:role/ec-portfolio-demo-api-task"
+  },
+  {
+    "Sid": "ReadStandbyRuntimeParameterTags",
+    "Effect": "Allow",
+    "Action": [
+      "ssm:ListTagsForResource"
+    ],
+    "Resource": "arn:aws:ssm:ap-northeast-1:<ACCOUNT_ID>:parameter/ec-portfolio/demo/runtime/origin-bundle"
+  },
+  {
+    "Sid": "ReadExactApiReleaseWorkflow",
+    "Effect": "Allow",
+    "Action": [
+      "states:DescribeStateMachine",
+      "states:ListStateMachineVersions",
+      "states:ListTagsForResource",
+      "states:ListExecutions"
+    ],
+    "Resource": "arn:aws:states:ap-northeast-1:<ACCOUNT_ID>:stateMachine:ec-portfolio-demo-api-release"
+  },
+  {
+    "Sid": "ReadExactApiReleaseExecutions",
+    "Effect": "Allow",
+    "Action": [
+      "states:DescribeExecution",
+      "states:GetExecutionHistory"
+    ],
+    "Resource": "arn:aws:states:ap-northeast-1:<ACCOUNT_ID>:execution:ec-portfolio-demo-api-release:*"
+  },
+  {
+    "Sid": "ReadExactApiReleaseRolePolicies",
+    "Effect": "Allow",
+    "Action": [
+      "iam:ListRolePolicies",
+      "iam:ListAttachedRolePolicies"
+    ],
+    "Resource": [
+      "arn:aws:iam::<ACCOUNT_ID>:role/ec-portfolio-demo-runtime-api-release",
+      "arn:aws:iam::<ACCOUNT_ID>:role/ec-portfolio-demo-github-api-publish"
+    ]
+  },
+  {
+    "Sid": "DenyApiReleaseRedrive",
+    "Effect": "Deny",
+    "Action": "states:RedriveExecution",
+    "Resource": "arn:aws:states:ap-northeast-1:<ACCOUNT_ID>:execution:ec-portfolio-demo-api-release:*"
+  }
+]
+```
+
+- **Granted already.** The value of the parameter (`parameter/ec-portfolio/demo/*`),
+  `iam:GetRole`, `iam:GetRolePolicy`, `ecs:DescribeTaskDefinition` and
+  `states:ValidateStateMachineDefinition`.
+- **Executions of `api-release`.** Read to see what a release did. Its input is
+  two image SHAs and a flag; its history has the task definition, where a secret
+  is the name of a parameter.
+- **Not granted.** `dynamodb:GetItem`, `Query` and `Scan` on the carts, and
+  `s3:GetObject`. `s3:ListBucket`, which the provider needs for `HeadBucket`, does
+  list the names of the receipts.
+
+### Standby and storage: digests
+
+`scripts/standby-storage-policy.test.sh render <apply|plan>` prints the whole new
+document from this file, placeholder included.
+
+| Policy | New version, canonical SHA-256 | Version it replaces |
+| --- | --- | --- |
+| `ECPortfolioTerraformApplyEcsApplication` | `3d33b947be803cff4a91f183437db10625957ce01a690bcb44835dca18417a6e` | `b2089da66621d1693e6a4ea7b53d4fb2181e98f1ab15abc5811ee432edc056ce` |
+| `ECPortfolioTerraformPlanRuntimeOrchestration` | `223b902fd1fa6a309a9b97c9fea6bfbf8c3f0447b278d4e9b34735058f126b86` | `ecfe0636ed2f142841321d75d011bc47568a2e77302e7c55d7864335f0ec5be0` |
+
+The new Plan version also brings the statement of #125
+(`states:DescribeStateMachineForExecution`), which the document above has and IAM
+does not yet.
+
+The same test pins both digests, checks the exact actions and ARNs, and rejects a
+set of mutants. From the pull request that adds the resources on, it also compares
+the names with the Demo root.
+
+### One administrator session
+
+It covers this section (#187, #229, #230 and the API release), the
+[PAY.JP parameters](#payjp-parameter-permissions) (#216) and the
+[execution definition read](#adding-the-execution-definition-read-to-the-plan-policy)
+(#125). Nothing on the Demo changes and no host has to run, so it can be done on
+any day; not while a Demo plan or apply is running.
+
+| Policy | Version it may replace | New version | For |
+| --- | --- | --- | --- |
+| `ECPortfolioTerraformApplyPhase5F2a` | `2d14ee38…` | `fdf02b92…` | #216 |
+| `ECPortfolioTerraformApplyEcsApplication` | `b2089da6…` | `3d33b947…` | #187, #229, #230, API release |
+| `ECPortfolioTerraformPlanRuntimeOrchestration` | `0cddfdab…`, or `ecfe0636…` if #125 was applied alone | `223b902f…` | #125, #187, #229, #230, API release |
+
+Each step is approved separately; any AccessDenied or difference is a STOP, and
+nothing is retried.
+
+1. Discovery: Plan carries 7 and Apply 19 customer managed policy references, and
+   the baseline equals the previous one. Each of the three policies is attached to
+   one role and has fewer than five versions (with five the change STOPs, and none
+   is deleted to make room). The canonical SHA-256 of its default version, with
+   `<ACCOUNT_ID>` put back, is one it may replace.
+2. An administrator renders the three documents from merged `main`, checks the
+   digests, fills `<ACCOUNT_ID>` and creates each as a new version with
+   `--set-as-default`. All three are checked before the first is created. The
+   previous versions are kept, and no reference changes. After a failure the
+   versions already created stay: each only adds grants nothing uses yet.
+3. Read back: each new version is the default with its digest, and the version it
+   replaced is still there. Discovery: 19 / 7 again, and the export differs only
+   in these three rows.
+4. Policy simulation (`aws iam simulate-principal-policy`, read only, by the
+   administrator), so that no resource is needed. `allowed`: the actions above on
+   their ARNs, and those of the PAY.JP section on theirs. `implicitDeny`:
+   `ssm:DeleteParameter` on `runtime/origin-bundle` and `payjp/secret-key`,
+   `ssm:PutParameter` on `runtime/not-listed`, `dynamodb:DeleteTable`,
+   `s3:DeleteBucket` and `iam:DeleteRole` on the three new resources,
+   `iam:PassRole` of the API's role to `ec2.amazonaws.com`,
+   `states:StartExecution` and `states:DeleteStateMachine` on `api-release`, and
+   `iam:PassRole` of its role to `ec2.amazonaws.com`. `explicitDeny`:
+   `states:RedriveExecution` on an execution of `api-release`. Also `allowed`
+   before the Demo apply: `iam:PutRolePolicy` and `iam:GetRolePolicy` on
+   `ec-portfolio-demo-github-backend-deploy` for the Apply role; anything else is
+   a STOP, because the apply adds one policy there.
+5. This root: the plan of the PAY.JP section, which changes only
+   `aws_ssoadmin_permission_set_inline_policy.plan` (0 / 1 / 0), its apply and the
+   convergence. The simulation of its two ARNs for the Plan role comes after it.
+
+### Standby and storage: rollback
+
+- **Before the Demo applies.** The administrator makes the previous version of a
+  policy the default again (`iam:SetDefaultPolicyVersion`) and deletes nothing.
+  For the Plan policy that is the one with the statement of #125, if it exists.
+- **After one of them.** Not at all while the resources are in the Demo root:
+  without these grants the refresh of every Demo plan stops with an AccessDenied.
