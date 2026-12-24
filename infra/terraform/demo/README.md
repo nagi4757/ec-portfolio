@@ -723,7 +723,7 @@ The DAEMON service is what the bootstrap's post phase relies on: every host that
 | Container | Image | User | Listens on | Notes |
 | --- | --- | --- | --- | --- |
 | `valkey` | `valkey/valkey@sha256:16625369f78a3844287f298799bebb7f4e59d0f7f40e789779d60e890f3d4399` (the `8.1.9-alpine` linux/amd64 manifest) | `999:1000` | `127.0.0.1:6379` only | `--bind 127.0.0.1 --protected-mode yes --save '' --appendonly no`; health check `valkey-cli -h 127.0.0.1 -p 6379 ping` |
-| `api` | `<ecr repository>:151f8751a909eb586dc19925a78afb687f1f6774` | `10001:10001` | `127.0.0.1:8080` only | starts after `valkey` is `HEALTHY`; `SERVER_ADDRESS=127.0.0.1`, `JAVA_TOOL_OPTIONS=-Djava.net.preferIPv4Stack=true`, `REDIS_HOST=127.0.0.1` |
+| `api` | `<ecr repository>:05d5f4de42e5ea273fc986874e5c486d42c48ddb` | `10001:10001` | `127.0.0.1:8080` only | starts after `valkey` is `HEALTHY`; `SERVER_ADDRESS=127.0.0.1`, `JAVA_TOOL_OPTIONS=-Djava.net.preferIPv4Stack=true`, `REDIS_HOST=127.0.0.1` |
 
 - Both containers are essential, unprivileged, run with `no-new-privileges`, and log to the log group with the `awslogs` driver through the execution role (`ECS_ENABLE_AWSLOGS_EXECUTIONROLE_OVERRIDE=true`, Phase 6C-4b).
 - The Valkey user comes from the image itself: its `/etc/passwd` reads `valkey:x:999:1000` (linux/amd64 manifest `sha256:16625369f78a3844287f298799bebb7f4e59d0f7f40e789779d60e890f3d4399`). The task definition pins that digest rather than the tag, because a tag is only resolved when the first task starts, which with the group at desired 0 is long after the apply. Neither user is 0, so the IMDS guard rejects both.
@@ -3001,6 +3001,10 @@ Plan: 2 to add, 2 to change, 2 to destroy.
 `aws_ecs_task_definition.api` and `aws_ecs_task_definition.measurement[0]` are replaced (`container_definitions`: the `api` container's image tag alone), and `aws_ecs_service.api` and `aws_ecs_service.measurement[0]` are updated in place (`task_definition` alone). A first real plan with any other shape is a STOP, not a reason to widen the gate.
 
 The order the apply replaces a task definition in is **not** part of the contract. The 2026-12-07 plan said `["delete","create"]` for both task definitions; that apply created the new revisions and updated the services without deleting either old one, and a failed step left a deposed `measurement` object that only a separate recovery plan removed. That recovery order is not taken as the order of a normal release. The post-check reads every revision of both families instead (below).
+
+### Release of #193 (migrations V14–V18)
+
+**Merged, not applied.** `ecs_api_image_sha` pins `05d5f4de42e5ea273fc986874e5c486d42c48ddb`, the merge commit of #193, which the Publish job pushed and recorded as `pending-migration-image-sha`: its migrations V14–V18 differ from those of the running `151f8751a909eb586dc19925a78afb687f1f6774` (V1–V13). Until the apply, both task definitions in AWS and the On-Demand host keep running `151f8751`. V14–V18 only add tables, columns, constraints and indexes and make one column nullable. In a local check (not on the Demo) `151f8751` starts and takes an order on that schema, with V18 complete and with the release stopped after each of its statements. The release is applied with its own approvals: a manual RDS snapshot before the merge of #193, `api-release`, the apply and `api-converged`, the next day-open (the Spot task runs V14–V18), od-standby (the On-Demand host and `last-known-good-image-sha`), the next Publish (the marker cleared) and `api-settle`.
 
 ### Gate modes
 
