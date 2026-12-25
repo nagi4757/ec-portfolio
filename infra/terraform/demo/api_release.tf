@@ -1,11 +1,11 @@
-# Releasing an API image: the CI job builds it, a person approves it once, and
-# the api-release workflow puts it on the serving Spot host. No pull request and
+# Releasing an API image: a merge to main builds it, and the api-release
+# workflow puts it on the serving Spot host. No pull request and
 # no Terraform apply moves the image.
 #
 #   - Terraform owns every setting of the task and none of its image. The
 #     template below (ecs_application.tf: ecs_api_container_definitions) is never
 #     run: its tag names no image. A release registers the template with the
-#     approved image alone set, in the family the service runs, and updates the
+#     released image alone set, in the family the service runs, and updates the
 #     service. A release changes the image or the settings, never both: settings
 #     that changed here are released first, with the image that already runs;
 #   - the workflow holds the runtime lease from its first read to its last write,
@@ -236,7 +236,7 @@ resource "aws_iam_role_policy" "github_api_publish" {
   })
 }
 
-# The release half: the existing role of the approved demo-backend job may start
+# The release half: the existing role of the demo-backend job may start
 # this one workflow and read how its own executions end. The older grants of the
 # role (github_actions_backend_deploy.tf) go when the older jobs do.
 resource "aws_iam_role_policy" "github_backend_release" {

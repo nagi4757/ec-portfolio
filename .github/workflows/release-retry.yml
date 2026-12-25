@@ -1,0 +1,41 @@
+name: Release what had to wait
+
+# A push to main outside of the service hours, while On-Demand is serving or in
+# maintenance is not released: the release workflow answers NOT_NOW and changes
+# nothing. This runs the failed release job of the newest commit of main again,
+# in the service hours of a weekday. Any other failure waits for a person. It
+# has no AWS credentials and starts no server.
+on:
+  schedule:
+    # 08:23, 10:23, 13:23 and 17:23 JST, Monday to Friday. GitHub may start a
+    # schedule late; the release workflow checks the hours itself (until 21:30).
+    - cron: "23 23 * * 0-4"
+    - cron: "23 1,4,8 * * 1-5"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: release-retry
+  cancel-in-progress: false
+
+jobs:
+  retry:
+    name: Retry a release that had to wait
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      checks: read
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Run the release again when it only had to wait
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: infra/runtime/demo/ci-release-retry.py

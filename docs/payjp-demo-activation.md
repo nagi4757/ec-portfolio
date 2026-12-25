@@ -63,8 +63,9 @@ All must hold before step 1 of section 5. Any one missing is a stop.
   state the applied stage: a plan left at the default `off` deletes what the
   stage created.
 - No secret enters the Terraform state, a plan or a log (section 2).
-- The night and weekend stop, the Spot / On-Demand failover and the existing
-  deploy approvals (`demo-backend`, `demo-frontend`) are unchanged.
+- The night and weekend stop and the Spot / On-Demand failover are unchanged. A
+  merge to `main` deploys by itself (since 2026-12-25), so the order of the
+  merges is what keeps the Store behind the API (step 7 of section 5).
 - An approval for each Terraform plan and apply, the SSM values, the PAY.JP
   dashboard and the first run, given one at a time.
 
@@ -296,7 +297,7 @@ Each numbered step is approved and checked on its own.
       `environment`. Expected: 1 to add, 0 to change, 1 to destroy (the template
       is replaced). Stop on anything else, a change of the service included.
       Nothing a customer sees changes yet.
-   2. A settings release: the approval of `demo-backend` for the same image. The
+   2. A settings release (`Run workflow`, `settings`) of the same image. The
       workflow registers a revision from the template, puts it on the service and
       checks it. The API is away for one to two minutes. `RELEASED` is the only
       result to go on with; after `ROLLED_BACK` the Demo is on the mock again, on
@@ -305,8 +306,8 @@ Each numbered step is approved and checked on its own.
    The settings go live with this release, not with the store's change: a change
    of the store releases no API (step 7), and `api-release` refuses new code
    while settings wait.
-7. Store build with the two public `VITE_*` values, through the existing
-   frontend workflow and its `demo-frontend` approval. Only after `RELEASED`: a
+7. Store build with the two public `VITE_*` values. **Merge that pull request only
+   after `RELEASED`**: the merge deploys the Store, no approval follows, and a
    store on PAY.JP before the API is refused at every checkout (#195). The change
    touches nothing the API image is built from, so there is no API release and no
    interruption.

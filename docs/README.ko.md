@@ -80,7 +80,7 @@ Admin 화면은 헤더의 계정 표시를 마스킹했습니다. ID 4는 판매
 - **ECS on EC2 Spot과 Valkey sidecar** — Spot host 위의 ECS service에서 Spring Boot와 Valkey를 하나의 task로 실행하고, ALB·NAT Gateway 없이 origin을 구성
 - **On-Demand cold standby와 자동 failover / failback** — Spot을 확보할 수 없거나 중단되면 정지 중인 On-Demand host를 자동으로 기동하고, Elastic IP를 옮겨 origin을 전환. 정상 Spot이 돌아오면 Spot으로 복귀
 - **Step Functions와 DynamoDB에 의한 운영 자동화** — 기동·감시·전환·정지를 5개의 state machine으로 구현. DynamoDB lease(token·기한·fencing 조건부 쓰기)로 runtime을 변경할 수 있는 workflow를 항상 하나로 제한
-- **승인 1회의 Backend release** — main에 Merge하면 CI가 image를 저장하고, 승인을 받아 Step Functions가 task를 교체하며, 확인에 실패하면 이전 image로 자동으로 되돌림. plan gate의 mutation test를 8 shard로 나눠 병렬화해 전체 mutant를 실행하는 CI를 260.1분에서 7.9~9.9분으로 단축(약 96~97%, 2026-12-07에 mutant 397개로 실측)
+- **Merge만으로 진행되는 release** — main에 Merge하면 CI가 image를 저장하고, Step Functions가 task를 교체하며, 확인에 실패하면 이전 image로 자동으로 되돌림. 화면 배포까지 하나의 run에서 진행. plan gate의 mutation test를 8 shard로 나눠 병렬화해 전체 mutant를 실행하는 CI를 260.1분에서 7.9~9.9분으로 단축(약 96~97%, 2026-12-07에 mutant 397개로 실측)
 
 ## 시스템 아키텍처
 
@@ -194,12 +194,12 @@ EventBridge Scheduler와 EventBridge가 5개의 Step Functions workflow를 기�
 
 ![CI/CD와 릴리스](diagrams/cicd.ko.svg)
 
-- **Backend 자동 release** — main에 Merge하면 테스트, image 저장, 반영까지 하나의 run에서 진행됩니다. 사람의 조작은 승인 1회이며, API에 변경이 없으면 승인도 요청하지 않습니다. 반영은 Step Functions의 `api-release`가 합니다. task를 교체하고 origin을 거쳐 확인하며, 실패하면 이전 revision으로 자동으로 되돌립니다. 평일 08:05~21:30에 Spot host가 가동 중일 때만 실행하고, 그 밖의 시각에 승인하면 아무것도 바꾸지 않습니다. 교체하는 동안 API는 약 1~2분 멈출 것으로 예상합니다(추정, 미계측).
+- **Backend 자동 release** — main에 Merge하면 테스트, image 저장, 반영까지 하나의 run에서 진행됩니다. 사람의 조작은 main에 Merge하는 것뿐입니다. API에 변경이 없으면 반영하지 않습니다. 반영은 Step Functions의 `api-release`가 합니다. task를 교체하고 origin을 거쳐 확인하며, 실패하면 이전 revision으로 자동으로 되돌립니다. 평일 08:05~21:30에 Spot host가 가동 중일 때만 실행합니다. 그 밖의 시각에 Merge하면 아무것도 바꾸지 않고, 다음 운영 시간에 자동으로 다시 합니다. 확인에 실패한 release는 자동으로 다시 하지 않습니다. 교체하는 동안 API는 약 1~2분 멈출 것으로 예상합니다(추정, 미계측).
 - **Production image 검증** — 실행 이미지에 JAR 이외의 빌드 산출물이 남지 않았는지, RDS CA bundle이 올바른 권한으로 존재하는지, 환경 변수나 레이어 이력에 secret이 없는지 CI가 확인합니다.
 - **Migration 판정** — 새 Flyway migration을 문장 단위로 판정합니다. 추가만 하고 기존 행에서도 실패하지 않는 것은 자동으로 반영합니다. 그 밖의 것과 판정할 수 없는 것은 사람이 확인한 뒤 `Run workflow`로 반영합니다. 어느 쪽이든 운영 중인 API가 새 schema에서 동작하는지 CI가 확인하고, 복원할 수 있는 시점이 15분 이내에 있는지 반영 직전에 확인합니다. 이미 적용된 migration 파일을 바꾸는 PR은 실패합니다.
 - **운영 중인 image 기록** — 운영 중인 image의 SHA를 Parameter Store에 둡니다. `api-release`가 확인에 성공한 뒤에 쓰고, CI는 읽기만 합니다. image와 설정은 동시에 바꾸지 않습니다. Terraform으로 바꾼 설정이 아직 반영되지 않은 동안에는 새 image를 거부합니다. 되돌릴 image가 ECR에 없는 release도 거부합니다.
-- **frontend / backend 순서** — 화면은 필요한 API보다 먼저 배포하지 않습니다. API에 반영할 것이 없거나 반영이 성공했을 때만 Store / Admin 배포로 넘어가고, 직전 배포 이후 변경이 있을 때만 승인을 요청합니다. API 반영이 멈추거나 거부되거나 실패하면 배포하지 않습니다.
-- **승인 게이트** — API 반영은 `demo-backend`, frontend 배포는 `demo-frontend` GitHub Environment의 승인이 필요합니다. image 저장에는 승인이 필요 없고, 그 role에는 반영 권한이 없습니다.
+- **frontend / backend 순서** — 화면은 필요한 API보다 먼저 배포하지 않습니다. API에 반영할 것이 없거나 반영이 성공했을 때만 Store / Admin 배포로 넘어가고, 직전 배포 이후 변경이 있을 때만 배포합니다. API 반영이 멈추거나 거부되거나 실패하면 배포하지 않습니다.
+- **Merge가 release의 승인** — `demo-backend`와 `demo-frontend` GitHub Environment는 main만 허용하고, 승인자를 두지 않습니다(2026-12-25부터). Demo에는 실제 사용자가 없으므로 PR의 CI와 Merge 판단을 확인하는 자리로 삼습니다. Terraform apply, 확인이 필요한 migration, 설정만의 반영, 이전 image로의 rollback은 사람이 시작합니다. image를 저장하는 role에는 반영 권한이 없습니다.
 - **운영과 계측에 같은 container 정의** — Spot host 크기를 정하기 위한 계측용 ECS stack은 운영과 같은 Terraform local에서 container 정의를 생성합니다.
 - **CI 고속화** — runtime plan gate는 mutant로 테스트 자체의 검출력을 확인합니다(mutant는 gate 변경과 함께 늘어납니다). mutant마다 fork해 병렬로 실행하고, 다시 8개 shard로 나눠 병렬 job으로 실행합니다. 모든 shard 결과를 집계해 모든 mutant가 각각 한 번씩 kill되었는지 확인합니다. mutant를 줄이지 않고 검증 강도를 그대로 둔 채, 전체 mutation을 실행하는 CI를 260.1분에서 7.9~9.9분으로 단축했습니다(약 96~97%, 2026-12-07에 당시 397개로 실측). gate가 읽지 않는다고 확인된 변경에서는 mutation을 생략하며, 애플리케이션만의 변경은 약 3분입니다(실측). 또한 각 mutant를 먼저 기록된 killer test의 단독 실행으로 판정하고, 그것으로 kill되지 않은 mutant만 suite 전체로 판정하도록 바꿨습니다. mutant별 판정은 기존과 같으며, 비교한 두 run에서도 일치했습니다. 전체 mutation을 실행하는 cold standby 경로(첫 cold standby job 시작부터 마지막 job 종료까지)는 36.4분에서 3.1분, 가장 느린 shard는 1974초에서 166초, cold standby job의 runner 사용량은 189.3분에서 17.8분이 되었습니다(2026-12-15, 같은 650개 mutant로 main push run과 PR run을 1회씩 비교한 실측). mutant를 추가하는 gate 변경에서는 같은 변경에서 기록도 갱신합니다. 기록이 없는 mutant는 suite 전체로 판정되므로, 2026-12-19에는 827개 중 177개가 기록 밖이어서 cold standby 경로가 28.2분으로 돌아가 있었습니다(실측). 827개 모두를 다시 기록한 뒤(#201)에는 cold standby 경로가 PR run에서 4.2분, main push run에서 4.1분, 가장 느린 shard가 3.8분과 3.5분이 되었고, 827개 모두가 기록된 killer의 단독 실행으로 kill되었습니다(2026-12-21 실측). #200에서 mutant는 861개가 되며, 같은 변경에서 기록을 다시 갱신합니다(위 시간은 827개 기준의 실측입니다).
 

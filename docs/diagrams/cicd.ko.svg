@@ -33,8 +33,6 @@
 <rect x="569" y="244" width="245" height="65" rx="8" fill="#F7F8F8" stroke="#7D8998" stroke-width="1.6"/>
 <text x="691.5" y="270" font-size="13" font-weight="bold" fill="#232F3E" text-anchor="middle">프론트엔드 배포</text>
 <text x="691.5" y="288" font-size="12" font-weight="normal" fill="#545B64" text-anchor="middle">직전 배포 이후 변경 시</text>
-<rect x="616" y="218" width="150" height="22" rx="11" fill="#FFF3D6" stroke="#A34300"/>
-<text x="691" y="233" font-size="11" font-weight="normal" fill="#8A3B00" text-anchor="middle">승인: demo-frontend</text>
 <path d="M 479 232 L 503 232 L 503 273 L 567 273" fill="none" stroke="#232F3E" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow-normal)"/>
 <text x="531" y="263" font-size="11" font-weight="normal" fill="#545B64" text-anchor="middle">main만</text>
 <path d="M 814 273 L 897 273" fill="none" stroke="#232F3E" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow-normal)"/>
@@ -63,7 +61,7 @@
 <text x="32" y="384" font-size="15" font-weight="bold" fill="#232F3E" text-anchor="start">API 릴리스 (같은 run에서 이어서 실행)</text>
 <rect x="64" y="406" width="190" height="60" rx="8" fill="#F7F8F8" stroke="#7D8998" stroke-width="1.6"/>
 <text x="159" y="432" font-size="13" font-weight="bold" fill="#232F3E" text-anchor="middle">deploy-api</text>
-<text x="159" y="450" font-size="12" font-weight="normal" fill="#545B64" text-anchor="middle">승인: demo-backend</text>
+<text x="159" y="450" font-size="12" font-weight="normal" fill="#545B64" text-anchor="middle">자동으로 시작</text>
 <rect x="299" y="406" width="190" height="60" rx="8" fill="#F7F8F8" stroke="#7D8998" stroke-width="1.6"/>
 <text x="394" y="432" font-size="13" font-weight="bold" fill="#232F3E" text-anchor="middle">api-release</text>
 <text x="394" y="450" font-size="12" font-weight="normal" fill="#545B64" text-anchor="middle">task 교체</text>

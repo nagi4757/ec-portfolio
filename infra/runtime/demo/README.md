@@ -358,9 +358,9 @@ CI側は`concurrency` groupでもjobの重複を抑止しますが、hostのlock
 
 ### API の release（#235）
 
-main に Merge すると、テスト、image の保存、反映まで 1 つの run で進みます。人の操作は `demo-backend` の承認 1 回です。Terraform の PR も apply も要りません。
+main に Merge すると、テスト、image の保存、反映、画面の配信まで 1 つの run で進みます。人の操作は Merge だけです。2026-12-25 に、2 つの Environment から承認者を外しました（main だけを受け付ける設定は残しています）。Terraform の PR も apply も要りません。
 
-| job | 承認 | role | すること |
+| job | Environment | role | すること |
 | --- | --- | --- | --- |
 | `publish-api` | なし | `ec-portfolio-demo-github-api-publish`（main だけ） | 反映するものを決め、migration があれば互換テストを行い、image を ECR に保存 |
 | `deploy-api` | `demo-backend` | `ec-portfolio-demo-github-backend-deploy` | Step Functions の `api-release` を開始し、結果を待つ |
@@ -368,19 +368,19 @@ main に Merge すると、テスト、image の保存、反映まで 1 つの r
 
 `ci-api-release-plan.py` は、サービス中の image（SSM の `desired-image-sha`）と今回の commit を比べます。
 
-| 結果 | 条件 | 承認待ち |
+| 結果 | 条件 | 反映 |
 | --- | --- | --- |
-| `none` | image の入力（`apps/api`、`publish-api-image.sh`）に差がない | できない |
-| `start` | 差がある。migration はない、またはすべて `automatic` | できる |
-| `stop` | 人の確認が必要な migration がある。または `automatic` でも、直前の release が失敗している | できない |
-| `superseded` | main が先に進んだ。新しい commit の run が判断する | できない |
+| `none` | image の入力（`apps/api`、`publish-api-image.sh`）に差がない | しない |
+| `start` | 差がある。migration はない、またはすべて `automatic` | 自動で始まる |
+| `stop` | 人の確認が必要な migration がある。または `automatic` でも、直前の release が失敗している（`NOT_NOW` は何も変えていないため数えない） | しない |
+| `superseded` | main が先に進んだ。新しい commit の run が判断する | しない |
 
 ECR は新しい順に 30 個の image だけを残します。反映しないまま Merge を続けると、サービス中の image が消え、翌朝のサーバーが起動できなくなります。そのため `publish-api` は、保存する前にサービス中の image より新しい image を数えます。
 
 | 新しい image の数 | 動作 | 次にすること |
 | --- | --- | --- |
 | 20 未満 | 保存する | なし |
-| 20〜24 | push の run は保存せずに失敗する | 失敗した job を再実行し、`demo-backend` を承認する。再実行と `Run workflow` では保存できる |
+| 20〜24 | push の run は保存せずに失敗する | 失敗した job を再実行する。再実行と `Run workflow` では保存できる |
 | 25 以上 | 再実行でも保存しない | 反映していない image を ECR から削除し、再実行する。サービス中の image は削除しない |
 
 サービス中の image が ECR にない場合と、ECR を読めない場合も、保存せずに失敗します。失敗している間は、画面も配信しません。
@@ -391,7 +391,7 @@ ECR は新しい順に 30 個の image だけを残します。反映しない�
 | --- | --- | --- |
 | `RELEASED` | 新しい image がサービス中 | なし |
 | `ALREADY_LIVE` | もともとその image がサービス中。何も変えていない | なし |
-| `NOT_NOW` | 何も変えていない。稼働時間外、On-Demand が稼働中、または maintenance | 稼働時間に job を再実行 |
+| `NOT_NOW` | 何も変えていない。稼働時間外、On-Demand が稼働中、または maintenance | なし。次の稼働時間に自動でやり直す（下）。`Run workflow` で始めたものは、稼働時間にもう一度始める |
 | `BASE_CHANGED` | 何も変えていない。テストした相手と違う image がサービス中 | run のすべての job を再実行 |
 | `SETTINGS_PENDING` | 何も変えていない。Terraform で変えた設定がまだサービス中でなく、新しい image と一緒には反映しない | 先に `Run workflow` の `settings` を反映し、その後で job を再実行 |
 | `NO_IMAGE` | 何も変えていない。新しい image か戻す image が ECR にない | image を確認 |
@@ -403,9 +403,18 @@ ECR は新しい順に 30 個の image だけを残します。反映しない�
 
 入れ替えの間、API は約 1〜2 分止まる見込みです（推定。未計測）。runner が途中で止まっても、`api-release` は AWS で最後まで進みます。job を再実行すると `ALREADY_LIVE` になります。
 
+#### 稼働時間外の Merge のやり直し
+
+`NOT_NOW` で反映できなかった main は、`release-retry.yml` が平日の 08:23、10:23、13:23、17:23（日本時間。GitHub の都合で遅れることがある）にやり直します。`ci-release-retry.py` は次をすべて満たすときだけ、その run の失敗した job を再実行します。API の反映が成功すると、待っていた画面の配信も続きます。
+
+- main の最新の commit の push の run が終わっていて、失敗したのは `Release Demo API` だけである
+- その job が残した annotation の題名が `API release: NOT_NOW` である
+
+`ROLLED_BACK` などの失敗は、人が原因を見るまでやり直しません。古い commit もやり直しません（最新の commit の run がその変更を含みます）。この workflow は AWS の権限を持たず、サーバーも起動しません。On-Demand が稼働している間は、やり直しも `NOT_NOW` になります。
+
 #### Run workflow
 
-Actions の `CI` の `Run workflow` で、main から始めます。承認と経路は push と同じです。
+Actions の `CI` の `Run workflow` で、main から始めます。経路は push と同じです。
 
 | `release` | 使うとき | 入力 |
 | --- | --- | --- |
@@ -417,19 +426,19 @@ Actions の `CI` の `Run workflow` で、main から始めます。承認と経
 
 `settings` と `rollback` の後は、GitHub の deployment の記録が main の commit を指し、サービス中の image と違います。main の判断は SSM を使うため影響しませんが、PR の migration の判定は、その記録と比べます。
 
-### Frontend 配信の承認待ち
+### Frontend 配信の判定
 
 CI の `Release scope` は GitHub の読み取り権限で、`demo-frontend` の直近の成功記録と今回の main の入力を比較します。両アプリ、共通 npm workspace、配信スクリプト、CI workflow、判定スクリプトが対象です。判定の結果は次の 2 種類に分かれます。
 
-- **承認が必要（`required=true`）**: 対象の入力に差分がある場合に加えて、直近 30 件に成功記録がない場合、成功記録より新しい記録が実行中（`in_progress`）の場合、成功記録のコミットがこの checkout にない、または今回の main の祖先でない場合も、保守的に承認を求めます。判定ジョブ自体は成功し、保護されたジョブは通常どおり承認待ちになります。
+- **配信する（`required=true`）**: 対象の入力に差分がある場合に加えて、直近 30 件に成功記録がない場合、成功記録より新しい記録が実行中（`in_progress`）の場合、成功記録のコミットがこの checkout にない、または今回の main の祖先でない場合も、保守的に配信します。
 - **STOP（判定ジョブの失敗）**: GitHub API の読み取りの失敗、想定外の deployment 記録・状態、Git の差分計算の失敗では `Release scope` ジョブが失敗します。Frontend 配信は開始せず、run は失敗します。原因を確認してから run を再実行します。
 
-- 文書だけの push で保留中の差分もなければ、配信をスキップします。以前の変更がまだ反映されていれば、次の文書 push でも該当する承認が必要です。
-- API にも差分がある場合は、API の反映が成功した後に配信の承認を求めます。API が `stop` のときは配信も始めません。確認した後の `Run workflow`（`migration`）が、止めていた画面も配信します。`settings` と `rollback` は画面を配信しません。
+- 文書だけの push で保留中の差分もなければ、配信をスキップします。以前の変更がまだ反映されていれば、次の文書 push でも配信します。
+- API にも差分がある場合は、API の反映が成功した後に配信します。API が `stop` のときは配信も始めません。確認した後の `Run workflow`（`migration`）が、止めていた画面も配信します。`settings` と `rollback` は画面を配信しません。
 - PR では `Backend` job の `ci-migration-files.sh` が、main にある migration ファイルの変更・改名・削除を失敗にします（新しいファイルの追加は通ります）。Flyway は適用済みの migration の checksum をコメントも含めて照合するため、コメントを 1 か所変えただけでも、適用済みの DB では API が起動しません。修正は新しい migration で行います。
 - migration、Flyway の設定、またはこの判定自体を変える PR では、続けて `ci-migration-gate.sh` が下の「新しい migration の判定」の 2 つを確認します。結果は run の summary に表示されます。
 
-承認が滞留したときは Actions の CI run と Environment を照合します。以下は読み取り専用です。
+今は承認待ちが生じません。承認者を戻して滞留したときは、Actions の CI run と Environment を照合します。以下は読み取り専用です。
 
 ```bash
 gh run list --workflow ci.yml --branch main --limit 30
@@ -481,6 +490,8 @@ MIGRATION=automatic infra/runtime/demo/ci-migration-compat.py <反映済みの c
 ```
 
 #### 古い承認待ちの自動キャンセル（#119）
+
+> 2026-12-25 に承認者を外したため、今は対象になる run がなく、この job は何もキャンセルしません。以下は、承認者を置いていたときの動作です。
 
 承認待ちの job は、承認・却下・キャンセル・30 日の timeout まで concurrency のスロット（`demo-backend-release` / `demo-frontend-deploy`）を保持し、後続の run の保護された job はその後ろで `pending` になります。main が進んだ後の古い run は、承認しても各 job の最初のステップ（stale な run の拒否）で AWS 認証の前に失敗します。また、比較の基準（API はサービス中の image、Frontend は直近の成功記録）はキャンセルした run では進まないため、古い run の差分は新しい run の判定に含まれます。
 

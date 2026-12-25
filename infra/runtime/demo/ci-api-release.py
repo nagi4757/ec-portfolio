@@ -24,7 +24,8 @@ POLL_SECONDS = 10
 UNREADABLE_LIMIT = 6
 IN_SERVICE = {"RELEASED": "the new image is in service", "ALREADY_LIVE": "the image was in service already, nothing was changed"}
 NOT_IN_SERVICE = {
-    "NOT_NOW": "nothing was changed: outside of the service hours, On-Demand is serving, or maintenance. Run this job again later",
+    "NOT_NOW": "nothing was changed: outside of the service hours, On-Demand is serving, or maintenance. A push is released by itself in the "
+               "next service hours (release-retry.yml). Run a release that was started by hand again later",
     "BASE_CHANGED": "nothing was changed: another image is in service than the one this release was tested against. Run all jobs again",
     "SETTINGS_PENDING": "nothing was changed: Terraform changed settings that are not in service yet, and one release never changes both the image "
                         "and the settings. Run workflow with release=settings first, then run this job again",
@@ -96,6 +97,9 @@ def main():
     with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
         summary.write("## API release: %s\n\n%s.\n\n- image: `%s`\n- before: `%s`\n" % (name, line, os.environ["IMAGE"], os.environ["CURRENT"]))
     if name in NOT_IN_SERVICE:
+        # The title of an annotation of this job. ci-release-retry.py repeats a release only when it says NOT_NOW, and
+        # ci-api-release-plan.py does not take that one for a failed release.
+        print("::error title=API release: %s::%s" % (name, line), flush=True)
         raise Failed(line)
     print("[api-release] " + line)
 
