@@ -1036,6 +1036,7 @@ No state machine is started by hand and no rehearsal runs after this apply. The 
   - The backend release modes add 76 mutants (56 checks, 20 scope) and record them in the same change: 1200 records, the 1124 above unchanged and none missing.
   - The rule for a role's copy of its policies adds 17 mutants (6 checks, 11 scope) and records them in the same change: 1217 records, the 1200 above unchanged and none missing.
   - `api-storage`, `api-storage-settle` and `api-switch` (#230, #229) add 63 mutants (39 checks, 24 scope) and record them in the same change: 1440 records, none missing. The local run killed all 1440.
+  - `definitions` (#252) adds 19 mutants (9 checks, 10 scope) and records them in the same change. The local run killed all 19 with the mode's own tests.
   - `scripts/cold-standby-plan-gate.scope.sh` skips the mutants for a change whose every path is known not to be read by the gate or its suite. The Demo files it skips are listed one by one, so a new Demo file is unknown. Gate paths, unknown paths, schedules and manual runs run all of them. `scope.test.sh` checks the scope's gate list against what the exporter, the gate and the suite read (`scope.references.py`).
 
 ### Open points
@@ -3603,6 +3604,59 @@ The gate changes no plan and upgrades nothing; the next apply stores the new ver
 
 Tests: `DatabasePatchTests` in `scripts/cold-standby-plan-test.py` (6 tests), with `p3c9`, `p3c8` and `cognito` as the modes still ahead. Mutants: the check, and 10 for the rule, the direction, the number, the family on each side and the shape of the version.
 
+## Plan gate: a change of the state machines' definitions alone (`definitions`)
+
+From #252 on, a change of the definitions alone has no mode of its own. The modes before (`p3c1` to `p3c9`) each name the states of one
+reviewed change; here the pull request is that review, and the gate holds the plan to the committed definitions and to nothing else moving:
+
+```
+scripts/cold-standby-plan-gate.sh definitions "$PRIVATE_DIR/change.tfplan" "$PRIVATE_DIR/change.plan.json" <sha256 of the 12-digit account id> <desired image SHA>@<its version>
+```
+
+- 0 add / 1 to 6 change / 0 destroy: one or more of the six machines (the five runtime workflows and `api-release`), updated in place, the
+  `definition` field alone, each to exactly the committed definition, compared as JSON.
+- A machine that does not change is on the committed definition already. So a merge that changed two machines cannot be applied as one.
+- Every other resource and every output is a no-op with its refreshed value. A create, delete, replacement, import, move or forget is refused.
+- The definition that is replaced is the one the last apply left: a machine edited outside Terraform shows as a drift, and no machine may
+  drift. The other drifts are those `api-switch` takes: the image parameters and the revision a release left, a PAY.JP step's role copies.
+- The result lists the added, removed and changed states of each machine (`states`). Compare them with the pull request before the apply.
+- The way back is the same mode, on the commit that reverts the change.
+
+It does not read what the states do: that is the replay's part (`runtime-asl.test.mjs`, `api-release.test.mjs`). A change that also touches a
+policy, a rule, a schedule or any other resource is refused and needs a mode that names it.
+
+The older modes stay judged on the definitions they were written for. `fixtures/runtime-definitions-earlier-states.json` has the states changed
+since, as they were (`null` for one that was not there), and `DefinitionsTests.test_the_earlier_states` fails until a change of the
+definitions adds its states there.
+
+### Tests
+
+`cold-standby-plan-test.py`: `DefinitionsTests` (11 tests), 19 mutants (9 checks, 10 scope).
+
+## A Spot host that ends without a warning (#252, code only)
+
+`origin-guard` asked for the failover at an interruption warning, or at the terminate hook of a host that still held the Elastic IP. A host
+that ends with no warning has lost the address when its hook is delivered, so the run only recorded it, and the On-Demand host waited for the
+next 30-minute tick. On 2026-12-25 the hook was handled at 14:44:41, the 15:00 run started the host, and the API was away for 21 minutes.
+
+`SignalDispatch` has a second branch to the same fenced prepare: the terminate hook (`terminatingAt`), the address held by no instance, and the
+mode `spot-active`. It is taken only if the prepare can succeed, with the limits `od-standby` checks itself: the On-Demand host stopped, fewer
+than 3 starts that day, and the prepare window. Otherwise the run records the signal and ends, as before.
+
+| Case | Result (replay) |
+| --- | --- |
+| the hook of 2026-12-25 14:44:41 | one prepare at once, then the whole failover |
+| a warning already started the failover | the hook only records; of two prepares at the same moment the later one ends as `PrepareOwnedByPeer`, and the host starts once |
+| `day-close`, a time outside the window, a Saturday | nothing is written beyond the record |
+| the old host's hook after a replacement | the new host holds the address: the hook only records |
+| 3 starts already that day, or the On-Demand host not stopped | the hook only records |
+
+The scheduled run stays the second line: a hook that never arrives is still handled at the next tick. 20 replay tests and 17 mutants are new.
+Not applied and not seen in production.
+
+Apply: one plan, 0 / 1 / 0 (`origin_guard`, `states`: `SignalDispatch` changed), judged with `definitions`, then `No changes`. Merge it right
+before the apply: until then the plan of any other change contains it and is refused.
+
 ## Plan gate: a role's copy of its policies (`previous_inline_policies`)
 
 `aws_iam_role` reads the separate policies attached to it back as `inline_policy`. An apply that changes an `aws_iam_role_policy` does not store that copy again, so the next plan shows the role as drifted. It was seen twice here: `aws_iam_role.ecs_spot` after P3-a2 and `aws_iam_role.scheduler` after P3-c0. `observed_inline_policy` and `policy_mirror` accept it for a role with one policy; the roles PAY.JP extends have three and six.
@@ -3613,9 +3667,9 @@ Tests: `DatabasePatchTests` in `scripts/cold-standby-plan-test.py` (6 tests), wi
 - the copy was before the same but for the policies of one entry, each with exactly the document named there (`null` for a policy that apply created, which the copy did not have);
 - nothing else of the role drifts, and the configuration does not set `inline_policy`.
 
-`scripts/payjp-plan-gate.py` passes it for the PAY.JP steps. Of the modes of this gate, the seven that can be the first plan of another change after a step pass it, by themselves and with no argument: `api-release`, `cognito`, `spot-alerts`, `origin-bundle`, `origin-bundle-rollback`, `api-storage` and `api-switch` (`role_policy_copies`). Every other mode still refuses such a drift, the converged, rollback and settle modes of a release included: the release's apply stored the copies, so a copy that moves after it was moved by someone else.
+`scripts/payjp-plan-gate.py` passes it for the PAY.JP steps. Of the modes of this gate, the eight that can be the first plan of another change after a step pass it, by themselves and with no argument: `api-release`, `cognito`, `spot-alerts`, `origin-bundle`, `origin-bundle-rollback`, `api-storage`, `api-switch` and `definitions` (`role_policy_copies`). Every other mode still refuses such a drift, the converged, rollback and settle modes of a release included: the release's apply stored the copies, so a copy that moves after it was moved by someone else.
 
-The eight modes take the drift for `aws_iam_role.ec2` and `aws_iam_role.ecs_task_execution` alone, and only if, beside the conditions above:
+The nine modes take the drift for `aws_iam_role.ec2` and `aws_iam_role.ecs_task_execution` alone, and only if, beside the conditions above:
 
 - the role's policies in the state are exactly the reviewed ones by address and name (`PAYJP_ROLES`, seven and three; `payjp-plan-gate.test.py` compares the list with the `.tf` files), but one the plan itself creates (`origin-bundle` creates the seventh);
 - the plan leaves each of them as it is, nothing unknown: their content is what the reviewed source, the commit the plan was made from, renders to (`api-storage` updates one of the host's and judges that update itself);
@@ -3856,8 +3910,8 @@ value serves.
 ### Remaining limits
 
 - The plan after a step of any other change (a runtime apply after `on`, say)
-  shows the same moved roles. The cold standby gate takes them in seven modes,
-  `api-release`, `cognito`, `spot-alerts`, `origin-bundle`, `origin-bundle-rollback`, `api-storage` and `api-switch`, and refuses them in every
+  shows the same moved roles. The cold standby gate takes them in eight modes,
+  `api-release`, `cognito`, `spot-alerts`, `origin-bundle`, `origin-bundle-rollback`, `api-storage`, `api-switch` and `definitions`, and refuses them in every
   other one (["a role's copy of its policies"](#plan-gate-a-roles-copy-of-its-policies-previous_inline_policies)).
   Any apply, a later PAY.JP step and the drain included, stores the copies and
   ends that drift.

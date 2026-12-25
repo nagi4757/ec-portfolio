@@ -433,6 +433,7 @@ USAGE = ("usage: cold-standby-plan-gate.sh p3a <saved.tfplan> <plan.json> <appro
          "       cold-standby-plan-gate.sh origin-bundle <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>\n"
          "       cold-standby-plan-gate.sh origin-bundle-rollback <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>\n"
          "       cold-standby-plan-gate.sh cognito <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>\n"
+         "       cold-standby-plan-gate.sh definitions <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>\n"
          "       cold-standby-plan-gate.sh api-release <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version> <pending-migration-image-sha>@<pending-version>\n"
          "       cold-standby-plan-gate.sh api-converged <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version> <pending-migration-image-sha|none>@<pending-version>\n"
          "       cold-standby-plan-gate.sh api-rollback <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version> <pending-migration-image-sha>@<pending-version>\n"
@@ -919,7 +920,7 @@ def payjp_role_rules(prior, stage, arns, roles):
 
 def role_policy_copies(plan, prior_managed, updating=frozenset()):
     """For the first plan of another change after a PAY.JP step or the origin-bundle apply (api-release, cognito,
-    spot-alerts, origin-bundle, origin-bundle-rollback, api-storage, api-switch; every other mode refuses the drift): the
+    spot-alerts, origin-bundle, origin-bundle-rollback, api-storage, api-switch, definitions; every other mode refuses the drift): the
     drift_check rules of the two roles that moved, and the entry for the result. Both are empty when neither did, and the mode then judges the plan as without
     this rule.
     A moved role has exactly the reviewed policies, by address and name, but one the plan is about to create (the mode
@@ -4345,6 +4346,57 @@ def saved_plan_json(saved_plan):
     return strict_json(result.stdout.decode())
 
 
+# One mode for every change of the state machines' definitions alone, from #252 on. The modes before it each name the states
+# of one reviewed change; here the pull request is that review, and the gate holds the plan to the committed definitions and
+# to nothing else moving. A change that also touches a policy, a rule or any other resource needs a mode of its own.
+DEFINITION_MACHINES = (*P3C0_MACHINES, RELEASE_MACHINE)
+
+
+def definition_states(old, new):
+    """What to compare with the pull request: the states that come, go and change."""
+    before, after = old["States"], new["States"]
+    return {"added": sorted(set(after) - set(before)), "removed": sorted(set(before) - set(after)),
+            "changed": sorted(name for name in set(before) & set(after) if before[name] != after[name])}
+
+
+def validate_definitions(plan, rendered, grants, release, read_back, ignores=None):
+    """0 add / 1 to 6 change / 0 destroy on the state api-release and the API storage left: one or more state machines, the
+    definition alone, each to exactly the committed one, and every other machine on the committed one already. The definition
+    it replaces is the one the last apply left: a machine edited outside Terraform is a drift, and no machine may drift.
+    Every other resource and output no-op, and no drift beyond the allow-list but the image parameters and the revision a
+    release left and the role copies of a PAY.JP step. The same mode takes the way back."""
+    committed = {**{address: rendered["resources"][address] for address in P3C0_MACHINES}, RELEASE_MACHINE: release["resources"][RELEASE_MACHINE]}
+    committed = {address: strict_json(resource["definition"]) for address, resource in committed.items()}
+    changed = {item["address"] for item in plan["resource_changes"] if item.get("mode") == "managed" and item["change"].get("actions") != ["no-op"]}
+    check(bool(changed) and changed <= set(DEFINITION_MACHINES), "DEFINITIONS exact updates")
+    changes, managed, prior, prior_managed = cutover_common(plan, rendered, grants, "DEFINITIONS", updating=changed)
+    check(set(managed) == set(prior_managed), "DEFINITIONS all prior resources represented")
+    check(release_adopted(prior_managed), "DEFINITIONS api-release not adopted")
+    check(not eip_writer(release["resources"][RELEASE_MACHINE]["definition"]), "DEFINITIONS EIP writer " + RELEASE_MACHINE)
+    for address, resource in prior_managed.items():
+        if address in changed:
+            continue
+        change = managed[address]["change"]
+        check(change.get("before") == change.get("after") == resource.get("values"), "DEFINITIONS existing changed " + address)
+        check(not change.get("after_unknown") and not managed[address].get("previous_address") and not change.get("importing"), "DEFINITIONS existing unknown/moved")
+    check(RELEASE_MACHINE in changed or strict_json(prior_managed[RELEASE_MACHINE]["values"]["definition"]) == committed[RELEASE_MACHINE],
+          "DEFINITIONS machine definition " + RELEASE_MACHINE)
+    p3c_state(prior_managed, rendered, ignores, "DEFINITIONS")
+    states = {}
+    for address in sorted(changed):
+        before, after = p3a3_update(managed, prior, address, set())
+        check(p3a2_changed_keys(before, after) == {"definition"}, "DEFINITIONS machine changed fields " + address)
+        old, new = strict_json(before["definition"]), strict_json(after["definition"])
+        check(new == committed[address], "DEFINITIONS machine committed definition " + address)
+        states[address] = definition_states(old, new)
+    cutover_tail(plan, managed, "DEFINITIONS")
+    settled = p3c1_desired(plan, prior_managed, read_back)
+    rules, copies = role_policy_copies(settled, prior_managed)
+    drift_check(settled, rules)
+    return {"result": "PASS", "mode": "definitions", **copies, "creates": 0, "changes": len(changed), "destroys": 0, "states": states,
+            "desired": read_back, "scope": "saved-plan gate only; apply still requires separate approval"}
+
+
 def source_commit():
     """The commit the plan was made from. The Demo root and the runtime directory it reads must have no uncommitted
     change: tracked, staged or untracked."""
@@ -4444,6 +4496,8 @@ def gate(saved_value, plan_value, approved_account_sha, mode="p3a", read_back=No
         result = validate_p3c8(plan, exporter.export(context), exporter.export_grants(context), read_back)
     elif mode == "spot-alerts":
         result = validate_spot_alerts(plan, exporter.export(context), exporter.export_grants(context), read_back)
+    elif mode == "definitions":
+        result = validate_definitions(plan, exporter.export(context), exporter.export_grants(context), exporter.export_release(context), read_back)
     elif mode == "release-workflow":
         result = validate_release_workflow(plan, exporter.export(context), exporter.export_grants(context), exporter.export_release(context), read_back)
     elif mode == "origin-bundle":
@@ -4481,13 +4535,13 @@ def verify(saved_value, saved_sha, commit):
 
 
 def main(argv):
-    # p3c1 to p3c9, spot-mixed, spot-bundle, spot-alerts, release-workflow, origin-bundle, its rollback and cognito alone take a fifth argument: the desired image parameter read back right before the plan.
+    # p3c1 to p3c9, spot-mixed, spot-bundle, spot-alerts, release-workflow, origin-bundle, its rollback, cognito and definitions alone take a fifth argument: the desired image parameter read back right before the plan.
     # The backend release modes take the arguments API_ARGUMENTS names.
-    read_back_modes = ("origin-bundle-rollback", "p3c1", "p3c2", "p3c3", "p3c4", "p3c5", "spot-mixed", "spot-bundle", "p3c6", "p3c7", "p3c9", "p3c8", "spot-alerts", "release-workflow", "origin-bundle", "cognito")
+    read_back_modes = ("origin-bundle-rollback", "p3c1", "p3c2", "p3c3", "p3c4", "p3c5", "spot-mixed", "spot-bundle", "p3c6", "p3c7", "p3c9", "p3c8", "spot-alerts", "release-workflow", "origin-bundle", "cognito", "definitions")
     posture = None
     if len(argv) > 3 and argv[1] != "verify" and argv[2] == "--runtime-posture":
         posture, argv = argv[3], argv[:2] + argv[4:]
-    if len(argv) < 2 or argv[1] not in ("origin-bundle-rollback", "p3a", "p3a2", "p3a3", "p3a4", "p3a5", "p3a6", "p3c0", "p3a7", "p3a8", "p3c", "p3r", "p3c1", "p3c2", "p3c3", "p3c4", "p3c5", "spot-mixed", "spot-bundle", "p3c6", "p3c7", "p3c9", "p3c8", "spot-alerts", "release-workflow", "origin-bundle", "cognito", *API_ARGUMENTS, "verify") \
+    if len(argv) < 2 or argv[1] not in ("origin-bundle-rollback", "p3a", "p3a2", "p3a3", "p3a4", "p3a5", "p3a6", "p3c0", "p3a7", "p3a8", "p3c", "p3r", "p3c1", "p3c2", "p3c3", "p3c4", "p3c5", "spot-mixed", "spot-bundle", "p3c6", "p3c7", "p3c9", "p3c8", "spot-alerts", "release-workflow", "origin-bundle", "cognito", "definitions", *API_ARGUMENTS, "verify") \
             or len(argv) != (6 if argv[1] in read_back_modes else 5 + len(API_ARGUMENTS.get(argv[1], ()))) or posture not in (None, *RUNTIME_POSTURES):
         print(USAGE, file=sys.stderr)
         return 2

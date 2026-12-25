@@ -420,7 +420,12 @@ def harden(b):
   b.add('SetSignal',{'Type':'Pass','Assign':{'dispatch':'signal','signalTarget':E("$event.source='aws.ec2' ? $event.detail.\"instance-id\" : $event.detail.EC2InstanceId"),'signalField':E("$event.\"detail-type\"='EC2 Instance Rebalance Recommendation' ? 'rebalanceAt' : ($event.source='aws.ec2' ? 'interruptionAt' : 'terminatingAt')")},'Next':'BootstrapGate'})
   s['Dispatch']['Choices'].insert(0,{'Condition':E("$dispatch='signal'"),'Next':'RecordSignal'})
   b.control('RecordSignal',{'Update':{'TableName':TABLE,'Key':{'pk':S(E("'instance#' & $signalTarget"))},'UpdateExpression':'SET #signal = :now','ExpressionAttributeNames':{'#signal':E('$signalField')},'ExpressionAttributeValues':{':now':N('$millis()')}}},'SignalDispatch')
-  b.choice('SignalDispatch',[("$signalTarget=$holder and $signalField in ['interruptionAt','terminatingAt'] and $mode.state.S in ['spot-active','degraded']",'Prepare')],'Release')
+  # #252: a Spot host that ends without a warning loses the address before its terminate hook is delivered, about two minutes
+  # later. With the address held by no instance in spot-active the hook asks for the prepare too, instead of the next tick, and
+  # only where od-standby can start one, so that a day with its starts spent or a late evening ends here without a failed run.
+  unheld=("$signalField='terminatingAt' and $holder='' and $mode.state.S='spot-active' and $instances[InstanceId='${od_instance_id}'][0].State.Name='stopped'"
+          " and ($not($exists($tickDay.starts.N)) or $number($tickDay.starts.N)<3) and "+PREPARE_WINDOW)
+  b.choice('SignalDispatch',[("$signalTarget=$holder and $signalField in ['interruptionAt','terminatingAt'] and $mode.state.S in ['spot-active','degraded']",'Prepare'),(unheld,'Prepare')],'Release')
   # Reconciliation delegates a fresh real host smoke, allowing subsequent ready-check and health decisions.
   old=s['Reconcile']['Choices'][2];old['Next']='BootstrapRefresh'
   b.add('BootstrapRefresh',{'Type':'Pass','Assign':{'dispatch':'refresh'},'Next':'BootstrapGate'})

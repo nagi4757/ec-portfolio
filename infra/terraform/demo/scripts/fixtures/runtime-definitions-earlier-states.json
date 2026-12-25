@@ -1,0 +1,14 @@
+{
+  "aws_sfn_state_machine.runtime[\"origin_guard\"]": {
+    "SignalDispatch": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Condition": "{% $signalTarget=$holder and $signalField in ['interruptionAt','terminatingAt'] and $mode.state.S in ['spot-active','degraded'] %}",
+          "Next": "FencePrepare"
+        }
+      ],
+      "Default": "Release"
+    }
+  }
+}

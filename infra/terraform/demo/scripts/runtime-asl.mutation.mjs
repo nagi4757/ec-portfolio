@@ -5,6 +5,7 @@ import {doomedHolder,launchDocs,noon1210,failuresOnly,churn,graceFixture,supervi
 import {unheldSpotSpentStarts} from './runtime-asl.test.mjs';
 import {guardPrepareAt,guardStopAt,operatorStop,runningOd,operatorPrepare,plannedSpot,protectedState,refreshRace} from './runtime-asl.test.mjs';
 import {spotAttestations,attestRun,failOnce,lateDay,spentDay,duplicatePrepares} from './runtime-asl.test.mjs';
+import {endedSpot,hookRun,guardSignal as signalOf,preparesSent as preparesOf} from './runtime-asl.test.mjs';
 import {bootingOd,odRunningEvent,proofRequested,failbackChild,failbackInput,odStopRequested,failbackParent,failbackParentInput,readDoc,fixture,transform,evaluate,contract,vars,replay,caughtResponseLossFixture,notReady,readyResult,hostFailure,prepareFixture,prepareInput,sent,afterFirstRead,raceSpot,raceFixture,guardSignal,guardPromote,foreignLease,QUIESCE,orphanFixture,reconcile,awsWrites,crossedClose,failingRun,racingPrepares,closeFixture,closeInput,runClose,closing,lostResponse,handoff,odHeldClose,closeHandoff,handoffDecisions,LEASE_HANDOFF,RDS_START_PENDING,rdsStart,rdsPolls,recoveredPromotion,spotRecovered,readers,readerRun,guardNotice,preparesSent,peerFixture,guardPrepare,lateDuplicate,preparing,withHook,interruptedSpot,odStateEvent,guardHealth,failingRefresh,promoteOdChild,promoteOdInput,staleEniError,accessDeniedError,ec2Cause,SPOT_ENI,unheldOd,unheldOdAt,adoptRun,adoptRequested,failbackReady,supersededRefresh,cancelCause} from './runtime-asl.test.mjs';
 const fixed=Date.parse('2026-10-21T09:00:00.000Z'),SPOT='i-00000000000000002';
 const owner='arn:aws:states:ap-northeast-1:111111111111:execution:MOCK:test',token='MOCK-token',until=fixed+8880000;
@@ -789,6 +790,27 @@ await behavioral('approval-reset-no-write','origin-guard',()=>fixture({mode:md()
  await pm2('operator-refusal-hidden',async doc=>(await ends(op(),'failover-prep')(doc)).r.status==='PASS',s=>cut(stopMode(s)[2],' and $not($exists($request.expectedHolder))',''));
  await pm2('operator-refusal-stops',stops(op(),raceSpot,null,'failover-prep'),s=>{s.StopModeChoice.Default='FenceStopOd'});
  await pm2('supervision-deadline',async doc=>{const m=runningOd('od-active',OD);m.store.set('day#2026-10-21',{pk:{S:'day#2026-10-21'},odDeadline:{N:String(m.now-1)}});await replay(doc,m,{...auto,action:'supervise'},1500,'stop');return m.o.odState==='running'},s=>{s.PathChoice.Choices=s.PathChoice.Choices.filter(x=>x.Next!=='FenceStopOd')});
+}
+{
+ // #252. The hook of a host that ended without a warning asks for the prepare once, and every clause of that branch holds one case back.
+ const next='i-0000000000000000b',branch=st=>st.SignalDispatch.Choices[1],guardDoc=()=>readDoc('origin-guard');
+ const pm=async(label,run,edit)=>{assert.equal(await run(guardDoc()),false,label+': the control keeps the property');controls++;const d=guardDoc();edit(d.States);assert.equal(await run(d),true,label+': the mutant breaks it');killed++;byType['unannounced-end-'+label]=1};
+ const cut=(c,from,to='true')=>{assert.equal(c.Condition.split(from).length,2,'once: '+from);c.Condition=c.Condition.replace(from,()=>to)};
+ const asks=(extra,at,edit=()=>{},input)=>async doc=>{const m=endedSpot(extra,{},at);edit(m);const r=input?await replay(doc,m,input(m),1500,'guard-hook'):await hookRun(m,doc);assert.equal(r.status,'PASS',m.trace.slice(-5).join(','));return preparesOf(m)>0};
+ const inMode=state=>m=>{m.store.get('mode').state.S=state},starts=n=>({day:{pk:{S:'day#2026-10-21'},starts:{N:n}}});
+ await pm('branch-removed',async doc=>!await asks()(doc),st=>{st.SignalDispatch.Choices.pop()});
+ await pm('released',async doc=>!await asks()(doc),st=>{branch(st).Next='Release'});
+ await pm('any-signal',asks({},undefined,undefined,m=>signalOf(m,'EC2 Instance Rebalance Recommendation')),st=>cut(branch(st),"$signalField='terminatingAt'"));
+ await pm('held-address',asks({holder:next,spots:['i-00000000000000002',next]}),st=>cut(branch(st),"$holder=''"));
+ for(const state of ['failover-prep','od-active','failback','degraded','off'])await pm('mode-'+state,asks({},undefined,inMode(state)),st=>cut(branch(st),"$mode.state.S='spot-active'"));
+ await pm('host-not-stopped',asks({odState:'stopping'}),st=>cut(branch(st),"$instances[InstanceId='"+vars.od_instance_id+"'][0].State.Name='stopped'"));
+ await pm('starts-spent',asks(starts('3')),st=>cut(branch(st),'$number($tickDay.starts.N)<3'));
+ await pm('starts-one-more',asks(starts('3')),st=>cut(branch(st),'$number($tickDay.starts.N)<3','$number($tickDay.starts.N)<4'));
+ await pm('starts-one-less',async doc=>!await asks(starts('2'))(doc),st=>cut(branch(st),'$number($tickDay.starts.N)<3','$number($tickDay.starts.N)<2'));
+ await pm('first-start',async doc=>!await asks()(doc),st=>cut(branch(st),'$not($exists($tickDay.starts.N))','false'));
+ await pm('late-evening',asks({},'2026-10-21T12:40:00.000Z'),st=>cut(branch(st),"$fromMillis($millis(),'[H01]:[m01]','+0900')<'21:40'"));
+ await pm('early-morning',asks({},'2026-10-20T21:59:59.000Z'),st=>cut(branch(st),"$fromMillis($millis(),'[H01]:[m01]','+0900')>='07:00'"));
+ await pm('weekend',asks({},'2026-10-24T05:44:41.000Z'),st=>cut(branch(st),"$number($fromMillis($millis(),'[F1]','+0900'))<=5"));
 }
 {
  const {apiReleaseMutants}=await import('./api-release.mutation.mjs');const n=await apiReleaseMutants();killed+=n;byType['api-release-behavior']=n;
