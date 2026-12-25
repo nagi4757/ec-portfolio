@@ -36,10 +36,11 @@ MIGRATIONS = "apps/api/src/main/resources/db/migration"
 # What apps/api/Dockerfile puts into the image, and the script that builds it.
 IMAGE_INPUTS = ("apps/api", "infra/runtime/demo/publish-api-image.sh", ":(exclude)apps/api/README.md", ":(exclude)apps/api/src/test")
 SHA = re.compile(r"[0-9a-f]{40}")
+WAITED = "API release: NOT_NOW"
 FAILED_RELEASE = """
 query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) {
   deployments(environments: ["demo-backend"], first: 30, orderBy: {field: CREATED_AT, direction: DESC}) {
-    nodes { ref { name } statuses(first: 30) { nodes { state } } } } } }"""
+    nodes { ref { name } statuses(first: 30) { nodes { state logUrl } } } } } }"""
 
 
 class Refused(Exception):
@@ -85,16 +86,27 @@ def judge(older, newer):
     return found["migration"], [item for item in found["stopped"].split(",") if item]
 
 
+def had_to_wait(statuses):
+    """Whether the job of a failed deployment ended NOT_NOW (ci-api-release.py): the release changed nothing."""
+    jobs = {found[1] for status in statuses if (found := re.search(r"/job/([0-9]+)$", status["logUrl"] or ""))}
+    return len(jobs) == 1 and WAITED in [
+        note["title"] for note in json.loads(run("gh", "api", "repos/%s/check-runs/%s/annotations" % (os.environ["GITHUB_REPOSITORY"], jobs.pop())))]
+
+
 def last_release_failed():
     """Whether the newest finished demo-backend deployment from main failed. A migration that stopped half-way leaves a record
-    in the database that lets no newer version start, so the next one would only interrupt the service again."""
+    in the database that lets no newer version start, so the next one would only interrupt the service again. A release that
+    only had to wait tells nothing about the database: the one before it counts."""
     owner, name = os.environ["GITHUB_REPOSITORY"].split("/")
     answer = json.loads(run("gh", "api", "graphql", "-f", "owner=" + owner, "-f", "name=" + name, "-f", "query=" + FAILED_RELEASE))
     for node in answer["data"]["repository"]["deployments"]["nodes"]:
         states = {status["state"] for status in node["statuses"]["nodes"]}
         # A run that was cancelled or rejected before its first step changed nothing.
         if (node["ref"] or {}).get("name") == "main" and "IN_PROGRESS" in states and states & {"SUCCESS", "FAILURE", "ERROR"}:
-            return "SUCCESS" not in states
+            if "SUCCESS" in states:
+                return False
+            if not had_to_wait(node["statuses"]["nodes"]):
+                return True
     return False
 
 
@@ -110,7 +122,7 @@ def check_room(head, current, by_hand):
     if newer >= NEWER_IMAGES_BY_HAND:
         raise Refused("%d images are newer than the one in service, and ECR keeps 30. Delete images that were never released, then run this job again." % newer)
     if newer >= NEWER_IMAGES and not by_hand:
-        raise Refused("%d images are newer than the one in service, and ECR keeps 30. To release this commit, run the failed job again and approve it." % newer)
+        raise Refused("%d images are newer than the one in service, and ECR keeps 30. To release this commit, run the failed job again." % newer)
 
 
 def versions(text):

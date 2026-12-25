@@ -224,10 +224,9 @@ TEXT = {
         "pub": ["API の変更時に image を保存", "migration・互換性の検査"],
         "ecr": ["ECR", "Git SHA の immutable tag"],
         "fe": ["Frontend の配信", "前回の配信から変更あり"],
-        "fe_gate": "承認: demo-frontend",
         "fe_dest": ["S3 + CloudFront", "Store / Admin"],
         "release": "API のリリース（同じ run で続けて実行）",
-        "rel_steps": [("deploy-api", "承認: demo-backend"), ("api-release", "task を入れ替え"), ("確認", "失敗時は前の image に戻す")],
+        "rel_steps": [("deploy-api", "自動で開始"), ("api-release", "task を入れ替え"), ("確認", "失敗時は前の image に戻す")],
         "ecs": ["ECS", "新しい image が稼働"],
         "main_only": "main のみ",
         "ci_notes": ["画面は、必要な API の反映の成功を待つ。", "CI の AWS 認証には GitHub OIDC を使用。"],
@@ -307,10 +306,9 @@ TEXT = {
         "pub": ["API 변경 시 image 저장", "migration · 호환성 검사"],
         "ecr": ["ECR", "Git SHA immutable tag"],
         "fe": ["프론트엔드 배포", "직전 배포 이후 변경 시"],
-        "fe_gate": "승인: demo-frontend",
         "fe_dest": ["S3 + CloudFront", "Store / Admin"],
         "release": "API 릴리스 (같은 run에서 이어서 실행)",
-        "rel_steps": [("deploy-api", "승인: demo-backend"), ("api-release", "task 교체"), ("확인", "실패하면 이전 image로 복귀")],
+        "rel_steps": [("deploy-api", "자동으로 시작"), ("api-release", "task 교체"), ("확인", "실패하면 이전 image로 복귀")],
         "ecs": ["ECS", "새 image 가동"],
         "main_only": "main만",
         "ci_notes": ["화면은 필요한 API 반영이 성공한 뒤 배포합니다.", "CI는 GitHub OIDC로 AWS에 인증합니다."],
@@ -390,10 +388,9 @@ TEXT = {
         "pub": ["Save the image if the API changed", "Migration and compatibility checks"],
         "ecr": ["ECR", "immutable Git SHA tag"],
         "fe": ["Deploy changed frontends", "Since last successful deployment"],
-        "fe_gate": "approval: demo-frontend",
         "fe_dest": ["S3 + CloudFront", "Store / Admin"],
         "release": "API release (continues in the same run)",
-        "rel_steps": [("deploy-api", "approval: demo-backend"), ("api-release", "replaces the task"), ("Checks", "previous image on failure")],
+        "rel_steps": [("deploy-api", "starts by itself"), ("api-release", "replaces the task"), ("Checks", "previous image on failure")],
         "ecs": ["ECS", "new image in service"],
         "main_only": "main only",
         "ci_notes": ["Frontends wait for the API release they need.", "CI uses GitHub OIDC for short-lived AWS credentials."],
@@ -555,10 +552,6 @@ def cicd(lang: str) -> str:
             c.text(x + w / 2, y + 26 + i * 18, value, size=13 if i == 0 and bold else 12,
                    weight="bold" if i == 0 and bold else "normal", fill=INK if i == 0 else MUTED, anchor="middle")
 
-    def gate(x, y, label):
-        c.add(f'<rect x="{x}" y="{y}" width="150" height="22" rx="11" fill="#FFF3D6" stroke="#A34300"/>')
-        c.text(x + 75, y + 15, label, size=11, fill="#8A3B00", anchor="middle")
-
     card(24, 126, 132, 66, t["ci_trigger"])
     c.box("shared", 185, 101, 294, 158)
     c.text(332, 128, t["ci_box"], size=14, weight="bold", anchor="middle")
@@ -573,7 +566,6 @@ def cicd(lang: str) -> str:
     c.path([(814, 146), (921, 146)])
 
     card(569, 244, 245, 65, t["fe"])
-    gate(616, 218, t["fe_gate"])
     c.path([(479, 232), (503, 232), (503, 273), (567, 273)])
     c.text(531, 263, t["main_only"], size=11, fill=MUTED, anchor="middle")
     c.path([(814, 273), (897, 273)])

@@ -251,6 +251,7 @@ jobs:
           set -euo pipefail
           infra/runtime/demo/ci-release-scope.test.sh
           infra/runtime/demo/ci-api-release.test.py
+          infra/runtime/demo/ci-release-retry.test.py
           infra/runtime/demo/ci-supersede-waiting-releases.test.sh
 
       - name: Test migration checks
@@ -675,10 +676,10 @@ jobs:
 
       - name: Build Store for production
         # PAY.JP test mode only after payjp_demo_stage=on, by a reviewed change of
-        # these two literals (#195, infra/terraform/demo/README.md). A change of
-        # this file starts the store release and its demo-frontend approval, which
-        # a repository variable could not. The public key is public; the build
-        # refuses a secret or live key. Off: the mock payment.
+        # these two literals (#195, infra/terraform/demo/README.md). A merge of that
+        # change deploys the Store, so it comes after the API was released with
+        # PAY.JP on. The public key is public; the build refuses a secret or live
+        # key. Off: the mock payment.
         env:
           VITE_PAYJP_DEMO_TEST_ENABLED: 'false'
           VITE_PAYJP_PUBLIC_KEY: ''
@@ -719,8 +720,8 @@ jobs:
           ADMIN_DIST_DIR: apps/admin-web/dist
         run: infra/runtime/demo/deploy-frontends.sh deploy
 
-  # What of main is released to the API, and its image. No approval: an image in
-  # ECR changes nothing. The role can store images and read which image is in
+  # What of main is released to the API, and its image. An image in ECR changes
+  # nothing. The role can store images and read which image is in
   # service; only a run on main can assume it.
   publish-api:
     name: Publish Demo API image
@@ -734,6 +735,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:
+      checks: read
       contents: read
       deployments: read
       id-token: write
@@ -799,9 +801,11 @@ jobs:
           IMAGE_TAG: ${{ steps.plan.outputs.image }}
         run: infra/runtime/demo/publish-api-image.sh ensure-image
 
-  # The one approval of an API release. The role can start the release workflow
-  # and read its result, nothing else: the replacement, the checks and the way
-  # back run in AWS and go on when this job is lost.
+  # The API release. It starts by itself: a merge to main is the approval. The
+  # environment admits only main, and its role can start the release workflow and
+  # read its result, nothing else: the replacement, the checks and the way back
+  # run in AWS and go on when this job is lost. A release that had to wait
+  # (NOT_NOW) is repeated by release-retry.yml.
   deploy-api:
     name: Release Demo API
     if: needs.publish-api.outputs.release == 'start'
@@ -825,7 +829,7 @@ jobs:
         with:
           persist-credentials: false
 
-      # main can move on while the approval is awaited.
+      # main can move on while an earlier release is awaited.
       - name: Reject a stale queued release
         run: |
           set -euo pipefail

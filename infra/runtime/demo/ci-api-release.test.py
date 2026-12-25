@@ -19,7 +19,7 @@ STUB = """#!%s
 import json, os, sys
 with open(os.environ["CALLS"], "a") as calls:
     calls.write(json.dumps([os.path.basename(sys.argv[0]), *sys.argv[1:]]) + "\\n")
-answer = os.environ["ECR" if sys.argv[1] == "ecr" else os.path.basename(sys.argv[0]).upper()]
+answer = os.environ["ECR" if sys.argv[1] == "ecr" else "NOTES" if "/check-runs/" in sys.argv[2] else os.path.basename(sys.argv[0]).upper()]
 if answer == "fail":
     sys.exit("An error occurred (AccessDeniedException): arn:aws:iam::123456789012:role/x")
 print(answer)
@@ -71,8 +71,10 @@ class Plan(unittest.TestCase):
 
     @staticmethod
     def deployments(*entries):
-        """(states, branch) of each deployment, newest first."""
-        nodes = [{"ref": {"name": branch}, "statuses": {"nodes": [{"state": state} for state in states.split()]}} for states, branch in entries]
+        """(states, branch) of each deployment, newest first. The address names the job: the first deployment has job 1."""
+        nodes = [{"ref": {"name": branch}, "statuses": {"nodes": [
+            {"state": state, "logUrl": "https://github.com/example/shop/actions/runs/7/job/%d" % job} for state in states.split()]}}
+            for job, (states, branch) in enumerate(entries, 1)]
         return json.dumps({"data": {"repository": {"deployments": {"nodes": nodes}}}})
 
     def images(self, newer=0, older=3, live=None, also=None):
@@ -87,7 +89,7 @@ class Plan(unittest.TestCase):
             file.write_text("")
         environment = {"PATH": self.path, "AWS": live or self.live, "GH": gh or self.deployments(("SUCCESS IN_PROGRESS WAITING", "main")),
                        "CALLS": str(self.calls), "GITHUB_OUTPUT": str(self.output), "GITHUB_STEP_SUMMARY": str(self.summary),
-                       "GITHUB_REPOSITORY": "example/shop", "GITHUB_RUN_ATTEMPT": "1", "ECR": self.images(), "RELEASE": release, "MIGRATIONS": "", "ROLLBACK_SHA": "", **inputs}
+                       "GITHUB_REPOSITORY": "example/shop", "GITHUB_RUN_ATTEMPT": "1", "ECR": self.images(), "NOTES": "[]", "RELEASE": release, "MIGRATIONS": "", "ROLLBACK_SHA": "", **inputs}
         done = subprocess.run([sys.executable, "-B", "infra/runtime/demo/ci-api-release-plan.py"], cwd=self.root, env=environment,
                               capture_output=True, text=True, check=False)
         self.said = done.stdout + done.stderr
@@ -157,6 +159,23 @@ class Plan(unittest.TestCase):
         self.expect(self.plan("migration", gh=failed, MIGRATIONS="V2,V3"), release="start", **expected)
         self.refused(self.plan(gh="fail"), "gh api graphql failed")
         self.assertNotIn("123456789012", self.said)
+
+    def test_an_automatic_migration_after_a_release_that_had_to_wait(self):
+        self.add(("V2__b", "CREATE TABLE b (id INT);"))
+        waited = json.dumps([{"title": "", "message": "exit 1"}, {"title": "API release: NOT_NOW", "message": "x"}])
+        entries = ("FAILURE IN_PROGRESS WAITING", "main"), ("SUCCESS IN_PROGRESS", "main")
+        self.assertEqual(self.plan(gh=self.deployments(*entries), NOTES=waited)["release"], "start")
+        self.assertIn(["gh", "api", "repos/example/shop/check-runs/1/annotations"], [json.loads(line) for line in self.calls.read_text().splitlines()])
+        # The one before it counts, and what is not known to have waited is a failure.
+        rolled_back = json.dumps([{"title": "API release: ROLLED_BACK", "message": "NOT_NOW"}])
+        self.assertEqual(self.plan(gh=self.deployments(*entries), NOTES=rolled_back)["release"], "stop")
+        self.assertEqual(self.plan(gh=self.deployments(*entries))["release"], "stop")
+        for address in (None, "https://github.com/example/shop/actions/runs/7"):
+            unknown = json.loads(self.deployments(*entries))
+            for status in unknown["data"]["repository"]["deployments"]["nodes"][0]["statuses"]["nodes"]:
+                status["logUrl"] = address
+            self.assertEqual(self.plan(gh=json.dumps(unknown), NOTES=waited)["release"], "stop")
+        self.refused(self.plan(gh=self.deployments(*entries), NOTES="fail"), "gh api repos/example/shop/check-runs/1/annotations failed")
 
     def test_a_change_without_a_migration_after_a_failed_release(self):
         self.write("apps/api/src/main/kotlin/App.kt", "class Fixed\n")
@@ -281,6 +300,8 @@ class Release(unittest.TestCase):
                 return "in service", " ".join(str(call.args[0]) for call in said.call_args_list)
             except release.Failed as why:
                 return "failed", str(why)
+            finally:
+                self.noted = [str(call.args[0]) for call in said.call_args_list if str(call.args[0]).startswith("::")]
 
     STARTED = {"executionArn": ARN, "startDate": "2027-01-05T10:00:00+09:00"}
     RUNNING = {"status": "RUNNING"}
@@ -305,7 +326,7 @@ class Release(unittest.TestCase):
     def test_each_result(self):
         for name in ("RELEASED", "ALREADY_LIVE"):
             outcome, said = self.run_main(self.STARTED, self.RUNNING, self.RUNNING, self.ended(name))
-            self.assertEqual(outcome, "in service")
+            self.assertEqual((outcome, self.noted), ("in service", []))
             self.assertIn("%s after 20 s" % name, said)
         for name in ("NOT_NOW", "BASE_CHANGED", "SETTINGS_PENDING", "NO_IMAGE", "NO_BACKUP", "ROLLED_BACK", "ROLLBACK_FAILED"):
             for answer in (self.ended(name), {"status": "FAILED", "error": name, "cause": "secret of " + ARN}):
@@ -315,6 +336,7 @@ class Release(unittest.TestCase):
                     self.assertTrue(said.startswith(name + " after"))
                     self.assertIn("## API release: %s\n" % name, self.summary.read_text())
                     self.assertNotIn("123456789012", said + self.summary.read_text())
+                    self.assertEqual(self.noted, ["::error title=API release: %s::%s" % (name, said)])
 
     def test_pending_settings_say_what_to_do_first(self):
         outcome, said = self.run_main(self.STARTED, self.ended("SETTINGS_PENDING", "settings-not-released"))

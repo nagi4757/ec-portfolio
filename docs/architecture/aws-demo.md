@@ -269,7 +269,7 @@ Sources: [S3 OAC](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperG
 
 ### GitHub OIDC roles
 
-No long-lived access key is stored in GitHub. Each role trusts the GitHub OIDC provider with `StringEquals` on `aud = sts.amazonaws.com` and one exact GitHub Environment subject; wildcards are not used. Environment subjects carry no branch, so each Environment's deployment branch policy allows only `main`, and each Environment needs an approval.
+No long-lived access key is stored in GitHub. Each role trusts the GitHub OIDC provider with `StringEquals` on `aud = sts.amazonaws.com` and one exact GitHub Environment subject; wildcards are not used. Environment subjects carry no branch, so each Environment's deployment branch policy allows only `main`. Neither has a required reviewer (since 2026-12-25): the merge to `main` is the approval.
 
 - **Frontend deploy role** (`demo-frontend`): only `s3:GetObject` and `s3:PutObject` on the objects of the two frontend buckets. No delete, list, ACL, bucket configuration, CloudFront, IAM, SSM or Terraform state permission.
 - **API publish role** (runs of `main`): `ecr:DescribeImages` and the image push actions on the API repository, and read access to the desired image SHA. It releases nothing.
@@ -279,20 +279,20 @@ No long-lived access key is stored in GitHub. Each role trusts the GitHub OIDC p
 ### Frontend deployment
 
 1. A push to `main` passes the Backend, Frontend and production Docker image checks and, when the API has a change to release, that release has succeeded.
-2. A scope check compares the frontend inputs with the last successful `demo-frontend` deployment; without a change, the deployment is skipped and no approval is requested.
-3. After approval, the job builds the Store and Admin and assumes the frontend role for 15 minutes.
+2. A scope check compares the frontend inputs with the last successful `demo-frontend` deployment; without a change, the deployment is skipped.
+3. The job builds the Store and Admin and assumes the frontend role for 15 minutes.
 4. It uploads a `_releases/<git-sha>/` snapshot with a checksum manifest, then the hashed assets, other files and `index.html` last, and verifies metadata and checksums.
 
 The deploy script rejects source maps, unexpected artifacts and unhashed `/assets/` names. An existing immutable key is reused only when its checksum and metadata match exactly. `sync --delete`, object deletion and CloudFront invalidation are not used; the cache policy makes invalidation unnecessary. The snapshots are reachable under `/_releases/<git-sha>/`; they hold only artifacts that were already served and contain no source maps or credentials.
 
 ### Backend image publication and release
 
-- A push to `main` releases the API with one approval. `publish-api` needs none: it compares the commit with the image in service (the desired image SHA), stores a new image in ECR and changes nothing else. Without a change in the API there is no approval request. `deploy-api` waits for the `demo-backend` approval, rejects a run whose commit is no longer the head of `main`, starts the Step Functions workflow `api-release` and waits for its result.
-- `api-release` replaces the task, checks it, and goes back to the previous image by itself when the new one is not healthy. It works in the service hours only and never starts EC2 or RDS; an approval outside of them changes nothing (`NOT_NOW`). One release changes the image or the settings, never both: while Terraform settings are not in service yet, a new image is refused (`SETTINGS_PENDING`) until `Run workflow` with `settings` has released them. The API is expected to be unavailable for about 1 to 2 minutes during a replacement (an estimate, not measured).
+- A push to `main` releases the API by itself. `publish-api` compares the commit with the image in service (the desired image SHA), stores a new image in ECR and changes nothing else. Without a change in the API nothing is released. `deploy-api` rejects a run whose commit is no longer the head of `main`, starts the Step Functions workflow `api-release` and waits for its result.
+- `api-release` replaces the task, checks it, and goes back to the previous image by itself when the new one is not healthy. It works in the service hours only and never starts EC2 or RDS; a push outside of them changes nothing (`NOT_NOW`), and `release-retry.yml` runs the failed job of the newest commit of `main` again in the next service hours. It repeats no other failure. One release changes the image or the settings, never both: while Terraform settings are not in service yet, a new image is refused (`SETTINGS_PENDING`) until `Run workflow` with `settings` has released them. The API is expected to be unavailable for about 1 to 2 minutes during a replacement (an estimate, not measured).
 - The publish script re-checks the image it pushes (non-root `10001:10001`, the expected entrypoint, one exposed port, one JAR, the RDS CA bundle, no secret in the environment or history) before using the ECR credentials.
 - **Migrations.** Flyway applies migrations at startup, so an image rollback cannot undo a schema change. A new migration is judged statement by statement: one that only adds, and cannot fail on existing rows, is released automatically; anything else, also a statement the check cannot read, waits for a person, who confirms the versions with `Run workflow`. In both cases the API in service has to work on the new schema: its own integration tests run with the new migrations, and it is started again after them on a database with data. A pull request shows the verdict and cannot be merged when that check fails. It also fails when a migration file of `main` is changed, renamed or deleted: Flyway compares the checksum of every applied file at startup, comments included. Before a release with a migration, `api-release` requires a recent restore point of the database.
 - **Release state.** The desired image SHA is the image in service; `api-release` writes it after its checks, and CI only reads it. The last known good SHA and the pending migration SHA belong to the earlier manual release and are removed later.
-- **By hand.** `Run workflow` on `main` releases a reviewed migration (`migration`), the image in service with changed settings (`settings`), or an earlier image (`rollback`), with the same approval and workflow.
+- **By hand.** `Run workflow` on `main` releases a reviewed migration (`migration`), the image in service with changed settings (`settings`), or an earlier image (`rollback`), through the same workflow. A person starts these.
 
 #### Phase 5F-1 and 5F-2a records (history)
 

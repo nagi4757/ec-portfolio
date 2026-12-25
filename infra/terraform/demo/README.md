@@ -384,7 +384,7 @@ Phase 5E defines an account-level GitHub OIDC provider and a dedicated `ec-portf
 
 The existing CI workflow adds `deploy-frontends` with `needs = [backend, frontend, docker]`. It runs only for a push to `main`, uses the `demo-frontend` GitHub Environment, checks that its queued commit is still `origin/main`, builds Store and Admin with the public API URL `https://d1q0vfmnxby7vo.cloudfront.net`, and obtains a 15-minute AWS session through GitHub OIDC. Long-lived AWS access keys are forbidden. The workflow validates the exact account, role, and bucket inputs before requesting AWS credentials.
 
-The job runs only when `frontend-release-scope` (`infra/runtime/demo/frontend-release-scope.sh`, no environment and no AWS credentials) finds that the frontend release inputs (`apps/store-web`, `apps/admin-web`, `packages`, the root `package.json`, `package-lock.json` and `tsconfig.base.json`, and `deploy-frontends.sh`) differ from the commit of the last successful `demo-frontend` deployment. A push that changes none of them, such as an infrastructure, access, API or documentation change, skips the job without requesting its approval. A frontend change whose deployment was rejected or failed stays pending until one succeeds. With no usable baseline the job runs as before. A failed read of the deployments stops the scope, and the job does not run.
+The job runs only when `frontend-release-scope` (`infra/runtime/demo/frontend-release-scope.sh`, no environment and no AWS credentials) finds that the frontend release inputs (`apps/store-web`, `apps/admin-web`, `packages`, the root `package.json`, `package-lock.json` and `tsconfig.base.json`, and `deploy-frontends.sh`) differ from the commit of the last successful `demo-frontend` deployment. A push that changes none of them, such as an infrastructure, access, API or documentation change, skips the job. A frontend change whose deployment failed stays pending until one succeeds. With no usable baseline the job runs as before. A failed read of the deployments stops the scope, and the job does not run.
 
 `deploy-frontends.sh validate` checks both build directories before the workflow requests AWS credentials. It rejects symlinks, source maps, unexpected nested files, unknown root artifacts, and `/assets/` names without a content hash. `deploy-frontends.sh deploy` repeats that validation, creates an immutable `_releases/<git-sha>/` snapshot and `manifest.sha256` in each bucket, then publishes both applications in this order:
 
@@ -407,7 +407,7 @@ The `demo-frontend` GitHub Environment is created with a custom deployment branc
 
 Since #235 the workflow no longer reads the first two. The log of a public repository prints the environment of every step, and only a secret is masked there, so the account number is the repository secret `AWS_ACCOUNT_ID` and the workflow builds the role ARNs from it.
 
-Referencing an unprotected environment is not an acceptable substitute for that gate. The OIDC provider and role are applied and converged, so the deploy job's AWS trust path is already in place. Terraform apply and GitHub Environment configuration are complete; the first frontend object deployment remains a separate explicit approval.
+Since 2026-12-25 neither `demo-frontend` nor `demo-backend` has a required reviewer: the merge to `main` is the approval. The branch policy stays, so only a run on `main` can assume their roles. The OIDC provider and role are applied and converged, so the deploy job's AWS trust path is already in place. Terraform apply and GitHub Environment configuration are complete; the first frontend object deployment remains a separate explicit approval.
 
 Sources: [GitHub OIDC for AWS](https://docs.github.com/en/actions/how-tos/secure-your-work/security-harden-deployments/oidc-in-aws), [IAM OIDC providers](https://docs.aws.amazon.com/IAM/latest/UserGuide/id_roles_providers_create_oidc.html), [S3 `PutObject`](https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutObject.html), [CloudFront versioned files](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/Invalidation.html)
 
@@ -3239,11 +3239,11 @@ healthy.
 
 ## Backend release: the `api-release` workflow
 
-`api_release.tf` takes the API image out of Terraform. One approval in GitHub releases an image: no pull request that pins it, no plan and no apply. Terraform keeps everything else about the task. The apply came right before the CI jobs that use the workflow; its result and the first release are recorded with the next document change.
+`api_release.tf` takes the API image out of Terraform. A merge to `main` releases an image: no pull request that pins it, no plan and no apply. Terraform keeps everything else about the task. The apply came right before the CI jobs that use the workflow; its result and the first release are recorded with the next document change.
 
 | Before | After |
 | --- | --- |
-| a pull request pins the image, then a saved plan, gate, apply, convergence plan, `od-standby` run and refresh-only apply | one execution of `api-release`, started by the approved GitHub job |
+| a pull request pins the image, then a saved plan, gate, apply, convergence plan, `od-standby` run and refresh-only apply | one execution of `api-release`, started by the CI run of the merge |
 | `aws_ecs_task_definition.api` is the revision that runs | the workflow registers the revision that runs; `aws_ecs_task_definition.api_template` is the template it copies |
 | the service follows the pin | the service ignores `task_definition` in Terraform |
 
@@ -3264,7 +3264,7 @@ Input: `trigger`, `scheduledTime`, `imageSha`, `expectedCurrentSha` and `migrati
 4. Pass only when the new revision runs and answers end to end through the origin, within 240 seconds. Then record `desired-image-sha`.
 5. Otherwise set the previous revision back, wait until it is healthy and end `FAILED` with `ROLLED_BACK`. When that fails too, `ROLLBACK_FAILED`: the failure mail goes out and an operator takes over.
 
-**One release changes the image or the settings, never both.** Without this, a setting that was applied and not released yet, or one that a release took back, would go live with the next image, unseen by the person who approves that image. The comparison is the whole template against the revision in service, except the tag of the API image and the order of the variables.
+**One release changes the image or the settings, never both.** Without this, a setting that was applied and not released yet, or one that a release took back, would go live with the next image, unseen by the person who merges that image. The comparison is the whole template against the revision in service, except the tag of the API image and the order of the variables.
 
 | Situation | Image release or rollback to an earlier image | `settings` |
 | --- | --- | --- |
@@ -3688,9 +3688,10 @@ returns against the built one.
 6. The store build: a reviewed PR that sets the two literals of the "Build
    Store for production" step in `ci.yml` (`VITE_PAYJP_DEMO_TEST_ENABLED:
    'true'` and the `pk_test_` public key) and the expectation in
-   `apps/store-web/.../payjp/contract.test.ts`. Its push starts the frontend
-   deploy with its `demo-frontend` approval, and no API release: nothing in the
-   API image changes. The store's build guard still refuses a secret or
+   `apps/store-web/.../payjp/contract.test.ts`. Merge it only after
+   the settings release of step 5 ended `RELEASED`: the merge deploys the Store
+   by itself, and starts no API release, because nothing in the API image
+   changes. The store's build guard still refuses a secret or
    live key. Between the release of step 5 and this deploy, the API refuses the store's mock
    payment methods with 400 `VALIDATION_FAILED` before anything is reserved
    (#195): keep the gap short.
