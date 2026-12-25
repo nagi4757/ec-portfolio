@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { authApi } from '@/features/auth/api'
 import { authStore } from '@/lib/authStore'
+import { pageTitle, useTitle } from '@/lib/pageTitle'
 import { ApiError } from '@/lib/api'
 import { useTranslation } from 'react-i18next'
 import CognitoSignUp from '@/features/auth/components/CognitoSignUp'
@@ -15,6 +16,7 @@ export default function SignUpPage() {
 function LegacySignUpForm() {
     const navigate = useNavigate()
     const { t } = useTranslation()
+    useTitle(pageTitle(t('store.actions.signUp')))
     const [name, setName] = useState('')
     const [email, setEmail] = useState('')
     const [password, setPassword] = useState('')

@@ -6,6 +6,7 @@ import type { Category, CreateCategory, UpdateCategory } from '@/types/category'
 import CategoryForm from '../components/CategoryForm'
 import { formPage } from '@/components/adminFormStyles'
 import { ApiError } from '@/lib/api'
+import { pageTitle, useTitle } from '@/lib/pageTitle'
 
 export default function AdminCategoryEditPage() {
     const { id } = useParams<{ id: string }>()
@@ -15,6 +16,8 @@ export default function AdminCategoryEditPage() {
     const isNew = !id
     const categoryId = id ? Number(id) : null
     const isEdit = !isNew && categoryId !== null && Number.isSafeInteger(categoryId) && categoryId > 0
+    const name = isNew ? t('admin.category.createTitle') : isEdit ? t('admin.category.editTitle', { id }) : undefined
+    useTitle(pageTitle(name))
 
     const [initial, setInitial] = useState<Category | null>(null)
     const [loading, setLoading] = useState(isEdit)
@@ -84,7 +87,7 @@ export default function AdminCategoryEditPage() {
 
     return (
         <div style={formPage}>
-            <h1>{isNew ? t('admin.category.createTitle') : t('admin.category.editTitle', { id })}</h1>
+            <h1>{name}</h1>
             {saveError && <p role="alert" style={{ color: '#e53e3e' }}>{t(saveError)}</p>}
             <CategoryForm
                 key={id ?? 'new'}

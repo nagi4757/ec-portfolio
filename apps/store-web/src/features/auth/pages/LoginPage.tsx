@@ -3,6 +3,7 @@ import { Link, useNavigate, useSearchParams } from 'react-router-dom'
 import { authApi } from '@/features/auth/api'
 import { authStore } from '@/lib/authStore'
 import { ApiError } from '@/lib/api'
+import { pageTitle, useTitle } from '@/lib/pageTitle'
 import { useTranslation } from 'react-i18next'
 import { safeReturnTo } from '@ec/auth'
 import CognitoSignIn from '@/features/auth/components/CognitoSignIn'
@@ -12,6 +13,7 @@ import { cognitoSession } from '@/lib/cognitoAuth'
 export default function LoginPage() {
     const navigate = useNavigate()
     const { t } = useTranslation()
+    useTitle(pageTitle(t('actions.login')))
     const [params] = useSearchParams()
     const [email, setEmail] = useState('')
     const [password, setPassword] = useState('')

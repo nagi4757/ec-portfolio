@@ -4,6 +4,7 @@ import { Link, useNavigate } from 'react-router-dom'
 import { formatDateTime } from '@ec/i18n'
 import { OrderAPI } from '@/features/orders/api'
 import { authStore } from '@/lib/authStore'
+import { pageTitle, useTitle } from '@/lib/pageTitle'
 import { ORDER_STATUS_TRANSLATION_KEY } from '@/types/order'
 import type { OrderStatus, OrderSummary } from '@/types/order'
 
@@ -21,6 +22,7 @@ const statusColor: Record<OrderStatus, string> = {
 
 export default function OrderListPage() {
     const { t } = useTranslation()
+    useTitle(pageTitle(t('store.order.listTitle')))
     const navigate = useNavigate()
     const isLoggedIn = authStore.isLoggedIn()
     const [orders, setOrders] = useState<OrderSummary[]>([])

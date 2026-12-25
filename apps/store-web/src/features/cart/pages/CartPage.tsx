@@ -5,6 +5,7 @@ import { CartAPI } from '@/features/cart/api'
 import { authStore } from '@/lib/authStore'
 import { cartStore } from '@/lib/cartStore'
 import { isApiErrorCode } from '@/lib/api'
+import { pageTitle, useTitle } from '@/lib/pageTitle'
 import type { CartResponse } from '@/types/cart'
 
 type ActionError = {
@@ -27,6 +28,7 @@ function toActionError(error: unknown, fallbackKey: string): ActionError {
 
 export default function CartPage() {
     const { t } = useTranslation()
+    useTitle(pageTitle(t('store.cart.title')))
     const navigate = useNavigate()
     const [cart, setCart] = useState<CartResponse | null>(null)
     const [loading, setLoading] = useState(true)

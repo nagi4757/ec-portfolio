@@ -93,7 +93,7 @@ export const adminKo = {
         order: {
             listTitle: '주문 관리',
             empty: '주문이 없습니다.',
-            detailTitle: '주문 상세 #{{id}}',
+            detailTitle: '주문 상세',
             backToList: '주문 목록',
             backToListButton: '목록으로 돌아가기',
             missingId: '주문 ID가 없습니다.',

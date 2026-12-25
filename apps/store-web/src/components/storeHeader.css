@@ -1,0 +1,34 @@
+.store-header {
+  position: sticky;
+  top: 0;
+  z-index: 10;
+  display: flex;
+  align-items: center;
+  gap: 4px 20px;
+  min-height: 56px;
+  padding: 7px clamp(12px, 4vw, 24px);
+  border-bottom: 1px solid #e5e7eb;
+  background: #fff;
+  white-space: nowrap;
+}
+
+.store-header > :first-child { margin-right: auto; }
+
+/* One row at every width: the name of the member is what gives way. */
+.store-header nav {
+  display: flex;
+  align-items: center;
+  gap: inherit;
+  min-width: 0;
+  font-size: 14px;
+}
+
+/* The language stays beside the brand, and the rest goes below when it does not fit. */
+@media (max-width: 640px) {
+  .store-header { flex-wrap: wrap; }
+  .store-header nav { order: 1; }
+}
+
+@media (max-width: 480px) {
+  .store-header { column-gap: 12px; }
+}

@@ -4,6 +4,7 @@ import { useTranslation } from 'react-i18next'
 import type { CognitoSession } from '@ec/auth'
 import LanguageSwitcher from '@/components/LanguageSwitcher'
 import { button, card, errorBox, infoBox, page, text } from '@/features/auth/components/adminAuthStyles'
+import { pageTitle, useTitle } from '@/lib/pageTitle'
 
 type Props = {
     session: CognitoSession
@@ -12,6 +13,7 @@ type Props = {
 /** Sign-in only: the Admin app offers no sign-up (ADR-002). */
 export default function CognitoAdminSignIn({ session }: Props) {
     const { t, i18n } = useTranslation()
+    useTitle(pageTitle(t('admin.auth.title')))
     const [params] = useSearchParams()
     const [starting, setStarting] = useState(false)
     const [failed, setFailed] = useState(false)

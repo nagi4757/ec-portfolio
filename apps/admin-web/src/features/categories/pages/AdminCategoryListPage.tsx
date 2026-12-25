@@ -5,9 +5,11 @@ import { LINK_COLOR, listHeading, listPage, listSummary, solidButton } from '@/c
 import { CategoryApi } from '@/features/categories/api'
 import type { Category } from '@/types/category'
 import { ApiError } from '@/lib/api'
+import { pageTitle, useTitle } from '@/lib/pageTitle'
 
 export default function AdminCategoryListPage() {
     const { t } = useTranslation()
+    useTitle(pageTitle(t('admin.category.title')))
     const [items, setItems] = useState<Category[]>([])
     const [loading, setLoading] = useState(true)
     const [loadError, setLoadError] = useState<string | null>(null)

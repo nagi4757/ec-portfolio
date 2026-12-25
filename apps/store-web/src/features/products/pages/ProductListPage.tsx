@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ProductAPI } from '@/features/products/api';
+import { useTitle } from '@/lib/pageTitle';
 import type { ProductListResponse, ProductSearchParams } from '@/types/product';
 import { ProductCard } from '../components/ProductCard';
 
@@ -8,6 +9,7 @@ const PAGE_SIZE = 8;
 
 export default function ProductListPage() {
     const { t } = useTranslation();
+    useTitle(t('store.siteTitle'));
     const [queryResult, setQueryResult] = useState<{
         requestKey: string | null;
         data: ProductListResponse | null;

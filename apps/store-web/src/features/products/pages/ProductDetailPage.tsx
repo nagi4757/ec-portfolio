@@ -6,6 +6,7 @@ import { CartAPI } from '@/features/cart/api';
 import { authStore } from '@/lib/authStore';
 import { cartStore } from '@/lib/cartStore';
 import { isApiErrorCode } from '@/lib/api';
+import { pageTitle, useTitle } from '@/lib/pageTitle';
 import type { ProductResponse } from '@/types/product';
 
 type AddFeedback = {
@@ -22,6 +23,8 @@ export default function ProductDetailPage() {
     const [loading, setLoading] = useState(true);
     const [adding, setAdding] = useState(false);
     const [feedback, setFeedback] = useState<AddFeedback | null>(null);
+    // `data` still holds the product before this one while the next loads, and after that fails.
+    useTitle(pageTitle(loading || err ? undefined : data?.name));
 
     useEffect(() => {
         if (!id) return;

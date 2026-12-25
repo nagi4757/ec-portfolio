@@ -7,6 +7,7 @@ import { RefundAPI } from '@/features/refund/api'
 import { clearRefundKey, resolveRefundKey } from '@/features/refund/idempotency'
 import { ReceiptButton } from '@/features/receipt/ReceiptButton'
 import { isApiErrorCode } from '@/lib/api'
+import { pageTitle, useTitle } from '@/lib/pageTitle'
 import { ORDER_STATUS_TRANSLATION_KEY } from '@/types/order'
 import type { Order, OrderStatus } from '@/types/order'
 import { isDirectlyCancellable, isRefundable } from '@/types/refund'
@@ -55,6 +56,8 @@ const cancelFeedbackTranslationKey: Record<CancelFeedback, string> = {
 
 export default function OrderDetailPage() {
     const { t } = useTranslation()
+    // Not the number of the order: a tab and the history of the browser show the title to others too.
+    useTitle(pageTitle(t('store.order.listTitle')))
     const { id } = useParams()
     const [order, setOrder] = useState<Order | null>(null)
     const [loading, setLoading] = useState(true)

@@ -19,7 +19,9 @@ import { forgetCheckoutState } from '@/features/checkout/payjp/openPayment';
 import { authStore } from '@/lib/authStore';
 import { cartStore } from '@/lib/cartStore';
 import { cognitoMember, cognitoSession } from '@/lib/cognitoAuth';
+import CartLink from '@/components/CartLink';
 import LanguageSwitcher from '@/components/LanguageSwitcher';
+import '@/components/storeHeader.css';
 import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
@@ -68,15 +70,10 @@ function Header() {
     }
 
     return (
-        <header style={hdr}>
+        <header className="store-header">
             <Link to="/" style={brand}>EC Store</Link>
-            <nav style={nav}>
-                <Link to="/cart" style={{ ...navLink, position: 'relative', paddingRight: totalQuantity > 0 ? 20 : undefined }}>
-                    {t('store.navigation.cart')}
-                    {totalQuantity > 0 && (
-                        <span style={badge}>{totalQuantity > 99 ? '99+' : totalQuantity}</span>
-                    )}
-                </Link>
+            <nav>
+                <CartLink totalQuantity={totalQuantity} />
                 {user && (
                     <Link to="/orders" style={navLink}>{t('store.navigation.myOrders')}</Link>
                 )}
@@ -94,8 +91,8 @@ function Header() {
                         <Link to="/signup" style={{ ...navLink, ...signUpLink }}>{t('store.actions.signUp')}</Link>
                     </>
                 )}
-                <LanguageSwitcher />
             </nav>
+            <LanguageSwitcher />
         </header>
     );
 }
@@ -145,41 +142,10 @@ export default function App() {
     );
 }
 
-const hdr: React.CSSProperties = {
-    minHeight: 56,
-    display: 'flex',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    flexWrap: 'wrap',
-    gap: 10,
-    padding: '10px clamp(12px, 4vw, 24px)',
-    borderBottom: '1px solid #e5e7eb',
-    background: '#fff',
-    position: 'sticky', top: 0, zIndex: 10,
-};
 const brand: React.CSSProperties = { textDecoration: 'none', color: '#111', fontWeight: 700, fontSize: 17 };
-const nav: React.CSSProperties = { display: 'flex', alignItems: 'center', gap: 12, fontSize: 14, flexWrap: 'wrap' };
 const navLink: React.CSSProperties = { textDecoration: 'none', color: '#334155', fontWeight: 500 };
 const userName: React.CSSProperties = { color: '#475569', fontSize: 13, maxWidth: 140, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' };
 const signUpLink: React.CSSProperties = { background: '#2b6cb0', color: '#fff', padding: '6px 12px', borderRadius: 6 };
-const badge: React.CSSProperties = {
-    position: 'absolute',
-    top: -8,
-    right: -12,
-    minWidth: 18,
-    height: 18,
-    padding: '0 5px',
-    borderRadius: 9999,
-    background: '#e53e3e',
-    color: '#fff',
-    fontSize: 11,
-    fontWeight: 700,
-    display: 'inline-flex',
-    alignItems: 'center',
-    justifyContent: 'center',
-    lineHeight: 1,
-    boxSizing: 'border-box',
-};
 const navBtn: React.CSSProperties = {
     background: '#fff', border: '1px solid #d1d5db', borderRadius: 6,
     padding: '5px 10px', cursor: 'pointer', fontSize: 13, color: '#475569',

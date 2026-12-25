@@ -15,6 +15,7 @@ import {
 import { RefundAdminApi } from '@/features/refund/api'
 import { clearRefundKey, resolveRefundKey } from '@/features/refund/idempotency'
 import { isApiErrorCode } from '@/lib/api'
+import { pageTitle, useTitle } from '@/lib/pageTitle'
 import { ORDER_STATUS_TRANSITIONS, ORDER_STATUS_TRANSLATION_KEY } from '@/types/order'
 import type { Order, OrderStatus } from '@/types/order'
 import { isRefundable } from '@/types/refund'
@@ -33,6 +34,7 @@ const statusColor: Record<OrderStatus, string> = {
 
 export default function AdminOrderDetailPage() {
     const { t } = useTranslation()
+    useTitle(pageTitle(t('admin.order.detailTitle')))
     const { id } = useParams()
     const navigate = useNavigate()
     const [order, setOrder] = useState<Order | null>(null)
@@ -211,7 +213,7 @@ export default function AdminOrderDetailPage() {
                 ← {t('admin.order.backToList')}
             </Link>
 
-            <h1 style={{ marginTop: 0 }}>{t('admin.order.detailTitle', { id: order.id })}</h1>
+            <h1 style={{ marginTop: 0 }}>{t('admin.order.detailTitle')} #{order.id}</h1>
             <div style={summaryBox}>
                 <div>
                     <div style={label}>{t('admin.order.columns.status')}</div>
