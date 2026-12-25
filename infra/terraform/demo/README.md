@@ -473,7 +473,7 @@ Flyway runs at application start, so a new image applies its migrations to the p
 
 An unreadable, malformed, or unknown `last-known-good-image-sha` also fails closed. A warning that still deploys is explicitly not an acceptable substitute. The guard never overwrites a marker: it reads `pending-migration-image-sha` again right before recording and stops if it is not `none`.
 
-The marker belongs to the release by pin: since #235 no workflow reads or writes it. This is how it worked. Since Phase 6C-5c D3 nothing ran `record-desired`, so the marker was cleared by the Publish job itself (#197). `release-scope` reads the marker with the two convergence parameters. When it is not `none`, the release is complete only if the release commit's Terraform pin (`ecs_api_image_sha`), `desired-image-sha` (od-standby) and `last-known-good-image-sha` (the On-Demand host) all name it; otherwise the job stops before anything is published or recorded. For a complete release `clear-pending` runs whether or not the API changed (the push that pins the release changes Terraform only), before `ensure-image` and the guard: it decides again from fresh reads, requires the image in ECR, writes `none` and reads it back. It needs no permission beyond the role's existing `GetParameter` and `PutParameter` on the marker.
+The marker belongs to the release by pin: since #235 no workflow reads or writes it. This is how it worked. Since Phase 6C-5c D3 nothing ran `record-desired`, so the marker was cleared by the Publish job itself (#197; first done in production on 2026-12-25). `release-scope` reads the marker with the two convergence parameters. When it is not `none`, the release is complete only if the release commit's Terraform pin (`ecs_api_image_sha`), `desired-image-sha` (od-standby) and `last-known-good-image-sha` (the On-Demand host) all name it; otherwise the job stops before anything is published or recorded. For a complete release `clear-pending` runs whether or not the API changed (the push that pins the release changes Terraform only), before `ensure-image` and the guard: it decides again from fresh reads, requires the image in ECR, writes `none` and reads it back. It needs no permission beyond the role's existing `GetParameter` and `PutParameter` on the marker.
 
 ### Planned resources and gates
 
@@ -563,7 +563,7 @@ Applied on 2026-09-28 (24 added) and converged on 2026-09-29: after a refresh-on
 
 `bootstrap-spot-host.sh` is larger than the 16 KiB EC2 raw user-data limit on its own, so the bundle cannot be embedded in the launch template. It is published to S3 instead and the launch template carries only a loader.
 
-Fourteen files are packed into one `tar.gz` by `data.archive_file.spot_runtime_bundle`: `bootstrap-spot-host.sh`, the twelve artifacts the bootstrap requires (three of them added in Phase 6C-4a, two in Phase 6C-5c-2, see below, and `origin-smoke-check.sh`, which only the On-Demand standby runs, for [#187](#on-demand-origin-bundle-187-code-only); the bundle on AWS does not have that one yet), and a `bundle.sha256` manifest generated from `filesha256` over the same reviewed files. The files are listed one by one rather than swept from `infra/runtime/demo/`, which also holds the standalone host's scripts and every test suite.
+Fourteen files are packed into one `tar.gz` by `data.archive_file.spot_runtime_bundle`: `bootstrap-spot-host.sh`, the twelve artifacts the bootstrap requires (three of them added in Phase 6C-4a, two in Phase 6C-5c-2, see below, and `origin-smoke-check.sh`, which only the On-Demand standby runs, for [#187](#on-demand-origin-bundle-187)), and a `bundle.sha256` manifest generated from `filesha256` over the same reviewed files. The files are listed one by one rather than swept from `infra/runtime/demo/`, which also holds the standalone host's scripts and every test suite.
 
 The archive is written to `.terraform/ec-portfolio/` so building it never dirties the working tree, and uploaded to a stable key with the object **version** carrying the identity:
 
@@ -2165,20 +2165,21 @@ measured at the next interruption after the apply, as #124 records each one.
 
 ### Observed in production
 
-The first three failovers that took the skip, each with `StableSkipChoice` → `SkipStable` → `StableSkipConfirmed`, no `WaitStable`
+The four failovers with a saved history that took the skip, each with `StableSkipChoice` → `SkipStable` → `StableSkipConfirmed`, no `WaitStable`
 and one `associateAddress` that succeeded:
 
 | Interruption (JST) | `PromoteOd` start → association succeeded (measured, Step Functions history) | API task stop → association (estimated API absence) |
 | --- | --- | --- |
-| 2026-12-21 11:46 | 4.9 s | about 88–89 s |
-| 2026-12-22 10:17 | 6.6 s | about 91 s |
-| 2026-12-22 11:47 | 6.8 s | about 92 s |
+| 2026-12-21 11:46 | 6.6 s | 91.1 s |
+| 2026-12-22 10:17 | 6.6 s | 91.3 s |
+| 2026-12-22 11:47 | 6.8 s | 92.1 s |
+| 2026-12-23 08:46 | 6.8 s | 92.7 s |
 
 The first column is the difference of recorded times. The second is an estimate: it takes the stop of the old Spot's API task as
 the start of the absence and the association as its end, and nothing measured it from the user's side.
 The time the address had no association was not observed
-continuously, so it stays undetermined; the reads before and after the move saw a holder, and on 2026-12-22 the association
-succeeded about 26 s and 27 s before the old Spot's recorded end. Most of the remaining absence is the On-Demand host's start and
+continuously, so it stays undetermined; the reads before and after the move saw a holder, and on 2026-12-22 and 12-23 the association
+succeeded 26 to 27 s before the old Spot's recorded end. Most of the remaining absence is the On-Demand host's start and
 readiness (about 82 s at 10:17). `StableSkipRevoked` and the added retry have not run in production.
 
 ### Tests
@@ -2263,7 +2264,7 @@ Confirmed on 2026-12-23:
 
 Still open:
 
-- the On-Demand host does not have the limits (see Apply below; [#187](https://github.com/nagi4757/ec-portfolio/issues/187));
+- the On-Demand host has the limits since 2026-12-25 ([#187](https://github.com/nagi4757/ec-portfolio/issues/187)); the public URL has not been checked during a failover;
 - the limit of 20 requests in progress is confirmed by local tests only.
 
 `configure-origin.sh` is one of the files of the Spot runtime bundle, so the per-viewer limits ([aws-demo.md](../../../docs/architecture/aws-demo.md)) reach a Spot host only through a new bundle: a new S3 object version, a new launch template version whose loader pins it, and the group naming that template version. The measurement stack ([ecs_measurement.tf](ecs_measurement.tf), on) runs the same loader, so its template and group follow the bundle too. It was applied with the `spot-bundle` gate mode below, after #155 Stage 1, P3-c4 and P3-c5 were each applied and converged (state serial 76).
@@ -2945,9 +2946,9 @@ changed with it: the mode accepts exactly the states above.
 Revert the change and apply the previous definitions (its own reviewed check). The change adds no attribute. The previous definition
 accepts an operator's stop with `expectedHolder` too, without its check.
 
-## Spot shortage mails (#184, code only)
+## Spot shortage mails (#184)
 
-**Not applied.** When Spot capacity is short, Auto Scaling retries every minute or so, and the rule `spot-capacity-unavailable` mailed
+**Applied on 2026-12-25 at 10:33 JST** (0 added / 4 changed / 0 destroyed; state serial 84); the plan after it reported `No changes`. When Spot capacity is short, Auto Scaling retries every minute or so, and before this change the rule `spot-capacity-unavailable` mailed
 each failed launch: 14 mails on 2026-12-14 (11:07:52 to 11:28:33 JST) for one shortage. The mails now follow the shortage, not the launches.
 
 ### What is mailed
@@ -3024,11 +3025,11 @@ It adds no drift rule of its own: `drift_check`, `p3c1_desired` and, because it 
 
 Revert the change and apply (its own reviewed check). The change adds no attribute, so either version of a workflow reads the other's day item.
 
-## On-Demand origin bundle (#187, code only)
+## On-Demand origin bundle (#187)
 
-**Not applied.** A Spot host builds its Nginx configuration from the approved runtime bundle at every launch; the On-Demand standby keeps the
-one an operator last installed, so today it serves without the per-viewer limits. `converge-origin-runtime.sh` brings the standby to the same
-bundle at its boot ([runtime README](../../runtime/demo/README.md)). This change gives it what it reads.
+**Applied on 2026-12-25 at 11:33 JST** (2 added / 5 changed / 0 destroyed; state serial 86), `No changes` after it, and installed on the On-Demand host the same day. A Spot host builds its Nginx configuration from the approved runtime bundle at every launch; the On-Demand standby
+kept the one an operator last installed, so it served without the per-viewer limits. `converge-origin-runtime.sh` brings the standby to the same
+bundle at its boot ([runtime README](../../runtime/demo/README.md)). This change gave it what it reads.
 
 ### The change
 
@@ -3116,8 +3117,8 @@ Not confirmed: the plan's shape is from an offline plan of provider 6.62.0 with 
 
 ## Carts and receipts on AWS (#230, #229)
 
-The API can keep the carts in DynamoDB and the order receipts in S3. The table, the bucket, the role and the settings came first and changed nothing for a member. Each
-feature is then switched by its own plan and its own release: **both are on** (the two values in `api_storage.tf`). It comes after the adoption of the [`api-release` workflow](#backend-release-the-api-release-workflow).
+**Applied on 2026-12-25 at 13:36 JST** (10 added / 2 changed / 1 destroyed, the replaced task definition; state serial 88), then the refresh-only apply `api-storage-settle` at 13:39 (serial 89); the plan after each reported `No changes`. The API can keep the carts in DynamoDB and the order receipts in S3. The table, the bucket, the role and the settings came first and changed nothing for a member. Each
+feature is then switched by its own plan and its own release: **both are on** (the two values in `api_storage.tf`). Receipts: applied on 2026-12-25 at 19:35 JST, released at 19:45. Carts: applied at 20:09, released at 20:16. Each apply was 1 added / 0 changed / 1 destroyed, the task definition (state serials 92 and 93), with `No changes` after it. It comes after the adoption of the [`api-release` workflow](#backend-release-the-api-release-workflow).
 
 ### The change
 
@@ -3240,7 +3241,7 @@ healthy.
 
 ## Backend release: the `api-release` workflow
 
-`api_release.tf` takes the API image out of Terraform. A merge to `main` releases an image: no pull request that pins it, no plan and no apply. Terraform keeps everything else about the task. The apply came right before the CI jobs that use the workflow; its result and the first release are recorded with the next document change.
+**Applied on 2026-12-25 at 11:03 JST** (7 added / 2 changed / 0 destroyed; state serial 85); the convergence plan at 11:04 reported `No changes`. `api_release.tf` takes the API image out of Terraform. A merge to `main` releases an image: no pull request that pins it, no plan and no apply. Terraform keeps everything else about the task.
 
 | Before | After |
 | --- | --- |
@@ -3324,9 +3325,9 @@ Of both parameters nothing but the value and the version may differ, as in the r
 
 ### Not verified
 
-- Any call on AWS. The ASL is tested with a local interpreter, and the policies are compared with it action by action.
+- The way back after a failed release (`ROLLED_BACK`), and a release that waits for the service hours (`NOT_NOW`): no release needed them yet. The three of 2026-12-25 took the straight path ([record](../../../docs/architecture/aws-demo.md#2026-12-25-automatic-releases)).
 - The condition `ecs:task-definition` on `ecs:UpdateService` with the revision wildcard. It fails closed: the policy simulation before the first release checks it.
-- The outage of one to two minutes is an estimate from the API's startup time.
+- An outage longer than the measured 37 to 44 seconds, for example with a slow migration.
 
 ### Rollback
 
@@ -3334,23 +3335,25 @@ A release goes back by itself, or by a release of the previous image. The adopti
 
 ## Backend release: the API image pin
 
-**Used once, for the release of #193**, and replaced by the workflow above. The API release was a pull request that changed only `local.ecs_api_image_sha` in `ecs_application.tf` to an image the Publish job has already pushed, then a saved plan, gate, apply and convergence plan, each with its own approval. A release whose migrations differ from the running image's is a manual migration release (the [Flyway migration gate](#flyway-migration-gate)): the Publish of its commit records the SHA as `pending-migration-image-sha`, and the Publish of a later `main` commit clears it once the release is complete (#197, a change of its own). Four gate modes check the plans of that sequence; the other modes are unchanged and refuse these plans.
+**Used once, on 2026-12-24** (the release of #193, below), and replaced by the workflow above. The API release was a pull request that changed only `local.ecs_api_image_sha` in `ecs_application.tf` to an image the Publish job has already pushed, then a saved plan, gate, apply and convergence plan, each with its own approval. A release whose migrations differ from the running image's is a manual migration release (the [Flyway migration gate](#flyway-migration-gate)): the Publish of its commit records the SHA as `pending-migration-image-sha`, and the Publish of a later `main` commit clears it once the release is complete (#197, a change of its own). Four gate modes check the plans of that sequence; the other modes are unchanged and refuse these plans.
 
 ### Plan delta
 
-From the shapes of the real saved plan of 2026-12-07 (AWS provider 6.62.0, Terraform 1.16.0), not from a plan of this release:
+From the shapes of the real saved plan of 2026-12-07 (AWS provider 6.62.0, Terraform 1.16.0); the plan of the release of 2026-12-24 passed `api-release` with the same shape:
 
 ```
 Plan: 2 to add, 2 to change, 2 to destroy.
 ```
 
-`aws_ecs_task_definition.api` and `aws_ecs_task_definition.measurement[0]` are replaced (`container_definitions`: the `api` container's image tag alone), and `aws_ecs_service.api` and `aws_ecs_service.measurement[0]` are updated in place (`task_definition` alone). A first real plan with any other shape is a STOP, not a reason to widen the gate.
+`aws_ecs_task_definition.api` and `aws_ecs_task_definition.measurement[0]` are replaced (`container_definitions`: the `api` container's image tag alone), and `aws_ecs_service.api` and `aws_ecs_service.measurement[0]` are updated in place (`task_definition` alone). A plan with any other shape is a STOP, not a reason to widen the gate.
 
 The order the apply replaces a task definition in is **not** part of the contract. The 2026-12-07 plan said `["delete","create"]` for both task definitions; that apply created the new revisions and updated the services without deleting either old one, and a failed step left a deposed `measurement` object that only a separate recovery plan removed. That recovery order is not taken as the order of a normal release. The post-check reads every revision of both families instead (below).
 
 ### Release of #193 (migrations V14–V18)
 
-**Merged, not applied.** `ecs_api_image_sha` pins `05d5f4de42e5ea273fc986874e5c486d42c48ddb`, the merge commit of #193, which the Publish job pushed and recorded as `pending-migration-image-sha`: its migrations V14–V18 differ from those of the running `151f8751a909eb586dc19925a78afb687f1f6774` (V1–V13). Until the apply, both task definitions in AWS and the On-Demand host keep running `151f8751`. V14–V18 only add tables, columns, constraints and indexes and make one column nullable. In a local check (not on the Demo) `151f8751` starts and takes an order on that schema, with V18 complete and with the release stopped after each of its statements. The release is applied with its own approvals: a manual RDS snapshot before the merge of #193, `api-release`, the apply and `api-converged`, the next day-open (the Spot task runs V14–V18), od-standby (the On-Demand host and `last-known-good-image-sha`), the next Publish (the marker cleared) and `api-settle`.
+**Applied on 2026-12-24 at 22:47 JST** (2 added / 2 changed / 2 destroyed; state serial 82). The convergence plan at 22:55 reported `No changes`, and the post-check read the services on the new revisions and the previous revisions `INACTIVE`. `ecs_api_image_sha` pins `05d5f4de42e5ea273fc986874e5c486d42c48ddb`, the merge commit of #193, in place of `151f8751a909eb586dc19925a78afb687f1f6774` (V1–V13). The Publish job of that commit had pushed the image and recorded it as `pending-migration-image-sha`; a manual RDS snapshot was taken before the merge. The day-open of 2026-12-25 ran V14–V18 on the Demo database (0.96 s in the API log). One manual od-standby run (08:16–08:20) then put the image on the On-Demand host, so `desired-image-sha` and `last-known-good-image-sha` hold it, the Publish of the pin commit set the marker back to `none`, and the refresh-only plan (`api-settle`) was applied at 09:46 and ended `No changes` at 09:48 (state serial 83).
+
+V14–V18 only add tables, columns, constraints and indexes and make one column nullable. `151f8751` starts and takes an order on that schema, with V18 complete and with the release stopped after each of its statements: a local check, not done on the Demo. `api-rollback` has not been used in production.
 
 ### Gate modes
 
@@ -3725,7 +3728,7 @@ The ten modes take the drift for `aws_iam_role.ec2` and `aws_iam_role.ecs_task_e
 - the role's policies in the state are exactly the reviewed ones by address and name (`PAYJP_ROLES`, seven and three; `payjp-plan-gate.test.py` compares the list with the `.tf` files), but one the plan itself creates (`origin-bundle` creates the seventh);
 - the plan leaves each of them as it is, nothing unknown: their content is what the reviewed source, the commit the plan was made from, renders to (`api-storage` updates one of the host's and judges that update itself);
 - the PAY.JP parameters in the state are exactly the ones of one stage, and one step from a stage next to it explains every role that moved. The documents of that stage are built from the stored ones with its PAY.JP ARNs, as `payjp-plan-gate.py` does with the same functions;
-- or `aws_iam_role.ec2` moved alone and its copy differs by `origin-runtime-bundle-read` only, missing before and there now: what the [`origin-bundle` apply](#on-demand-origin-bundle-187-code-only) leaves. `payjp-plan-gate.py` takes it too.
+- or `aws_iam_role.ec2` moved alone and its copy differs by `origin-runtime-bundle-read` only, missing before and there now: what the [`origin-bundle` apply](#on-demand-origin-bundle-187) leaves. `payjp-plan-gate.py` takes it too.
 
 The [`release-workflow` apply](#plan-gate-release-workflow) leaves the same drift in three other roles, each for the policy it created: `aws_iam_role.runtime_api_release`, `aws_iam_role.github_api_publish` and `aws_iam_role.github_backend_deploy` (`RELEASE_ROLES`, `RELEASE_ROLE_CREATED`, compared with the `.tf` files). The same modes take it, under the same first two conditions: the policies are the reviewed ones, the plan leaves them as they are, and the copy differed only by lacking the created policy. The result lists them as `release_roles`.
 
@@ -3737,7 +3740,9 @@ Tests: `RolePoliciesTests` and `RolePolicyCopyTests` in `scripts/cold-standby-pl
 
 ## PAY.JP test mode (`payjp_demo_stage`)
 
-The Demo is at stage `on`, switched in the reviewed steps below (`payjp.tf`;
+The Demo is at stage `on` since 2026-12-25: `parameters` applied at 18:05 JST
+(2 added / 3 changed / 0 destroyed; state serial 90), `on` at 18:49 (1 / 0 / 1;
+serial 91), each with `No changes` after it, and in service at 18:56. The steps are below (`payjp.tf`;
 design: `docs/payjp-demo-activation.md`, ADR-004). The default of the variable
 stays `off`, so every plan of this root now needs the stage and its values: a
 plan without them would take PAY.JP away, and the plan gates refuse it. Live mode is never accepted: the variables

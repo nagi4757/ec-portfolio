@@ -2,7 +2,7 @@
 
 <!-- markdownlint-disable MD013 MD060 -->
 
-Status: updated 2026-12-16. The code of stages 4 to 6 is merged to `main` with every flag off (section 2). Apart from the IAM permissions (stage 2, applied on 2026-12-10), nothing is applied to AWS or deployed: the user pool does not exist, the Demo database has not run V14 / V15, and the Demo E2E (section 5) has not been carried out. Each remaining step needs its own approval, and the conditions in section 4 come before any flag is turned on. This document was first written as a plan on 2026-12-12; where the plan and what was done differ, both are stated. Design: [ADR-002](adr/ADR-002-cognito-authentication.md); tracking: #131.
+Status: updated 2026-12-25. The code of stages 4 to 6 is merged to `main` with every flag off (section 2). The API and the Store / Admin frontends are deployed to the Demo since 2026-12-25 with every flag off, and the Demo database has run V14 / V15. Of the AWS changes only the IAM permissions (stage 2, 2026-12-10) are applied: the user pool does not exist, and the Demo E2E (section 5) has not been carried out. Each remaining step needs its own approval, and the conditions in section 4 come before any flag is turned on. This document was first written as a plan on 2026-12-12; where the plan and what was done differ, both are stated. Design: [ADR-002](adr/ADR-002-cognito-authentication.md); tracking: #131.
 
 ## 1. Where things stand
 
@@ -11,7 +11,7 @@ Status: updated 2026-12-16. The code of stages 4 to 6 is merged to `main` with e
 | 1. Design and the Demo Terraform definitions (#132) | Merged. The definitions sit outside the Demo root (`infra/terraform/demo/deferred/`, #139); #156 (Draft) moves them back |
 | 2. IAM (#116 "Order after merge" 1 to 3) | Applied to the Access root on 2026-12-10 (0 added, 1 changed, 0 destroyed; convergence `No changes`). The local evidence of Units A to D is reused, not repeated |
 | 3. User Pool and App Clients (create window, #120) | Not started |
-| 4 to 6. Backend, Store / Admin sign-in, legacy cut-off | Merged on 2026-12-16 (#142, #143, #147, #148, #144, #149; section 2); every flag off by default; not deployed |
+| 4 to 6. Backend, Store / Admin sign-in, legacy cut-off | Merged on 2026-12-16 (#142, #143, #147, #148, #144, #149; section 2); deployed to the Demo on 2026-12-25 with every flag off |
 
 ## 2. Merge order and contract
 
@@ -94,8 +94,8 @@ The values are written in the workflow as reviewed literals and checked by the e
 
 ## 4. Deployment order
 
-1. Merge the backend PRs (#142 → #143 → #147 → #148) with the flags off (done 2026-12-16); deploy the API (not done). The deploy runs V14 / V15 on the Demo database (needs its own approval).
-2. Merge #144 (flags off) and #149 (done 2026-12-16); deploy the frontends (not done).
+1. Merge the backend PRs (#142 → #143 → #147 → #148) with the flags off (done 2026-12-16); deploy the API (done 2026-12-25, which ran V14 / V15 on the Demo database).
+2. Merge #144 (flags off) and #149 (done 2026-12-16); deploy the frontends (done 2026-12-25).
 3. Restore the definitions (#156) and create the pool in the create window (#120); confirm the window is closed again.
 4. Deliver the backend values (section 3) with the Cognito flag still off; deploy; check that legacy sign-in and `GET /api/user/auth/me` behave as before.
 5. Turn the backend Cognito flag on; deploy.
@@ -121,7 +121,7 @@ Evidence rules: no password, verification code, TOTP secret, token or authorizat
 | 2 | Verification code: correct, wrong, expired, resend | only the correct, unexpired code confirms |
 | 3 | Sign in before confirming | refused |
 | 4 | First sign-in | TOTP registration required (MFA for every user) |
-| 5 | Member registration API after the first sign-in | the email and `email_verified` come from UserInfo; a second registration is refused |
+| 5 | Member registration API after the first sign-in | `201`; the email and `email_verified` come from UserInfo. Repeating the call returns `200` with the same member and creates no second one |
 | 6 | Order after registration | the order belongs to the new `users.id` |
 | 7 | Sign out (`/logout`) | the managed login session ends; tokens gone from memory |
 | 8 | Refresh near expiry, two tabs | one refresh at a time; a lost refresh ends the session, never a loop |

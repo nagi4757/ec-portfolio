@@ -34,8 +34,11 @@ The target architecture for a real production service is a separate document, [P
 | A holder whose refresh failed twice read by `origin-guard` as leaving, not as recovered (#204, P3-c7) | Applied on 2026-12-22 at 20:11 JST (0 added, 1 changed, 0 destroyed; state serial 79). The convergence plan at 20:12 reported `No changes`. A real guard-health prepare has not been confirmed in production |
 | A refresh and an operator's prepare on a healthy Spot host (#208, P3-c9) | Applied on 2026-12-23 at 08:40 JST (0 added, 1 changed, 0 destroyed; state serial 80). The convergence plan at 08:42 reported `No changes`. In the refresh at 10:32 the two changed states succeeded with the check that accepts `spot-active` only. A refresh refused by that check and an operator's prepare have not been confirmed in production |
 | Failure counts, a duplicate prepare, a database upgrade and the stops of the On-Demand host (#205, #214, #213, #220, #222, P3-c8) | Applied on 2026-12-23 at 13:40 JST (0 added, 2 changed, 0 destroyed; state serial 81). The convergence plan at 13:42 reported `No changes`. The changed paths have not been confirmed in production |
-| Carts in DynamoDB and order receipts in S3 (#230, #229) | The table, the bucket, the API's own role and the settings of both hosts are in use, with both features on ([Demo Terraform README](../../infra/terraform/demo/README.md#carts-and-receipts-on-aws-230-229)) |
-| Amazon Cognito authentication | In progress: the IAM permissions Terraform needs were applied on 2026-12-10. No Cognito resource exists; the API still uses its own JWT. The Demo definition is kept outside the root (`infra/terraform/demo/deferred/`) until right before the user pool is created |
+| First release that changes only the API image (Backend changes up to #193, migrations V14–V18) | Applied on 2026-12-24 at 22:47 JST (2 added / 2 changed / 2 destroyed; state serial 82). The convergence plan at 22:55 reported `No changes`. V14–V18 ran in the day-open of 2026-12-25, the On-Demand host took the same image at 08:20, and the refresh-only settle ended `No changes` at 09:48 (state serial 83). Cognito and PAY.JP stayed off |
+| Automatic release of the API image (#235) | Applied on 2026-12-25 at 11:03 JST (7 added / 2 changed / 0 destroyed; state serial 85). The convergence plan at 11:04 reported `No changes`. Six releases have gone through it on 2026-12-25 (69 to 102 seconds each); the automatic return after a failed one has not been needed |
+| Carts in DynamoDB and order receipts in S3 (#230, #229) | The table, the bucket and the API's own role: applied on 2026-12-25 at 13:36 JST (10 added / 2 changed / 1 destroyed, the replaced task definition); state serial 89 after the refresh-only apply, `No changes`. Both features are on: receipts in service since 19:45 JST that day (state serial 92), carts since 20:16 (serial 93), each applied 1 / 0 / 1 with `No changes` after it. That a cart outlives the night stop and a switch to the On-Demand host has not been confirmed in production ([Demo Terraform README](../../infra/terraform/demo/README.md#carts-and-receipts-on-aws-230-229)) |
+| PAY.JP test mode (#163) | On since 2026-12-25: `parameters` applied at 18:05 JST (2 added / 3 changed / 0 destroyed; state serial 90), `on` at 18:49 (1 / 0 / 1; serial 91), `No changes` after each, in service at 18:56. Three payments, one refund and one cancellation were made on the Demo the same day; what was not tried is in [the activation design](../payjp-demo-activation.md) |
+| Amazon Cognito authentication | In progress: the IAM permissions Terraform needs were applied on 2026-12-10. No Cognito resource exists; the application code is deployed since 2026-12-25 with every flag off, and the API still uses its own JWT. The Demo definition is kept outside the root (`infra/terraform/demo/deferred/`) until right before the user pool is created |
 
 ## Architecture
 
@@ -52,7 +55,7 @@ Solid lines are the normal request path, the dashed orange lines the failover pa
 | CloudFront | Three distributions (Store, Admin, API), `PriceClass_200`, geo restriction allowing `JP` and `KR`, custom domains with ACM certificates in us-east-1 (DNS validation). The API distribution forwards only the headers the API needs and adds `X-Origin-Verify` |
 | Route 53 | `demo`, `admin` and `api.yoonec.dev` are alias records to the distributions. `origin-demo.yoonec.dev` is an `A` record (TTL 60) to the origin Elastic IP |
 | Elastic IP | The fixed origin address. The automation moves it between hosts; DNS and CloudFront never change for a failover |
-| ECS on EC2 Spot | Auto Scaling group of `t3a.medium` Spot hosts, 0–2 instances, 30 GiB gp3. One ECS service (`DAEMON`, EC2 launch type, `host` network mode) runs the Spring Boot API and the Valkey sidecar in one task. Nginx on the host terminates TLS and checks `X-Origin-Verify` |
+| ECS on EC2 Spot | Auto Scaling group of `t3a.medium` or `t3.medium` Spot hosts, 0–2 instances, 30 GiB gp3. One ECS service (`DAEMON`, EC2 launch type, `host` network mode) runs the Spring Boot API and the Valkey sidecar in one task. Nginx on the host terminates TLS and checks `X-Origin-Verify` |
 | On-Demand EC2 | One `t3a.medium` host, 20 GiB gp3, normally stopped. Runs the same API image with Docker (Nginx, API and Valkey containers). Only the `od-standby` workflow starts it |
 | RDS | MariaDB 10.11, `db.t4g.micro`, Single-AZ, gp3 20 GiB, private subnets, encrypted, public access disabled. The API connects with `sslMode=verify-full` |
 | S3 | Private buckets for the Store and Admin (OAC), and a versioned private bucket for the origin TLS state (Let's Encrypt certificate and ACME account) |
@@ -115,7 +118,7 @@ The Demo does not use paid AWS WAF or Shield Advanced. The minimum contract:
 - The API distribution uses the AWS-managed `CachingDisabled` policy, so no API response enters a shared cache. The frontend distributions cache only with the bounded TTLs [below](#s3-static-hosting).
 - Nginx accepts TLS 1.2 and 1.3 only, hides its version (`server_tokens off`), keeps the default 1 MiB request body limit, uses `proxy_connect_timeout 5s` and `proxy_read_timeout 60s`, and removes `X-Origin-Verify` before it proxies to the API.
 
-Per-viewer limits in Nginx (#121), in `configure-origin.sh`. Spot hosts get them from the runtime bundle applied on 2026-12-22: every Spot host launched from launch template version 7. The On-Demand host keeps its Nginx configuration on disk and gets them only when `configure-origin.sh` is run on it ([runtime README](../../infra/runtime/demo/README.md)); that has not been done, so it serves without them after a failover (#187). A change that brings it to the approved Spot bundle at every boot, and keeps the previous configuration when it cannot, is in the code and **not applied yet**. On 2026-12-23 at 11:10 the public URL, served by a Spot host, returned `200` and `429` as designed; the limit of 20 requests in progress is confirmed by local tests only.
+Per-viewer limits in Nginx (#121), in `configure-origin.sh`. Spot hosts get them from the runtime bundle applied on 2026-12-22: every Spot host launched from launch template version 7. The On-Demand host keeps its Nginx configuration on disk, brings it to the approved Spot bundle at every boot, and keeps the previous one when it cannot ([runtime README](../../infra/runtime/demo/README.md), #187). That was applied on 2026-12-25 at 11:33 (2 added, 5 changed, 0 destroyed; state serial 86) and installed on the host, where the limits were confirmed after a restart at 17:21; the public URL has not been checked during a failover. On 2026-12-23 at 11:10 the public URL, served by a Spot host, returned `200` and `429` as designed; the limit of 20 requests in progress is confirmed by local tests only.
 
 - **Trust boundary.** Only CloudFront reaches the origin (the security group allows its origin-facing prefix list), and a request without the origin token gets 403 in the server rewrite phase, before any limit runs. CloudFront appends the address it saw as the last `X-Forwarded-For` entry, so that entry is the key; a viewer can add entries before it but cannot replace it. A request without the header, such as the host's own smoke checks, has an empty key and is not counted.
 - **Limits.** Every API path: 10 requests per second per viewer with a burst of 40, and 20 requests in progress per viewer. Password sign-in and sign-up (`/api/public/auth/login`, `/api/public/auth/signup`) also take a shared 10 per minute with a burst of 5. Nginx matches these paths after it decodes and normalizes the URI, so `//login` or `%6Cogin` takes the same limit; spellings it does not match (a trailing slash, other letter case, `;` parameters, an encoded slash) are refused by the API with 400, 401 or 404. A refused request gets `429` with the API error shape (`TOO_MANY_REQUESTS` with the API's own message, no path) and `Retry-After: 10`; each refusal is logged at `warn` in the Nginx error log.
@@ -128,7 +131,7 @@ Sources: [AWS Shield Standard](https://aws.amazon.com/shield/features/), [CloudF
 
 ### ECS on EC2 Spot (active)
 
-- An Auto Scaling group of `t3a.medium` Spot hosts, minimum 0 and maximum 2. The workflows own the desired capacity: day-open sets 1, day-close sets 0. `capacity_rebalance` is off, so a rebalance recommendation alone does not launch a replacement.
+- An Auto Scaling group of `t3a.medium` or `t3.medium` Spot hosts, minimum 0 and maximum 2. The workflows own the desired capacity: day-open sets 1, day-close sets 0. `capacity_rebalance` is off, so a rebalance recommendation alone does not launch a replacement.
 - One ECS service with the `DAEMON` strategy places one task per host. The task runs the Spring Boot API and Valkey on the host network; Valkey binds to 127.0.0.1 only.
 - Nginx on the host terminates TLS with the restored origin certificate and checks `X-Origin-Verify`.
 - The task definition names the API image by its full Git SHA. The `api-release` workflow registers it from the template that Terraform keeps, so a release changes no Terraform source.
@@ -216,7 +219,7 @@ After an interruption, two times are measured from records that already exist. A
 - **Elastic IP without an association** = Elastic IP associated − old Spot host ended. A negative result means that the address moved from a host that was still running, and none was seen without an association. This is not a continuous observation, so the moment of the move itself is unknown. If the end of the old host is missing, the `describeAddresses` reads before the move give a range; if there is none either, the value is recorded as not determined.
 - Read within about one hour: after that, EC2 no longer returns the ended instance. Read the histories with their execution data, because the inputs and the results are part of it.
 - The differences compare the clocks of several AWS services. They are not the outage a user sees, which needs an external probe.
-- Record each failover in the [operations record](#operations-record). Four failovers since P3-c5 were measured this way.
+- Record each failover in the [operations record](#operations-record). The failovers so far are in [the table of every interruption](#every-spot-interruption-2026-12-08-to-2026-12-23).
 
 ### Fail-closed behavior
 
@@ -315,7 +318,7 @@ Sources: [Parameter Store](https://docs.aws.amazon.com/systems-manager/latest/us
 - CloudWatch Logs retention is 7 days; `Never expire` is not used. Request and response bodies, JWTs, `Authorization` headers, passwords and secret values are never logged.
 - No Container Insights, high-resolution custom metrics or always-on VPC Flow Logs.
 - A failed workflow execution alerts through SNS, and a CloudWatch alarm watches the EventBridge Scheduler `InvocationDroppedCount`.
-- Every failed Spot launch sends a mail today. A change that mails only the milestones of a shortage (its first failure, the pause and the resume of the launches, and any failure that is not for lack of capacity) is in the code and **not applied yet** ([#184](https://github.com/nagi4757/ec-portfolio/issues/184)).
+- A Spot shortage mails only its milestones: its first failure, the pause and the resume of the launches, and any failure that is not for lack of capacity. Until 2026-12-25 every failed launch sent one. Applied that day at 10:33 JST; no shortage has occurred since ([#184](https://github.com/nagi4757/ec-portfolio/issues/184)).
 - An AWS Budget watches the whole account with a monthly limit of **30.30 USD**, tax included, credits and refunds excluded. It alerts; it does not stop spending.
 
 | Threshold | Meaning | Response |
@@ -518,7 +521,7 @@ Measured from the AWS records:
 
 Estimated: in the failover the API was absent for about 153 s, from the task stop to the association. The ECS agent on the Spot host drains on an interruption notice (`ECS_ENABLE_SPOT_INSTANCE_DRAINING=true`), and there is no other container instance to take the task. In the failback only the moment of the reassociation is affected. No external HTTP probe was run, so the outage seen by users is not measured.
 
-The failback ran at the 10:30 tick and not at 10:00 because it needs one hour of On-Demand operation (the host started at 09:19:19). At 10:33:57 the new Spot host received a rebalance recommendation; it was ignored by design, and no interruption followed by 12:01. The candidate improvements (the Spot draining, the On-Demand start, the stabilization wait and the readiness recheck interval) are tracked in #124. The stabilization wait is skipped under fixed conditions since 2026-12-16 ([below](#2026-12-21-and-2026-12-22)); the others are not implemented.
+The failback ran at the 10:30 tick and not at 10:00 because it needs one hour of On-Demand operation (the host started at 09:19:19). At 10:33:57 the new Spot host received a rebalance recommendation; it was ignored by design, and no interruption followed by 12:01. The candidate improvements (the Spot draining, the On-Demand start, the stabilization wait and the readiness recheck interval) are tracked in #124. The stabilization wait is skipped under fixed conditions since 2026-12-16 ([below](#2026-12-21-to-2026-12-23)); the others are not implemented.
 
 Not confirmed:
 
@@ -545,24 +548,97 @@ Measured: the Elastic IP had no association for about 9 minutes (it lost the Spo
 
 Causes, confirmed from the execution histories: with the AWS SDK integration every EC2 error is named `Ec2.Ec2Exception`, so the catch that should have retried the association did not match. The recovery from `degraded` stopped and restarted an On-Demand host that had already passed its readiness. The fix (a retry limited to the observed error, and adoption of the ready On-Demand host) is described in the [Demo root README](../../infra/terraform/demo/README.md#phase-6c-5c-p3-c1-the-spot-interruption-of-2026-12-09-1321); it was applied on 2026-12-10 at 10:45, and the convergence plan at 11:40 reported `No changes`.
 
-### 2026-12-21 and 2026-12-22
+### 2026-12-21 to 2026-12-23
 
-The first three failovers in which the conditional skip of the stabilization wait ran (#124, P3-c5, applied on 2026-12-16). Each failover and failback completed without a manual step.
+The four failovers with a saved history in which the conditional skip of the stabilization wait ran (#124, P3-c5, applied on 2026-12-16). Each failover and failback completed without a manual step. The skip first ran on 2026-12-18 at 08:47: no history of that run was saved, but its promotion ended after 16.9 s, against 76–78 s with the wait.
 
-| | 2026-12-21 11:46 | 2026-12-22 10:17 | 2026-12-22 11:47 |
-|---|---|---|---|
-| Interruption warning | 11:46:45 | 10:17:34 | 11:47:09 |
-| Elastic IP associated to the On-Demand host | 11:48:15.9 | 10:19:11.4 | 11:48:46.1 |
-| Start of the promotion to the association (measured) | 4.9 s | 6.6 s | 6.8 s |
-| API absence (estimated) | about 88–89 s | about 91 s | about 92 s |
-| Elastic IP back on a Spot host | 13:01:38 | 11:31:40 | 13:01:39 |
-| Executions that ended `FAILED` | 3 (#203) | 0 | 0 |
+| | 2026-12-21 11:46 | 2026-12-22 10:17 | 2026-12-22 11:47 | 2026-12-23 08:46 |
+|---|---|---|---|---|
+| Interruption warning | 11:46:41 | 10:17:34 | 11:47:09 | 08:46:26 |
+| Elastic IP associated to the On-Demand host | 11:48:17.6 | 10:19:11.4 | 11:48:46.1 | 08:48:04.1 |
+| Start of the promotion to the association (measured) | 6.6 s | 6.6 s | 6.8 s | 6.8 s |
+| API absence (difference of record times) | 91.1 s | 91.3 s | 92.1 s | 92.7 s |
+| Elastic IP back on a Spot host | 13:01:38 | 11:31:40 | 13:01:39 | 10:31:39 |
+| Executions that ended `FAILED` | 3 (#203) | 0 | 0 | 0 |
 
-- Measured: differences of the times in the Step Functions history. The promotion skipped the 60 s wait all three times and associated the address once, with no retry.
-- Estimated: the API absence runs from the stop of the old Spot host's API task to the association. No external probe was run, so the outage seen by users is not measured.
-- Not determined: how long the Elastic IP had no association. It was not observed continuously. On 2026-12-22 the association came about 26 s and 27 s before the recorded end of the old Spot host.
+- Measured: differences of the times in the Step Functions history. The promotion skipped the 60 s wait all four times and associated the address once, with no retry. Earlier versions of this table gave 11:48:15.9 and 4.9 s for 2026-12-21: that was the start of the association, not its success.
+- The API absence runs from the stop of the old Spot host's API task to the association. No external probe was run, so the outage seen by users is not measured.
+- Not determined: how long the Elastic IP had no association. It was not observed continuously. On 2026-12-22 and 12-23 the association came 26 to 27 s before the recorded end of the old Spot host.
 - On 2026-12-21, three `origin-guard` runs that started before the interruption was recorded read the interrupted Spot host as one to recover and ended `FAILED` without a write. The failover was not affected. The fix (#203, P3-c6) was applied on 2026-12-22 at 15:41, after the three failovers above.
 - On 2026-12-22 the interruptions at 10:17 and 11:47 were both AWS capacity reclaims. After the 11:47 one, five replacement launches between 11:50:39 and 11:52:13 failed for lack of Spot capacity in ap-northeast-1a, and the next one (`t3a.medium`) succeeded. The runtime bundle applied that morning is not involved: the launch failures came before an instance existed, and both hosts launched from the new template completed their bootstrap.
+
+### Every Spot interruption, 2026-12-08 to 2026-12-23
+
+22 interruptions in 12 operating days, up to 2026-12-23 15:46. In 18 of them the Spot host was serving and the On-Demand host took over; in 4 the On-Demand host was already serving, so the API did not stop. No failover needed a manual step.
+
+| Interruption (JST) | Serving | API absence | Failed launches of the replacement |
+|---|---|---|---|
+| 12-08 10:01, 18:08 | Spot | not determined | not recorded |
+| 12-09 09:19 | Spot | 153 s | 1 |
+| 12-09 13:21 | Spot | about 12 minutes (#138) | 3 |
+| 12-10 12:05 | Spot | 175 s, with one retry of the association | 5 |
+| 12-10 14:26, 16:38 | On-Demand | none | 0, 5 |
+| 12-11 09:53, 11:47 | Spot | 153 s, 157 s* | 0, 4 |
+| 12-11 12:09, 12:52 | On-Demand | none | 0, 7 |
+| 12-14 11:05 | Spot | 156 s | 14 |
+| 12-15 10:49, 12:04 | Spot | 153 s*, 152 s* | 0, 3 |
+| 12-16 10:21 (after the second instance type, #155) | Spot | not determined | 0 |
+| 12-18 08:47 (after the conditional skip, #124) | Spot | 91 s* | 0 |
+| 12-21 11:46 | Spot | 91 s | 0 |
+| 12-22 10:17, 11:47, 16:05 | Spot | 91 s, 92 s, 93 s* | 0, 5, 0 |
+| 12-23 08:46, 11:52 | Spot | 93 s, 95 s* | 0, 5 |
+
+- API absence: from the stop of the old Spot host's API task to the association of the Elastic IP, as recorded by AWS. It is not the outage a user sees.
+- \* The association itself was not saved. It is computed from the end of the promotion execution, which came 10.4 to 10.7 s after the association in the 15 promotions where both are recorded.
+- The end of the Spot host is recorded as a capacity reclaim (`instance-terminated-no-capacity`) for 12-10 16:38 and 12-22 10:17 and 11:47. For the others the reason was not saved or AWS did not state it.
+- 7 of the 22 fell between 11:45 and 12:15. The records do not show why.
+
+### 2026-12-24 and 2026-12-25, first release that changes only the API image
+
+The pull request (#236) changes one line, `ecs_api_image_sha`, from `151f8751` to `05d5f4de`. It is also the first manual migration release on the ECS runtime (V14–V18). The previous image change, on 2026-12-07, had no migration and went out with the custom domains.
+
+| Time (JST) | Event |
+|---|---|
+| 2026-12-24 | Manual RDS snapshot; merge of #193. Its Publish job pushed the image, recorded the pending migration release and ended `failure` at the migration guard, as designed |
+| 2026-12-24 22:47 | Saved plan applied: 2 added / 2 changed / 2 destroyed (two task definitions replaced, two services updated) |
+| 2026-12-24 22:55 | Convergence plan: `No changes` |
+| 2026-12-25 07:55 | day-open finished; the Spot task had applied V14–V18 (0.96 s in the API log) |
+| 2026-12-25 08:16–08:20 | One manual `od-standby` run: the On-Demand host deployed the same image and took the Elastic IP |
+| 2026-12-25 08:22 | Publish of the pin commit: nothing built or pushed, `pending-migration-image-sha` back to `none` |
+| 2026-12-25 08:26 | Store and Admin deployed |
+| 2026-12-25 09:31 | Automatic return to a Spot host |
+| 2026-12-25 09:46–09:48 | Refresh-only plan applied to the state, then `No changes` |
+
+- Measured: the times in the logs of the tools and in the Step Functions history. No external probe ran during the switches, so no outage is stated.
+- Not exercised: `api-rollback`, a migration that fails at the day-open, and a restore of the snapshot.
+
+### 2026-12-25, automatic releases
+
+Through the `api-release` workflow: a release of code by the main run of its merge, a release of settings by a run started by hand. The time the API was away was read from outside, every 2 seconds.
+
+| JST | Release | Result | Not `200` for at most |
+| --- | --- | --- | --- |
+| 11:15 | `4f571d31`, code only; one approval in GitHub | `RELEASED` after 84 s | 44 s |
+| 14:07 | the settings of the applied storage, the same image; one approval | `RELEASED` after 72 s | 40 s |
+| 14:30 | `99e54e22` with migration V19; no approval, the reviewers were removed at 14:19 | `RELEASED` after 102 s | 37 s |
+| 18:55 | settings: PAY.JP test mode | `RELEASED` after 71 s | not measured |
+| 19:45 | settings: receipts in S3 | `RELEASED` after 69 s | not measured |
+| 20:16 | settings: carts in DynamoDB | `RELEASED` after 70 s | not measured |
+
+### 2026-12-25, a Spot host terminated by hand
+
+To put launch template version 8 into service, the Spot host was terminated in the console, with no interruption warning.
+
+| JST | Event |
+| --- | --- |
+| 14:42:26 | The host is terminated; the API stops answering at 14:42:28 |
+| 14:44:41 | Auto Scaling notices it (`EC2 Instance-terminate Lifecycle Action`) and launches another |
+| 14:46:11 | The API task starts on the new host |
+| 14:48:41 | The new host is InService. The Elastic IP is on no host: this event only counts the launch |
+| 15:00:02 | The scheduled `origin-guard` run finds the address on no host. The new host has no readiness attestation yet, so it asks for the On-Demand host |
+| 15:03:26 | The On-Demand host has the address; the API answers `200` at 15:03:28 |
+
+The API was away for 21 minutes (14:42:28 to 15:03:28). No execution failed. With a warning the switch starts at the warning, as in every interruption of the table above, so this wait belongs to a host that ends without one ([#252](https://github.com/nagi4757/ec-portfolio/issues/252)).
 
 ### Verified only offline
 

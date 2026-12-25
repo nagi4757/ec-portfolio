@@ -157,7 +157,7 @@ secretはcommand argumentやcaller environmentでは受け取りません。EC2 
 
 PAY.JP の 2 つの値は env file に `APP_PAYMENT_PAYJP_SECRETKEY` と `APP_PAYMENT_PAYJP_WEBHOOKTOKEN` として書き、mode は常に `test`、`APP_PAYMENT_PAYJP_DEMOTESTENABLED=true` です。拒否の message は parameter の名前だけを示し、値を出力しません（`deploy-api-payjp.test.sh`）。
 
-値はstdout/stderrへ出力せず、`/run`配下のroot-only一時ファイルを通じてDockerに渡し、script終了時に削除します。API containerへ渡すのは、application環境変数と、API 専用 role の短期 credential の file（読み取り専用、上記。#230、未適用）だけです。host の role の credential、`~/.aws`、Docker socket、IMDS accessは渡しません。credential の値は log、command argument、環境変数に出しません。
+値はstdout/stderrへ出力せず、`/run`配下のroot-only一時ファイルを通じてDockerに渡し、script終了時に削除します。API containerへ渡すのは、application環境変数と、API 専用 role の短期 credential の file（読み取り専用、上記。#230）だけです。host の role の credential、`~/.aws`、Docker socket、IMDS accessは渡しません。credential の値は log、command argument、環境変数に出しません。
 
 ## Valkey contract
 
@@ -264,7 +264,7 @@ unitは`KillMode=control-group`、`KillSignal=SIGTERM`、`SendSIGKILL=yes`、`Fi
 
 ### origin 設定の収束（#187）
 
-> **現在の状態**: コードだけです。承認済み bundle を示す parameter、host role の読み取り権限、`origin-smoke-check.sh`を含む bundle は Terraform のコードにあり、AWS には未適用です（[Demo Terraform README](../../terraform/demo/README.md#on-demand-origin-bundle-187-code-only)）。On-Demand host への導入もまだです。それまで On-Demand host の origin 設定は、operator が最後に実行した`configure-origin.sh`の結果のままです。
+> **現在の状態**: 適用済みです。承認済み bundle を示す parameter、host role の読み取り権限、`origin-smoke-check.sh`を含む bundle は 2026-12-25 11:33 に AWS へ適用しました（[Demo Terraform README](../../terraform/demo/README.md#on-demand-origin-bundle-187)）。On-Demand host にも同じ日に導入し、17:21 に再起動後の収束を確認しました。
 
 Spot host は起動のたびに、launch template が固定した runtime bundle から origin 設定を作ります。On-Demand host は disk に残った設定を使うため、bundle を変えた後の failover では古い設定で応答することがあります。`ec-portfolio-api-converge.service`は、API の収束が成功した後に 2 つ目の`ExecStart`として`converge-origin-runtime.sh`を実行し、この差をなくします。
 
@@ -296,10 +296,21 @@ Spot host は起動のたびに、launch template が固定した runtime bundle
 - **`api_storage.tf`を適用し、収束 plan が`No changes`であること。** 同じ installer が入れる`deploy-api-from-ssm.sh`は、service の revision を読む権限を必要とし、その権限はこの適用で host role に付きます。それより前に導入すると、すべての収束が止まり failover もできません。
 - PAY.JP の段階`on`、カートまたは領収書の切り替えより前であること。古い script はどれも知らず、failover の後に mock と Valkey で動きます。
 - runtime が`maintenance`で、On-Demand host を承認のうえで起動していること。
+- 起動した host の public IPv4 が有効で、SSM が`Online`であること（手順 1）。応答していない On-Demand host には Elastic IP がなく、subnet も public IPv4 を割り当てないため、そのままでは SSM に接続できません。切り替えのときは`od-standby`の`EnableOdPublic`が有効にします。
 
 手順:
 
-1. file 一式を release directory に置きます。この時点では何も変わりません。
+1. host の public IPv4 を有効にし、SSM が`Online`になるのを待ちます。Apply の identity にはこの権限がないため、管理者が実行します。
+
+   ```bash
+   eni="$(aws ec2 describe-instances --filters Name=tag:Name,Values=ec-portfolio-demo-ec2 \
+     --query 'Reservations[].Instances[?InstanceLifecycle==null][].NetworkInterfaces[0].NetworkInterfaceId' --output text)"
+   aws ec2 modify-network-interface-attribute --network-interface-id "$eni" --associate-public-ip-address
+   ```
+
+   起動した後に有効にしたときは、host を 1 回再起動します。2026-12-25 の導入では、有効にしてから 3 分待っても接続されず、再起動するとすぐに`Online`になりました。
+
+2. file 一式を release directory に置きます。この時点では何も変わりません。
 
    ```bash
    git fetch origin main
@@ -308,7 +319,7 @@ Spot host は起動のたびに、launch template が固定した runtime bundle
    EC2_INSTANCE_ID="<Terraform output ec2_instance_id>" infra/runtime/demo/deploy-origin-runtime.sh deploy
    ```
 
-2. 置き換える file を残し、installer を実行します（host 上、root、1 回の`AWS-RunShellScript`）。
+3. 置き換える file を残し、installer を実行します（host 上、root、1 回の`AWS-RunShellScript`）。
 
    ```bash
    set -euo pipefail
@@ -326,7 +337,7 @@ Spot host は起動のたびに、launch template が固定した runtime bundle
 
    installer は unit を start しません。次の起動から有効になります。
 
-3. host を停止し、もう一度起動して確認します（read-only）。
+4. host を停止し、もう一度起動して確認します（read-only）。
 
    ```bash
    systemctl show ec-portfolio-api-converge.service -p Result -p ExecMainStatus -p ExecMainStartTimestamp -p InactiveEnterTimestamp
@@ -337,6 +348,16 @@ Spot host は起動のたびに、launch template が固定した runtime bundle
    ```
 
    parameter がまだない間の期待値は`Result=success`と`outcome=kept-previous reason=parameter-unreadable`です。
+
+5. host を停止し、**`stopped`になった後、`maintenance`を消す前に、public IPv4 を無効に戻します**（管理者）。`day-open`と`day-close`は無効であること（`odPublic=false`）を条件にしているため、有効のまま残すと、次の営業日の朝に runtime が起動しません。
+
+   ```bash
+   aws ec2 modify-network-interface-attribute --network-interface-id "$eni" --no-associate-public-ip-address
+   aws ec2 describe-network-interface-attribute --network-interface-id "$eni" --attribute associatePublicIpAddress \
+     --query AssociatePublicIpAddress   # false
+   ```
+
+6. `false`を確認してから、`maintenance`を消します。
 
 戻す時は、`replaced-by-<SOURCE_SHA>/`の`install-api-convergence.sh`を実行します。置き換える前の file と unit に戻り、2 つ目の`ExecStart`もなくなります。`ec-portfolio-origin-tls-refresh.service`は同じ directory から`/etc/systemd/system/`へ`install -m 0644`で戻し、`systemctl daemon-reload`します。以前の installer は credential の unit を知らないので、`systemctl disable --now ec-portfolio-api-credentials.timer`を実行します。それまでに作られた API container は directory を mount しているため、`/etc/tmpfiles.d/ec-portfolio-api-credentials.conf`は、以前の`deploy-api.sh`で container が作り直されるまで残します。
 
@@ -521,7 +542,7 @@ MIGRATION=automatic infra/runtime/demo/ci-migration-compat.py <反映済みの c
 次の 3 つは、使わなくなった`publish-api-image.sh release-scope`と`deploy-runtime.sh`の動作です。どの workflow も実行しません（#235）。
 
 - `build-and-push-api` job は`publish-api-image.sh release-scope`で`api_changed`、`api_converge`、`runtime_pending`、`pending_release`を判定します。`apps/api`が変わらないpushでは、imageを公開しませんでした。
-- `pending-migration-image-sha`が`none`でないとき、`release-scope`は release commit の Terraform pin（`ecs_api_image_sha`）、desired、last known good がすべてその SHA の場合だけ`pending_release=complete`とし、それ以外は何も公開・記録せずに job を止めます（進行中の手動 migration release の記録を上書きしません）。`complete`のときは`api_changed`に関係なく`clear-pending`が、同じ判定を読み直し、その image が ECR にあることを確認してから記録を`none`に戻し、読み返して確認します。image pin の PR は Terraform だけを変えるため、`api_changed`は`false`になります（#197）。
+- `pending-migration-image-sha`が`none`でないとき、`release-scope`は release commit の Terraform pin（`ecs_api_image_sha`）、desired、last known good がすべてその SHA の場合だけ`pending_release=complete`とし、それ以外は何も公開・記録せずに job を止めます（進行中の手動 migration release の記録を上書きしません）。`complete`のときは`api_changed`に関係なく`clear-pending`が、同じ判定を読み直し、その image が ECR にあることを確認してから記録を`none`に戻し、読み返して確認します。image pin の PR は Terraform だけを変えるため、`api_changed`は`false`になります（#197）。本番では、#193 の release の後の 2026-12-25 に、この経路で記録が`none`に戻りました。
 - CI は desired image SHA を記録せず、host へ runtime を導入しません（Phase 6C-5c D3）。以前は`deploy-api`が、runtime を`deploy-runtime.sh install-runtime`で導入してから desired を記録し、失敗時は`restore-desired`で戻していました。
 
 hostへのruntime導入（`install-runtime`、runtimeのみのrelease、deploy commandのinstaller）は、すべて上記のlockの下で行い、次の順序を守ります。
@@ -1206,7 +1227,7 @@ AWS CLIのRegionがhostで設定されていない場合のみ、non-secretの`A
 - `Host`、`X-Forwarded-For`、`X-Forwarded-Proto`をupstreamへ渡す
 - `X-Origin-Verify`自体はSpring Bootへ転送しない
 - upstreamは常に`http://127.0.0.1:8080`
-- viewerごとの制限（#121）: CloudFrontが付けた`X-Forwarded-For`の最後のaddressをkeyに、全API pathで10 r/s（burst 40）と同時20、`/api/public/auth/login`と`/api/public/auth/signup`はさらに共有の10 r/min（burst 5）。超過は`429`（APIのerror形式、`TOO_MANY_REQUESTS`、`Retry-After: 10`）。headerのないrequest（hostのsmoke check）は数えない。Spot hostには2026-12-22に適用したruntime bundleで反映済み（launch template version 7から起動したhost）。On-Demand hostには`configure-origin.sh`の実行で反映し、これは未実施（反映までは制限なしで応答する。#187）。本番では2026-12-23 11:10に、Spot hostが応答する公開URLで設計どおりの`200`と`429`を確認した（同時20の上限はlocalのtestだけで確認）
+- viewerごとの制限（#121）: CloudFrontが付けた`X-Forwarded-For`の最後のaddressをkeyに、全API pathで10 r/s（burst 40）と同時20、`/api/public/auth/login`と`/api/public/auth/signup`はさらに共有の10 r/min（burst 5）。超過は`429`（APIのerror形式、`TOO_MANY_REQUESTS`、`Retry-After: 10`）。headerのないrequest（hostのsmoke check）は数えない。Spot hostには2026-12-22に適用したruntime bundleで反映済み（launch template version 7から起動したhost）。On-Demand hostは起動時に同じbundleへ設定を合わせる（2026-12-25に導入、#187）。本番では2026-12-23 11:10に、Spot hostが応答する公開URLで設計どおりの`200`と`429`を確認した（同時20の上限はlocalのtestだけで確認）
 
 ### origin scriptsのhostへのverified install
 

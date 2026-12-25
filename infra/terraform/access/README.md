@@ -3811,10 +3811,13 @@ any AccessDenied or difference is a STOP, and nothing is retried.
 
 ## Standby bundle, API storage and API release permissions
 
-> **Not applied.** The statements below are the reviewed source. Until an
-> administrator has created the two versions, the documents of the two policies
-> above are what is live. The pull request that records the application merges
-> the statements into those documents.
+> **Applied on 2026-12-25.** At 08:55 JST an administrator created the three new
+> versions of the session below; their digests are the ones in this section, and the
+> policy simulation gave the expected decisions. This root's apply followed at 09:49
+> (0 added / 1 changed / 0 destroyed), and the plan after it reported `No changes`.
+> The documents of the two policies further above are still the versions before it:
+> what is live is each of them with the statements below, which is what
+> `scripts/standby-storage-policy.test.sh render` prints.
 
 The Demo root is about to create three groups of resources, each in a pull
 request of its own that is merged right before its apply:
