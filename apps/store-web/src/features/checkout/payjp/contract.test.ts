@@ -122,11 +122,11 @@ describe('the demo build', () => {
         expect(key !== '').toBe(on)
     })
 
-    it('keeps PAY.JP off in this revision', () => {
-        // The change that turns it on edits this expectation with the two literals.
+    it('keeps PAY.JP on in this revision', () => {
+        // The change that turns it off edits this expectation with the two literals.
         expect(payjpLines()).toEqual([
-            "ci.yml: VITE_PAYJP_DEMO_TEST_ENABLED: 'false'",
-            "ci.yml: VITE_PAYJP_PUBLIC_KEY: ''",
+            "ci.yml: VITE_PAYJP_DEMO_TEST_ENABLED: 'true'",
+            "ci.yml: VITE_PAYJP_PUBLIC_KEY: 'pk_test_487a853d21ed7cfe2cd91746'",
         ])
     })
 

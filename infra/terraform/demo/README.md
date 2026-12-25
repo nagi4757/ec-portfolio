@@ -3625,12 +3625,12 @@ The result then names the stage and the roles (`role_policy_copies`); a plan wit
 
 Tests: `RolePoliciesTests` and `RolePolicyCopyTests` in `scripts/cold-standby-plan-test.py` (404 tests when it was added), and `SourceTests` in `scripts/payjp-plan-gate.test.py` for the list of the two roles' policies. The 18 mutants added with the first two modes are the checks and each condition above.
 
-## PAY.JP test mode (`payjp_demo_stage`, code only)
+## PAY.JP test mode (`payjp_demo_stage`)
 
-The Demo keeps the mock payment provider until PAY.JP test mode is switched on
-in reviewed steps (`payjp.tf`; design: `docs/payjp-demo-activation.md`,
-ADR-004). Nothing here is applied yet: the default stage is `off`, and a plan
-of a merged build has no change. Live mode is never accepted: the variables
+The Demo is at stage `on`, switched in the reviewed steps below (`payjp.tf`;
+design: `docs/payjp-demo-activation.md`, ADR-004). The default of the variable
+stays `off`, so every plan of this root now needs the stage and its values: a
+plan without them would take PAY.JP away, and the plan gates refuse it. Live mode is never accepted: the variables
 take only `sk_test_` and `pk_test_` keys, the API refuses anything but mode
 `test`, and the `prod` profile refuses PAY.JP altogether.
 

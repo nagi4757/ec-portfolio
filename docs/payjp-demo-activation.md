@@ -2,11 +2,9 @@
 
 <!-- markdownlint-configure-file { "MD013": { "tables": false } } -->
 
-Status: **not applied**. The code of section 1 is on main (#170, #194 and
-#179, stage `off`); nothing here has been applied on AWS, and the Demo keeps
-the mock provider. Every step below needs its own approval: the remaining code
-changes, each Terraform plan and apply, the SSM values, the PAY.JP dashboard,
-and the first run. Live mode and the `prod` profile stay refused.
+Status: **stage `on`**. The API and the Store of the Demo use PAY.JP in test
+mode. The checks of section 8 follow the switch; their results are recorded in
+#163. Every later step (drain, back) still needs its own approval. Live mode and the `prod` profile stay refused.
 
 Read with [ADR-004](adr/ADR-004-payjp-v2-payment-provider.md) (B5 to B7) and the
 local runbook [payjp-local-test-mode.md](payjp-local-test-mode.md). The facts

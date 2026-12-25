@@ -95,8 +95,8 @@ and `/checkout/payment/:orderId/return` receives the browser back from 3-D Secur
   them on is a reviewed change of that file, made only after the API is at `payjp_demo_stage=on`
   ([infra/terraform/demo/README.md](../../infra/terraform/demo/README.md)); the push that merges
   it starts the store release. `contract.test.ts` refuses any other source, a value that is not
-  `'true'`/`'false'` or a `pk_test_` key, and a key without the switch. No stage is applied yet:
-  the literals are `'false'` and `''`, and the Demo build keeps the mock payment.
+  `'true'`/`'false'` or a `pk_test_` key, and a key without the switch. The Demo is at that
+  stage: the literals are `'true'` and the test public key, and its checkout takes PAY.JP test cards.
 - The API refuses a new checkout whose payment method belongs to the other provider (400
   `VALIDATION_FAILED`, nothing reserved): a mock method while the API runs PAY.JP, or `payjp`
   while it runs the mock. While PAY.JP drains, a new checkout gets 503 `NEW_PAYMENTS_SUSPENDED`

@@ -675,14 +675,14 @@ jobs:
         run: npm ci
 
       - name: Build Store for production
-        # PAY.JP test mode only after payjp_demo_stage=on, by a reviewed change of
+        # PAY.JP test mode: on since payjp_demo_stage=on, by a reviewed change of
         # these two literals (#195, infra/terraform/demo/README.md). A merge of that
         # change deploys the Store, so it comes after the API was released with
         # PAY.JP on. The public key is public; the build refuses a secret or live
         # key. Off: the mock payment.
         env:
-          VITE_PAYJP_DEMO_TEST_ENABLED: 'false'
-          VITE_PAYJP_PUBLIC_KEY: ''
+          VITE_PAYJP_DEMO_TEST_ENABLED: 'true'
+          VITE_PAYJP_PUBLIC_KEY: 'pk_test_487a853d21ed7cfe2cd91746'
         run: npm run build --workspace=store-web
 
       - name: Build Admin for production
