@@ -23,6 +23,10 @@ locals {
   ecs_api_template_family      = "${local.ecs_api_family}-template"
   ecs_api_service_name         = "${local.name_prefix}-api"
 
+  # Built from the names: the host's policy names the service, and the service
+  # waits for no policy of that host.
+  ecs_api_service_arn = "arn:${data.aws_partition.current.partition}:ecs:${local.aws_region}:${data.aws_caller_identity.current.account_id}:service/${local.ecs_cluster_name}/${local.ecs_api_service_name}"
+
   # The template's image: a tag no image has, so a task started from the template
   # itself fails at once instead of running some old release. api-release sets
   # the approved image (api_release.tf) and refuses a template without this tag.
@@ -76,7 +80,7 @@ locals {
     REDIS_PORT               = "6379"
     SERVER_ADDRESS           = "127.0.0.1"
     SPRING_PROFILES_ACTIVE   = "demo"
-  }, local.ecs_api_payjp_environment)
+  }, local.ecs_api_storage_environment, local.ecs_api_payjp_environment)
 
   # Secrets are references, never values: the task definition and the state
   # hold the parameter ARNs, and the ECS agent reads the values with the task
@@ -97,7 +101,8 @@ resource "aws_cloudwatch_log_group" "ecs_api" {
 }
 
 # The identity the ECS agent uses to start the task: pull the image, read the
-# two secrets, write the task's logs. No task role: the API makes no AWS call.
+# two secrets, write the task's logs. What the API itself may call is the task
+# role's (api_storage.tf), never this one's.
 #
 # The AWS-managed AmazonECSTaskExecutionRolePolicy is deliberately not
 # attached. It grants ECR pulls from every repository and log writes to every
@@ -326,12 +331,24 @@ resource "aws_ecs_task_definition" "api_template" {
   network_mode             = "host"
   requires_compatibilities = ["EC2"]
   execution_role_arn       = aws_iam_role.ecs_task_execution.arn
+  task_role_arn            = aws_iam_role.api_task.arn
 
   container_definitions = jsonencode(local.ecs_api_container_definitions)
 
   tags = {
     Name = local.ecs_api_template_family
   }
+
+  # What the settings need comes first (payjp.tf, api_storage.tf): a settings
+  # release takes the template as it is, also after an apply that stopped half-way.
+  depends_on = [
+    aws_iam_role_policy.ecs_task_execution_runtime_secrets,
+    aws_iam_role_policy.ec2_runtime_deployment,
+    aws_iam_role_policy.ec2_deployment_state,
+    aws_iam_role_policy.api_task_storage,
+    aws_dynamodb_table.cart,
+    aws_s3_bucket_policy.receipts,
+  ]
 }
 
 # The revision the service ran when Terraform gave up the image. It leaves the

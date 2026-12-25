@@ -4,6 +4,9 @@ set -euo pipefail
 
 readonly SCRIPT_DIRECTORY="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 readonly WRAPPER_SCRIPT="$SCRIPT_DIRECTORY/deploy-api-from-ssm.sh"
+# The real deploy-api.sh answers the wrapper's settings digest request, so the
+# wrapper is tested against the digest a deployment labels its container with.
+readonly REAL_DEPLOY_API_SCRIPT="$SCRIPT_DIRECTORY/deploy-api.sh"
 
 readonly DESIRED_SHA="5482d650d8cdc22dadc8b3ac96c056d2c8713afb"
 readonly PREVIOUS_SHA="799fddbfa5ed7f663182347f6291163fc4f57983"
@@ -86,26 +89,6 @@ case "${1-} ${2-}" in
             */runtime/db-name) printf '%s\n' "${MOCK_DB_NAME-}" ;;
             */runtime/db-username) printf '%s\n' "${MOCK_DB_USERNAME-}" ;;
             */runtime/cors-allowed-origins) printf '%s\n' "${MOCK_CORS-}" ;;
-            */runtime/payment-provider)
-                # While PAY.JP is off the host role has no grant for it.
-                case "${MOCK_PAYMENT_PROVIDER-denied}" in
-                    denied)
-                        printf 'An error occurred (AccessDeniedException) when calling the GetParameter operation: not authorized\n' >&2
-                        exit 254
-                        ;;
-                    missing)
-                        printf 'An error occurred (ParameterNotFound) when calling the GetParameter operation:\n' >&2
-                        exit 254
-                        ;;
-                    throttled)
-                        printf 'An error occurred (ThrottlingException) when calling the GetParameter operation: Rate exceeded\n' >&2
-                        exit 254
-                        ;;
-                    *) printf '%s\n' "$MOCK_PAYMENT_PROVIDER" ;;
-                esac
-                ;;
-            */runtime/payjp-public-key) printf '%s\n' "${MOCK_PAYJP_PUBLIC_KEY-}" ;;
-            */runtime/payjp-new-checkouts-enabled) printf '%s\n' "${MOCK_PAYJP_NEW_CHECKOUTS-}" ;;
             *)
                 printf 'unexpected parameter: %s\n' "$parameter_name" >&2
                 exit 64
@@ -114,6 +97,40 @@ case "${1-} ${2-}" in
         ;;
     "ssm put-parameter")
         exit "${MOCK_PUT_PARAMETER_STATUS:-0}"
+        ;;
+    "ecs describe-services")
+        case "${MOCK_SERVICE_READ-}" in
+            "") printf 'arn:aws:ecs:ap-northeast-1:000000000000:task-definition/ec-portfolio-demo-api:7\n' ;;
+            denied)
+                printf 'An error occurred (AccessDeniedException) when calling the DescribeServices operation: not authorized\n' >&2
+                exit 254
+                ;;
+            *) printf '%s\n' "$MOCK_SERVICE_READ" ;;
+        esac
+        ;;
+    "ecs describe-task-definition")
+        case "${MOCK_REVISION_READ-}" in
+            "") ;;
+            denied)
+                printf 'An error occurred (AccessDeniedException) when calling the DescribeTaskDefinition operation: not authorized\n' >&2
+                exit 254
+                ;;
+            throttled)
+                printf 'An error occurred (ThrottlingException) when calling the DescribeTaskDefinition operation: Rate exceeded\n' >&2
+                exit 254
+                ;;
+            *) printf '%s\n' "$MOCK_REVISION_READ"; exit 0 ;;
+        esac
+        # As --output text prints [name, value] pairs. An unset MOCK value is a setting the revision does not have.
+        printf '%s\t%s\n' JAVA_TOOL_OPTIONS "-XX:MaxRAMPercentage=50 -XX:+UseSerialGC" SPRING_PROFILES_ACTIVE demo
+        [[ -z "${MOCK_CART_STORE+set}" ]] || printf 'APP_CART_STORE\t%s\n' "$MOCK_CART_STORE"
+        [[ -z "${MOCK_RECEIPT_STORAGE+set}" ]] || printf 'APP_RECEIPT_STORAGE\t%s\n' "$MOCK_RECEIPT_STORAGE"
+        [[ -z "${MOCK_RECEIPT_BUCKET+set}" ]] || printf 'APP_RECEIPT_S3_BUCKET\t%s\n' "$MOCK_RECEIPT_BUCKET"
+        if [[ -n "${MOCK_PAYMENT_PROVIDER+set}" ]]; then
+            printf '%s\t%s\n' APP_PAYMENT_PROVIDER "$MOCK_PAYMENT_PROVIDER" \
+                APP_PAYMENT_PAYJP_MODE "${MOCK_PAYJP_MODE-test}" APP_PAYMENT_PAYJP_DEMOTESTENABLED "${MOCK_PAYJP_DEMO-true}" \
+                APP_PAYMENT_PAYJP_PUBLICKEY "${MOCK_PAYJP_PUBLIC_KEY-}" APP_PAYMENT_PAYJP_NEWCHECKOUTSENABLED "${MOCK_PAYJP_NEW_CHECKOUTS-}"
+        fi
         ;;
     *)
         printf 'unexpected aws invocation: %s\n' "$*" >&2
@@ -135,6 +152,8 @@ case "${1-}" in
         case "${3-}" in
             *Config.Image*) printf '%s\n' "${MOCK_CONTAINER_IMAGE-}" ;;
             *State.Running*) printf '%s\n' "${MOCK_CONTAINER_RUNNING:-true}" ;;
+            # Docker prints <no value> for a label the container does not have.
+            *config-digest*) printf '%s\n' "${MOCK_CONTAINER_CONFIG_DIGEST-<no value>}" ;;
             *)
                 printf 'unexpected inspect format: %s\n' "${3-}" >&2
                 exit 64
@@ -176,6 +195,15 @@ MOCK
     cat >"$mock_directory/deploy-api-stub.sh" <<'MOCK'
 #!/usr/bin/env bash
 set -euo pipefail
+if [[ "${1-}" == "--print-config-digest" ]]; then
+    printf '%s\n' "settings-digest-request" >>"$MOCK_CALL_LOG"
+    case "${MOCK_DIGEST_MODE:-real}" in
+        real) exec bash "$REAL_DEPLOY_API_SCRIPT" --print-config-digest ;;
+        malformed) printf 'not-a-digest\n' ;;
+        *) exit 1 ;;
+    esac
+    exit 0
+fi
 printf '%s\n' "deploy-api $*" >>"$MOCK_CALL_LOG"
 {
     printf 'IMAGE_REF=%s\n' "${IMAGE_REF-}"
@@ -189,6 +217,9 @@ printf '%s\n' "deploy-api $*" >>"$MOCK_CALL_LOG"
     printf 'PAYMENT_PROVIDER=%s\n' "${PAYMENT_PROVIDER-unset}"
     printf 'PAYJP_PUBLIC_KEY=%s\n' "${PAYJP_PUBLIC_KEY-unset}"
     printf 'PAYJP_NEW_CHECKOUTS_ENABLED=%s\n' "${PAYJP_NEW_CHECKOUTS_ENABLED-unset}"
+    printf 'CART_STORE=%s\n' "${CART_STORE-unset}"
+    printf 'RECEIPT_STORAGE=%s\n' "${RECEIPT_STORAGE-unset}"
+    printf 'RECEIPT_BUCKET=%s\n' "${RECEIPT_BUCKET-unset}"
 } >"$DEPLOY_ENV_LOG"
 exit "${MOCK_DEPLOY_STATUS:-0}"
 MOCK
@@ -208,6 +239,8 @@ run_wrapper() {
 
     env \
         DEPLOY_API_SCRIPT="$work_directory/bin/deploy-api-stub.sh" \
+        REAL_DEPLOY_API_SCRIPT="$REAL_DEPLOY_API_SCRIPT" \
+        MOCK_CONTAINER_CONFIG_DIGEST="$DEFAULT_CONFIG_DIGEST" \
         DEPLOY_LOCK_FILE="$work_directory/deploy.lock" \
         MOCK_DESIRED="$DESIRED_SHA" \
         MOCK_ACCOUNT="$ACCOUNT_ID" \
@@ -217,13 +250,43 @@ run_wrapper() {
         MOCK_DB_USERNAME="ecadmin" \
         MOCK_CORS="$EXPECTED_CORS" \
         MOCK_LKG="$PREVIOUS_SHA" \
+        MOCK_CART_STORE="valkey" \
+        MOCK_RECEIPT_STORAGE="none" \
+        MOCK_RECEIPT_BUCKET="demo-receipts-0000" \
         MOCK_CONTAINER_IMAGE="$ACCOUNT_ID.dkr.ecr.ap-northeast-1.amazonaws.com/ec-portfolio-demo-api:$PREVIOUS_SHA" \
         "$@" \
         bash "$WRAPPER_SCRIPT"
 }
 
+# The settings digest the real deploy-api.sh prints for run_wrapper's default
+# settings, with VAR=value overrides. No AWS or Docker call is expected.
+config_digest_of() {
+    env \
+        DB_HOST="demo-db.ap-northeast-1.rds.amazonaws.com" \
+        DB_PORT="3306" \
+        DB_NAME="ecportfolio" \
+        DB_USERNAME="ecadmin" \
+        APP_CORS_ALLOWED_ORIGINS="$EXPECTED_CORS" \
+        PAYMENT_PROVIDER="" \
+        PAYJP_PUBLIC_KEY="" \
+        PAYJP_NEW_CHECKOUTS_ENABLED="" \
+        CART_STORE="valkey" \
+        RECEIPT_STORAGE="none" \
+        RECEIPT_BUCKET="demo-receipts-0000" \
+        "$@" \
+        bash "$REAL_DEPLOY_API_SCRIPT" --print-config-digest
+}
+
 work_directory="$(mktemp -d /tmp/ec-portfolio-deploy-ssm-test.XXXXXX)"
 install_mocks
+
+# A container labelled with this digest runs run_wrapper's default settings.
+MOCK_CALL_LOG="$work_directory/calls.log"
+: >"$MOCK_CALL_LOG"
+export MOCK_CALL_LOG
+DEFAULT_CONFIG_DIGEST="$(config_digest_of)" || fail "The default settings digest must be computable."
+[[ "$DEFAULT_CONFIG_DIGEST" =~ ^[0-9a-f]{64}$ ]] || fail "The settings digest must be 64 lowercase hex characters."
+readonly DEFAULT_CONFIG_DIGEST
 
 # --- a new release is deployed and recorded ---------------------------------
 output="$(run_wrapper 2>&1)" || fail "A new desired release must deploy."
@@ -543,10 +606,10 @@ wrapper_parameter_path() {
 }
 
 # Every parameter the wrapper reads, resolved from its read_required_parameter
-# and read_optional_parameter calls.
+# calls.
 wrapper_read_paths="$(
-    grep -oE 'read_(required|optional)_parameter "\$[A-Z_]+"' "$WRAPPER_SCRIPT" |
-        sed -E -e 's/read_(required|optional)_parameter "\$//' -e 's/"$//' | sort -u |
+    grep -oE 'read_required_parameter "\$[A-Z_]+"' "$WRAPPER_SCRIPT" |
+        sed -e 's/read_required_parameter "\$//' -e 's/"$//' | sort -u |
         while read -r variable_name; do
             wrapper_parameter_path "$variable_name"
             printf '\n'
@@ -571,7 +634,7 @@ iam_statement_paths() {
         /resource "aws_iam_role_policy" "ec2_deployment_state"/ { inside_policy = 1 }
         inside_policy && $0 ~ "Sid[[:space:]]*=[[:space:]]*\"" sid "\"" { inside_statement = 1; next }
         inside_statement && /^      \},/ { exit }
-        inside_statement && /aws_ssm_parameter\.|local\.payjp_runtime_parameter_arns/ { print }
+        inside_statement && /aws_ssm_parameter\./ { print }
     ' "$IAM_FILE" >"$work_directory/statement-$statement_sid.tf"
 
     {
@@ -581,28 +644,7 @@ iam_statement_paths() {
                 terraform_parameter_path "$resource_name"
                 printf '\n'
             done
-        if grep -q 'local\.payjp_runtime_parameter_arns' "$work_directory/statement-$statement_sid.tf"; then
-            payjp_runtime_parameter_paths
-        fi
     } | sort -u
-}
-
-# The paths behind local.payjp_runtime_parameter_arns in payjp.tf: the names its
-# list is built from, each resolved from its own local.
-payjp_runtime_parameter_paths() {
-    local payjp_file="$TERRAFORM_DIRECTORY/payjp.tf" local_name expression
-
-    awk '
-        /^  payjp_runtime_parameter_arns = / { inside = 1 }
-        inside { print }
-        inside && /\] : \[\]$/ { exit }
-    ' "$payjp_file" | grep -oE 'local\.runtime_[a-z_]+_name' | sed 's/local\.//' |
-        while read -r local_name; do
-            expression="$(sed -n "s/^  ${local_name}[[:space:]]*=[[:space:]]*\"\(.*\)\"$/\1/p" "$payjp_file")"
-            [[ -n "$expression" ]] || fail "No PAY.JP runtime parameter local named: $local_name"
-            printf '%s\n' "$expression" |
-                sed -e 's|${local.runtime_parameter_prefix}|/ec-portfolio/demo/runtime|'
-        done
 }
 
 iam_read_paths="$(iam_statement_paths "ReadDeploymentState")"
@@ -632,6 +674,21 @@ assert_contains "$iam_read_paths" "$LAST_KNOWN_GOOD_PARAMETER" \
 assert_contains "$iam_write_paths" "$LAST_KNOWN_GOOD_PARAMETER" \
     "The EC2 role must be allowed to write the last known good image."
 
+# The two reads of the live revision, each with its grant: the service by name, and no other ECS call.
+[[ "$(grep -oE 'aws ecs [a-z-]+' "$WRAPPER_SCRIPT" | sort | tr '\n' ',')" == "aws ecs describe-services,aws ecs describe-task-definition," ]] ||
+    fail "The wrapper must make exactly the two reviewed ECS calls."
+host_policy="$(awk '/resource "aws_iam_role_policy" "ec2_deployment_state"/ { inside = 1 } inside { print } inside && /^}/ { exit }' "$IAM_FILE")"
+[[ "$(grep -oE '"ecs:[A-Za-z*]+"' <<<"$host_policy" | tr '\n' ',')" == '"ecs:DescribeServices","ecs:DescribeTaskDefinition",' ]] ||
+    fail "The host role must be granted exactly the wrapper's two ECS calls."
+assert_contains "$(grep -A1 '"ecs:DescribeServices"' <<<"$host_policy")" "Resource = local.ecs_api_service_arn" "The host role may read the API service alone."
+for name_values in "ECS_CLUSTER|ecs_cluster_name|locals.tf|\${local.name_prefix}" "ECS_API_SERVICE|ecs_api_service_name|ecs_application.tf|\${local.name_prefix}-api"; do
+    IFS='|' read -r script_name local_name terraform_file expression <<<"$name_values"
+    configured="$(sed -n "s/^  ${local_name}[[:space:]]*= *//p" "$TERRAFORM_DIRECTORY/$terraform_file" | tr -d '"')"
+    [[ "$configured" == "$expression" || "\${$configured}" == "$expression" ]] || fail "Another value of $local_name: $configured"
+    [[ "$(sed -n "s/^readonly ${script_name}=\"\(.*\)\"$/\1/p" "$WRAPPER_SCRIPT")" == "${expression/\$\{local.name_prefix\}/ec-portfolio-demo}" ]] ||
+        fail "$script_name must be the name Terraform gives."
+done
+
 # The GitHub deploy role must never gain access to the rollback reference.
 readonly BACKEND_DEPLOY_FILE="$TERRAFORM_DIRECTORY/github_actions_backend_deploy.tf"
 runtime_policy_document="$(
@@ -646,32 +703,28 @@ for forbidden in "last_known_good" "last-known-good" "GetParameter" "PutParamete
 done
 
 # --- PAY.JP test mode (docs/payjp-demo-activation.md) ------------------------
-# Off, the host role has no grant for the provider parameter: the mock is kept,
-# and the deployment script gets empty PAY.JP values.
-for absent in denied missing; do
-    output="$(run_wrapper MOCK_PAYMENT_PROVIDER="$absent" 2>&1)" || fail "PAY.JP off ($absent) must deploy as before."
-    assert_contains "$output" "PAY.JP is not configured for the Demo" "PAY.JP off ($absent) must be reported."
-    deploy_env="$(cat "$work_directory/deploy-env.log")"
-    assert_contains "$deploy_env" "PAYMENT_PROVIDER=
-" "PAY.JP off ($absent) passes an empty provider."
-    assert_contains "$deploy_env" "PAYJP_PUBLIC_KEY=
-" "PAY.JP off ($absent) passes no public key."
-    calls="$(cat "$work_directory/calls.log")"
-    assert_absent "$calls" "payjp-public-key" "PAY.JP off ($absent) reads no other PAY.JP parameter."
+# The settings are the ones of the revision the service runs, read whole and once.
+output="$(run_wrapper 2>&1)" || fail "A revision without a payment setting must deploy."
+assert_contains "$output" "settings of revision 7 of the API service." "The revision must be reported."
+assert_absent "$output" "$ACCOUNT_ID" "The revision's ARN must not be printed."
+assert_contains "$output" "The Demo uses the mock payment provider." "A revision without a payment setting is the mock."
+calls="$(cat "$work_directory/calls.log")"
+assert_count "$calls" "ecs describe-services --region ap-northeast-1 --cluster ec-portfolio-demo --services ec-portfolio-demo-api --query services[0].taskDefinition" 1 "The service must be read once, by name."
+assert_count "$calls" "ecs describe-task-definition --region ap-northeast-1 --task-definition arn:aws:ecs:ap-northeast-1:$ACCOUNT_ID:task-definition/ec-portfolio-demo-api:7 --query taskDefinition.containerDefinitions[?name=='api'].environment[].[name, value]" 1 \
+    "The revision the service runs must be read once."
+for retired in payment-provider payjp-public-key payjp-new-checkouts-enabled cart-store receipt-storage receipt-bucket; do
+    assert_absent "$calls" "runtime/$retired" "No setting of the API may come from a parameter an apply changes: $retired"
 done
 
-# An explicit mock deploys as off does: the deployment script gets the same
-# empty values, and no other PAY.JP parameter is read.
+# The mock: the deployment script gets empty PAY.JP values.
 output="$(run_wrapper MOCK_PAYMENT_PROVIDER=mock 2>&1)" || fail "The provider mock must deploy."
 assert_contains "$output" "The Demo uses the mock payment provider." "The provider mock must be reported."
-assert_absent "$output" "PAY.JP is not configured" "The provider mock is a setting, not a missing one."
 deploy_env="$(cat "$work_directory/deploy-env.log")"
 assert_contains "$deploy_env" "PAYMENT_PROVIDER=
 " "The provider mock passes an empty provider."
 assert_contains "$deploy_env" "PAYJP_PUBLIC_KEY=
 " "The provider mock passes no public key."
 calls="$(cat "$work_directory/calls.log")"
-assert_absent "$calls" "payjp-" "The provider mock reads no other PAY.JP parameter."
 assert_count "$calls" "deploy-api" 1 "The provider mock must deploy once."
 assert_count "$calls" "put-parameter" 1 "The provider mock must record the release once."
 
@@ -690,15 +743,14 @@ assert_absent "$calls" "payjp/webhook-token" "The wrapper must never read the PA
 
 # Anything else stops before the deployment, and never prints a key.
 for case_values in \
-    "throttled|pk_test_0123456789abcdef|true|Unable to read /ec-portfolio/demo/runtime/payment-provider" \
-    "stripe|pk_test_0123456789abcdef|true|must be mock or payjp when it exists" \
-    "MOCK|pk_test_0123456789abcdef|true|must be mock or payjp when it exists" \
-    "mock payjp|pk_test_0123456789abcdef|true|must be mock or payjp when it exists" \
+    "stripe|pk_test_0123456789abcdef|true|must be mock or payjp." \
+    "MOCK|pk_test_0123456789abcdef|true|must be mock or payjp." \
+    "mock payjp|pk_test_0123456789abcdef|true|must be mock or payjp." \
     "payjp|pk_live_0123456789abcdef|true|The PAY.JP public key does not match" \
     "payjp|sk_test_0123456789abcdef|true|The PAY.JP public key does not match" \
-    "payjp||true|payjp-public-key returned no value" \
+    "payjp||true|The PAY.JP public key does not match" \
     "payjp|pk_test_0123456789abcdef|yes|The PAY.JP new-checkout switch does not match" \
-    "payjp|pk_test_0123456789abcdef||payjp-new-checkouts-enabled returned no value"; do
+    "payjp|pk_test_0123456789abcdef||The PAY.JP new-checkout switch does not match"; do
     IFS='|' read -r provider public_key switch expected <<<"$case_values"
     output="$(run_wrapper MOCK_PAYMENT_PROVIDER="$provider" MOCK_PAYJP_PUBLIC_KEY="$public_key" \
         MOCK_PAYJP_NEW_CHECKOUTS="$switch" 2>&1)" && fail "PAY.JP $provider/$switch must stop the run."
@@ -708,5 +760,200 @@ for case_values in \
     assert_absent "$calls" "deploy-api" "A refused PAY.JP setting must not deploy."
     assert_absent "$calls" "put-parameter" "A refused PAY.JP setting must not record a release."
 done
+
+for mode_value in MOCK_PAYJP_MODE=live MOCK_PAYJP_MODE= MOCK_PAYJP_DEMO=false; do
+    runtime_rejects "PAY.JP with $mode_value" "not in the Demo's test mode" MOCK_PAYMENT_PROVIDER=payjp \
+        MOCK_PAYJP_PUBLIC_KEY=pk_test_0123456789abcdef MOCK_PAYJP_NEW_CHECKOUTS=true "$mode_value"
+done
+
+# A revision that cannot be read is never taken for the mock, or for empty carts.
+runtime_rejects "A service that may not be read" "Unable to read which revision" MOCK_SERVICE_READ=denied
+runtime_rejects "No service" "The revision of the API service does not match" MOCK_SERVICE_READ=None
+runtime_rejects "A revision of another family" "The revision of the API service does not match" \
+    MOCK_SERVICE_READ="arn:aws:ecs:ap-northeast-1:$ACCOUNT_ID:task-definition/ec-portfolio-demo-api-template:3"
+runtime_rejects "A revision that may not be read" "Unable to read the settings of revision 7" MOCK_REVISION_READ=denied
+runtime_rejects "A throttled read" "Unable to read the settings of revision 7" MOCK_REVISION_READ=throttled
+runtime_rejects "A revision without an API container" "names no settings of the Demo API" MOCK_REVISION_READ=None
+runtime_rejects "A revision of another profile" "names no settings of the Demo API" MOCK_REVISION_READ=$'SPRING_PROFILES_ACTIVE\tprod'
+
+# --- where the carts (#230) and the receipts (#229) are ----------------------
+output="$(run_wrapper 2>&1)" || fail "The default storage settings must deploy."
+assert_contains "$output" "Carts are kept in valkey; receipt storage: none." "The storage settings must be reported."
+deploy_env="$(cat "$work_directory/deploy-env.log")"
+for line in "CART_STORE=valkey" "RECEIPT_STORAGE=none" "RECEIPT_BUCKET=demo-receipts-0000"; do
+    assert_contains "$deploy_env" "$line" "The storage settings must reach the deployment."
+done
+output="$(run_wrapper MOCK_CART_STORE=dynamodb MOCK_RECEIPT_STORAGE=s3 2>&1)" || fail "Both features on must deploy."
+deploy_env="$(cat "$work_directory/deploy-env.log")"
+assert_contains "$deploy_env" "CART_STORE=dynamodb" "The cart store must reach the deployment."
+assert_contains "$deploy_env" "RECEIPT_STORAGE=s3" "The receipt storage must reach the deployment."
+
+runtime_rejects "An unknown cart store" "The cart store does not match" MOCK_CART_STORE="redis"
+runtime_rejects "An empty cart store" "The cart store does not match" MOCK_CART_STORE=""
+runtime_rejects "An unknown receipt storage" "The receipt storage does not match" MOCK_RECEIPT_STORAGE="S3"
+runtime_rejects "A bucket name with a path" "The receipt bucket does not match" MOCK_RECEIPT_BUCKET="demo-receipts/other"
+runtime_rejects "No receipt storage" "The receipt storage does not match" MOCK_RECEIPT_STORAGE=""
+runtime_rejects "No receipt bucket" "The receipt bucket does not match" MOCK_RECEIPT_BUCKET=""
+
+# A revision from before these settings: the API keeps its defaults on both hosts.
+output="$(run_wrapper MOCK_CART_STORE= MOCK_RECEIPT_STORAGE= MOCK_RECEIPT_BUCKET= 2>&1)" || fail "A revision without storage settings must deploy."
+assert_contains "$output" "The service has no cart or receipt settings" "A revision without storage settings must be reported."
+assert_contains "$(cat "$work_directory/deploy-env.log")" "CART_STORE=
+" "A revision without storage settings passes none."
+
+# --- the settings digest at the same image (#196) ---------------------------
+# The standby redeploys when its settings differ, not only when its image does.
+# The container's label is MOCK_CONTAINER_CONFIG_DIGEST; run_wrapper labels it
+# with the digest of its default settings.
+run_converged() {
+    run_wrapper MOCK_CONTAINER_IMAGE="$EXPECTED_REFERENCE" MOCK_READINESS=up MOCK_LKG="$DESIRED_SHA" "$@"
+}
+
+# The digest-only mode of deploy-api.sh: 64 hex characters, no AWS or Docker
+# call, no root, and the same answer for the same settings.
+: >"$MOCK_CALL_LOG"
+digest_output="$(config_digest_of 2>&1)" || fail "The digest-only mode must succeed as non-root."
+[[ "$digest_output" =~ ^[0-9a-f]{64}$ ]] || fail "The digest-only mode must print only the digest."
+[[ "$digest_output" == "$DEFAULT_CONFIG_DIGEST" ]] || fail "The same settings must give the same digest."
+[[ ! -s "$MOCK_CALL_LOG" ]] || fail "The digest-only mode must make no AWS, Docker or readiness call."
+for case_values in \
+    "PAYMENT_PROVIDER=stripe|PAYMENT_PROVIDER must be empty or payjp." \
+    "DB_PORT=70000|DB_PORT must be between 1 and 65535." \
+    "DB_NAME=|Required environment variable is missing: DB_NAME" \
+    "CART_STORE=|CART_STORE must be valkey or dynamodb." \
+    "RECEIPT_STORAGE=disk|RECEIPT_STORAGE must be none or s3." \
+    "RECEIPT_BUCKET=|RECEIPT_BUCKET must be a bucket name."; do
+    IFS='|' read -r override expected <<<"$case_values"
+    output="$(config_digest_of "$override" 2>&1)" && fail "The digest-only mode must refuse $override."
+    assert_contains "$output" "$expected" "The digest-only mode must name the refused setting ($override)."
+done
+[[ ! -s "$MOCK_CALL_LOG" ]] || fail "A refused digest request must make no AWS or Docker call."
+
+# Same image, same settings: a no-op that asked for the digest once.
+output="$(run_converged 2>&1)" || fail "Same image and settings must be a no-op."
+assert_contains "$output" "Nothing to deploy" "Same image and settings must be a no-op."
+calls="$(cat "$work_directory/calls.log")"
+assert_count "$calls" "settings-digest-request" 1 "The settings digest must be computed once."
+assert_absent "$calls" "deploy-api" "Same settings must not redeploy."
+assert_absent "$calls" "put-parameter" "Same settings must not rewrite deployment state."
+
+# Same image, other settings: redeployed through deploy-api.sh (candidate first,
+# previous container restored on failure), without judging the old container.
+readonly CHANGED_CORS="http://127.0.0.1:5174,https://demo.example.test"
+[[ "$(config_digest_of APP_CORS_ALLOWED_ORIGINS="$CHANGED_CORS")" != "$DEFAULT_CONFIG_DIGEST" ]] ||
+    fail "A CORS change must change the digest."
+output="$(run_converged MOCK_CORS="$CHANGED_CORS" 2>&1)" || fail "A settings change must redeploy."
+assert_contains "$output" "runs $DESIRED_SHA with other settings; redeploying" "The settings change must be reported."
+assert_contains "$output" "Deploying $DESIRED_SHA" "The settings change must redeploy the same image."
+deploy_env="$(cat "$work_directory/deploy-env.log")"
+assert_contains "$deploy_env" "IMAGE_REF=$EXPECTED_REFERENCE" "The redeploy must keep the exact image."
+assert_contains "$deploy_env" "APP_CORS_ALLOWED_ORIGINS=$CHANGED_CORS" "The redeploy must carry the new settings."
+calls="$(cat "$work_directory/calls.log")"
+assert_count "$calls" "put-parameter" 1 "The redeploy must record the release once."
+assert_absent "$calls" "curl " "The old container's readiness must not decide a settings change."
+
+# A container created before #196 has no label: redeployed once. A malformed or
+# upper-case label counts as none.
+upper_digest="$(printf '%s' "$DEFAULT_CONFIG_DIGEST" | tr 'a-f' 'A-F')"
+for label in "<no value>" "" "not-a-digest" "$upper_digest"; do
+    output="$(run_converged MOCK_CONTAINER_CONFIG_DIGEST="$label" 2>&1)" ||
+        fail "A container without a settings digest ('$label') must be redeployed."
+    assert_contains "$output" "has no settings digest; redeploying" "A missing digest ('$label') must be reported."
+    calls="$(cat "$work_directory/calls.log")"
+    assert_contains "$calls" "deploy-api" "A missing digest ('$label') must redeploy."
+done
+
+# PAY.JP: turning it on, the drain switch and turning it off each redeploy;
+# unchanged settings with PAY.JP on stay a no-op.
+readonly PAYJP_TEST_KEY="pk_test_0123456789abcdef"
+payjp_on_digest="$(config_digest_of PAYMENT_PROVIDER=payjp PAYJP_PUBLIC_KEY="$PAYJP_TEST_KEY" PAYJP_NEW_CHECKOUTS_ENABLED=true)"
+payjp_drained_digest="$(config_digest_of PAYMENT_PROVIDER=payjp PAYJP_PUBLIC_KEY="$PAYJP_TEST_KEY" PAYJP_NEW_CHECKOUTS_ENABLED=false)"
+[[ "$payjp_on_digest" != "$DEFAULT_CONFIG_DIGEST" && "$payjp_on_digest" != "$payjp_drained_digest" ]] ||
+    fail "The PAY.JP stage and the drain switch must change the digest."
+
+output="$(run_converged MOCK_PAYMENT_PROVIDER=payjp MOCK_PAYJP_PUBLIC_KEY="$PAYJP_TEST_KEY" \
+    MOCK_PAYJP_NEW_CHECKOUTS=true 2>&1)" || fail "Turning PAY.JP on must redeploy."
+assert_contains "$output" "with other settings; redeploying" "Turning PAY.JP on must be a settings change."
+assert_contains "$(cat "$work_directory/deploy-env.log")" "PAYMENT_PROVIDER=payjp" "PAY.JP on must reach the deployment."
+
+output="$(run_converged MOCK_CONTAINER_CONFIG_DIGEST="$payjp_on_digest" MOCK_PAYMENT_PROVIDER=payjp \
+    MOCK_PAYJP_PUBLIC_KEY="$PAYJP_TEST_KEY" MOCK_PAYJP_NEW_CHECKOUTS=true 2>&1)" ||
+    fail "Unchanged PAY.JP settings must be a no-op."
+assert_contains "$output" "Nothing to deploy" "Unchanged PAY.JP settings must be a no-op."
+
+output="$(run_converged MOCK_CONTAINER_CONFIG_DIGEST="$payjp_on_digest" MOCK_PAYMENT_PROVIDER=payjp \
+    MOCK_PAYJP_PUBLIC_KEY="$PAYJP_TEST_KEY" MOCK_PAYJP_NEW_CHECKOUTS=false 2>&1)" || fail "A drain must redeploy."
+assert_contains "$output" "with other settings; redeploying" "A drain must be a settings change."
+assert_contains "$(cat "$work_directory/deploy-env.log")" "PAYJP_NEW_CHECKOUTS_ENABLED=false" "The drain must reach the deployment."
+
+output="$(run_converged MOCK_CONTAINER_CONFIG_DIGEST="$payjp_drained_digest" MOCK_PAYMENT_PROVIDER=mock 2>&1)" ||
+    fail "Turning PAY.JP off must redeploy."
+assert_contains "$output" "with other settings; redeploying" "Turning PAY.JP off must be a settings change."
+assert_contains "$(cat "$work_directory/deploy-env.log")" "PAYMENT_PROVIDER=
+" "PAY.JP off must reach the deployment."
+
+# Each storage switch is a settings change as well, and an unchanged one is none.
+for change in "CART_STORE=dynamodb" "RECEIPT_STORAGE=s3"; do
+    changed_digest="$(config_digest_of "$change")"
+    [[ "$changed_digest" != "$DEFAULT_CONFIG_DIGEST" ]] || fail "$change must change the digest."
+    output="$(run_converged "MOCK_$change" 2>&1)" || fail "$change must redeploy."
+    assert_contains "$output" "with other settings; redeploying" "$change must be a settings change."
+    assert_contains "$(cat "$work_directory/deploy-env.log")" "$change" "$change must reach the deployment."
+    output="$(run_converged "MOCK_$change" MOCK_CONTAINER_CONFIG_DIGEST="$changed_digest" 2>&1)" ||
+        fail "An unchanged $change must be a no-op."
+    assert_contains "$output" "Nothing to deploy" "An unchanged $change must be a no-op."
+done
+
+# Settings that cannot be read or digested stop the run before the container is
+# even looked at, also on a host that would otherwise be converged (before #196
+# that host passed as converged without reading them).
+for case_values in \
+    "MOCK_REVISION_READ=throttled|Unable to read the settings of revision 7" \
+    "MOCK_MISSING_PARAMETER=/ec-portfolio/demo/runtime/cors-allowed-origins|Unable to read" \
+    "MOCK_DIGEST_MODE=fail|Unable to compute the digest of the runtime settings." \
+    "MOCK_DIGEST_MODE=malformed|The digest of the runtime settings does not match the expected format."; do
+    IFS='|' read -r override expected <<<"$case_values"
+    output="$(run_converged "$override" 2>&1)" && fail "$override must fail closed."
+    assert_contains "$output" "$expected" "$override must name the problem."
+    calls="$(cat "$work_directory/calls.log")"
+    assert_absent "$calls" "docker " "$override must not touch the container."
+    assert_absent "$calls" "deploy-api" "$override must not deploy."
+    assert_absent "$calls" "put-parameter" "$override must not rewrite deployment state."
+done
+
+# Settings that cannot be read are never taken for the mock (#217): whatever
+# the container runs, it is kept, and the run fails instead of reporting success.
+for case_values in "MOCK_SERVICE_READ=denied|which revision" "MOCK_SERVICE_READ=None|The revision of the API service" "MOCK_REVISION_READ=denied|the settings of revision 7" \
+    "MOCK_REVISION_READ=throttled|the settings of revision 7" "MOCK_REVISION_READ=None|names no settings" "MOCK_PAYMENT_PROVIDER=stripe|must be mock or payjp"; do
+    IFS='|' read -r override expected <<<"$case_values"
+    for container in \
+        "MOCK_CONTAINER_CONFIG_DIGEST=$payjp_on_digest" \
+        "MOCK_CONTAINER_CONFIG_DIGEST=$payjp_drained_digest" \
+        "MOCK_CONTAINER_CONFIG_DIGEST=$DEFAULT_CONFIG_DIGEST" \
+        "MOCK_CONTAINER_IMAGE=$ACCOUNT_ID.dkr.ecr.ap-northeast-1.amazonaws.com/ec-portfolio-demo-api:$PREVIOUS_SHA"; do
+        output="$(run_converged "$override" "$container" 2>&1)" &&
+            fail "$override must stop the run ($container)."
+        assert_contains "$output" "$expected" "$override must be named."
+        calls="$(cat "$work_directory/calls.log")"
+        assert_absent "$calls" "docker " "$override must not touch the container."
+        assert_absent "$calls" "deploy-api" "$override must not deploy."
+        assert_absent "$calls" "put-parameter" "$override must not rewrite deployment state."
+    done
+done
+
+# A failed settings redeploy leaves the rollback reference unchanged and keeps
+# the deployment's exit status (deploy-api.sh restores the previous container,
+# deploy-api.test.sh).
+status=0
+output="$(run_converged MOCK_CORS="$CHANGED_CORS" MOCK_DEPLOY_STATUS=7 2>&1)" || status=$?
+[[ "$status" -eq 7 ]] || fail "A failed settings redeploy must keep the exit code (got $status)."
+assert_contains "$output" "last known good image SHA is left unchanged" "A failed redeploy must leave the reference."
+calls="$(cat "$work_directory/calls.log")"
+assert_absent "$calls" "put-parameter" "A failed settings redeploy must not record a release."
+
+# The lock still comes first: a busy host does not even read the settings.
+output="$(run_converged MOCK_CORS="$CHANGED_CORS" MOCK_FLOCK_STATUS=1 2>&1)" && fail "A busy lock must fail closed."
+calls="$(cat "$work_directory/calls.log")"
+assert_absent "$calls" "settings-digest-request" "A busy lock must not compute the settings digest."
 
 printf '[deploy-from-ssm-test] PASS\n'

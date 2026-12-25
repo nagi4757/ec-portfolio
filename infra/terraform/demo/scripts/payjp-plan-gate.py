@@ -2,30 +2,45 @@
 """The saved plan of one PAY.JP stage step on the Demo (payjp.tf), judged before its apply.
 
     terraform show -json <saved plan> > plan.json
-    python3 -I -B payjp-plan-gate.py plan.json [<SHA>@<version>]
+    aws ecs describe-services ... --query 'services[0].taskDefinition'      # the revision the API service runs
+    aws ecs describe-task-definition --task-definition <that revision> > revision.json
+    python3 -I -B payjp-plan-gate.py plan.json revision.json [<SHA>@<version>]
 
-The second argument is the desired image parameter as read from AWS right before the plan, as for mode p3c1 of
-cold-standby-plan-gate.py. It is needed only when the plan shows that parameter's version moved.
+The last argument is the desired image parameter as read from AWS right before the plan, as for mode p3c1 of
+cold-standby-plan-gate.py. It is needed only when the plan shows that one of the two image parameters moved.
 
 Offline and pure: no AWS, no Terraform, no provider. PASS prints a JSON summary and exits 0; anything else
 prints "REFUSED: <code>" and exits 1. A refusal is a stop, never a reason to edit the plan or this gate.
 
+A step changes no API that runs. Terraform changes the task template; api-release registers a revision of it and puts
+that one on the service, and the On-Demand standby starts with the settings of the revision the service runs. So
+after an apply both hosts keep the payment provider they have, a failover included, until the release.
+
 What a plan must be:
   - complete and not errored, with payjp_demo_stage among its variables;
-  - one step of off -> parameters -> on, or back, or the same stage: the prior state must hold exactly the
-    parameters of one stage, and the plan may not jump from off to on or back in one apply;
-  - the PAY.JP parameters created, kept or deleted exactly as the two stages say, each with its reviewed
-    name, type and key; the secrets write-only (no value in the plan), the standby's settings equal to the
-    variables;
-  - the three role policies changed only in the one statement each extends, by exactly the PAY.JP ARNs of
-    the stage, in order, after the ARNs they already name;
+  - one step of off -> parameters -> on, or back, or the same stage: the prior state must be exactly one
+    stage (the two secrets, and the template's payment settings), and the plan may not jump from off to on or
+    back in one apply;
+  - made while the service runs the payment settings of the template, so the step before is released. The one exception
+    undoes a step that is not released: the service still runs what the plan goes back to. So the secrets and
+    their grants are never deleted while a task or a standby may still need them;
+  - the two secrets created, kept or deleted exactly as the two stages say, each with its reviewed name, type
+    and key, and write-only (no value in the plan);
+  - or a new value of the secret key, the webhook token or both at the same stage: value_wo_version up by
+    exactly 1, and no other change in the plan;
+  - the two role policies changed only in the one statement each extends, by exactly the two ARNs, in order, after the
+    ARNs they already name;
   - the API origin request policy changed only by the webhook token header;
-  - the API task definition replaced only for the APP_PAYMENT_ environment and the two PAY.JP secrets, the
-    API service updated only for the new task definition;
-  - nothing else changed, moved or imported, and no drift but the two capacities the runtime owns (#161) and
-    what SHARED_DRIFT names, by the rules of cold-standby-plan-gate.py: the next occurrence of the Spot and the
-    measurement backstop, the origin address's association, the standby's state and public address, the
-    database's status and latest restorable time, and the desired image parameter written again with the same SHA;
+  - the task template replaced only for the APP_PAYMENT_ environment and the two PAY.JP secrets, and configured to wait
+    for the grants of both hosts, so an apply that stops half-way leaves no template a host cannot run. The service, the
+    measurement task and its service stay as they are;
+  - on entered only while the On-Demand host may read the revision of the service, where the standby's payment settings come from;
+  - nothing else changed, moved or imported, and no drift but the two capacities the runtime owns (#161), between
+    0 and 1, the revision a release put on the service (released_service), and what SHARED_DRIFT names, by the rules of
+    cold-standby-plan-gate.py: the next occurrence of the Spot
+    and the measurement backstop, the origin address's association, the standby's state and public address, the
+    database's status and latest restorable time, the two image parameters a release moves, and
+    the copy two roles keep of their policies, moved by the previous step (payjp_role_rules there);
   - no PAY.JP secret key anywhere in the plan.
 The provider shapes are those of AWS provider 6.62 and Terraform 1.16 (README, "PAY.JP test mode"); the
 fixtures of payjp-plan-gate.test.py are synthetic, so the first real plan of each step is checked here
@@ -45,32 +60,16 @@ COLD = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(COLD)
 Rejected, check = COLD.Rejected, COLD.check
 
-STAGES = ["off", "parameters", "on"]
-PARAMETERS = {
-    # address: (name, type, the first stage it exists in)
-    "aws_ssm_parameter.payjp_secret_key[0]": ("/ec-portfolio/demo/payjp/secret-key", "SecureString", "parameters"),
-    "aws_ssm_parameter.payjp_webhook_token[0]": ("/ec-portfolio/demo/payjp/webhook-token", "SecureString", "parameters"),
-    "aws_ssm_parameter.runtime_payment_provider[0]": ("/ec-portfolio/demo/runtime/payment-provider", "String", "on"),
-    "aws_ssm_parameter.runtime_payjp_public_key[0]": ("/ec-portfolio/demo/runtime/payjp-public-key", "String", "on"),
-    "aws_ssm_parameter.runtime_payjp_new_checkouts_enabled[0]": ("/ec-portfolio/demo/runtime/payjp-new-checkouts-enabled", "String", "on"),
-}
-SECRETS = [address for address, (_, kind, _) in PARAMETERS.items() if kind == "SecureString"]
-RUNTIME = [address for address, (_, kind, _) in PARAMETERS.items() if kind == "String"]
-ALLOWED_PATTERNS = {
-    "aws_ssm_parameter.runtime_payment_provider[0]": "^payjp$",
-    "aws_ssm_parameter.runtime_payjp_public_key[0]": "^pk_test_[A-Za-z0-9]+$",
-    "aws_ssm_parameter.runtime_payjp_new_checkouts_enabled[0]": "^(true|false)$",
-}
-# address: (Sid of the statement it extends, the PAY.JP parameters that statement names, the first stage of them)
-POLICIES = {
-    "aws_iam_role_policy.ecs_task_execution_runtime_secrets": ("ReadApiRuntimeSecrets", SECRETS, "parameters"),
-    "aws_iam_role_policy.ec2_runtime_deployment": ("ReadDemoApplicationSecrets", SECRETS, "on"),
-    "aws_iam_role_policy.ec2_deployment_state": ("ReadDeploymentState", RUNTIME, "on"),
-}
+# What each stage has, and what a step leaves in the two roles' copies of their policies: shared with the modes of that
+# gate that may run right after a step.
+STAGES, PARAMETERS = COLD.PAYJP_STAGES, COLD.PAYJP_PARAMETERS
+POLICIES, ROLES = COLD.PAYJP_POLICIES, COLD.PAYJP_ROLES
+as_list, statements, stage_of, stage_resources = COLD.payjp_list, COLD.payjp_statements, COLD.payjp_stage, COLD.payjp_resources
 ORIGIN_POLICY = "aws_cloudfront_origin_request_policy.api"
 WEBHOOK_HEADER = "X-Payjp-Webhook-Token"
-TASK = "aws_ecs_task_definition.api"
-SERVICE = "aws_ecs_service.api"
+TASK = COLD.RELEASE_TEMPLATE
+SERVICE = COLD.RELEASE_SERVICE
+HOST_STATE = "aws_iam_role_policy.ec2_deployment_state"
 TASK_SETTINGS = ["family", "network_mode", "requires_compatibilities", "execution_role_arn", "task_role_arn", "cpu", "memory",
                  "volume", "placement_constraints", "tags", "pid_mode", "ipc_mode", "skip_destroy", "track_latest"]
 PAYMENT_PREFIX = "APP_PAYMENT_"
@@ -79,38 +78,12 @@ SECRET_NAMES = {"APP_PAYMENT_PAYJP_SECRETKEY": "aws_ssm_parameter.payjp_secret_k
 # The drifts judged by the cold standby gate's rules. Its allow-list names more addresses; those are refused here.
 DATABASE = "aws_db_instance.demo"
 SHARED_DRIFT = {"aws_autoscaling_schedule.ecs_spot_backstop", "aws_autoscaling_schedule.ecs_spot_measurement_backstop[0]",
-                "aws_eip.ec2_origin", "aws_instance.demo", DATABASE, COLD.P3C1_DESIRED}
+                "aws_eip.ec2_origin", "aws_instance.demo", DATABASE, COLD.P3C1_DESIRED, COLD.P3C1_LAST_GOOD}
 # The database's engine version stays refused here, also once the cold standby gate accepts a minor upgrade (#213).
 DATABASE_DRIFT = {"latest_restorable_time", "status"}
-TOUCHED = set(PARAMETERS) | set(POLICIES) | {ORIGIN_POLICY, TASK, SERVICE}
+TOUCHED = set(PARAMETERS) | set(POLICIES) | {ORIGIN_POLICY, TASK}
 SECRET_KEY = re.compile(r"sk_(test|live)_")
 PUBLIC_KEY = re.compile(r"^pk_test_[A-Za-z0-9]+$")
-
-
-def at(stage, first):
-    """Whether something that exists from the stage `first` on exists at `stage`."""
-    return STAGES.index(stage) >= STAGES.index(first)
-
-
-def as_list(value):
-    return value if isinstance(value, list) else [value]
-
-
-def statements(document, code):
-    try:
-        parsed = json.loads(document)
-    except (TypeError, ValueError):
-        raise Rejected(code + " not JSON")
-    check(isinstance(parsed, dict) and isinstance(parsed.get("Statement"), list), code + " shape")
-    return parsed
-
-
-def stage_of(prior):
-    present = {address for address in PARAMETERS if address in prior}
-    for stage in STAGES:
-        if present == {address for address, (_, _, first) in PARAMETERS.items() if at(stage, first)}:
-            return stage
-    raise Rejected("PJ prior state")
 
 
 def expected_payment(variables, stage):
@@ -125,9 +98,8 @@ def expected_payment(variables, stage):
     }
 
 
-def judge_parameter(address, change, before_stage, after_stage, variables):
-    name, kind, first = PARAMETERS[address]
-    exists_before, exists_after = at(before_stage, first), at(after_stage, first)
+def judge_parameter(address, change, before_stage, after_stage):
+    exists_before, exists_after = before_stage != "off", after_stage != "off"
     actions = change["actions"] if change else ["no-op"]
     if not exists_before and not exists_after:
         check(change is None, "PJ parameter outside its stage " + address)
@@ -137,19 +109,13 @@ def judge_parameter(address, change, before_stage, after_stage, variables):
         check(actions == ["delete"], "PJ parameter delete " + address)
         return "delete"
     after, unknown = change.get("after") or {}, change.get("after_unknown") or {}
-    check(after.get("name") == name and after.get("type") == kind and after.get("tier") == "Standard", "PJ parameter shape " + address)
+    check(after.get("name") == PARAMETERS[address] and after.get("type") == "SecureString" and after.get("tier") == "Standard", "PJ parameter shape " + address)
     check(after.get("value_wo") is None and not after.get("insecure_value"), "PJ parameter written value " + address)
-    if kind == "SecureString":
-        check(after.get("key_id") == "alias/aws/ssm" and after.get("allowed_pattern") is None, "PJ secret settings " + address)
-        version = after.get("value_wo_version")
-        check(isinstance(version, int) and not isinstance(version, bool) and version >= 1, "PJ secret version " + address)
-        check(after.get("value") is None, "PJ secret value in the plan " + address)
-    else:
-        wanted = {"aws_ssm_parameter.runtime_payment_provider[0]": "payjp",
-                  "aws_ssm_parameter.runtime_payjp_public_key[0]": variables["public_key"],
-                  "aws_ssm_parameter.runtime_payjp_new_checkouts_enabled[0]": variables["new_checkouts"]}[address]
-        check(after.get("value") == wanted and not unknown.get("value"), "PJ runtime value " + address)
-        check(after.get("allowed_pattern") == ALLOWED_PATTERNS[address], "PJ runtime pattern " + address)
+    # Null while planned, "" once stored: the provider reads both that way for a write-only parameter.
+    check(after.get("key_id") == "alias/aws/ssm" and not after.get("allowed_pattern"), "PJ secret settings " + address)
+    version = after.get("value_wo_version")
+    check(isinstance(version, int) and not isinstance(version, bool) and version >= 1, "PJ secret version " + address)
+    check(not after.get("value"), "PJ secret value in the plan " + address)
     if not exists_before:
         check(actions == ["create"] and change.get("before") is None, "PJ parameter create " + address)
         return "create"
@@ -157,14 +123,19 @@ def judge_parameter(address, change, before_stage, after_stage, variables):
     if before == after and not any(unknown.values()):
         check(actions == ["no-op"], "PJ parameter no-op " + address)
         return "no-op"
-    # Kept across the step: only a standby setting may change, and only its value.
-    check(kind == "String" and actions == ["update"], "PJ parameter update " + address)
-    check({key for key in set(before) | set(after) if before.get(key) != after.get(key)} == {"value"}, "PJ parameter fields " + address)
+    # Kept across the step: only the value may change. The provider shows a new secret as its value_wo_version alone, with
+    # has_value_wo left to the apply.
+    check(actions == ["update"], "PJ parameter update " + address)
+    unknown_keys = {key for key, value in unknown.items() if value}
+    check(unknown_keys <= {"has_value_wo"}, "PJ parameter unknown " + address)
+    changed = {key for key in set(before) | set(after) if before.get(key) != after.get(key)} - unknown_keys
+    check(changed == {"value_wo_version"}, "PJ parameter fields " + address)
+    check(version - 1 == before.get("value_wo_version"), "PJ secret version step " + address)
     return "update"
 
 
 def judge_policy(address, change, prior, after_stage, arns):
-    sid, members, first = POLICIES[address]
+    sid = POLICIES[address]
     check(change is not None and address in prior, "PJ policy missing " + address)
     before_values, after = prior[address], change.get("after") or {}
     check(not (change.get("after_unknown") or {}).get("policy"), "PJ policy unknown " + address)
@@ -184,10 +155,7 @@ def judge_policy(address, change, prior, after_stage, arns):
     old, new = before_statements[sid], after_statements[sid]
     check({key: value for key, value in old.items() if key != "Resource"} == {key: value for key, value in new.items() if key != "Resource"},
           "PJ policy statement fields " + address)
-    payjp = set(arns.values())
-    base = [arn for arn in as_list(old.get("Resource")) if arn not in payjp]
-    wanted = base + ([arns[member] for member in members] if at(after_stage, first) else [])
-    check(as_list(new.get("Resource")) == wanted, "PJ policy resources " + address)
+    check(as_list(new.get("Resource")) == stage_resources(old, after_stage, arns), "PJ policy resources " + address)
     actions = change["actions"]
     check(actions == (["no-op"] if before_document == after_document else ["update"]), "PJ policy action " + address)
     return actions[0]
@@ -206,7 +174,7 @@ def judge_origin_policy(change, prior, after_stage):
     check(change is not None and ORIGIN_POLICY in prior, "PJ origin policy missing")
     before, after = prior[ORIGIN_POLICY], change.get("after") or {}
     old, new = headers(before, "PJ origin headers before"), headers(after, "PJ origin headers after")
-    wanted = (old - {WEBHOOK_HEADER}) | ({WEBHOOK_HEADER} if at(after_stage, "parameters") else set())
+    wanted = (old - {WEBHOOK_HEADER}) | ({WEBHOOK_HEADER} if after_stage != "off" else set())
     check(new == wanted, "PJ origin headers")
     strip = lambda values: {key: value for key, value in values.items() if key != "headers_config"}
     check(strip(after) == {key: value for key, value in strip(before).items() if key in after}, "PJ origin policy attributes")
@@ -234,67 +202,106 @@ def pairs(items, key, code):
     return named
 
 
-def judge_task(task_change, service_change, prior, after_stage, variables, arns):
-    check(task_change is not None and TASK in prior and service_change is not None and SERVICE in prior, "PJ task missing")
+def as_planned(stored, planned):
+    """A stored container without the empty lists AWS adds to it, where the planned one leaves them out."""
+    return {key: value for key, value in stored.items() if not (key in COLD.API_AWS_DEFAULTS and value == [] and key not in planned)}
+
+
+def api_settings(container, code):
+    """The environment and the secrets of the api container, each by name."""
+    return pairs(container.get("environment", []), "value", code + " environment"), pairs(container.get("secrets", []), "valueFrom", code + " secrets")
+
+
+def judge_task(task_change, prior, after_stage, variables, arns):
+    """The template before and after the step: its action, and the api settings on both sides."""
+    check(task_change is not None and TASK in prior and SERVICE in prior, "PJ task missing")
     before, after = prior[TASK], task_change.get("after") or {}
     check(not (task_change.get("after_unknown") or {}).get("container_definitions"), "PJ task unknown")
-    check(all(after.get(key) == before.get(key) for key in TASK_SETTINGS), "PJ task settings")
+    # AWS stores "" for a setting the configuration leaves out, and a replacement plans null for it: the same value, for
+    # the settings that gate names and in a replacement only. A setting left to the apply is not in `after` at all.
+    unset = COLD.API_TASK_EMPTY_TO_NULL if task_change["actions"] != ["no-op"] else frozenset()
+    check(all(after.get(key) == before.get(key) or (key in unset and before.get(key) == "" and after.get(key, "") is None)
+              for key in TASK_SETTINGS), "PJ task settings")
     old, new = containers(before.get("container_definitions"), "PJ task before"), containers(after.get("container_definitions"), "PJ task after")
     check(set(old) == set(new) and "api" in new, "PJ task containers")
+    if task_change["actions"] != ["no-op"]:
+        old = {name: as_planned(container, new[name]) for name, container in old.items()}
     for name in set(new) - {"api"}:
         check(old[name] == new[name], "PJ task other container")
     old_api, new_api = old["api"], new["api"]
     check({key: value for key, value in old_api.items() if key not in ("environment", "secrets")} ==
           {key: value for key, value in new_api.items() if key not in ("environment", "secrets")}, "PJ task api settings")
-    old_environment = pairs(old_api.get("environment", []), "value", "PJ task environment before")
-    new_environment = pairs(new_api.get("environment", []), "value", "PJ task environment after")
+    old_settings, new_settings = api_settings(old_api, "PJ task before"), api_settings(new_api, "PJ task after")
+    (old_environment, old_secrets), (new_environment, new_secrets) = old_settings, new_settings
     keep = lambda values: {name: value for name, value in values.items() if not name.startswith(PAYMENT_PREFIX)}
     check(keep(new_environment) == keep(old_environment), "PJ task environment kept")
     check({name: value for name, value in new_environment.items() if name.startswith(PAYMENT_PREFIX)} == expected_payment(variables, after_stage),
           "PJ task payment environment")
-    old_secrets = pairs(old_api.get("secrets", []), "valueFrom", "PJ task secrets before")
-    new_secrets = pairs(new_api.get("secrets", []), "valueFrom", "PJ task secrets after")
     check({name: value for name, value in new_secrets.items() if name not in SECRET_NAMES} ==
           {name: value for name, value in old_secrets.items() if name not in SECRET_NAMES}, "PJ task secrets kept")
     wanted = {name: arns[address] for name, address in SECRET_NAMES.items()} if after_stage == "on" else {}
     check({name: value for name, value in new_secrets.items() if name in SECRET_NAMES} == wanted, "PJ task payment secrets")
-    changed = old_environment != new_environment or old_secrets != new_secrets
-    service = service_change.get("after") or {}
-    service_unknown = service_change.get("after_unknown") or {}
-    if not changed:
-        check(task_change["actions"] == ["no-op"] and service_change["actions"] == ["no-op"], "PJ task no-op")
-        return "no-op"
-    check(task_change["actions"] in (["delete", "create"], ["create", "delete"]), "PJ task replace")
-    check(service_change["actions"] == ["update"] and service_unknown.get("task_definition") is True, "PJ service update")
-    service_before = prior[SERVICE]
-    check({key: value for key, value in service.items() if key != "task_definition"} ==
-          {key: value for key, value in service_before.items() if key != "task_definition" and key in service}, "PJ service fields")
-    check(not {key for key, value in service_unknown.items() if value} - {"task_definition"}, "PJ service unknown")
-    return "replace"
+    if old_settings == new_settings:
+        check(task_change["actions"] == ["no-op"], "PJ task no-op")
+    else:
+        check(task_change["actions"] in (["delete", "create"], ["create", "delete"]), "PJ task replace")
+    return old_settings, new_settings
 
 
-def judge_drift(plan, read_back):
-    shared = []
+def judge_released(revision, prior, settings):
+    """The revision the service runs, as AWS describes it right before the plan: the one of the refreshed state, with the
+    payment and every other setting the template has before the step (it is released), or the ones it has after the step (it
+    undoes one that is not)."""
+    described = revision.get("taskDefinition") if isinstance(revision, dict) else None
+    check(isinstance(described, dict) and isinstance(described.get("containerDefinitions"), list), "PJ revision shape")
+    check(isinstance(described.get("taskDefinitionArn"), str) and described["taskDefinitionArn"] == prior[SERVICE].get("task_definition"), "PJ revision of the service")
+    api = containers(json.dumps(described["containerDefinitions"]), "PJ revision containers").get("api")
+    check(api is not None, "PJ revision containers")
+    check(api_settings(api, "PJ revision") in settings, "PJ step before not released")
+
+
+def judge_standby(prior):
+    """On only when the On-Demand host may read the revision of the service, where its payment settings come from: the grant
+    of the apply before (iam.tf). Without it the standby would stay on the mock. That its scripts are installed is not in
+    a plan: the README has the order."""
+    statements = COLD.payjp_statements((prior.get(HOST_STATE) or {}).get("policy"), "PJ standby policy")["Statement"]
+    check(any(statement.get("Effect") == "Allow" and "ecs:DescribeTaskDefinition" in COLD.payjp_list(statement.get("Action"))
+              for statement in statements), "PJ standby cannot read the settings of the service")
+
+
+def judge_order(plan):
+    configured = ((plan.get("configuration") or {}).get("root_module") or {}).get("resources", [])
+    waits = {name for entry in configured if entry.get("address") == TASK for name in entry.get("depends_on", [])}
+    check(set(POLICIES) <= waits, "PJ template order")
+
+
+def judge_drift(plan, read_back, before_stage, arns):
+    shared, roles = [], set()
     for drift in plan.get("resource_drift", []) or []:
         address, change = drift.get("address"), drift.get("change") or {}
         moved = COLD.p3a2_changed_keys(change.get("before") or {}, change.get("after") or {})
         if address in COLD.RUNTIME_OWNED:
-            # Not runtime_posture(): it wants the service unchanged by the plan, and the step to or from on changes it.
+            # Not runtime_posture(): it takes the posture the plan was made in, and a step is planned in either.
             check(change.get("actions") == ["update"], "PJ drift " + address)
-            check(moved == {COLD.RUNTIME_OWNED[address]}, "PJ drift fields " + address)
+            capacity = COLD.RUNTIME_OWNED[address]
+            check(moved == {capacity}, "PJ drift fields " + address)
+            values = [change[side].get(capacity) for side in ("before", "after")]
+            check(all(type(value) is int for value in values) and set(values) == {0, 1}, "PJ drift capacity " + address)
             continue
-        check(address in SHARED_DRIFT, "PJ drift " + str(address))
+        check(address in SHARED_DRIFT or address in ROLES, "PJ drift " + str(address))
+        roles |= {address} & set(ROLES)
         check(address != DATABASE or moved <= DATABASE_DRIFT, "PJ drift fields " + address)
         shared.append(drift)
     rest = {**plan, "resource_drift": shared}
-    if read_back is not None or any(drift["address"] == COLD.P3C1_DESIRED for drift in shared):
-        prior = COLD.indexed(COLD.resources(plan["prior_state"]["values"]["root_module"]), "PJ prior")
-        check({COLD.P3C1_DESIRED, COLD.P3C1_LAST_GOOD, TASK} <= set(prior), "PJ desired image state")
+    prior = COLD.indexed(COLD.resources(plan["prior_state"]["values"]["root_module"]), "PJ prior")
+    if read_back is not None or any(drift["address"] in (COLD.P3C1_DESIRED, COLD.P3C1_LAST_GOOD) for drift in shared):
+        check({COLD.P3C1_DESIRED, COLD.P3C1_LAST_GOOD} <= set(prior), "PJ desired image state")
         rest = COLD.p3c1_desired(rest, prior, read_back)
-    COLD.drift_check(rest)
+    values = {address: entry.get("values") or {} for address, entry in prior.items()}
+    COLD.drift_check(rest, COLD.payjp_role_rules(values, before_stage, arns, roles))
 
 
-def gate(plan, read_back=None):
+def gate(plan, revision, read_back=None):
     check(isinstance(plan, dict) and plan.get("format_version"), "PJ plan shape")
     check(plan.get("errored") is False and plan.get("complete", True) is True, "PJ plan errored")
     text = json.dumps(plan)
@@ -313,6 +320,8 @@ def gate(plan, read_back=None):
 
     prior_resources = ((plan.get("prior_state") or {}).get("values") or {}).get("root_module", {}).get("resources", [])
     prior = {resource["address"]: resource.get("values") or {} for resource in prior_resources if resource.get("mode") == "managed"}
+    # Before api_release.tf Terraform itself put a changed task definition on the service: another order, not judged here.
+    check(COLD.release_adopted(prior), "PJ before the release workflow")
     before_stage = stage_of(prior)
     check(abs(STAGES.index(stage) - STAGES.index(before_stage)) <= 1, "PJ stage step")
 
@@ -327,47 +336,44 @@ def gate(plan, read_back=None):
     for address, change in changes.items():
         if address not in TOUCHED:
             check(change.get("actions") == ["no-op"], "PJ unexpected change " + address)
-    judge_drift(plan, read_back)
+    judge_order(plan)
+    if stage == "on" and before_stage != "on":
+        judge_standby(prior)
 
-    prefix = None
-    for address in POLICIES:
-        for statement in statements((prior.get(address) or {}).get("policy"), "PJ policy before " + address)["Statement"]:
-            for arn in as_list(statement.get("Resource")):
-                match = re.match(r"^(arn:[a-z-]+:ssm:[a-z0-9-]+:[0-9]{12}:parameter)/ec-portfolio/demo/", str(arn))
-                if match:
-                    check(prefix in (None, match.group(1)), "PJ parameter ARN prefix")
-                    prefix = match.group(1)
-    check(prefix is not None, "PJ parameter ARN prefix")
-    arns = {address: prefix + name for address, (name, _, _) in PARAMETERS.items()}
+    arns = COLD.payjp_arns(prior)
+    judge_drift(COLD.released_service(plan), read_back, before_stage, arns)
 
     actions = {}
     for address in PARAMETERS:
-        actions[address] = judge_parameter(address, changes.get(address), before_stage, stage, variables)
+        actions[address] = judge_parameter(address, changes.get(address), before_stage, stage)
     for address in POLICIES:
         actions[address] = judge_policy(address, changes.get(address), prior, stage, arns)
     actions[ORIGIN_POLICY] = judge_origin_policy(changes.get(ORIGIN_POLICY), prior, stage)
-    actions[TASK] = judge_task(changes.get(TASK), changes.get(SERVICE), prior, stage, variables, arns)
+    judge_released(revision, prior, judge_task(changes.get(TASK), prior, stage, variables, arns))
     # The counts of Terraform's plan summary, to compare with it and with the reviewed step (README).
     planned = [change["actions"] for change in changes.values()]
+    new_secrets = [address for address in PARAMETERS if actions[address] == "update"]
+    check(not new_secrets or sum(action != ["no-op"] for action in planned) == len(new_secrets), "PJ secret change with another change")
     return {"result": "PASS", "from": before_stage, "to": stage, "new_checkouts": variables["new_checkouts"] if stage == "on" else None,
+            "new_secrets": new_secrets,
             "add": sum("create" in action for action in planned), "change": sum(action == ["update"] for action in planned),
             "destroy": sum("delete" in action for action in planned)}
 
 
 def main(argv):
-    if len(argv) not in (2, 3):
-        print("usage: payjp-plan-gate.py <terraform show -json of the saved plan> [<desired image SHA>@<version>]", file=sys.stderr)
+    if len(argv) not in (3, 4):
+        print("usage: payjp-plan-gate.py <terraform show -json of the saved plan> <describe-task-definition of the service's revision> "
+              "[<desired image SHA>@<version>]", file=sys.stderr)
         return 2
     try:
-        with open(argv[1], encoding="utf-8") as stream:
-            plan = json.load(stream)
-        print(json.dumps(gate(plan, *argv[2:]), sort_keys=True))
+        plan, revision = (json.loads(Path(path).read_text(encoding="utf-8")) for path in argv[1:3])
+        print(json.dumps(gate(plan, revision, *argv[3:]), sort_keys=True))
         return 0
     except Rejected as error:
         print("REFUSED: %s" % error, file=sys.stderr)
         return 1
     except (OSError, ValueError) as error:
-        print("REFUSED: PJ unreadable plan (%s)" % type(error).__name__, file=sys.stderr)
+        print("REFUSED: PJ unreadable input (%s)" % type(error).__name__, file=sys.stderr)
         return 1
 
 

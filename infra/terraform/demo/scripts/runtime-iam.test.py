@@ -111,7 +111,7 @@ def verify_release(resources):
     revisions=prefix%'ecs'+'task-definition/ec-portfolio-demo-api:*'
     desired=prefix%'ssm'+'parameter/ec-portfolio/demo/deploy/desired-image-sha'
     exact={'RegisterApiRevision':(revisions,None),'SetApiRevision':(prefix%'ecs'+'service/ec-portfolio-demo/ec-portfolio-demo-api',{'ArnLike':{'ecs:task-definition':revisions}}),
-           'PassTaskExecutionRole':('arn:aws:iam::000000000000:role/ec-portfolio-demo-ecs-task-execution',{'StringEquals':{'iam:PassedToService':'ecs-tasks.amazonaws.com'}}),
+           'PassTaskRoles':(['arn:aws:iam::000000000000:role/ec-portfolio-demo-ecs-task-execution','arn:aws:iam::000000000000:role/ec-portfolio-demo-api-task'],{'StringEquals':{'iam:PassedToService':'ecs-tasks.amazonaws.com'}}),
            'SendSpotSmoke':(prefix%'ssm'+'document/ec-portfolio-demo-spot-smoke',None),'RecordDesiredImage':(desired,None),'FindImages':(prefix%'ecr'+'repository/ec-portfolio-demo-api',None)}
     for sid,(resource,condition) in exact.items():
         require(role[sid]['Resource']==resource and role[sid].get('Condition')==condition,'Release scope '+sid)
@@ -179,7 +179,7 @@ if __name__=='__main__':
     by_sid=lambda statements,sid:next(s for s in statements if s['Sid']==sid)
     run,publish,start='aws_iam_role_policy.runtime_api_release','aws_iam_role_policy.github_api_publish','aws_iam_role_policy.github_backend_release'
     negatives=[changed_release(run,lambda s:by_sid(s,'RegisterApiRevision').update(Resource='*')),changed_release(run,lambda s:by_sid(s,'SetApiRevision').pop('Condition')),
-               changed_release(run,lambda s:by_sid(s,'PassTaskExecutionRole').update(Resource='arn:aws:iam::000000000000:role/*')),changed_release(run,lambda s:by_sid(s,'PassTaskExecutionRole').pop('Condition')),
+               changed_release(run,lambda s:by_sid(s,'PassTaskRoles').update(Resource='arn:aws:iam::000000000000:role/*')),changed_release(run,lambda s:by_sid(s,'PassTaskRoles').pop('Condition')),
                changed_release(run,lambda s:by_sid(s,'SendSpotSmoke').update(Resource='arn:aws:ssm:ap-northeast-1::document/AWS-RunShellScript')),
                changed_release(run,lambda s:by_sid(s,'WriteReleaseRecords')['Condition']['ForAllValues:StringLike']['dynamodb:LeadingKeys'].append('mode')),
                changed_release(run,lambda s:by_sid(s,'WriteReleaseRecords').pop('Condition')),changed_release(run,lambda s:by_sid(s,'RecordDesiredImage').update(Resource='*')),

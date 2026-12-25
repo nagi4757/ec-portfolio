@@ -2846,6 +2846,10 @@ def suite():
                                unittest.defaultTestLoader.loadTestsFromTestCase(ApiRollbackTests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(ApiSettleTests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(ApiEntryTests),
+                               unittest.defaultTestLoader.loadTestsFromTestCase(ApiStorageTests),
+                               unittest.defaultTestLoader.loadTestsFromTestCase(ApiStorageSettleTests),
+                               unittest.defaultTestLoader.loadTestsFromTestCase(ApiSwitchTests),
+                                                          unittest.defaultTestLoader.loadTestsFromTestCase(ApiStorageEntryTests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(RuntimePostureTests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(EntryTests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(ReleaseWorkflowTests),
@@ -10739,7 +10743,7 @@ SCOPE_MUTATIONS = [
     ("api: the service posture taken out for every mode", 'if mode in ("api-release", "api-rollback"):', 'if True:'),
     ("api: settle judged without the refresh-only view", '        return api_refresh_view(plan)\n', '        return plan\n'),
     ("api: the state P3-c left not read", '    p3c_state(prior_managed, rendered, ignores, label)\n    return managed, prior_managed\n', '    return managed, prior_managed\n'),
-    ("api: the release desired drift not taken out", '    settled = p3c1_desired(plan, prior_managed, read_back[0])\n', '    settled = plan\n    p3c1_desired(plan, prior_managed, read_back[0])\n'),
+    ("api: the release desired drift not taken out", '    settled = p3c1_desired(plan, prior_managed, read_back[0])\n    previous = prior_managed[P3C1_DESIRED]["values"]["value"]\n', '    settled = plan\n    p3c1_desired(plan, prior_managed, read_back[0])\n    previous = prior_managed[P3C1_DESIRED]["values"]["value"]\n'),
     ("api: the release marker drift not taken out", 'drift, settled = api_take_drift(settled, API_PENDING, "API release pending")', 'drift, _ = api_take_drift(settled, API_PENDING, "API release pending")'),
     ("api: the release drift check skipped", '    drift_check(settled, rules)\n    return {"result": "PASS", "mode": "api-release"', '    return {"result": "PASS", "mode": "api-release"'),
     ("api: the release tail not checked", '    cutover_tail(plan, managed, "API release")\n', ''),
@@ -10755,6 +10759,30 @@ SCOPE_MUTATIONS = [
     ("api: the settle marker transition not required", '((P3C1_DESIRED, desired, previous), (P3C1_LAST_GOOD, last_good, previous), (API_PENDING, pending, release_sha))',
      '((P3C1_DESIRED, desired, previous), (P3C1_LAST_GOOD, last_good, previous))'),
     ("api: the settle drift check skipped", '    drift_check(rest)\n    return {"result": "PASS", "mode": "api-settle"', '    return {"result": "PASS", "mode": "api-settle"'),
+    ("api storage: settle judged without the refresh-only view", 'if mode in ("api-settle", "api-storage-settle"):', 'if mode in ("api-settle",):'),
+    ("api storage: the role of the state never read", 'if STORAGE_ROLE not in prior_managed:\n        return ""', 'if True:\n        return ""'),
+    ("api storage: the role compared by its name alone", 'check(role.get("name") == STORAGE_ROLE_NAME and str(role.get("arn")).endswith(":role/" + STORAGE_ROLE_NAME), "API task role")', 'check(role.get("name") == STORAGE_ROLE_NAME, "API task role")'),
+    ("api storage: a role in use read as an unset one", 'if key in API_TASK_EMPTY_TO_NULL and not (key == "task_role_arn" and role):', 'if key in API_TASK_EMPTY_TO_NULL:'),
+    ("api storage: the copies of the host's grant not left to the mode", 'role_policy_copies(settled, prior_managed, {STORAGE_HOST_POLICY})', 'role_policy_copies(settled, prior_managed)'),
+    ("api storage: the state P3-c left not read", '    p3c_state(prior_managed, rendered, ignores, "APISTORAGE")\n', ''),
+    ("api storage: the state P3-c left not read by the settle", '    p3c_state(prior_managed, rendered, ignores, "APISTORAGE settle")\n', ''),
+    ("api storage: the state P3-c left not read by a switch", '    p3c_state(prior_managed, rendered, ignores, "APISWITCH")\n', ''),
+    ("api storage: the tail not checked", '    cutover_tail(plan, managed, "APISTORAGE")\n', ''),
+    ("api storage: the tail of a switch not checked", '    cutover_tail(plan, managed, "APISWITCH")\n', ''),
+    ("api storage: the drift check skipped", '    drift_check(settled, rules)\n    return {"result": "PASS", "mode": "api-storage",', '    return {"result": "PASS", "mode": "api-storage",'),
+    ("api storage: the drift check of the settle skipped", '    drift_check(settled, rules)\n    return {"result": "PASS", "mode": "api-storage-settle",', '    return {"result": "PASS", "mode": "api-storage-settle",'),
+    ('api storage: the drift check of a switch skipped', '    drift_check(settled, rules)\n    return {"result": "PASS", "mode": "api-switch",', '    return {"result": "PASS", "mode": "api-switch",'),
+    ('api storage: the desired image written again refused by a switch', '    rules, copies = role_policy_copies(settled, prior_managed)\n    drift_check(settled, rules)\n    return {"result": "PASS", "mode": "api-switch",', '    rules, copies = role_policy_copies(settled, prior_managed)\n    drift_check(plan, rules)\n    return {"result": "PASS", "mode": "api-switch",'),
+    ('api storage: the role copies refused by a switch', '    rules, copies = role_policy_copies(settled, prior_managed)\n    drift_check(settled, rules)\n    return {"result": "PASS", "mode": "api-switch",', '    rules, copies = {}, {}\n    drift_check(settled, rules)\n    return {"result": "PASS", "mode": "api-switch",'),
+    ("api storage: the table's attributes compared in order", 'stated["attribute"] = sorted(stated.get("attribute", []), key=lambda item: item["name"])', 'pass'),
+    ("api storage: the template need not wait for the host's grant", 'STORAGE_FIRST = frozenset({STORAGE_HOST_POLICY, STORAGE_POLICY,', 'STORAGE_FIRST = frozenset({STORAGE_POLICY,'),
+    ("api storage: a grant that was there already", 'check((old, new) == storage_grant_statements(before["policy"], address, arns),', 'check(new == storage_grant_statements(before["policy"], address, arns)[1],'),
+    ("api storage: any role to pass before", 'check(len(named) == 1 and str(named[0][0]).endswith(":role/ec-portfolio-demo-ecs-task-execution"), "APISTORAGE grant roles")', 'check(len(named) == 1, "APISTORAGE grant roles")'),
+    ("api storage: two statements that pass a role", 'check(len(named) == 1 and str(named[0][0]).endswith(":role/ec-portfolio-demo-ecs-task-execution"), "APISTORAGE grant roles")', 'check(bool(named) and str(named[0][0]).endswith(":role/ec-portfolio-demo-ecs-task-execution"), "APISTORAGE grant roles")'),
+    ("api storage: settled without the new grants", 'check(strict_json(document) == now, "APISTORAGE settle grant missing " + address)', 'pass'),
+    ("api storage: a removed variable not seen", 'check(set(before) <= set(after) and {name: value', 'check({name: value'),
+    ("api storage: one role's copy suffices", 'check(set(rules) <= moved, "APISTORAGE settle role copies missing")', 'check(bool(set(rules) & moved), "APISTORAGE settle role copies missing")'),
+    ('api storage: the reference of a value not compared', 'set(expression) == {"references"} and exporter.canonical_refs(expression["references"]) == references,\n              label + " reference " + address', 'set(expression) == {"references"},\n              label + " reference " + address'),
 ]
 
 
@@ -10886,8 +10914,8 @@ def payjp_only(stage, previous=None, *roles):
 
 
 class RolePolicyCopyTests(CutoverCase):
-    """role_policy_copies: the drift a PAY.JP step leaves in two roles, in the first plan of another change. Five modes
-    take it, for those two roles alone, and only between exactly the reviewed policies and the ones of the stage before."""
+    """role_policy_copies: the drift a PAY.JP step leaves in two roles, in the first plan of another change. Seven modes
+    take it (api-storage and api-switch: their own tests), for those two roles alone, and only between exactly the reviewed policies and the ones of the stage before."""
     MODES = {"api-release": (api_release_plan, lambda plan: api_judge("api-release", plan)),
              "spot-alerts": (spot_alerts_plan, lambda plan: G.validate_spot_alerts(plan, SOURCE_LIVE, GRANTS, P3C1_READ_BACK)),
              "origin-bundle": (origin_bundle_plan, lambda plan: G.validate_origin_bundle(plan, SOURCE_ADOPTED, GRANTS, P3C1_READ_BACK)),
@@ -10896,7 +10924,7 @@ class RolePolicyCopyTests(CutoverCase):
 
     @staticmethod
     def rule(plan):
-        """The rule and the drift check behind it, as each of the five modes runs them."""
+        """The rule and the drift check behind it, as each of those modes runs them."""
         rules, copies = G.role_policy_copies(plan, {item["address"]: item for item in plan["prior_state"]["values"]["root_module"]["resources"]})
         G.drift_check(plan, rules)
         return copies
@@ -11223,6 +11251,671 @@ def outcome(call):
         return call()
     except G.Rejected as error:
         return "REJECT " + str(error)
+
+
+# -- The API's own access to AWS (api-storage, api-storage-settle, api-switch; #230 and #229) ----------------------------
+# The 9 creates of api_storage.tf as provider 6.62.0 planned them (offline, no AWS): their known values, the unknown ones,
+# and what Terraform 1.16.0 recorded as the source of each value left to the apply.
+STORAGE_REAL = json.loads((HERE / "fixtures/terraform116-provider662-api-storage.json").read_text())
+STORAGE_TABLE, STORAGE_BUCKET, STORAGE_BUCKET_POLICY = "aws_dynamodb_table.cart", "aws_s3_bucket.receipts", "aws_s3_bucket_policy.receipts"
+STORAGE_ROLE, STORAGE_GRANT, STORAGE_HOST_GRANT = "aws_iam_role.api_task", "aws_iam_role_policy.api_task_storage", "aws_iam_role_policy.ec2_deployment_state"
+STORAGE_RELEASE_ROLE, STORAGE_RELEASE_GRANT = "aws_iam_role.runtime_api_release", "aws_iam_role_policy.runtime_api_release"
+STORAGE_GRANTS = (STORAGE_HOST_GRANT, STORAGE_RELEASE_GRANT)
+STORAGE_HOST_ARN = "arn:aws:iam::000000000000:role/" + PAYJP_ROLE_NAMES[HOST_ROLE]
+STORAGE_ROLE_ARN = "arn:aws:iam::000000000000:role/ec-portfolio-demo-api-task"
+STORAGE_SERVICE_ARN = "arn:aws:ecs:ap-northeast-1:000000000000:service/ec-portfolio-demo/ec-portfolio-demo-api"
+STORAGE_OFF = {"APP_AWS_CREDENTIALS": "container", "APP_CART_DYNAMODB_REGION": "ap-northeast-1", "APP_CART_DYNAMODB_TABLE": "ec-portfolio-demo-cart",
+               "APP_CART_STORE": "valkey", "APP_RECEIPT_S3_BUCKET": "ec-portfolio-demo-receipts-e404b47e", "APP_RECEIPT_S3_REGION": "ap-northeast-1",
+               "APP_RECEIPT_STORAGE": "none"}
+STORAGE_WAITS = ["aws_iam_role_policy.api_task_storage", STORAGE_HOST_GRANT, STORAGE_TABLE, STORAGE_BUCKET_POLICY, "aws_iam_role_policy.MOCK"]
+STORAGE_READ_BACK = (API_NEW + "@31",)
+
+
+def storage_documents():
+    """{policy: (the document before the api-storage apply, the one after it)}: the host's from iam.tf, api-release's from
+    api_release.tf, which has the one after. What the apply adds is written out here, not taken from the gate."""
+    host = payjp_documents("off")[HOST_ROLE][STORAGE_HOST_GRANT][1]
+    reads = [{"Sid": "ReadApiServiceRevision", "Effect": "Allow", "Action": "ecs:DescribeServices", "Resource": STORAGE_SERVICE_ARN},
+             {"Sid": "ReadApiSettings", "Effect": "Allow", "Action": "ecs:DescribeTaskDefinition", "Resource": "*"}]
+    release = json.loads(RELEASE_SOURCE["resources"][STORAGE_RELEASE_GRANT]["policy"])
+    before = copy.deepcopy(release)
+    for statement in before["Statement"]:
+        if statement["Sid"] == "PassTaskRoles":
+            statement.update(Sid="PassTaskExecutionRole", Resource="arn:aws:iam::000000000000:role/ec-portfolio-demo-ecs-task-execution")
+    return {STORAGE_HOST_GRANT: (host, {**host, "Statement": [host["Statement"][0], *reads, *host["Statement"][1:]]}), STORAGE_RELEASE_GRANT: (before, release)}
+
+
+def storage_containers(variables, tag="set-by-api-release"):
+    """The configured containers of the template, its api container with these variables more."""
+    containers = api_configured(API_TD, tag)
+    containers[0]["environment"] += [{"name": name, "value": value} for name, value in variables.items()]
+    return containers
+
+
+def storage_template(variables, role):
+    """The refreshed template."""
+    name = "ec-portfolio-demo-api-template"
+    values = api_td_values(API_TD, "set-by-api-release", 3)
+    return {**values, "family": name, "id": name, "arn": API_ARN + "task-definition/" + name + ":3", "arn_without_revision": API_ARN + "task-definition/" + name,
+            "tags": {"Name": name}, "tags_all": {"Name": name, **RELEASE_OWNER}, "task_role_arn": role,
+            "container_definitions": json.dumps(api_described(storage_containers(variables)))}
+
+
+def storage_grants(plan, when):
+    """The two grants and the copies their roles keep, before (0) or after (1) the apply."""
+    release_role = "ec-portfolio-demo-runtime-api-release"
+    for address, documents in storage_documents().items():
+        role, owner, name = (HOST_ROLE, PAYJP_ROLE_NAMES[HOST_ROLE], "deployment-state") if address == STORAGE_HOST_GRANT else (STORAGE_RELEASE_ROLE, release_role, "api-release")
+        document = json.dumps(documents[when])
+        payjp_put(plan, address, {"id": owner + ":" + name, "name": name, "role": owner, "policy": document})
+        kept = [item for item in prior_entry(plan, role)["values"].get("inline_policy", []) if item["name"] != name]
+        payjp_put(plan, role, {**prior_entry(plan, role)["values"], "id": owner, "name": owner, "inline_policy": kept + [{"name": name, "policy": document}]})
+
+
+def storage_base(stage="off"):
+    """The state the release before leaves, at one stage of PAY.JP: api-release owns the image, API_NEW is live, and nothing of
+    api_storage.tf is there. The source has all of it."""
+    plan = adopted(api_state(spot_alerts_applied(api_base()), API_NEW, desired=(API_NEW, 31), last_good=(API_NEW, 12)))
+    payjp_state(plan, "parameters" if stage == "on" else stage)
+    payjp_put(plan, API_TEMPLATE, storage_template({"APP_PAYMENT_PROVIDER": "payjp"} if stage == "on" else {}, ""))
+    sibling = {"Name": "ec-portfolio-demo-runtime-db-host"}
+    payjp_put(plan, ORIGIN_SIBLING, {**ssm_values("/ec-portfolio/demo/runtime/db-host", "MOCK-db-host", 1), "tags": sibling, "tags_all": {**sibling, "Project": "ec-portfolio"}})
+    for role in (HOST_ROLE, EXECUTION_ROLE):
+        payjp_put(plan, role, {**prior_entry(plan, role)["values"], "arn": "arn:aws:iam::000000000000:role/" + PAYJP_ROLE_NAMES[role]})
+    storage_grants(plan, 0)
+    entry = lambda address, **rest: {"address": address, "mode": "managed", "type": address.split(".")[0], "name": address.split(".")[1], **rest}
+    configured = plan["configuration"]["root_module"]["resources"]
+    configured[:] = [block for block in configured if block["address"] != API_TD]
+    configured += [
+        *(entry(address, expressions=copy.deepcopy(real["references"])) for address, real in STORAGE_REAL.items()),
+        entry(API_TEMPLATE, expressions={"task_role_arn": {"references": [STORAGE_ROLE + ".arn", STORAGE_ROLE]}}, depends_on=list(STORAGE_WAITS))]
+    return plan
+
+
+def storage_replace(plan, variables, attach=False):
+    """The template replaced to have these variables beside the ones of its stage. It gets its role with `attach`, and keeps it
+    otherwise."""
+    before = after(plan, API_TEMPLATE)
+    payment = {item["name"]: item["value"] for item in json.loads(before["container_definitions"])[0]["environment"] if item["name"].startswith("APP_PAYMENT_")}
+    planned = {k: copy.deepcopy(v) for k, v in before.items() if k in G.API_TASK_AFTER}
+    planned.update({k: None for k in G.API_TASK_EMPTY_TO_NULL if k != "task_role_arn"}, container_definitions=json.dumps(storage_containers({**payment, **variables})))
+    unknown, paths = copy.deepcopy(G.API_TASK_UNKNOWN), [["container_definitions"]]
+    if attach:
+        del planned["task_role_arn"]
+        unknown["task_role_arn"] = True
+        paths.append(["task_role_arn"])
+    entry = resource(plan, API_TEMPLATE)
+    entry["action_reason"] = "replace_because_cannot_update"
+    entry["change"].update(actions=["delete", "create"], after=planned, after_unknown=unknown, replace_paths=paths)
+    return plan
+
+
+def storage_plan(stage="off"):
+    """The exact 10 / 2 / 1 plan: everything of api_storage.tf created while both features are off."""
+    plan = storage_base(stage)
+    for address, real in STORAGE_REAL.items():
+        kind, name = address.split(".")
+        plan["resource_changes"].append({"address": address, "mode": "managed", "type": kind, "name": name, "change": {
+            "actions": ["create"], "before": None, **copy.deepcopy({key: real[key] for key in ("after", "after_unknown")})}})
+    for address, documents in storage_documents().items():
+        grant = resource(plan, address)["change"]
+        grant.update(actions=["update"], after={**copy.deepcopy(grant["before"]), "policy": json.dumps(documents[1])})
+    storage_replace(plan, STORAGE_OFF, attach=True)
+    p3a3_sync(plan)
+    return plan
+
+
+def storage_refreshed(address):
+    """One of the 9 as the first refresh after its create reads it."""
+    real = STORAGE_REAL[address]
+    values = {**copy.deepcopy(real["after"]), **{key: "MOCK-" + key for key, unknown in real["after_unknown"].items() if unknown is True}}
+    if address == STORAGE_ROLE:
+        values.update(arn=STORAGE_ROLE_ARN, id=values["name"], inline_policy=[{"name": "api-storage", "policy": STORAGE_REAL[STORAGE_GRANT]["after"]["policy"]}])
+    elif address == STORAGE_GRANT:
+        values["role"] = "ec-portfolio-demo-api-task"
+    elif address == STORAGE_BUCKET:
+        # The shapes of a bucket with its own settings in the refreshed state of 2026-12-23 (runtime_artifacts, origin_tls).
+        values.update(policy=STORAGE_REAL[STORAGE_BUCKET_POLICY]["after"]["policy"], server_side_encryption_configuration=storage_encryption(True), lifecycle_rule=[
+            {"abort_incomplete_multipart_upload_days": 1, "enabled": True, "expiration": [{"date": "", "days": 7, "expired_object_delete_marker": False}],
+             "id": "expire-receipts", "noncurrent_version_expiration": [], "noncurrent_version_transition": [], "prefix": "receipts/", "tags": {}, "transition": []}])
+    return values
+
+
+def storage_encryption(bucket_key):
+    return [{"rule": [{"apply_server_side_encryption_by_default": [{"kms_master_key_id": "", "sse_algorithm": "AES256"}], "bucket_key_enabled": bucket_key}]}]
+
+
+def storage_state(stage="off", **variables):
+    """The refreshed state after the api-storage apply (and any switch since: `variables`)."""
+    plan = storage_base(stage)
+    for address in STORAGE_REAL:
+        payjp_put(plan, address, storage_refreshed(address))
+    storage_grants(plan, 1)
+    payment = {"APP_PAYMENT_PROVIDER": "payjp"} if stage == "on" else {}
+    payjp_put(plan, API_TEMPLATE, storage_template({**payment, **STORAGE_OFF, **variables}, STORAGE_ROLE_ARN))
+    return plan
+
+
+def storage_copy_drift(plan, address, **before):
+    """The refresh of a copy an apply does not store: `before` is what the state had."""
+    values = copy.deepcopy(prior_entry(plan, address)["values"])
+    return {"address": address, "mode": "managed", "type": address.split(".")[0], "name": address.split(".")[1], "change": {
+        "actions": ["update"], "before": {**copy.deepcopy(values), **before}, "after": values, "after_unknown": {}}}
+
+
+STORAGE_BUCKET_BEFORE = {"policy": "", "lifecycle_rule": [], "server_side_encryption_configuration": storage_encryption(False)}
+
+
+def storage_settle_plan(stage="off", bucket=("policy", "lifecycle_rule", "server_side_encryption_configuration"), edit=None):
+    """The refresh-only plan after that apply: the copies the three roles and the bucket keep."""
+    plan = storage_state(stage)
+    if edit:
+        edit(plan)
+    earlier = storage_base(stage)
+    copied = lambda role: prior_entry(earlier, role)["values"]["inline_policy"]
+    plan["resource_drift"] = [storage_copy_drift(plan, HOST_ROLE, inline_policy=copied(HOST_ROLE)), storage_copy_drift(plan, STORAGE_ROLE, inline_policy=[]),
+                              storage_copy_drift(plan, STORAGE_RELEASE_ROLE, inline_policy=copied(STORAGE_RELEASE_ROLE))]
+    if bucket:
+        plan["resource_drift"].append(storage_copy_drift(plan, STORAGE_BUCKET, **{field: STORAGE_BUCKET_BEFORE[field] for field in bucket}))
+    p3a3_sync(plan)
+    return api_refresh_only(plan)
+
+
+def storage_switch_plan(variable="APP_CART_STORE", value="dynamodb", stage="off", **variables):
+    """The exact 1 / 0 / 1 plan that gives one switch another value, on a state with the variables given."""
+    plan = storage_state(stage, **variables)
+    storage_replace(plan, {**STORAGE_OFF, **variables, variable: value})
+    p3a3_sync(plan)
+    return plan
+
+
+def storage_judge(mode, plan, read_back=None, posture=None, ignores=None):
+    """One of the three modes as gate() runs it."""
+    validate = {"api-storage": lambda: G.validate_api_storage, "api-storage-settle": lambda: G.validate_api_storage_settle, "api-switch": lambda: G.validate_api_switch}[mode]()
+    view = G.runtime_posture(G.api_posture_view(G.released_service(plan), mode, posture), posture)
+    return validate(view, SOURCE_ADOPTED, GRANTS, read_back or STORAGE_READ_BACK, ignores)
+
+
+class StorageCase(CutoverCase):
+    MODE = None
+    PLAN = None
+    READ_BACK = STORAGE_READ_BACK
+
+    def passes(self, plan, read_back=None, **keywords):
+        """A positive case: a refusal fails the test, so a mutant that refuses the exact plan is killed too."""
+        try:
+            return storage_judge(self.MODE, plan, read_back or self.READ_BACK, **keywords)
+        except G.Rejected as error:
+            self.fail("the exact plan was refused: %s" % error)
+
+    def reject(self, mutate, prefix, sync=True, read_back=None, **keywords):
+        plan = type(self).PLAN()
+        mutate(plan)
+        if sync and "resource_changes" in plan:
+            p3a3_sync(plan)
+        self.judge(lambda: storage_judge(self.MODE, plan, read_back or self.READ_BACK, **keywords), prefix)
+
+    def edited(self, address, edit):
+        """An edit of the planned value of one resource."""
+        return lambda plan: edit(after(plan, address))
+
+    def configured(self, address, edit):
+        """An edit of the reviewed source's record of one resource."""
+        return lambda plan: edit(configuration(plan, address))
+
+    def variables(self, edit):
+        """An edit of the planned variables of the production task's api container."""
+        return api_planned_containers(API_TEMPLATE, lambda containers: edit(containers[0]["environment"]))
+
+    def what_runs_stays(self, label):
+        """The service, and the measurement task and its service, are not part of any of these plans."""
+        for address in (API_SERVICE, API_TD_MEASURE, API_SERVICE_MEASURE):
+            self.reject(lambda p: resource(p, address)["change"].update(actions=["update"]), label + " exact changes")
+        self.reject(lambda p: resource(p, API_TD_MEASURE)["change"].update(actions=["delete", "create"]), label + " exact changes")
+        self.reject(self.edited(API_TD_MEASURE, lambda v: v.update(task_role_arn=STORAGE_ROLE_ARN)), label + " existing changed " + API_TD_MEASURE)
+        for address in (API_SERVICE, API_SERVICE_MEASURE):
+            self.reject(self.edited(address, lambda v: v.update(desired_count=1)), label + " existing changed " + address)
+        self.reject(self.edited(API_SERVICE, lambda v: v.update(task_definition=API_ARN + "task-definition/ec-portfolio-demo-api-template:4")), label + " existing changed " + API_SERVICE)
+
+
+class ApiStorageTests(StorageCase):
+    """validate_api_storage on the exact 10 / 2 / 1 plan of api_storage.tf."""
+    MODE, PLAN = "api-storage", staticmethod(storage_plan)
+
+    def test_the_exact_plan_at_every_stage_of_payjp(self):
+        for stage in PAYJP_STAGE_PARAMETERS:
+            with self.subTest(stage=stage):
+                result = self.passes(storage_plan(stage))
+                result.pop("scope")
+                self.assertEqual(result, {"result": "PASS", "mode": "api-storage", "creates": 10, "changes": 2, "destroys": 1, "cart_store": "valkey",
+                                          "receipt_storage": "none", "desired": API_NEW + "@31"})
+
+    def test_beside_the_drift_it_takes(self):
+        plan = storage_plan()
+        plan["resource_drift"].append(api_parameter_drift(plan, DESIRED, API_NEW, 30))
+        self.passes(plan)
+        # The copies a PAY.JP step left: this plan updates another policy of one of the roles.
+        plan = storage_plan("parameters")
+        payjp_left(plan, "off", HOST_ROLE, EXECUTION_ROLE)
+        self.assertEqual(self.passes(plan)["role_policy_copies"], {"payjp_stage": "parameters", "roles": sorted((HOST_ROLE, EXECUTION_ROLE))})
+        # The copy the origin-bundle apply left in the same role, with the revision a release set since: the real order.
+        plan = storage_plan()
+        copied = prior_entry(plan, HOST_ROLE)["values"]["inline_policy"]
+        plan["resource_drift"].append(storage_copy_drift(plan, HOST_ROLE, inline_policy=[item for item in copied if item["name"] != ORIGIN_REAL[ORIGIN_POLICY]["after"]["name"]]))
+        self.assertEqual(self.passes(plan)["role_policy_copies"], {"payjp_stage": "off", "roles": [HOST_ROLE]})
+        plan["resource_drift"][-1]["change"]["before"]["inline_policy"] = copied[1:]
+        self.judge(lambda: storage_judge("api-storage", plan), "PG4 role policies previous value")
+        plan = storage_plan()
+        plan["resource_drift"].append(posture_drift(plan, POSTURE_SERVICE, 1, 0))
+        p3a3_sync(plan)
+        self.passes(plan, posture="rest")
+        self.judge(lambda: storage_judge(self.MODE, plan), "PG4 unexpected drift")
+        # A release since the last apply: the service's revision, and the image parameters.
+        plan = storage_plan()
+        plan["resource_drift"] += [released_drift(plan, before=1), api_parameter_drift(plan, DESIRED, API_OLD, 30), api_parameter_drift(plan, LAST_GOOD, API_OLD, 11)]
+        self.passes(plan)
+        self.reject(lambda p: p["resource_drift"].append(other_drift(p, API_PENDING)), "PG4 unexpected drift")
+        self.reject(lambda p: None, "P3C1 desired read-back", read_back=(API_NEW + "@30",))
+
+    def test_scope(self):
+        exact = "APISTORAGE exact changes"
+        self.reject(lambda p: resource(p, GUARD)["change"].update(actions=["update"]), exact)
+        self.reject(lambda p: resource(p, API_TEMPLATE)["change"].update(actions=["update"]), exact)
+        for address in STORAGE_GRANTS:
+            self.reject(lambda p: resource(p, address)["change"].update(actions=["no-op"]), exact)
+        self.what_runs_stays("APISTORAGE")
+        self.reject(lambda p: p["resource_changes"].remove(resource(p, STORAGE_TABLE)), exact)
+        self.reject(lambda p: resource(p, STORAGE_TABLE)["change"].update(actions=["delete", "create"]), exact)
+        self.reject(lambda p: p["resource_changes"].append({"address": "aws_s3_bucket.extra", "mode": "managed", "type": "aws_s3_bucket", "change": {
+            "actions": ["create"], "before": None, "after": {}, "after_unknown": {}}}), exact)
+        self.reject(lambda p: p["resource_changes"].remove(resource(p, "aws_db_instance.demo")), "APISTORAGE all prior resources represented")
+        database = "APISTORAGE existing changed aws_db_instance.demo"
+        self.reject(lambda p: resource(p, "aws_db_instance.demo")["change"].update(after={"MOCK": "changed"}), database)
+        self.reject(lambda p: resource(p, "aws_db_instance.demo")["change"].update(before={"MOCK": "changed"}, after={"MOCK": "changed"}), database)
+        for edit in (lambda entry: entry.update(deposed="00000001"), lambda entry: entry.update(previous_address="aws_db_instance.old"),
+                     lambda entry: entry["change"].update(importing={"id": "MOCK"}), lambda entry: entry["change"].update(after_unknown={"MOCK": True})):
+            self.reject(lambda p: edit(resource(p, "aws_db_instance.demo")), "APISTORAGE existing unknown/moved")
+        self.reject(lambda p: None, "APISTORAGE group desired owner", ignores=["[desired_capacity]", "[min_size]"])
+
+        def output_change(plan):
+            plan["output_changes"]["aws_region"] = {"actions": ["update"], "before": "a", "after": "b", "after_unknown": False}
+        self.reject(output_change, "APISTORAGE output changed")
+
+    def test_the_account_comes_from_the_state(self):
+        for value in (None, "MOCK", "arn:aws:ssm:us-east-1:000000000000:parameter/ec-portfolio/demo/runtime/db-host",
+                      "arn:aws:ssm:ap-northeast-1:000000000000:parameter/ec-portfolio/demo/runtime/db-port"):
+            self.reject(lambda p: api_rebind(p, ORIGIN_SIBLING, lambda v: v.update(arn=value)), "STORAGE sibling parameter")
+        for value in (None, STORAGE_HOST_ARN.replace("000000000000", "111111111111"), STORAGE_HOST_ARN.replace(":role/", ":user/"), STORAGE_HOST_ARN + "/*"):
+            self.reject(lambda p: api_rebind(p, HOST_ROLE, lambda v: v.update(arn=value)), "STORAGE host role")
+        for key in ("tags", "tags_all"):
+            self.reject(lambda p: api_rebind(p, ORIGIN_SIBLING, lambda v: v.update({key: None})), "APISTORAGE sibling tags")
+
+    def test_every_create_has_the_reviewed_values(self):
+        for address, real in STORAGE_REAL.items():
+            with self.subTest(address=address):
+                for edit in (lambda entry: entry["change"].update(before={}), lambda entry: entry["change"].update(importing={"id": "MOCK"}),
+                             lambda entry: entry.update(previous_address="MOCK.old")):
+                    self.reject(lambda p: edit(resource(p, address)), "APISTORAGE create " + address)
+                self.reject(lambda p: resource(p, address)["change"]["after_unknown"].update(MOCK=True), "APISTORAGE unknown " + address)
+                unknown = next(key for key, value in real["after_unknown"].items() if value is True)
+                self.reject(lambda p: resource(p, address)["change"]["after_unknown"].pop(unknown), "APISTORAGE unknown " + address)
+                self.reject(lambda p: resource(p, address)["change"].update(after=None), "APISTORAGE unknown " + address, sync=False)
+                self.reject(self.edited(address, lambda v: v.update(MOCK="unexpected")), "APISTORAGE values " + address)
+
+    def test_the_values_that_matter(self):
+        def values(address, **changed):
+            self.reject(self.edited(address, lambda v: v.update(changed)), "APISTORAGE values " + address)
+
+        values(STORAGE_TABLE, name="ec-portfolio-demo-runtime-control")
+        values(STORAGE_TABLE, deletion_protection_enabled=False)
+        values(STORAGE_TABLE, billing_mode="PROVISIONED")
+        values(STORAGE_TABLE, ttl=[{"attribute_name": "createdAt", "enabled": True}])
+        values(STORAGE_TABLE, ttl=[])
+        values(STORAGE_TABLE, hash_key="productId", range_key="userId")
+        values(STORAGE_TABLE, stream_enabled=True)
+        self.passes(self.reordered())
+        values(STORAGE_BUCKET, bucket="ec-portfolio-demo-receipts-00000000")
+        values(STORAGE_BUCKET, force_destroy=True)
+        for key in ("block_public_acls", "ignore_public_acls", "block_public_policy", "restrict_public_buckets"):
+            values("aws_s3_bucket_public_access_block.receipts", **{key: False})
+        values("aws_s3_bucket_ownership_controls.receipts", rule=[{"object_ownership": "ObjectWriter"}])
+        self.reject(self.edited("aws_s3_bucket_server_side_encryption_configuration.receipts", lambda v: v["rule"][0].update(bucket_key_enabled=False)),
+                    "APISTORAGE values aws_s3_bucket_server_side_encryption_configuration.receipts")
+        for edit in (lambda rule: rule["expiration"][0].update(days=1), lambda rule: rule["filter"][0].update(prefix=""), lambda rule: rule.update(status="Disabled")):
+            self.reject(self.edited("aws_s3_bucket_lifecycle_configuration.receipts", lambda v: edit(v["rule"][0])), "APISTORAGE values aws_s3_bucket_lifecycle_configuration.receipts")
+        values(STORAGE_ROLE, permissions_boundary="arn:aws:iam::aws:policy/MOCK")
+        values(STORAGE_ROLE, max_session_duration=43200)
+        values(STORAGE_GRANT, name="other")
+
+    @staticmethod
+    def reordered():
+        """The table's attributes are a set, and a policy is compared as its document."""
+        plan = storage_plan()
+        after(plan, STORAGE_TABLE)["attribute"].reverse()
+        grant = after(plan, STORAGE_GRANT)
+        grant["policy"] = json.dumps(json.loads(grant["policy"]), indent=2)
+        p3a3_sync(plan)
+        return plan
+
+    def test_the_documents(self):
+        def document(address, key, edit):
+            def apply(values):
+                content = json.loads(values[key])
+                edit(content["Statement"])
+                values[key] = json.dumps(content)
+            self.reject(self.edited(address, apply), "APISTORAGE values " + address)
+
+        document(STORAGE_ROLE, "assume_role_policy", lambda s: s[0].pop("Condition"))
+        document(STORAGE_ROLE, "assume_role_policy", lambda s: s[0]["Condition"]["StringEquals"].update({"aws:SourceAccount": "111111111111"}))
+        document(STORAGE_ROLE, "assume_role_policy", lambda s: s[0]["Condition"]["ArnLike"].update({"aws:SourceArn": "*"}))
+        document(STORAGE_ROLE, "assume_role_policy", lambda s: s[1].update(Principal={"AWS": "arn:aws:iam::000000000000:root"}))
+        document(STORAGE_ROLE, "assume_role_policy", lambda s: s[1].update(Principal={"Service": "ec2.amazonaws.com"}))
+        document(STORAGE_ROLE, "assume_role_policy", lambda s: s.append({"Effect": "Allow", "Principal": "*", "Action": "sts:AssumeRole"}))
+        document(STORAGE_GRANT, "policy", lambda s: s[0]["Action"].append("dynamodb:UpdateItem"))
+        document(STORAGE_GRANT, "policy", lambda s: s[0]["Action"].append("dynamodb:Scan"))
+        document(STORAGE_GRANT, "policy", lambda s: s[0].update(Resource="*"))
+        document(STORAGE_GRANT, "policy", lambda s: s[1]["Action"].append("s3:DeleteObject"))
+        document(STORAGE_GRANT, "policy", lambda s: s[1].update(Resource=s[1]["Resource"].replace("/receipts/", "/")))
+        document(STORAGE_GRANT, "policy", lambda s: s[2].update(Resource="arn:aws:s3:::*"))
+        document(STORAGE_GRANT, "policy", lambda s: s.pop())
+        document(STORAGE_BUCKET_POLICY, "policy", lambda s: s[0].update(Effect="Allow"))
+        document(STORAGE_BUCKET_POLICY, "policy", lambda s: s[0]["Resource"].pop())
+
+    def test_a_value_left_to_the_apply_is_what_the_source_says(self):
+        for address in (item for item in STORAGE_REAL if item.startswith("aws_s3_bucket_")):
+            self.reject(self.configured(address, lambda c: c["expressions"].update(bucket={"references": ["aws_s3_bucket.origin_tls.id", "aws_s3_bucket.origin_tls"]})),
+                        "APISTORAGE reference " + address + "/bucket")
+        self.reject(self.configured(STORAGE_GRANT, lambda c: c["expressions"].update(role={"references": [HOST_ROLE + ".id", HOST_ROLE]})),
+                    "APISTORAGE reference " + STORAGE_GRANT + "/role")
+        role = "APISTORAGE reference " + API_TEMPLATE + "/task_role_arn"
+        self.reject(self.configured(API_TEMPLATE, lambda c: c["expressions"].update(task_role_arn={"references": [HOST_ROLE + ".arn", HOST_ROLE]})), role)
+        self.reject(self.configured(API_TEMPLATE, lambda c: c["expressions"].update(task_role_arn={"constant_value": STORAGE_ROLE_ARN})), role)
+        self.reject(self.configured(API_TEMPLATE, lambda c: c["expressions"]["task_role_arn"].update(constant_value="MOCK")), role)
+        self.reject(self.configured(API_TEMPLATE, lambda c: c["expressions"].pop("task_role_arn")), role)
+
+    def test_the_two_grants(self):
+        def granted(address, edit, before=None):
+            def apply(plan):
+                documents = copy.deepcopy(storage_documents()[address])
+                edit(documents[1]["Statement"])
+                resource(plan, address)["change"]["after"]["policy"] = json.dumps(documents[1])
+                if before:
+                    before(documents[0]["Statement"])
+                    api_restate(plan, address, lambda v: v.update(policy=json.dumps(documents[0])))
+            return apply
+
+        nothing = lambda statements: None
+        named = lambda sid: lambda statements: next(item for item in statements if item["Sid"] == sid)
+        service, settings, passed = named("ReadApiServiceRevision"), named("ReadApiSettings"), named("PassTaskRoles")
+        host = "APISTORAGE grant document " + STORAGE_HOST_GRANT
+        for edit in (lambda s: s.remove(service(s)), lambda s: s.remove(settings(s)), lambda s: service(s).update(Resource="*"), lambda s: service(s).update(Action="ecs:*"),
+                     lambda s: service(s).update(Resource=STORAGE_SERVICE_ARN.replace(":000000000000:", ":111111111111:")), lambda s: settings(s).update(Action="ecs:Describe*"),
+                     lambda s: s.reverse(), lambda s: s.append({"Sid": "AssumeApiRole", "Effect": "Allow", "Action": "sts:AssumeRole", "Resource": STORAGE_ROLE_ARN}),
+                     lambda s: s[0]["Resource"].append(PAYJP_PREFIX + "payjp/secret-key"), lambda s: s[0].update(Resource=PAYJP_PREFIX + "*"), lambda s: s[-1].update(Resource="*")):
+            self.reject(granted(STORAGE_HOST_GRANT, edit), host)
+        release = "APISTORAGE grant document " + STORAGE_RELEASE_GRANT
+        for edit in (lambda s: passed(s)["Resource"].pop(), lambda s: passed(s)["Resource"].reverse(), lambda s: passed(s)["Resource"].append(STORAGE_HOST_ARN),
+                     lambda s: passed(s).update(Resource="*"), lambda s: passed(s).update(Condition={}), lambda s: passed(s).update(Action=["iam:*"]),
+                     lambda s: s.remove(passed(s)), lambda s: s[0].update(Resource="MOCK"), lambda s: s.append(dict(passed(s)))):
+            self.reject(granted(STORAGE_RELEASE_GRANT, edit), release)
+        # Another state before: the grant there already, or not the one the adoption gave.
+        reads = storage_documents()[STORAGE_HOST_GRANT][1]["Statement"][1:3]
+        self.reject(granted(STORAGE_HOST_GRANT, nothing, before=lambda s: s.insert(1, reads[0])), host)
+        self.reject(granted(STORAGE_RELEASE_GRANT, nothing, before=lambda s: named("PassTaskExecutionRole")(s).update(Sid="PassTaskRoles")), release)
+        self.reject(granted(STORAGE_RELEASE_GRANT, nothing, before=lambda s: named("PassTaskExecutionRole")(s).update(Resource=STORAGE_HOST_ARN)), "APISTORAGE grant roles")
+        self.reject(granted(STORAGE_RELEASE_GRANT, nothing, before=lambda s: named("PassTaskExecutionRole")(s).update(Sid="Other")), "APISTORAGE grant roles")
+        self.reject(granted(STORAGE_RELEASE_GRANT, nothing, before=lambda s: s.append(dict(named("PassTaskExecutionRole")(s)))), "APISTORAGE grant roles")
+        for address in STORAGE_GRANTS:
+            self.reject(self.edited(address, lambda v: v.update(name="other")), "APISTORAGE grant fields " + address)
+            self.reject(self.edited(address, lambda v: v.update(policy="{")), "APISTORAGE grant " + address)
+
+    def test_the_task_gets_seven_variables_and_nothing_else(self):
+        label = "APISTORAGE task"
+        for edit in (lambda e: e.pop(), lambda e: e[-1].update(value="s3"), lambda e: e.append({"name": "OTHER", "value": "x"}),
+                     lambda e: e[0].update(value="other"), lambda e: e.pop(0)):
+            self.reject(self.variables(edit), label + " environment")
+        self.reject(self.variables(lambda e: e[0].update(valueFrom="MOCK")), label + " environment shape")
+        self.reject(self.variables(lambda e: e.append("MOCK")), label + " environment shape")
+        self.reject(self.variables(lambda e: e.append(copy.deepcopy(e[-1]))), label + " environment names")
+        self.reject(api_planned_containers(API_TEMPLATE, lambda c: c[0].pop("environment")), label + " environment shape")
+        self.reject(api_planned_containers(API_TEMPLATE, lambda c: c[0].update(image=API_REPO + ":" + API_NEW)), label + " container api")
+        self.reject(api_planned_containers(API_TEMPLATE, lambda c: c[0]["secrets"].pop()), label + " container api")
+        self.reject(api_planned_containers(API_TEMPLATE, lambda c: c[1].update(command=["other"])), label + " container valkey")
+
+        def there(values):
+            containers = json.loads(values["container_definitions"])
+            containers[0]["environment"].append({"name": "APP_CART_STORE", "value": "dynamodb"})
+            values["container_definitions"] = json.dumps(containers)
+        self.reject(lambda p: api_restate(p, API_TEMPLATE, there), "APISTORAGE environment already there")
+
+    def test_the_task_gets_the_one_role(self):
+        label = "APISTORAGE task"
+        self.reject(self.edited(API_TEMPLATE, lambda v: v.update(task_role_arn=STORAGE_HOST_ARN)), label + " keys")
+        self.reject(lambda p: resource(p, API_TEMPLATE)["change"]["after_unknown"].pop("task_role_arn"), label + " unknown shape")
+        self.reject(lambda p: resource(p, API_TEMPLATE)["change"].update(replace_paths=[["container_definitions"]]), label + " replace reason")
+        self.reject(lambda p: resource(p, API_TEMPLATE)["change"].update(replace_paths=[["container_definitions"], ["task_role_arn"], ["family"]]), label + " replace reason")
+        self.reject(lambda p: resource(p, API_TEMPLATE)["change"].update(replace_paths=None), label + " replace reason")
+        self.reject(lambda p: api_restate(p, API_TEMPLATE, lambda v: v.update(task_role_arn=STORAGE_HOST_ARN)), label + " task role")
+        self.reject(lambda p: api_restate(p, API_TEMPLATE, lambda v: v.update(task_role_arn=None)), label + " task role")
+        self.reject(self.edited(API_TEMPLATE, lambda v: v.update(execution_role_arn=STORAGE_HOST_ARN)), label + " attribute execution_role_arn")
+
+    def test_the_template_waits_for_everything_the_api_needs(self):
+        for address in STORAGE_WAITS[:-1]:
+            self.reject(self.configured(API_TEMPLATE, lambda c: c["depends_on"].remove(address)), "APISTORAGE template order")
+        self.reject(self.configured(API_TEMPLATE, lambda c: c.pop("depends_on")), "APISTORAGE template order")
+
+
+class ApiStorageSettleTests(StorageCase):
+    """validate_api_storage_settle: the refresh-only plan right after that apply."""
+    MODE, PLAN = "api-storage-settle", staticmethod(storage_settle_plan)
+
+    def test_the_exact_plan(self):
+        for stage in PAYJP_STAGE_PARAMETERS:
+            result = self.passes(storage_settle_plan(stage))
+            result.pop("scope")
+            self.assertEqual(result, {"result": "PASS", "mode": "api-storage-settle", "roles": sorted((HOST_ROLE, STORAGE_RELEASE_ROLE, STORAGE_ROLE)), "desired": API_NEW + "@31"})
+        # What the bucket's refresh shows depends on what its create already read.
+        for bucket in ((), ("policy",), ("lifecycle_rule",), ("server_side_encryption_configuration",)):
+            self.passes(storage_settle_plan(bucket=bucket))
+        plan = storage_settle_plan()
+        plan["resource_drift"].append(api_parameter_drift(plan, DESIRED, API_NEW, 30))
+        plan["resource_drift"][-2]["change"]["before"]["policy"] = None
+        self.passes(plan)
+
+    def test_only_a_refresh_only_plan_after_that_apply(self):
+        self.judge(lambda: storage_judge(self.MODE, storage_plan()), "API settle not a refresh-only plan")
+        for address in STORAGE_REAL:
+            if address not in (STORAGE_BUCKET, STORAGE_ROLE):
+                def gone(plan):
+                    items = plan["prior_state"]["values"]["root_module"]["resources"]
+                    items[:] = [item for item in items if item["address"] != address]
+                self.reject(gone, "APISTORAGE settle storage missing")
+
+        def output_change(plan):
+            next(iter(plan["output_changes"].values())).update(actions=["update"])
+        self.reject(output_change, "APISTORAGE settle output changed")
+        self.reject(lambda p: p.update(output_changes=None), "APISTORAGE settle output changed")
+        self.reject(lambda p: None, "APISTORAGE settle group desired owner", ignores=["[desired_capacity]", "[min_size]"])
+
+    def test_the_grants_are_the_reviewed_ones(self):
+        for address, documents in storage_documents().items():
+            self.reject(lambda p: prior_entry(p, address)["values"].update(policy=json.dumps(documents[0])), "APISTORAGE settle grant missing " + address)
+        wide = json.loads(STORAGE_REAL[STORAGE_GRANT]["after"]["policy"])
+        wide["Statement"][0]["Resource"] = "*"
+        for value in (json.dumps(wide), None):
+            self.reject(lambda p: prior_entry(p, STORAGE_GRANT)["values"].update(policy=value), "APISTORAGE settle task grant")
+
+    def test_all_three_copies_and_exactly_those(self):
+        for index in (0, 1, 2):
+            self.reject(lambda p: p["resource_drift"].pop(index), "APISTORAGE settle role copies missing")
+        previous = "PG4 role policies previous value"
+        self.reject(lambda p: p["resource_drift"][0]["change"]["before"].update(inline_policy=[]), previous)
+        self.reject(lambda p: p["resource_drift"][0]["change"]["before"].update(inline_policy=payjp_copy(HOST_ROLE, "parameters")), previous)
+        self.reject(lambda p: p["resource_drift"][1]["change"]["before"].update(inline_policy=[{"name": "other", "policy": "{}"}]), previous)
+        self.reject(lambda p: p["resource_drift"][2]["change"]["before"].update(inline_policy=[]), previous)
+        self.reject(lambda p: p["resource_drift"][1]["change"]["before"].update(tags={"Name": "other"}), "PG4 unexpected drift fields")
+        self.reject(lambda p: p["resource_drift"].append(other_drift(p, API_PENDING)), "PG4 unexpected drift")
+
+    def test_the_copies_of_the_bucket(self):
+        bucket = lambda edit: lambda p: edit(p["resource_drift"][3])
+        action = "APISTORAGE settle bucket action"
+        for edit in (lambda d: d["change"].update(actions=["delete"]), lambda d: d["change"].update(importing={"id": "MOCK"}), lambda d: d.update(previous_address="aws_s3_bucket.old"),
+                     lambda d: d["change"].update(after_unknown={"policy": True}), lambda d: d["change"].update(before=None),
+                     lambda d: d["change"]["after"].update(force_destroy=True)):
+            self.reject(bucket(edit), action)
+        self.reject(lambda p: p["resource_drift"].append(copy.deepcopy(p["resource_drift"][3])), "APISTORAGE settle bucket drift duplicate")
+        self.reject(bucket(lambda d: d["change"]["before"].update(tags={"Name": "other"})), "APISTORAGE settle bucket fields")
+        self.reject(bucket(lambda d: d["change"]["before"].update(policy="{}")), "APISTORAGE settle bucket policy")
+        self.reject(bucket(lambda d: d["change"]["before"].update(lifecycle_rule=[{"id": "other"}])), "APISTORAGE settle bucket lifecycle")
+        self.reject(bucket(lambda d: d["change"]["before"].update(server_side_encryption_configuration=[])), "APISTORAGE settle bucket encryption")
+
+        def stored(**values):
+            """The same move to another value now: a setting somebody changed after the apply."""
+            plan = storage_settle_plan(edit=lambda p: api_rebind(p, STORAGE_BUCKET, lambda v: v.update(copy.deepcopy(values))))
+            return lambda: storage_judge(self.MODE, plan)
+        public = json.dumps({"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Principal": "*", "Action": "s3:GetObject", "Resource": "*"}]})
+        self.judge(stored(policy=public), "APISTORAGE settle bucket policy")
+        rule = storage_refreshed(STORAGE_BUCKET)["lifecycle_rule"][0]
+        for changed in ({"enabled": False}, {"prefix": ""}, {"expiration": [{"date": "", "days": 365, "expired_object_delete_marker": False}]}):
+            self.judge(stored(lifecycle_rule=[{**rule, **changed}]), "APISTORAGE settle bucket lifecycle")
+        other = storage_encryption(True)
+        other[0]["rule"][0]["apply_server_side_encryption_by_default"][0].update(kms_master_key_id="MOCK", sse_algorithm="aws:kms")
+        self.judge(stored(server_side_encryption_configuration=other), "APISTORAGE settle bucket encryption")
+
+
+class ApiSwitchTests(StorageCase):
+    """validate_api_switch: one feature on or off in the template, in either direction."""
+    MODE, PLAN, READ_BACK = "api-switch", staticmethod(storage_switch_plan), (API_NEW + "@31", "cart-store=dynamodb")
+    CASES = (("cart-store", "APP_CART_STORE", "valkey", "dynamodb"), ("receipt-storage", "APP_RECEIPT_STORAGE", "none", "s3"))
+
+    def test_both_features_in_both_directions(self):
+        for name, variable, off, on in self.CASES:
+            for before, value in ((off, on), (on, off)):
+                for stage in PAYJP_STAGE_PARAMETERS:
+                    with self.subTest(switch=name, value=value, stage=stage):
+                        plan = lambda: storage_switch_plan(variable, value, stage, **{variable: before})
+                        result = self.passes(plan(), (API_NEW + "@31", name + "=" + value))
+                        result.pop("scope")
+                        self.assertEqual(result, {"result": "PASS", "mode": "api-switch", "creates": 1, "changes": 0, "destroys": 1, "switch": name,
+                                                  "value_before": before, "value_after": value, "desired": API_NEW + "@31"})
+                        # The command names the direction and the feature.
+                        self.judge(lambda: storage_judge(self.MODE, plan(), (API_NEW + "@31", name + "=" + before)), "APISWITCH task environment")
+        # The other feature may be on already, and stays.
+        self.passes(storage_switch_plan(APP_RECEIPT_STORAGE="s3"))
+        plan = storage_switch_plan()
+        plan["resource_drift"] += [released_drift(plan, before=1), api_parameter_drift(plan, DESIRED, API_OLD, 30), api_parameter_drift(plan, LAST_GOOD, API_OLD, 11)]
+        self.passes(plan)
+
+    def test_the_argument(self):
+        for value in (None, "", "cart-store", "cart-store=", "cart-store=redis", "cart-store=s3", "receipts=s3", "cart-store = dynamodb", "cart-store=dynamodb=x"):
+            self.judge(lambda: storage_judge(self.MODE, storage_switch_plan(), (API_NEW + "@31", value)), "APISWITCH argument")
+
+    def test_scope(self):
+        exact = "APISWITCH exact changes"
+        self.reject(lambda p: resource(p, API_TEMPLATE)["change"].update(actions=["no-op"]), exact)
+        self.reject(lambda p: resource(p, STORAGE_TABLE)["change"].update(actions=["update"]), exact)
+        self.what_runs_stays("APISWITCH")
+        self.reject(lambda p: p["resource_changes"].remove(resource(p, "aws_db_instance.demo")), "APISWITCH all prior resources represented")
+
+        def without(address):
+            def apply(plan):
+                items = plan["prior_state"]["values"]["root_module"]["resources"]
+                items[:] = [item for item in items if item["address"] != address]
+                plan["resource_changes"].remove(resource(plan, address))
+            return apply
+        for address in (STORAGE_TABLE, STORAGE_BUCKET_POLICY, STORAGE_ROLE):
+            self.reject(without(address), "APISWITCH storage missing")
+        self.reject(lambda p: resource(p, STORAGE_TABLE)["change"].update(after={}), "APISWITCH existing changed " + STORAGE_TABLE)
+        self.reject(lambda p: resource(p, STORAGE_TABLE).update(deposed="00000001"), "APISWITCH existing unknown/moved")
+        self.reject(lambda p: None, "APISWITCH group desired owner", ignores=["[desired_capacity]", "[min_size]"])
+
+        def output_change(plan):
+            plan["output_changes"]["aws_region"] = {"actions": ["update"], "before": "a", "after": "b", "after_unknown": False}
+        self.reject(output_change, "APISWITCH output changed")
+        self.reject(lambda p: p["resource_drift"].append(other_drift(p, API_PENDING)), "PG4 unexpected drift")
+        # The copies of the api-storage apply are recorded first (api-storage-settle).
+        self.reject(lambda p: p["resource_drift"].append(storage_copy_drift(p, STORAGE_ROLE, inline_policy=[])), "PG4 unexpected drift")
+        self.reject(lambda p: p["resource_drift"].append(storage_copy_drift(p, HOST_ROLE, inline_policy=payjp_copy(HOST_ROLE, "off"))), "PG4 role policies previous value")
+
+    def test_the_copies_a_payjp_step_left(self):
+        for previous, stage, roles in PAYJP_STEPS:
+            with self.subTest(step=(previous, stage)):
+                plan = payjp_left(storage_switch_plan(stage=stage), previous, *roles)
+                for drift in plan["resource_drift"]:
+                    for copied in drift["change"]["before"]["inline_policy"]:
+                        if copied["name"] == "deployment-state":
+                            copied["policy"] = json.dumps(storage_documents()[STORAGE_HOST_GRANT][1])
+                self.assertEqual(self.passes(plan)["role_policy_copies"], {"payjp_stage": stage, "roles": sorted(roles)})
+
+    def test_the_variable_of_the_task(self):
+        label = "APISWITCH task"
+        one = lambda name, value: lambda e: next(item for item in e if item["name"] == name).update(value=value)
+        self.reject(self.variables(one("APP_CART_STORE", "valkey")), label + " environment")
+        self.reject(self.variables(one("APP_RECEIPT_STORAGE", "s3")), label + " environment")
+        self.reject(self.variables(one("APP_CART_DYNAMODB_TABLE", "other")), label + " environment")
+        self.reject(api_planned_containers(API_TEMPLATE, lambda c: c[0].update(image=API_REPO + ":" + API_NEW)), label + " container api")
+
+        def another(values):
+            containers = json.loads(values["container_definitions"])
+            one("APP_CART_STORE", "redis")(containers[0]["environment"])
+            values["container_definitions"] = json.dumps(containers)
+        self.reject(lambda p: api_restate(p, API_TEMPLATE, another), "APISWITCH variable before")
+
+    def test_the_role_stays(self):
+        label = "APISWITCH task"
+        self.reject(self.edited(API_TEMPLATE, lambda v: v.update(task_role_arn=STORAGE_HOST_ARN)), label + " attribute task_role_arn")
+        self.reject(self.edited(API_TEMPLATE, lambda v: v.update(task_role_arn=None)), label + " attribute task_role_arn")
+        for value in ("", STORAGE_HOST_ARN):
+            self.reject(lambda p: api_restate(p, API_TEMPLATE, lambda v: v.update(task_role_arn=value)), label + " task role")
+        for changed in ({"name": "other"}, {"arn": STORAGE_HOST_ARN}, {"arn": None}):
+            self.reject(lambda p: api_rebind(p, STORAGE_ROLE, lambda v: v.update(changed)), "API task role")
+        self.reject(self.configured(API_TEMPLATE, lambda c: c["depends_on"].remove(STORAGE_TABLE)), "APISWITCH template order")
+
+
+class ApiStorageEntryTests(CutoverCase):
+    """The three modes through the command line."""
+    CASES = (("api-storage", storage_plan, STORAGE_READ_BACK, {"creates": 10}), ("api-storage-settle", storage_settle_plan, STORAGE_READ_BACK, {"desired": API_NEW + "@31"}),
+             ("api-switch", storage_switch_plan, ApiSwitchTests.READ_BACK, {"value_after": "dynamodb"}))
+
+    def test_each_mode(self):
+        api = ApiEntryTests("test_each_mode")
+        entry = api.entry()
+        entry.adopted = True
+        for mode, factory, read_back, expected in self.CASES:
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as temporary:
+                code, out, err = api.run_mode(entry, temporary, factory(), mode, *read_back)
+                self.assertEqual(code, 0, err)
+                self.assertEqual({key: json.loads(out)[key] for key in ("mode", *expected)}, {"mode": mode, **expected})
+                self.assertEqual(api.usage_code(entry, temporary, factory(), mode, *read_back[:-1]), 2)
+                self.assertEqual(api.usage_code(entry, temporary, factory(), mode, *read_back, "x"), 2)
+                for other, _, other_read_back, _ in self.CASES:
+                    if other != mode:
+                        code, out, err = api.run_mode(entry, temporary, factory(), other, *other_read_back)
+                        self.assertEqual((code, out), (1, ""), (mode, other))
+                        self.assertIn("REJECT ", err)
+                # A release refuses the plans that change more than the image.
+                code, out, err = api.run_mode(entry, temporary, factory(), "api-release", *API_READ_BACKS["api-release"])
+                self.assertEqual((code, out), (1, ""), mode)
+
+    def test_the_posture(self):
+        api = ApiEntryTests("test_each_mode")
+        entry = api.entry()
+        entry.adopted = True
+        for mode, factory, read_back, _ in self.CASES:
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as temporary:
+                plan = factory()
+                if mode == "api-storage-settle":
+                    prior_entry(plan, POSTURE_SERVICE)["values"]["desired_count"] = 1
+                    plan["resource_drift"].append(storage_copy_drift(plan, POSTURE_SERVICE, desired_count=0))
+                    posture = "day"
+                else:
+                    plan["resource_drift"].append(posture_drift(plan, POSTURE_SERVICE, 1, 0))
+                    p3a3_sync(plan)
+                    posture = "rest"
+                code, out, err = api.run_mode(entry, temporary, plan, mode, "--runtime-posture", posture, *read_back)
+                self.assertEqual((code, json.loads(out or "{}").get("runtime_posture")), (0, posture), err)
+                code, out, err = api.run_mode(entry, temporary, plan, mode, *read_back)
+                self.assertIn("REJECT PG4 unexpected drift", err)
 
 
 class RuntimePostureTests(unittest.TestCase):
@@ -12096,7 +12789,7 @@ def mutation_runs(source):
         if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name) or call.func.id != "check" or len(call.args) != 2:
             continue
         code = message_code(call.args[1])
-        if code in selected or code in prefixes or (code or "").startswith(("P3A2 ", "P3A3 ", "P3A6 ", "P3C0 ", "P3A7 ", "P3A8 ", "P3C ", "P3R ", "P3C1 ", "P3C2 ", "P3C3 ", "P3C4 ", "P3C5 ", "P3C6 ", "P3C7 ", "P3C9 ", "P3C8 ", "SPOTALERTS ", "RELEASE ", "RELEASED ", "ORIGINBUNDLE ", "ORIGINROLLBACK ", "SPOTMIX ", "BUNDLE ", "COGNITO ", "API ", "POSTURE ", "ROLECOPY ", "PJ ", "<label> ", "PG4 removed inline")):
+        if code in selected or code in prefixes or (code or "").startswith(("P3A2 ", "P3A3 ", "P3A6 ", "P3C0 ", "P3A7 ", "P3A8 ", "P3C ", "P3R ", "P3C1 ", "P3C2 ", "P3C3 ", "P3C4 ", "P3C5 ", "P3C6 ", "P3C7 ", "P3C9 ", "P3C8 ", "SPOTALERTS ", "RELEASE ", "RELEASED ", "ORIGINBUNDLE ", "ORIGINROLLBACK ", "SPOTMIX ", "BUNDLE ", "COGNITO ", "API ", "APISTORAGE ", "APISWITCH ", "STORAGE ", "POSTURE ", "ROLECOPY ", "PJ ", "<label> ", "PG4 removed inline")):
             chosen.append((call, code))
     lines = source.splitlines(keepends=True)
     runs = []

@@ -99,7 +99,7 @@ variable "auth_jwt_secret_version" {
 # nothing PAY.JP exists and the plan of a merged build has no change. Live mode is
 # never accepted: only sk_test_ and pk_test_ keys pass the validations below.
 variable "payjp_demo_stage" {
-  description = "PAY.JP test mode on the Demo: off (default, the mock provider), parameters (the two SecureString parameters, the ECS execution role's read grant and the webhook header at CloudFront), or on (also the API settings on the Spot task and on the On-Demand standby)."
+  description = "PAY.JP test mode on the Demo: off (default, the mock provider), parameters (the two SecureString parameters, the read grants of the ECS execution role and of the On-Demand host, and the webhook header at CloudFront), or on (also the API settings)."
   type        = string
   default     = "off"
 

@@ -1,6 +1,7 @@
 [Unit]
-Wants=network-online.target
-After=network-online.target docker.service
+# The credentials unit is ordered before and wanted, never required (#230).
+Wants=network-online.target ec-portfolio-api-credentials.service
+After=network-online.target docker.service ec-portfolio-api-credentials.service
 Requires=docker.service
 
 [Service]

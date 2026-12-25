@@ -52,7 +52,7 @@ decide() {
 # The Demo root files the exporter renders or the gate reads.
 gate_terraform_file() {
     case "$1" in
-        api_release.tf | runtime_orchestration.tf | runtime_iam.tf | runtime_documents.tf) return 0 ;;
+        api_release.tf | api_storage.tf | runtime_orchestration.tf | runtime_iam.tf | runtime_documents.tf) return 0 ;;
         scheduler.tf | alerts.tf | compute_spot.tf | locals.tf | ecs_application.tf) return 0 ;;
         ecs_measurement.tf) return 0 ;;
     esac

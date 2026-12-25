@@ -437,6 +437,9 @@ USAGE = ("usage: cold-standby-plan-gate.sh p3a <saved.tfplan> <plan.json> <appro
          "       cold-standby-plan-gate.sh api-converged <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version> <pending-migration-image-sha|none>@<pending-version>\n"
          "       cold-standby-plan-gate.sh api-rollback <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version> <pending-migration-image-sha>@<pending-version>\n"
          "       cold-standby-plan-gate.sh api-settle <saved-refresh-only.tfplan> <plan.json> <approved-account-sha256> <previous-image-sha> <desired-image-sha>@<desired-version> <last-known-good-image-sha>@<last-known-good-version> none@<pending-version>\n"
+         "       cold-standby-plan-gate.sh api-storage <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>\n"
+         "       cold-standby-plan-gate.sh api-storage-settle <saved-refresh-only.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>\n"
+         "       cold-standby-plan-gate.sh api-switch <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version> cart-store=valkey|dynamodb or receipt-storage=none|s3\n"
          "       cold-standby-plan-gate.sh verify <saved.tfplan> <saved-plan-sha256> <source-commit>\n"
          "Every mode but verify also takes --runtime-posture day|rest right after the mode: the posture the plan was made in.\n"
          "It accepts the drift of the Spot group's desired_capacity and the API service's desired_count toward it (day 0 -> 1,\n"
@@ -795,8 +798,6 @@ def inline_documents(policies):
 # settings alone. payjp-plan-gate.py judges the stage steps with the same tables. Here
 # they say what the last step left behind: an apply stores the policies it changes but not the copy each role keeps of
 # them (inline_policy), so the next plan, of whatever change, shows the role as drifted.
-# The task template of the API release workflow (#235). Until it is in the state, the API runs the mock.
-RELEASE_TEMPLATE = "aws_ecs_task_definition.api_template"
 PAYJP_STAGES = ["off", "parameters", "on"]
 PAYJP_PARAMETERS = {
     "aws_ssm_parameter.payjp_secret_key[0]": "/ec-portfolio/demo/payjp/secret-key",
@@ -916,15 +917,16 @@ def payjp_role_rules(prior, stage, arns, roles):
         {address: document for address, document in step.items() if address in PAYJP_ROLES[role]} for step in steps]} for role in roles}
 
 
-def role_policy_copies(plan, prior_managed):
+def role_policy_copies(plan, prior_managed, updating=frozenset()):
     """For the first plan of another change after a PAY.JP step or the origin-bundle apply (api-release, cognito,
-    spot-alerts, origin-bundle, origin-bundle-rollback; every other mode refuses the drift): the drift_check rules of the two roles that
-    moved, and the entry for the result. Both are empty when neither did, and the mode then judges the plan as without
+    spot-alerts, origin-bundle, origin-bundle-rollback, api-storage, api-switch; every other mode refuses the drift): the
+    drift_check rules of the two roles that moved, and the entry for the result. Both are empty when neither did, and the mode then judges the plan as without
     this rule.
     A moved role has exactly the reviewed policies, by address and name, but one the plan is about to create (the mode
     judges a create itself), and the plan leaves each as it is: the
     refreshed document is the one the reviewed source renders to. drift_check then holds the role's copy to those
-    documents now, and to the ones of the stage before.
+    documents now, and to the ones of the stage before. A policy the mode itself updates (`updating`) is judged by the
+    mode, from that same refreshed document.
     The release-workflow apply leaves the same drift in three other roles (RELEASE_ROLES): their copies lack the policy
     it created."""
     reviewed = {**PAYJP_ROLES, **RELEASE_ROLES}
@@ -939,6 +941,8 @@ def role_policy_copies(plan, prior_managed):
         expected = {address: name for address, name in reviewed[role].items() if changes.get(address, {}).get("change", {}).get("actions") != ["create"]}
         check({address: values.get("name") for address, values in separate.items()} == expected, "ROLECOPY reviewed policies " + role)
         for address, values in separate.items():
+            if address in updating:
+                continue
             change = changes.get(address, {}).get("change", {})
             check(change.get("actions") == ["no-op"] and change.get("before") == change.get("after") == values and not change.get("after_unknown"),
                   "ROLECOPY policy not as reviewed " + address)
@@ -3670,10 +3674,19 @@ API_SERVICE_UNKNOWN = {"alarms": [], "capacity_provider_strategy": [], "deployme
                        "deployment_controller": [{}], "load_balancer": [], "network_configuration": [], "ordered_placement_strategy": [],
                        "placement_constraints": [], "service_connect_configuration": [], "service_registries": [], "tags": {}, "tags_all": {},
                        "task_definition": True, "triggers": {}, "volume_configuration": [], "vpc_lattice_configurations": []}
+# The API's own access to AWS (api_storage.tf, #230 and #229): the role of the API task. Its modes are api-storage,
+# api-storage-settle and api-switch. The settings are on the template alone (ecs_measurement.tf leaves them out): the
+# service gets them with the next api-release, and the On-Demand standby from the revision the service runs.
+STORAGE_TASK = RELEASE_TEMPLATE
+STORAGE_ACTIONS = {STORAGE_TASK: ["delete", "create"]}
+STORAGE_ROLE, STORAGE_ROLE_NAME = "aws_iam_role.api_task", "ec-portfolio-demo-api-task"
 # The extra arguments of each backend release mode, read back right before the plan (api-settle: the previous image
 # SHA first): the desired image, the last-known-good image and the pending migration marker as <value>@<version>.
 API_ARGUMENTS = {"api-release": ("desired", "pending"), "api-converged": ("desired", "pending"), "api-rollback": ("desired", "pending"),
-                 "api-settle": ("previous", "desired", "last-known-good", "pending")}
+                 "api-settle": ("previous", "desired", "last-known-good", "pending"),
+                 "api-storage": ("desired",), "api-storage-settle": ("desired",),
+                 # <cart-store or receipt-storage>=<the new value>
+                 "api-switch": ("desired", "switch")}
 
 
 def api_source_pin(text):
@@ -3716,33 +3729,59 @@ def api_canonical(container, defaults=frozenset()):
     return value
 
 
-def api_task(managed, prior_managed, address, old_sha, new_sha, label):
-    """One task definition replaced for a container_definitions change alone, and within it the api image tag alone:
-    old_sha -> new_sha in the same repository. Every other attribute and container as the refreshed state has it.
-    Returns the refreshed state (its arn is what the service runs)."""
+def api_task_role(prior_managed):
+    """The one task role of a task definition a mode replaces: STORAGE_ROLE from the api-storage apply on, "" (as AWS
+    returns none) before it. The modes that replace the measurement task are from before the adoption, and so before it."""
+    if STORAGE_ROLE not in prior_managed:
+        return ""
+    role = prior_managed[STORAGE_ROLE].get("values", {})
+    check(role.get("name") == STORAGE_ROLE_NAME and str(role.get("arn")).endswith(":role/" + STORAGE_ROLE_NAME), "API task role")
+    return role["arn"]
+
+
+def api_task_settings(managed, prior_managed, address, label, attach=False):
+    """One task definition replaced, and what may change beside its containers: nothing, or, when the mode attaches it, the
+    task role: none before, left to the apply after. Returns the refreshed state and the containers before and after."""
     entry, stored = managed[address], prior_managed[address].get("values", {})
     change = entry.get("change", {})
-    check(entry.get("action_reason") == "replace_because_cannot_update" and change.get("replace_paths") == [["container_definitions"]], label + " replace reason")
+    new_role = {"task_role_arn"} if attach else set()
+    check(entry.get("action_reason") == "replace_because_cannot_update"
+          and sorted(change.get("replace_paths") or []) == sorted([["container_definitions"], *([key] for key in new_role)]), label + " replace reason")
     check(not entry.get("previous_address") and not change.get("importing") and "deposed" not in entry, label + " moved/imported/deposed")
     before, after = change.get("before"), change.get("after")
     check(isinstance(before, dict) and isinstance(after, dict) and before == stored, label + " before is the refreshed state")
-    check(set(after) == API_TASK_AFTER and set(before) == API_TASK_AFTER | API_TASK_COMPUTED, label + " keys")
-    check(change.get("after_unknown") == API_TASK_UNKNOWN, label + " unknown shape")
+    check(set(after) == API_TASK_AFTER - new_role and set(before) == API_TASK_AFTER | API_TASK_COMPUTED, label + " keys")
+    check(change.get("after_unknown") == {**API_TASK_UNKNOWN, **dict.fromkeys(new_role, True)}, label + " unknown shape")
     check(before.get("skip_destroy") is False and before.get("track_latest") is False and isinstance(before.get("revision"), int), label + " revision handling")
-    for key in sorted(API_TASK_AFTER - {"container_definitions"}):
-        if key in API_TASK_EMPTY_TO_NULL:
+    role = api_task_role(prior_managed)
+    check(before.get("task_role_arn") == role, label + " task role")
+    for key in sorted(API_TASK_AFTER - {"container_definitions"} - new_role):
+        if key in API_TASK_EMPTY_TO_NULL and not (key == "task_role_arn" and role):
             check(before.get(key) == "" and after.get(key) is None, label + " normalization " + key)
         else:
             check(after.get(key) == before.get(key), label + " attribute " + key)
     old, new = api_containers(before.get("container_definitions"), label), api_containers(after.get("container_definitions"), label)
     check([c["name"] for c in old] == [c["name"] for c in new], label + " containers")
-    (old_repository, old_tag), (new_repository, new_tag) = api_image(old, label + " before"), api_image(new, label + " after")
-    check(old_repository == new_repository and old_tag == old_sha and new_tag == new_sha and old_sha != new_sha, label + " image tag")
+    return before, old, new
+
+
+def api_same_containers(old, new, field, label):
+    """Every container as it was, but for one field of the api container, which the caller judges."""
     for previous, planned in zip(old, new):
         check(set(previous) - set(planned) <= API_AWS_DEFAULTS and set(planned) <= set(previous), label + " container keys " + planned["name"])
         if planned["name"] == "api":
-            previous, planned = {**previous, "image": None}, {**planned, "image": None}
+            previous, planned = {**previous, field: None}, {**planned, field: None}
         check(api_canonical(previous, API_AWS_DEFAULTS - set(planned)) == api_canonical(planned), label + " container " + planned["name"])
+
+
+def api_task(managed, prior_managed, address, old_sha, new_sha, label):
+    """One task definition replaced for a container_definitions change alone, and within it the api image tag alone:
+    old_sha -> new_sha in the same repository. Every other attribute, the task role included, and every other container as
+    the refreshed state has it. Returns the refreshed state (its arn is what the service runs)."""
+    before, old, new = api_task_settings(managed, prior_managed, address, label)
+    (old_repository, old_tag), (new_repository, new_tag) = api_image(old, label + " before"), api_image(new, label + " after")
+    check(old_repository == new_repository and old_tag == old_sha and new_tag == new_sha and old_sha != new_sha, label + " image tag")
+    api_same_containers(old, new, "image", label)
     return before
 
 
@@ -3818,9 +3857,9 @@ def api_refresh_view(plan):
 
 
 def api_posture_view(plan, mode, posture):
-    """The plan the posture is taken from: the refresh-only view for api-settle, the service's own posture drift taken
-    out first for api-release and api-rollback, the group's for origin-bundle-rollback, the plan itself for every other mode."""
-    if mode == "api-settle":
+    """The plan the posture is taken from: the refresh-only view for the settle modes, the service's own posture drift taken
+    out first for the modes that update the service, the group's for origin-bundle-rollback, the plan itself for every other mode."""
+    if mode in ("api-settle", "api-storage-settle"):
         return api_refresh_view(plan)
     if mode in ("api-release", "api-rollback"):
         return api_release_posture(plan, posture)
@@ -3969,6 +4008,324 @@ def validate_api_settle(plan, rendered, grants, read_back, release_sha, ignores=
             "scope": "refresh-only saved-plan gate; its apply records the three parameters in the state and still requires separate approval"}
 
 
+# The API's own access to AWS (api_storage.tf): the table of the carts (#230), the bucket of the receipts (#229) and the one
+# role both hosts give the API. api-storage creates them while both features are off, api-storage-settle records the copies
+# that apply leaves behind, api-switch turns one feature on or off in the template. None of the three changes what runs.
+# The values below are the reviewed ones, not read from the source; the provider's shapes are those of an offline plan of
+# AWS provider 6.62.0 / Terraform 1.16.0.
+STORAGE_POLICY, STORAGE_TABLE, STORAGE_BUCKET = "aws_iam_role_policy.api_task_storage", "aws_dynamodb_table.cart", "aws_s3_bucket.receipts"
+STORAGE_HOST_ROLE, STORAGE_HOST_POLICY = "aws_iam_role.ec2", "aws_iam_role_policy.ec2_deployment_state"
+STORAGE_RELEASE_ROLE, STORAGE_RELEASE_POLICY = "aws_iam_role.runtime_api_release", "aws_iam_role_policy.runtime_api_release"
+STORAGE_SIBLING, STORAGE_SIBLING_NAME = "aws_ssm_parameter.runtime_db_host", "/ec-portfolio/demo/runtime/db-host"
+STORAGE_TABLE_NAME, STORAGE_BUCKET_NAME, STORAGE_REGION = "ec-portfolio-demo-cart", "ec-portfolio-demo-receipts-e404b47e", "ap-northeast-1"
+STORAGE_ENVIRONMENT = {"APP_AWS_CREDENTIALS": "container", "APP_CART_DYNAMODB_REGION": STORAGE_REGION, "APP_CART_DYNAMODB_TABLE": STORAGE_TABLE_NAME,
+                       "APP_CART_STORE": "valkey", "APP_RECEIPT_S3_BUCKET": STORAGE_BUCKET_NAME, "APP_RECEIPT_S3_REGION": STORAGE_REGION,
+                       "APP_RECEIPT_STORAGE": "none"}
+# switch: (the variable of the API, the two values)
+STORAGE_SWITCHES = {"cart-store": ("APP_CART_STORE", ("valkey", "dynamodb")), "receipt-storage": ("APP_RECEIPT_STORAGE", ("none", "s3"))}
+# What the template waits for in every apply, so a release never takes settings whose grants or table are not there yet. Not the
+# policy of api-release: it names the service, which was created from the template. A release before that grant fails at
+# RegisterTaskDefinition and changes nothing.
+STORAGE_FIRST = frozenset({STORAGE_HOST_POLICY, STORAGE_POLICY, STORAGE_TABLE, "aws_s3_bucket_policy.receipts"})
+# Of each create, what is left to the apply; and what the bucket's own resources refer to (their bucket is its id).
+STORAGE_UNKNOWN = {
+    STORAGE_TABLE: frozenset({"/arn", "/global_secondary_index", "/global_table_witness", "/id", "/point_in_time_recovery", "/read_capacity",
+                              "/server_side_encryption", "/stream_arn", "/stream_label", "/stream_view_type", "/warm_throughput", "/write_capacity"}),
+    STORAGE_BUCKET: frozenset({"/acceleration_status", "/acl", "/arn", "/bucket_domain_name", "/bucket_namespace", "/bucket_prefix", "/bucket_region",
+                               "/bucket_regional_domain_name", "/cors_rule", "/grant", "/hosted_zone_id", "/id", "/lifecycle_rule", "/logging",
+                               "/object_lock_configuration", "/object_lock_enabled", "/policy", "/replication_configuration", "/request_payer",
+                               "/server_side_encryption_configuration", "/versioning", "/website", "/website_domain", "/website_endpoint"}),
+    "aws_s3_bucket_public_access_block.receipts": frozenset({"/bucket", "/id"}),
+    "aws_s3_bucket_ownership_controls.receipts": frozenset({"/bucket", "/id"}),
+    "aws_s3_bucket_server_side_encryption_configuration.receipts": frozenset({
+        "/bucket", "/id", "/rule/0/apply_server_side_encryption_by_default/0/kms_master_key_id", "/rule/0/blocked_encryption_types"}),
+    "aws_s3_bucket_lifecycle_configuration.receipts": frozenset({"/bucket", "/expected_bucket_owner", "/id"}),
+    "aws_s3_bucket_policy.receipts": frozenset({"/bucket", "/id"}),
+    STORAGE_ROLE: frozenset({"/arn", "/create_date", "/id", "/inline_policy", "/managed_policy_arns", "/name_prefix", "/unique_id"}),
+    STORAGE_POLICY: frozenset({"/id", "/name_prefix", "/role"}),
+}
+STORAGE_REFERENCES = {address: {"bucket": [STORAGE_BUCKET + ".id"]} for address in STORAGE_UNKNOWN if address.startswith("aws_s3_bucket_")}
+STORAGE_REFERENCES[STORAGE_POLICY] = {"role": [STORAGE_ROLE + ".id"]}
+STORAGE_REFERENCES[STORAGE_TASK] = {"task_role_arn": [STORAGE_ROLE + ".arn"]}
+
+
+def storage_arns(prior_managed):
+    """The ARNs the documents name, in the partition and account of an existing parameter and role of the Demo."""
+    sibling = prior_managed[STORAGE_SIBLING].get("values", {}).get("arn")
+    match = re.fullmatch(r"arn:(aws[a-z-]*):ssm:" + STORAGE_REGION + r":([0-9]{12}):parameter" + STORAGE_SIBLING_NAME, sibling or "")
+    check(match is not None, "STORAGE sibling parameter")
+    partition, account = match[1], match[2]
+    host = prior_managed[STORAGE_HOST_ROLE].get("values", {}).get("arn")
+    check(re.fullmatch(r"arn:" + partition + ":iam::" + account + r":role/[A-Za-z0-9+=,.@_-]+", host or "") is not None, "STORAGE host role")
+    regional = lambda service, resource: "arn:" + partition + ":" + service + ":" + STORAGE_REGION + ":" + account + ":" + resource
+    return {"account": account, "host": host, "tasks": regional("ecs", "*"), "table": regional("dynamodb", "table/" + STORAGE_TABLE_NAME),
+            "bucket": "arn:" + partition + ":s3:::" + STORAGE_BUCKET_NAME, "role": "arn:" + partition + ":iam::" + account + ":role/" + STORAGE_ROLE_NAME,
+            "service": regional("ecs", "service/ec-portfolio-demo/ec-portfolio-demo-api")}
+
+
+def storage_trust(arns):
+    """Who may take the role: an ECS task of this account and Region, and the On-Demand host's role."""
+    return {"Version": "2012-10-17", "Statement": [
+        {"Sid": "SpotTask", "Effect": "Allow", "Principal": {"Service": "ecs-tasks.amazonaws.com"}, "Action": "sts:AssumeRole",
+         "Condition": {"StringEquals": {"aws:SourceAccount": arns["account"]}, "ArnLike": {"aws:SourceArn": arns["tasks"]}}},
+        {"Sid": "OnDemandHost", "Effect": "Allow", "Principal": {"AWS": arns["host"]}, "Action": "sts:AssumeRole"}]}
+
+
+def storage_grants(arns):
+    """What the API may call: the carts by member, the receipts below one prefix, and nothing else."""
+    return {"Version": "2012-10-17", "Statement": [
+        {"Sid": "ReadAndWriteCarts", "Effect": "Allow", "Action": ["dynamodb:Query", "dynamodb:PutItem", "dynamodb:DeleteItem"], "Resource": arns["table"]},
+        {"Sid": "ReadAndStoreReceipts", "Effect": "Allow", "Action": ["s3:GetObject", "s3:PutObject"], "Resource": arns["bucket"] + "/receipts/*"},
+        {"Sid": "TellMissingReceiptsFromRefusedOnes", "Effect": "Allow", "Action": "s3:ListBucket", "Resource": arns["bucket"]}]}
+
+
+def storage_transport(arns):
+    return {"Version": "2012-10-17", "Statement": [
+        {"Sid": "DenyInsecureTransport", "Effect": "Deny", "Principal": "*", "Action": "s3:*", "Resource": [arns["bucket"], arns["bucket"] + "/*"],
+         "Condition": {"Bool": {"aws:SecureTransport": "false"}}}]}
+
+
+def storage_planned(arns, root_tags):
+    """Every value the plan of a create states, but the ones left unset; a policy as its document."""
+    tagged = lambda name: {"tags": {"Name": name}, "tags_all": {**root_tags, "Name": name}, "region": STORAGE_REGION}
+    return {
+        STORAGE_TABLE: {"name": STORAGE_TABLE_NAME, "billing_mode": "PAY_PER_REQUEST", "hash_key": "userId", "range_key": "productId",
+                        "deletion_protection_enabled": True, "attribute": [{"name": "productId", "type": "N"}, {"name": "userId", "type": "N"}],
+                        "ttl": [{"attribute_name": "expiresAt", "enabled": True}], **tagged(STORAGE_TABLE_NAME)},
+        STORAGE_BUCKET: {"bucket": STORAGE_BUCKET_NAME, "force_destroy": False, **tagged(STORAGE_BUCKET_NAME)},
+        "aws_s3_bucket_public_access_block.receipts": {"block_public_acls": True, "ignore_public_acls": True, "block_public_policy": True,
+                                                       "restrict_public_buckets": True, "region": STORAGE_REGION},
+        "aws_s3_bucket_ownership_controls.receipts": {"rule": [{"object_ownership": "BucketOwnerEnforced"}], "region": STORAGE_REGION},
+        "aws_s3_bucket_server_side_encryption_configuration.receipts": {
+            "rule": [{"apply_server_side_encryption_by_default": [{"sse_algorithm": "AES256"}], "bucket_key_enabled": True}], "region": STORAGE_REGION},
+        "aws_s3_bucket_lifecycle_configuration.receipts": {
+            "rule": [{"id": "expire-receipts", "status": "Enabled", "prefix": "", "filter": [{"prefix": "receipts/"}],
+                      "expiration": [{"days": 7, "expired_object_delete_marker": False}],
+                      "abort_incomplete_multipart_upload": [{"days_after_initiation": 1}]}],
+            "transition_default_minimum_object_size": "all_storage_classes_128K", "region": STORAGE_REGION},
+        "aws_s3_bucket_policy.receipts": {"policy": storage_transport(arns), "region": STORAGE_REGION},
+        STORAGE_ROLE: {"name": STORAGE_ROLE_NAME, "description": "Demo API: the cart table and the receipt bucket, on both hosts", "path": "/",
+                       "max_session_duration": 3600, "force_detach_policies": False, "assume_role_policy": storage_trust(arns),
+                       "tags": {"Name": STORAGE_ROLE_NAME}, "tags_all": {**root_tags, "Name": STORAGE_ROLE_NAME}},
+        STORAGE_POLICY: {"name": "api-storage", "policy": storage_grants(arns)},
+    }
+
+
+def storage_stated(value):
+    """A planned value without what the plan leaves unset: null and empty blocks, at any depth. Lists keep their order but
+    for the table's attributes, a set."""
+    if isinstance(value, dict):
+        stated = {key: storage_stated(item) for key, item in value.items()}
+        return {key: item for key, item in stated.items() if item not in (None, [], {})}
+    return [storage_stated(item) for item in value] if isinstance(value, list) else value
+
+
+def storage_references(configured, address, label):
+    """A value left to the apply is what the reviewed source says it is made of."""
+    expressions = configured.get(address, {}).get("expressions", {})
+    for key, references in STORAGE_REFERENCES.get(address, {}).items():
+        expression = expressions.get(key)
+        check(isinstance(expression, dict) and set(expression) == {"references"} and exporter.canonical_refs(expression["references"]) == references,
+              label + " reference " + address + "/" + key)
+
+
+def storage_environment(old, new, wanted, label):
+    """The api container's environment: exactly these variables new or changed, each other one kept, no name twice."""
+    named = []
+    for definitions in (old, new):
+        items = [c for c in definitions if c["name"] == "api"][0].get("environment")
+        check(isinstance(items, list) and all(isinstance(item, dict) and set(item) == {"name", "value"} for item in items), label + " environment shape")
+        named.append({item["name"]: item["value"] for item in items})
+        check(len(named[-1]) == len(items), label + " environment names")
+    before, after = named
+    check(set(before) <= set(after) and {name: value for name, value in after.items() if before.get(name) != value} == wanted, label + " environment")
+    return before
+
+
+def storage_order(configured, label):
+    waits = set(configured.get(STORAGE_TASK, {}).get("depends_on", []))
+    check(STORAGE_FIRST <= waits, label + " template order")
+
+
+def storage_unchanged(managed, prior_managed, changed, label):
+    for address, resource in prior_managed.items():
+        if address in changed:
+            continue
+        change = managed[address]["change"]
+        check(change.get("before") == change.get("after") == resource.get("values"), label + " existing changed " + address)
+        check(not change.get("after_unknown") and not managed[address].get("previous_address") and not change.get("importing")
+              and "deposed" not in managed[address], label + " existing unknown/moved")
+
+
+def storage_grant_statements(document, address, arns):
+    """(the policy before the api-storage apply, the policy after it) of one of the two policies that apply extends, from
+    either of them. The host: two statements after ReadDeploymentState, the reads of the revision the API service runs, the
+    source of the standby's settings. api-release: the API's own role beside the execution role in what it may pass."""
+    after = payjp_statements(document, "APISTORAGE grant " + address)
+    if address == STORAGE_HOST_POLICY:
+        added = [{"Sid": "ReadApiServiceRevision", "Effect": "Allow", "Action": "ecs:DescribeServices", "Resource": arns["service"]},
+                 {"Sid": "ReadApiSettings", "Effect": "Allow", "Action": "ecs:DescribeTaskDefinition", "Resource": "*"}]
+        old = [statement for statement in after["Statement"] if statement not in added]
+        index = [statement.get("Sid") for statement in old].index("ReadDeploymentState") + 1
+        return {**after, "Statement": old}, {**after, "Statement": old[:index] + added + old[index:]}
+    sids = ("PassTaskExecutionRole", "PassTaskRoles")
+    named = [payjp_list(statement.get("Resource")) for statement in after["Statement"] if statement.get("Sid") in sids]
+    check(len(named) == 1 and str(named[0][0]).endswith(":role/ec-portfolio-demo-ecs-task-execution"), "APISTORAGE grant roles")
+    versions = ({"Sid": sids[0], "Resource": named[0][0]}, {"Sid": sids[1], "Resource": [named[0][0], arns["role"]]})
+    return tuple({**after, "Statement": [{**statement, **version} if statement.get("Sid") in sids else statement for statement in after["Statement"]]}
+                 for version in versions)
+
+
+def storage_grant(managed, prior, address, arns):
+    """One of the two policies extended: exactly from the one before to the one after."""
+    before, after = p3a3_update(managed, prior, address, set())
+    check(p3a2_changed_keys(before, after) == {"policy"}, "APISTORAGE grant fields " + address)
+    old, new = [payjp_statements(values.get("policy"), "APISTORAGE grant " + address) for values in (before, after)]
+    check((old, new) == storage_grant_statements(before["policy"], address, arns), "APISTORAGE grant document " + address)
+
+
+def validate_api_storage(plan, rendered, grants, read_back, ignores=None):
+    """10 add / 2 change / 1 destroy: the 9 creates, the task template replaced, and the grants of the host and of api-release.
+    Nothing that runs changes: the service stays on its revision, and the first api-release after this one brings the role
+    and the seven settings that say the carts stay in Valkey and there are no receipts. The measurement task and service stay
+    as they are, without either. No drift beyond the allow-list but the image parameters and the revision a release left and
+    the role copies of an earlier step."""
+    changes, managed, prior, prior_managed = cutover_common(plan, rendered, grants, "APISTORAGE")
+    actions = {address: value.get("change", {}).get("actions") for address, value in managed.items()}
+    expected = {**dict.fromkeys(STORAGE_UNKNOWN, ["create"]), **STORAGE_ACTIONS, STORAGE_HOST_POLICY: ["update"], STORAGE_RELEASE_POLICY: ["update"]}
+    check({address: action for address, action in actions.items() if action != ["no-op"]} == expected, "APISTORAGE exact changes")
+    check(set(managed) - set(STORAGE_UNKNOWN) == set(prior_managed), "APISTORAGE all prior resources represented")
+    storage_unchanged(managed, prior_managed, expected, "APISTORAGE")
+    p3c_state(prior_managed, rendered, ignores, "APISTORAGE")
+    arns = storage_arns(prior_managed)
+    sibling = prior_managed[STORAGE_SIBLING]["values"]
+    check(isinstance(sibling.get("tags_all"), dict) and isinstance(sibling.get("tags"), dict), "APISTORAGE sibling tags")
+    planned = storage_planned(arns, {key: value for key, value in sibling["tags_all"].items() if key not in sibling["tags"]})
+    configured = indexed(plan.get("configuration", {}).get("root_module", {}).get("resources", []), "APISTORAGE configuration")
+    for address in sorted(STORAGE_UNKNOWN):
+        change = managed[address]["change"]
+        check(change.get("before") is None and not change.get("importing") and not managed[address].get("previous_address"), "APISTORAGE create " + address)
+        check(unknown_leaves(change.get("after_unknown")) == STORAGE_UNKNOWN[address] and isinstance(change.get("after"), dict), "APISTORAGE unknown " + address)
+        stated = storage_stated(change["after"])
+        for key in ("policy", "assume_role_policy"):
+            if key in stated:
+                stated[key] = strict_json(stated[key])
+        if address == STORAGE_TABLE:
+            stated["attribute"] = sorted(stated.get("attribute", []), key=lambda item: item["name"])
+        check(stated == planned[address], "APISTORAGE values " + address)
+        storage_references(configured, address, "APISTORAGE")
+    for address in (STORAGE_HOST_POLICY, STORAGE_RELEASE_POLICY):
+        storage_grant(managed, prior, address, arns)
+    _, old, new = api_task_settings(managed, prior_managed, STORAGE_TASK, "APISTORAGE task", attach=True)
+    api_same_containers(old, new, "environment", "APISTORAGE task")
+    check(not set(storage_environment(old, new, STORAGE_ENVIRONMENT, "APISTORAGE task")) & set(STORAGE_ENVIRONMENT), "APISTORAGE environment already there")
+    storage_references(configured, STORAGE_TASK, "APISTORAGE")
+    storage_order(configured, "APISTORAGE")
+    cutover_tail(plan, managed, "APISTORAGE")
+    settled = p3c1_desired(plan, prior_managed, read_back[0])
+    rules, copies = role_policy_copies(settled, prior_managed, {STORAGE_HOST_POLICY})
+    drift_check(settled, rules)
+    return {"result": "PASS", "mode": "api-storage", **copies, "creates": 10, "changes": 2, "destroys": 1, "cart_store": "valkey", "receipt_storage": "none",
+            "desired": read_back[0], "scope": "saved-plan gate only; apply still requires separate approval; api-storage-settle records what the apply leaves, then api-release"}
+
+
+def storage_switch(argument):
+    """(the switch, its new value) of `cart-store=dynamodb` and the like."""
+    name, _, value = argument.partition("=") if isinstance(argument, str) else ("", "", "")
+    check(name in STORAGE_SWITCHES and value in STORAGE_SWITCHES[name][1], "APISWITCH argument")
+    return name, value
+
+
+def validate_api_switch(plan, rendered, grants, read_back, ignores=None):
+    """1 add / 0 change / 1 destroy: one feature to the value the command names, in the one variable of the task template. The
+    other feature, the image, the role and everything else stay, the service on its revision too: the next api-release brings
+    the value to both hosts at once, since the standby starts with the settings of the revision the service runs. Both
+    directions: back is the same plan with the old value. No drift beyond the allow-list but the image parameters and the
+    revision a release left and the role copies of a PAY.JP step."""
+    name, value = storage_switch(read_back[1])
+    variable, values = STORAGE_SWITCHES[name]
+    previous = next(item for item in values if item != value)
+    changes, managed, prior, prior_managed = cutover_common(plan, rendered, grants, "APISWITCH")
+    actions = {address: item.get("change", {}).get("actions") for address, item in managed.items()}
+    check({address: action for address, action in actions.items() if action != ["no-op"]} == STORAGE_ACTIONS, "APISWITCH exact changes")
+    check(set(managed) == set(prior_managed), "APISWITCH all prior resources represented")
+    check(set(STORAGE_UNKNOWN) <= set(prior_managed), "APISWITCH storage missing")
+    storage_unchanged(managed, prior_managed, STORAGE_ACTIONS, "APISWITCH")
+    p3c_state(prior_managed, rendered, ignores, "APISWITCH")
+    _, old, new = api_task_settings(managed, prior_managed, STORAGE_TASK, "APISWITCH task")
+    api_same_containers(old, new, "environment", "APISWITCH task")
+    check(storage_environment(old, new, {variable: value}, "APISWITCH task").get(variable) == previous, "APISWITCH variable before")
+    storage_order(indexed(plan.get("configuration", {}).get("root_module", {}).get("resources", []), "APISWITCH configuration"), "APISWITCH")
+    cutover_tail(plan, managed, "APISWITCH")
+    settled = p3c1_desired(plan, prior_managed, read_back[0])
+    rules, copies = role_policy_copies(settled, prior_managed)
+    drift_check(settled, rules)
+    return {"result": "PASS", "mode": "api-switch", **copies, "creates": 1, "changes": 0, "destroys": 1, "switch": name, "value_before": previous, "value_after": value,
+            "desired": read_back[0], "scope": "saved-plan gate only; apply still requires separate approval; api-release then brings it to both hosts"}
+
+
+def storage_bucket_copies(plan, prior_managed, arns):
+    """The plan without the bucket's own copies of three settings its separate resources made: each unset (the encryption:
+    AWS's default) when the bucket was created, and now exactly the reviewed one."""
+    drift, rest = api_take_drift(plan, STORAGE_BUCKET, "APISTORAGE settle bucket")
+    if drift is None:
+        return rest
+    change, stored = drift.get("change", {}), prior_managed[STORAGE_BUCKET].get("values", {})
+    before, after = change.get("before"), change.get("after")
+    check(change.get("actions") == ["update"] and not drift.get("previous_address") and not change.get("importing") and not change.get("after_unknown")
+          and isinstance(before, dict) and after == stored, "APISTORAGE settle bucket action")
+    moved = p3a2_changed_keys(before, after)
+    check(moved <= {"policy", "lifecycle_rule", "server_side_encryption_configuration"}, "APISTORAGE settle bucket fields")
+    encryption = lambda key: [{"rule": [{"apply_server_side_encryption_by_default": [{"sse_algorithm": "AES256"}], "bucket_key_enabled": key}]}]
+    if "policy" in moved:
+        check(before.get("policy") in (None, "") and strict_json(after.get("policy") or "null") == storage_transport(arns), "APISTORAGE settle bucket policy")
+    if "server_side_encryption_configuration" in moved:
+        check([[storage_filled(rule) for rule in values.get("server_side_encryption_configuration") or []] for values in (before, after)]
+              == [encryption(False), encryption(True)], "APISTORAGE settle bucket encryption")
+    if "lifecycle_rule" in moved:
+        rules = [storage_filled(rule) for rule in after.get("lifecycle_rule") or []]
+        check(before.get("lifecycle_rule") == [] and rules == [{"id": "expire-receipts", "enabled": True, "prefix": "receipts/", "abort_incomplete_multipart_upload_days": 1,
+                                                                "expiration": [{"days": 7, "expired_object_delete_marker": False}]}], "APISTORAGE settle bucket lifecycle")
+    return rest
+
+
+def storage_filled(value):
+    """A stored value without its empty strings, empty blocks and nulls, at any depth."""
+    if isinstance(value, dict):
+        filled = {key: storage_filled(item) for key, item in value.items()}
+        return {key: item for key, item in filled.items() if item not in (None, "", [], {})}
+    return [storage_filled(item) for item in value] if isinstance(value, list) else value
+
+
+def validate_api_storage_settle(plan, rendered, grants, read_back, ignores=None):
+    """The refresh-only plan (api_refresh_view) after the api-storage apply. An apply stores each policy and each setting of
+    the bucket, but not the copy the role or the bucket itself keeps of it, so the next plan of whatever change would show
+    them as drift. Exactly those copies, each equal to its own resource in the refreshed state, and nothing else."""
+    changes, managed, prior, prior_managed = cutover_common(plan, rendered, grants, "APISTORAGE settle")
+    p3c_state(prior_managed, rendered, ignores, "APISTORAGE settle")
+    check(set(STORAGE_UNKNOWN) <= set(prior_managed), "APISTORAGE settle storage missing")
+    outputs = plan.get("output_changes")
+    check(isinstance(outputs, dict) and all(isinstance(value, dict) and value.get("actions") == ["no-op"] and value.get("before") == value.get("after")
+                                            and not value.get("after_unknown") for value in outputs.values()), "APISTORAGE settle output changed")
+    arns = storage_arns(prior_managed)
+    earlier = {}
+    for address in (STORAGE_HOST_POLICY, STORAGE_RELEASE_POLICY):
+        document = prior_managed[address].get("values", {}).get("policy")
+        earlier[address], now = storage_grant_statements(document, address, arns)
+        check(strict_json(document) == now, "APISTORAGE settle grant missing " + address)
+    check(strict_json(prior_managed[STORAGE_POLICY].get("values", {}).get("policy") or "null") == storage_grants(arns), "APISTORAGE settle task grant")
+    rules = {STORAGE_HOST_ROLE: {"fields": ["inline_policy"], "previous_inline_policies": [{STORAGE_HOST_POLICY: earlier[STORAGE_HOST_POLICY]}]},
+             STORAGE_RELEASE_ROLE: {"fields": ["inline_policy"], "previous_inline_policies": [{STORAGE_RELEASE_POLICY: earlier[STORAGE_RELEASE_POLICY]}]},
+             STORAGE_ROLE: {"fields": ["inline_policy"], "previous_inline_policies": [{STORAGE_POLICY: None}]}}
+    settled = storage_bucket_copies(p3c1_desired(plan, prior_managed, read_back[0]), prior_managed, arns)
+    moved = {drift.get("address") for drift in settled.get("resource_drift", [])}
+    check(set(rules) <= moved, "APISTORAGE settle role copies missing")
+    drift_check(settled, rules)
+    return {"result": "PASS", "mode": "api-storage-settle", "roles": sorted(rules), "desired": read_back[0],
+            "scope": "refresh-only saved-plan gate; its apply records the copies in the state and still requires separate approval"}
+
+
+API_STORAGE_VALIDATORS = {"api-storage": validate_api_storage, "api-storage-settle": validate_api_storage_settle, "api-switch": validate_api_switch}
 def regular_file(value, code):
     path = Path(value)
     check(path.is_file() and not path.is_symlink(), code)
@@ -4095,6 +4452,8 @@ def gate(saved_value, plan_value, approved_account_sha, mode="p3a", read_back=No
         result = validate_origin_bundle_rollback(plan, exporter.export(context), exporter.export_grants(context), read_back)
     elif mode == "cognito":
         result = validate_cognito(plan, exporter.export(context), exporter.export_grants(context), read_back, cognito_contract.real_inputs())
+    elif mode in API_STORAGE_VALIDATORS:
+        result = API_STORAGE_VALIDATORS[mode](plan, exporter.export(context), exporter.export_grants(context), read_back)
     elif mode in API_ARGUMENTS:
         validator = {"api-release": validate_api_release, "api-rollback": validate_api_rollback, "api-converged": validate_api_converged,
                      "api-settle": validate_api_settle}[mode]

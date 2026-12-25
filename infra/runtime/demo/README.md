@@ -31,6 +31,9 @@ CloudFrontからEC2 originへの通信はHTTPS `443`だけを使用します。N
 | `install-api-convergence.sh` | runtime scriptsとboot convergence unitを冪等にinstall・enableするhost-side installer |
 | `ec-portfolio-api-converge.service` | EC2起動時にdesired image SHAへ収束し、続けてorigin設定を承認済みbundleへ収束するsystemd oneshot unit |
 | `converge-origin-runtime.sh` | On-Demand host専用。origin設定をSpotと同じ承認済みruntime bundleに合わせ、できない時は以前の設定のまま続ける（#187） |
+| `refresh-api-credentials.sh` | On-Demand host専用。API 専用 role の短期 credential を取得し、API container が読む file に置く（#230） |
+| `ec-portfolio-api-credentials.service` / `.timer` | 上の script を毎分起動するsystemd unit。更新は 15 分ごと |
+| `ec-portfolio-api-credentials.conf` | container が mount する directory を起動のたびに作るtmpfiles.d設定 |
 | `smoke-check.sh` | secret不要のcontainer、port、readiness検証 |
 | `configure-origin.sh` | Nginx install、TLS origin設定、SSM origin verification設定 |
 | `origin-smoke-check.sh` | HTTPS、証明書、origin verification、非公開portの検証 |
@@ -74,6 +77,9 @@ scriptは再実行可能です。Docker daemonをenable/startし、`ec-portfolio
 | `DB_NAME` | database name |
 | `DB_USERNAME` | database username |
 | `APP_CORS_ALLOWED_ORIGINS` | 承認済みStore/Admin origin |
+| `CART_STORE` | カートの保存先。`valkey` または `dynamodb`（#230） |
+| `RECEIPT_STORAGE` | 領収書の保存先。`none` または `s3`（#229） |
+| `RECEIPT_BUCKET` | 領収書の bucket 名 |
 
 `IMAGE_REF`は次の形式です。AWS account IDをrepositoryにハードコードせず、承認済みinfra handoffから`ECR_REGISTRY`を取得します。
 
@@ -84,8 +90,11 @@ export DB_PORT="3306"
 export DB_NAME="ec"
 export DB_USERNAME="ec_admin"
 export APP_CORS_ALLOWED_ORIGINS="https://demo.example.invalid"
+export CART_STORE="valkey"
+export RECEIPT_STORAGE="none"
+export RECEIPT_BUCKET="ec-portfolio-demo-receipts-e404b47e"
 
-sudo --preserve-env=IMAGE_REF,DB_HOST,DB_PORT,DB_NAME,DB_USERNAME,APP_CORS_ALLOWED_ORIGINS \
+sudo --preserve-env=IMAGE_REF,DB_HOST,DB_PORT,DB_NAME,DB_USERNAME,APP_CORS_ALLOWED_ORIGINS,CART_STORE,RECEIPT_STORAGE,RECEIPT_BUCKET \
   ./deploy-api.sh
 ```
 
@@ -93,7 +102,7 @@ sudo --preserve-env=IMAGE_REF,DB_HOST,DB_PORT,DB_NAME,DB_USERNAME,APP_CORS_ALLOW
 
 ### PAY.JP test mode（`payjp_demo_stage=on` の時だけ）
 
-PAY.JP を使う時だけ、次の 3 つも渡します。`deploy-api-from-ssm.sh` は runtime parameter から読みます（Terraform の `payjp.tf`）。
+PAY.JP を使う時だけ、次の 3 つも渡します。`deploy-api-from-ssm.sh` は、API service が今動かしている task definition revision の`environment`から読みます。
 
 | 変数 | 内容 |
 | --- | --- |
@@ -101,10 +110,33 @@ PAY.JP を使う時だけ、次の 3 つも渡します。`deploy-api-from-ssm.s
 | `PAYJP_PUBLIC_KEY` | `pk_test_` の public key。`payjp` の時だけ必須 |
 | `PAYJP_NEW_CHECKOUTS_ENABLED` | `true` または `false`（drain）。`payjp` の時だけ必須 |
 
-- `/ec-portfolio/demo/runtime/payment-provider` が存在しない（`ParameterNotFound`）、または host role に読む権限がない（`AccessDeniedException`）時は、PAY.JP は設定されていないものとして mock provider のまま deploy します（log: `PAY.JP is not configured for the Demo; the API keeps the mock provider.`）。それ以外の読み取り失敗（throttling など）は fail-closed で deploy しません。
-- 値が `mock` の時も mock provider のまま deploy します（log: `The Demo uses the mock payment provider.`）。`deploy-api.sh` に渡す値は、設定されていない時と同じ空です。`mock` と `payjp` 以外の値では deploy しません。
-- 値が `payjp` の時は、public key と switch の 2 つが必須で、形式（`pk_test_`、`true|false`）が違えば deploy しません。live key は受け付けません。
-- standby の API container は、作成時の設定を持ち続けます。container の再起動や、同じ image での boot では runtime parameter を読み直しません。収束の判定が image だけを比べるためです（#196、PAY.JP の有効化前に修正）。drain や戻しの後は、container の作成時刻と parameter の `LastModifiedDate` で反映を確認します。
+- **決済、カート、領収書の設定は、service の revision だけから取ります。** Terraform の apply は task template だけを変え、`api-release`が service に反映します。parameter に置くと、apply の後、反映の前に failover した時に、Spot と standby の決済方法が違ってしまいます。revision から取れば、反映前も、反映が rollback された後も、2 つの host は同じ設定です。
+- service（`ecs:DescribeServices`）または revision（`ecs:DescribeTaskDefinition`）を読めない時は、理由を問わず deploy しません。mock とみなすと、権限を失っただけで決済方法が変わるためです（#217）。
+- revision に provider がない、または `mock` の時は mock provider のまま deploy します（log: `The Demo uses the mock payment provider.`）。`mock` と `payjp` 以外の値では deploy しません。
+- 値が `payjp` の時は、test mode、public key、switch が必須で、形式（`pk_test_`、`true|false`）が違えば deploy しません。live key は受け付けません。
+- 収束は image と設定 digest の両方を比べます（#196）。設定だけが変わっても、standby は次の起動で API container を作り直します。digest に secret の値は含まれないので、secret の入れ替えは [Demo Terraform README](../../terraform/demo/README.md#a-new-secret-key-or-webhook-token) の手順で行います。
+
+### カートと領収書の保存先（#230、#229）
+
+> **現在の状態**: コードだけです。table、bucket、role は Terraform のコードにあり、AWS には未適用です（[Demo Terraform README](../../terraform/demo/README.md#carts-and-receipts-on-aws-230-229-code-only)）。host への導入もまだです。
+
+`deploy-api-from-ssm.sh`は、service の revision の`APP_CART_STORE`、`APP_RECEIPT_STORAGE`、`APP_RECEIPT_S3_BUCKET`を上の 3 つの変数で渡します。Spot の task と同じ値です。
+
+- 3 つとも揃っているか、3 つともないか（`api_storage.tf`より前の revision。カートは Valkey、領収書なし）のどちらかです。一部だけの時と、revision を読めない時は deploy しません。`valkey`とみなすと、全員のカートが空に見える standby を作り、成功と報告してしまうためです。
+- **この script は、`api_storage.tf`を適用し、収束 plan が`No changes`になった後にだけ導入します。**
+- 値は設定 digest に含まれます。片方の機能を切り替えると、standby は次の起動で API container を作り直します。
+
+API は DynamoDB と S3 を、専用 role `ec-portfolio-demo-api-task`の credential で呼びます。IMDS guard のため container は host の role を使えないので、host の root が代わりに取得します。
+
+1. `ec-portfolio-api-credentials.timer`が毎分`refresh-api-credentials.sh`を起動します。file が 15 分より新しければ、AWS を呼ばずに終わります。
+2. `sts:AssumeRole`で 1 時間の credential を取得し、`/run/ec-portfolio/api-credentials/credentials.json`（`root:10001`、`0440`）を rename で置き換えます。
+3. container は directory を読み取り専用で mount します。API は file を読み直すので、更新のたびの再起動は不要です。
+
+| 状況 | 動作 |
+| --- | --- |
+| 1 回失敗した | 前の credential を残し、1 分後にやり直す |
+| 45 分続けて失敗した | credential が切れ、カートと領収書だけが`503`になる。ほかの API は動く |
+| 起動時に失敗した、または 45 秒で終わらない | API の収束はそのまま続く（順序だけの依存）。`od-readiness`もこの unit は見ない |
 
 ## Secret boundary
 
@@ -116,7 +148,7 @@ secretはcommand argumentやcaller environmentでは受け取りません。EC2 
 
 PAY.JP の 2 つの値は env file に `APP_PAYMENT_PAYJP_SECRETKEY` と `APP_PAYMENT_PAYJP_WEBHOOKTOKEN` として書き、mode は常に `test`、`APP_PAYMENT_PAYJP_DEMOTESTENABLED=true` です。拒否の message は parameter の名前だけを示し、値を出力しません（`deploy-api-payjp.test.sh`）。
 
-値はstdout/stderrへ出力せず、`/run`配下のroot-only一時ファイルを通じてDockerに渡し、script終了時に削除します。API containerへ渡すのはapplication環境変数だけです。AWS credential、`~/.aws`、Docker socket、IMDS access、AWS SDKをcontainerへ渡したりmountしたりしません。
+値はstdout/stderrへ出力せず、`/run`配下のroot-only一時ファイルを通じてDockerに渡し、script終了時に削除します。API containerへ渡すのは、application環境変数と、API 専用 role の短期 credential の file（読み取り専用、上記。#230、未適用）だけです。host の role の credential、`~/.aws`、Docker socket、IMDS accessは渡しません。credential の値は log、command argument、環境変数に出しません。
 
 ## Valkey contract
 
@@ -213,11 +245,11 @@ unitは`KillMode=control-group`、`KillSignal=SIGTERM`、`SendSIGKILL=yes`、`Fi
 
 ### installer contract
 
-`install-api-convergence.sh`はroot実行とAmazon Linux 2023を検証し、同じdirectoryの4 executable scriptsを`root:root` `0755`、unit 2つを`root:root` `0644`でinstallします。1つでも足りなければ何もinstallしません。`ec-portfolio-origin-tls-refresh.service`はfileを置くだけで、enableと、そのscriptのinstallは`configure-acme.sh`が行います。その後、次の順序だけを実行します。
+`install-api-convergence.sh`はroot実行とAmazon Linux 2023を検証し、同じdirectoryの5 executable scriptsを`root:root` `0755`、service 3つとtimer 1つを`root:root` `0644`で、tmpfiles.dの設定を`/etc/tmpfiles.d`へinstallします。1つでも足りなければ何もinstallしません。`ec-portfolio-origin-tls-refresh.service`はfileを置くだけで、enableと、そのscriptのinstallは`configure-acme.sh`が行います。その後、次の順序だけを実行します。
 
 1. `systemctl daemon-reload`
-2. `systemctl enable ec-portfolio-api-converge.service`
-3. `systemctl is-enabled --quiet ec-portfolio-api-converge.service`
+2. `ec-portfolio-api-converge.service`の`systemctl enable`と`is-enabled --quiet`
+3. `ec-portfolio-api-credentials.timer`の`systemctl enable`と`is-enabled --quiet`
 
 各systemd操作は30秒でtimeoutし、さらに5秒後にkillします。installerは冪等で、2回実行しても同じfileとenable状態へ収束します。`enable --now`、`start`、`restart`、`reset-failed`は使用しないため、installer実行そのものがboot convergenceを開始することはありません。自動retryも行いません。
 
@@ -247,12 +279,13 @@ Spot host は起動のたびに、launch template が固定した runtime bundle
 
 #### On-Demand host への導入（operator）
 
-`deploy-api-from-ssm.sh`、`deploy-api.sh`、`converge-origin-runtime.sh`、unit 2 つを一度に導入します。CI からは配送しません。
+`deploy-api-from-ssm.sh`、`deploy-api.sh`、`converge-origin-runtime.sh`、`refresh-api-credentials.sh`と、それぞれの unit を一度に導入します。CI からは配送しません。
 
 前提:
 
 - PR が`main`に merge 済みで、`SOURCE_SHA`が`origin/main`と一致すること。
-- **PAY.JP の段階`parameters`を適用し、収束 plan が`No changes`であること。** 同じ installer が入れる`deploy-api-from-ssm.sh`が`payment-provider`を必須とするためです。それより前に導入すると、すべての収束が止まり failover もできません。
+- **`api_storage.tf`を適用し、収束 plan が`No changes`であること。** 同じ installer が入れる`deploy-api-from-ssm.sh`は、service の revision を読む権限を必要とし、その権限はこの適用で host role に付きます。それより前に導入すると、すべての収束が止まり failover もできません。
+- PAY.JP の段階`on`、カートまたは領収書の切り替えより前であること。古い script はどれも知らず、failover の後に mock と Valkey で動きます。
 - runtime が`maintenance`で、On-Demand host を承認のうえで起動していること。
 
 手順:
@@ -279,6 +312,7 @@ Spot host は起動のたびに、launch template が固定した runtime bundle
    "$release/install-api-convergence.sh"
    systemctl show ec-portfolio-api-converge.service -p ExecStart
    systemctl show ec-portfolio-origin-tls-refresh.service -p ExecStartPre
+   systemctl is-enabled ec-portfolio-api-credentials.timer
    ```
 
    installer は unit を start しません。次の起動から有効になります。
@@ -289,17 +323,19 @@ Spot host は起動のたびに、launch template が固定した runtime bundle
    systemctl show ec-portfolio-api-converge.service -p Result -p ExecMainStatus -p ExecMainStartTimestamp -p InactiveEnterTimestamp
    journalctl -b -u ec-portfolio-api-converge.service --no-pager | grep -F '[origin-converge]'
    cat /var/lib/ec-portfolio/origin-runtime/last-result
+   journalctl -b -u ec-portfolio-api-credentials.service --no-pager | grep -F '[api-credentials]' | head -3
+   stat -c '%U:%g %a %y' /run/ec-portfolio/api-credentials/credentials.json
    ```
 
    parameter がまだない間の期待値は`Result=success`と`outcome=kept-previous reason=parameter-unreadable`です。
 
-戻す時は、`replaced-by-<SOURCE_SHA>/`の`install-api-convergence.sh`を実行します。置き換える前の file と unit に戻り、2 つ目の`ExecStart`もなくなります。`ec-portfolio-origin-tls-refresh.service`は同じ directory から`/etc/systemd/system/`へ`install -m 0644`で戻し、`systemctl daemon-reload`します。
+戻す時は、`replaced-by-<SOURCE_SHA>/`の`install-api-convergence.sh`を実行します。置き換える前の file と unit に戻り、2 つ目の`ExecStart`もなくなります。`ec-portfolio-origin-tls-refresh.service`は同じ directory から`/etc/systemd/system/`へ`install -m 0644`で戻し、`systemctl daemon-reload`します。以前の installer は credential の unit を知らないので、`systemctl disable --now ec-portfolio-api-credentials.timer`を実行します。それまでに作られた API container は directory を mount しているため、`/etc/tmpfiles.d/ec-portfolio-api-credentials.conf`は、以前の`deploy-api.sh`で container が作り直されるまで残します。
 
 実際の host での動作（systemd の状態と順序、追加される時間、payload の受け付け）は NOT VERIFIED です。offline で確認しているのは`converge-origin-runtime.test.sh`、`install-api-convergence.test.sh`、`deploy-origin-runtime.test.sh`の範囲です。
 
 ## CI駆動deployment（Phase 5F-2b）
 
-> **この節は、使わなくなった`deploy-runtime.sh`の契約の記録です。** どの workflow も`deploy-runtime.sh`を実行せず、CI は desired image SHA を記録しません（`deploy-runtime.test.sh`が検証します）。今の release は下の「API の release」のとおりです。`deploy-runtime.sh`が送る 4 artifact は今の installer に足りず（#187 で 6 file になりました）、実行しても installer が何も install せずに失敗します。`deploy-runtime.sh`、`publish-api-image.sh`の`ensure-image`以外の mode、対応する grant は、自動の release が 2 回成功した後に削除します（#235）。
+> **この節は、使わなくなった`deploy-runtime.sh`の契約の記録です。** どの workflow も`deploy-runtime.sh`を実行せず、CI は desired image SHA を記録しません（`deploy-runtime.test.sh`が検証します）。今の release は下の「API の release」のとおりです。`deploy-runtime.sh`が送る 4 artifact は今の installer に足りず（#187 で 6 file、#230 で 10 file になりました）、実行しても installer が何も install せずに失敗します。`deploy-runtime.sh`、`publish-api-image.sh`の`ensure-image`以外の mode、対応する grant は、自動の release が 2 回成功した後に削除します（#235）。
 
 `main`へのpush時、GitHub Actionsの`deploy-api` jobが`deploy-runtime.sh`を実行していました。checkout済みのwrapper、deploy script、convergence installer、systemd unitの4 artifactをbase64で送り、host側で4つすべてのSHA256を検証します。検証はtemporary directoryの作成より前に行い、1つでも不一致ならinstallerもwrapperも実行せず、hostへfileを作成・installしません。
 

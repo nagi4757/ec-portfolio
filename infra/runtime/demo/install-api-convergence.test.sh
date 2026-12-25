@@ -15,6 +15,10 @@ readonly DEPLOY_FILE="deploy-api.sh"
 readonly ORIGIN_CONVERGE_FILE="converge-origin-runtime.sh"
 readonly UNIT_FILE="ec-portfolio-api-converge.service"
 readonly TLS_REFRESH_UNIT_FILE="ec-portfolio-origin-tls-refresh.service"
+readonly CREDENTIALS_FILE="refresh-api-credentials.sh"
+readonly CREDENTIALS_UNIT_FILE="ec-portfolio-api-credentials.service"
+readonly CREDENTIALS_TIMER_FILE="ec-portfolio-api-credentials.timer"
+readonly CREDENTIALS_TMPFILES_FILE="ec-portfolio-api-credentials.conf"
 
 work_directory=""
 
@@ -93,7 +97,7 @@ MOCK
 # Linux CI, make a mechanically retargeted copy. Static assertions below keep
 # the production root, platform, ownership and destination contracts covered.
 prepare_test_bundle() {
-    local sandbox="$1" bundle="$sandbox/bundle"
+    local sandbox="$1" bundle="$sandbox/bundle" name
 
     mkdir -p "$bundle"
     cp "$WRAPPER_SOURCE" "$bundle/$WRAPPER_FILE"
@@ -101,9 +105,13 @@ prepare_test_bundle() {
     cp "$ORIGIN_CONVERGE_SOURCE" "$bundle/$ORIGIN_CONVERGE_FILE"
     cp "$UNIT_SOURCE" "$bundle/$UNIT_FILE"
     cp "$TLS_REFRESH_UNIT_SOURCE" "$bundle/$TLS_REFRESH_UNIT_FILE"
+    for name in "$CREDENTIALS_FILE" "$CREDENTIALS_UNIT_FILE" "$CREDENTIALS_TIMER_FILE" "$CREDENTIALS_TMPFILES_FILE"; do
+        cp "$SCRIPT_DIRECTORY/$name" "$bundle/$name"
+    done
     sed \
         -e "s|readonly RUNTIME_DIRECTORY=\"/opt/ec-portfolio/runtime/demo\"|readonly RUNTIME_DIRECTORY=\"$sandbox/opt/ec-portfolio/runtime/demo\"|" \
         -e "s|readonly SYSTEMD_DIRECTORY=\"/etc/systemd/system\"|readonly SYSTEMD_DIRECTORY=\"$sandbox/etc/systemd/system\"|" \
+        -e "s|readonly TMPFILES_DIRECTORY=\"/etc/tmpfiles.d\"|readonly TMPFILES_DIRECTORY=\"$sandbox/etc/tmpfiles.d\"|" \
         -e "s|/etc/os-release|$sandbox/etc/os-release|g" \
         -e 's/^    (( EUID == 0 )) || fail "Root privileges are required\."$/    : # Root validation is covered by the static contract./' \
         -e 's/install -d -o root -g root/install -d/' \
@@ -157,8 +165,8 @@ fi
 # --- systemd unit static contract -------------------------------------------
 unit_contents="$(cat "$UNIT_SOURCE")"
 for required in \
-    'Wants=network-online.target' \
-    'After=network-online.target docker.service' \
+    'Wants=network-online.target ec-portfolio-api-credentials.service' \
+    'After=network-online.target docker.service ec-portfolio-api-credentials.service' \
     'Requires=docker.service' \
     'Type=oneshot' \
     'User=root' \
@@ -185,8 +193,9 @@ assert_absent "$unit_contents" 'StartLimit' \
 
 expected_unit="$(cat <<'UNIT'
 [Unit]
-Wants=network-online.target
-After=network-online.target docker.service
+# The credentials unit is ordered before and wanted, never required (#230).
+Wants=network-online.target ec-portfolio-api-credentials.service
+After=network-online.target docker.service ec-portfolio-api-credentials.service
 Requires=docker.service
 
 [Service]
@@ -223,6 +232,45 @@ actual_environment="$(grep '^Environment=' "$UNIT_SOURCE")"
 [[ "$actual_environment" == "$expected_environment" ]] ||
     fail "Only the boot unit may set the exact 36/5 readiness environment."
 
+# --- the credentials unit, timer and directory (#230) -----------------------
+expected_unit="$(cat <<'UNIT'
+[Unit]
+Description=Renew the credentials of the EC Portfolio Demo API (On-Demand host)
+Wants=network-online.target
+After=network-online.target
+Before=ec-portfolio-api-converge.service
+[Service]
+Type=oneshot
+User=root
+Group=root
+UMask=0077
+ExecStart=/opt/ec-portfolio/runtime/demo/refresh-api-credentials.sh
+TimeoutStartSec=45s
+PrivateTmp=true
+NoNewPrivileges=true
+UNIT
+)"
+# No Restart= and no [Install]: the timer starts it, and a unit that restarts
+# itself would hold the boot convergence back.
+[[ "$(grep -Ev '^(#|$)' "$SCRIPT_DIRECTORY/$CREDENTIALS_UNIT_FILE")" == "$expected_unit" ]] ||
+    fail "The credentials unit must match the reviewed contract exactly."
+expected_unit="$(cat <<'UNIT'
+[Unit]
+Description=Keep the credentials of the EC Portfolio Demo API valid (On-Demand host)
+[Timer]
+OnCalendar=minutely
+AccuracySec=5s
+Unit=ec-portfolio-api-credentials.service
+[Install]
+WantedBy=timers.target
+UNIT
+)"
+[[ "$(grep -Ev '^(#|$)' "$SCRIPT_DIRECTORY/$CREDENTIALS_TIMER_FILE")" == "$expected_unit" ]] ||
+    fail "The credentials timer must match the reviewed contract exactly."
+[[ "$(grep -Ev '^(#|$)' "$SCRIPT_DIRECTORY/$CREDENTIALS_TMPFILES_FILE")" == \
+    $'d /run/ec-portfolio 0755 root root -\nd /run/ec-portfolio/api-credentials 0750 root 10001 -' ]] ||
+    fail "The boot directories must be the reviewed ones."
+
 wrapper_contents="$(cat "$WRAPPER_SOURCE")"
 assert_contains "$wrapper_contents" 'readonly DEFAULT_CONVERGED_READINESS_ATTEMPTS=3' \
     "The wrapper readiness attempt default must remain 3."
@@ -246,7 +294,8 @@ assert_contains "$output" "Amazon Linux 2023 is required" \
 # --- a missing bundle artifact fails before installation --------------------
 # The origin convergence script matters most: a boot unit without it fails, and
 # od-readiness then refuses the host.
-for missing_file in "$WRAPPER_FILE" "$DEPLOY_FILE" "$ORIGIN_CONVERGE_FILE" "$UNIT_FILE" "$TLS_REFRESH_UNIT_FILE"; do
+for missing_file in "$WRAPPER_FILE" "$DEPLOY_FILE" "$ORIGIN_CONVERGE_FILE" "$UNIT_FILE" "$TLS_REFRESH_UNIT_FILE" \
+    "$CREDENTIALS_FILE" "$CREDENTIALS_UNIT_FILE" "$CREDENTIALS_TIMER_FILE" "$CREDENTIALS_TMPFILES_FILE"; do
     sandbox="$work_directory/missing-$missing_file"
     prepare_test_bundle "$sandbox"
     install_command_mocks "$sandbox"
@@ -274,18 +323,21 @@ run_installer "$sandbox" >/dev/null
 
 runtime_directory="$sandbox/opt/ec-portfolio/runtime/demo"
 systemd_directory="$sandbox/etc/systemd/system"
-for executable_file in "$WRAPPER_FILE" "$DEPLOY_FILE" "$ORIGIN_CONVERGE_FILE" "$INSTALLER_FILE"; do
+for executable_file in "$WRAPPER_FILE" "$DEPLOY_FILE" "$ORIGIN_CONVERGE_FILE" "$INSTALLER_FILE" "$CREDENTIALS_FILE"; do
     [[ -x "$runtime_directory/$executable_file" ]] ||
         fail "$executable_file must be installed and executable."
     cmp -s "$runtime_directory/$executable_file" "$sandbox/bundle/$executable_file" ||
         fail "$executable_file must be byte identical to the bundle source."
     assert_file_mode "$runtime_directory/$executable_file" 755
 done
-for unit_file in "$UNIT_FILE" "$TLS_REFRESH_UNIT_FILE"; do
+for unit_file in "$UNIT_FILE" "$TLS_REFRESH_UNIT_FILE" "$CREDENTIALS_UNIT_FILE" "$CREDENTIALS_TIMER_FILE"; do
     cmp -s "$systemd_directory/$unit_file" "$sandbox/bundle/$unit_file" ||
         fail "The installed $unit_file must be byte identical to the bundle source."
     assert_file_mode "$systemd_directory/$unit_file" 644
 done
+cmp -s "$sandbox/etc/tmpfiles.d/$CREDENTIALS_TMPFILES_FILE" "$sandbox/bundle/$CREDENTIALS_TMPFILES_FILE" ||
+    fail "The installed $CREDENTIALS_TMPFILES_FILE must be byte identical to the bundle source."
+assert_file_mode "$sandbox/etc/tmpfiles.d/$CREDENTIALS_TMPFILES_FILE" 644
 
 # An install that stops halfway must not leave the new boot unit without the
 # script it runs.
@@ -293,10 +345,17 @@ script_line="$(grep -n 'RUNTIME_DIRECTORY/$ORIGIN_CONVERGE_FILE' "$INSTALLER_SOU
 unit_line="$(grep -n 'SYSTEMD_DIRECTORY/$UNIT_FILE' "$INSTALLER_SOURCE" | cut -d: -f1)"
 [[ -n "$script_line" && -n "$unit_line" && "$script_line" -lt "$unit_line" ]] ||
     fail "The origin convergence script must be installed before the unit that runs it."
+# Nor without the directory the new API container mounts, or the unit it wants.
+for line in "TMPFILES_DIRECTORY/\$CREDENTIALS_TMPFILES_FILE" "RUNTIME_DIRECTORY/\$CREDENTIALS_FILE" \
+    "SYSTEMD_DIRECTORY/\$CREDENTIALS_UNIT_FILE" "SYSTEMD_DIRECTORY/\$CREDENTIALS_TIMER_FILE"; do
+    credentials_line="$(grep -nF "$line" "$INSTALLER_SOURCE" | cut -d: -f1)"
+    [[ -n "$credentials_line" && "$credentials_line" -lt "$unit_line" ]] ||
+        fail "$line must be installed before the boot unit."
+done
 
-expected_calls=$'daemon-reload\nenable ec-portfolio-api-converge.service\nis-enabled --quiet ec-portfolio-api-converge.service\ndaemon-reload\nenable ec-portfolio-api-converge.service\nis-enabled --quiet ec-portfolio-api-converge.service'
+expected_run=$'daemon-reload\nenable ec-portfolio-api-converge.service\nis-enabled --quiet ec-portfolio-api-converge.service\nenable ec-portfolio-api-credentials.timer\nis-enabled --quiet ec-portfolio-api-credentials.timer'
 actual_calls="$(cat "$sandbox/systemctl-calls.log")"
-[[ "$actual_calls" == "$expected_calls" ]] ||
-    fail "Each installer run must call daemon-reload, enable, then is-enabled in order."
+[[ "$actual_calls" == "$expected_run"$'\n'"$expected_run" ]] ||
+    fail "Each installer run must call daemon-reload, then enable and is-enabled for the unit and the timer."
 
 printf '[api-convergence-install-test] PASS\n'

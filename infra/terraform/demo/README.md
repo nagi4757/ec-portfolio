@@ -717,7 +717,7 @@ Applied since: it is part of the runtime in production since 2026-12-07 ([status
 | `aws_iam_role_policy.ecs_task_execution_ecr_pull` | `ecr-image-pull` | `ecr:GetAuthorizationToken` on `*`; the three pull actions on `ec-portfolio-demo-api` only |
 | `aws_iam_role_policy.ecs_task_execution_runtime_secrets` | `runtime-secrets-read` | `ssm:GetParameters` on the DB password and the JWT secret only; no `kms:Decrypt` (`alias/aws/ssm`) |
 | `aws_iam_role_policy.ecs_task_execution_logs` | `api-task-logs-write` | `logs:CreateLogStream`, `logs:PutLogEvents` on the log group's streams only |
-| `aws_ecs_task_definition.api` | family `ec-portfolio-demo-api` | `host` network, `EC2`, execution role only (no task role) |
+| `aws_ecs_task_definition.api` | family `ec-portfolio-demo-api` | `host` network, `EC2`, execution role only; the API's own task role is in [api_storage.tf](#carts-and-receipts-on-aws-230-229-code-only), not applied |
 | `aws_ecs_service.api` | `ec-portfolio-demo-api` in `ec-portfolio-demo` | `DAEMON`, launch type `EC2`, no desired count, no capacity provider strategy, no load balancer, no service connect, execute command off, AZ rebalancing off, no wait for steady state |
 
 The names are the ones the Access IaC grants on (Phase 6C-4 ECS application permissions in `infra/terraform/access/README.md`); a different name fails with an AccessDenied. The three inline policies are the reviewed task execution role document (canonical `77dcb0cccd66dd1b32d4c59bd4a8ebbc1752c957f7b7f90c758aa2bcb9da3374`).
@@ -865,7 +865,7 @@ The names are fixed by the Access IaC ("Phase 6C-5c measurement stack permission
 | `aws_autoscaling_lifecycle_hook.ecs_spot_measurement_launching[0]` | `ec-portfolio-demo-ecs-spot-measure-launching` | LAUNCHING, ABANDON, 3600 s (the production contract) |
 | `aws_autoscaling_schedule.ecs_spot_measurement_backstop[0]` | `ec-portfolio-demo-ecs-spot-measure-backstop` | `30 0-11,16-23 * * *` Asia/Tokyo to 0/0/1 (see cost control) |
 
-The task definition is derived from `local.ecs_api_container_definitions`, the container list `aws_ecs_task_definition.api` encodes, so the measurement runs the production API and Valkey. Only two things change on them: every container logs to the measurement group under a `measure-` prefix, and the API's `JAVA_TOOL_OPTIONS` gains ` -Xlog:gc,gc+init:stdout:uptime,level,tags`. Two non-essential helpers join them, both on the pinned Valkey image as `65534:65534`, read-only, no capability, no new privileges, no port, 16 MiB reserved and 32 MiB hard:
+The task definition is derived from `local.ecs_api_container_definitions`, the container list `aws_ecs_task_definition.api` encodes, so the measurement runs the production API image and Valkey. Only three things change on them: every container logs to the measurement group under a `measure-` prefix, the API's `JAVA_TOOL_OPTIONS` gains ` -Xlog:gc,gc+init:stdout:uptime,level,tags`, and the API never gets the settings of two features. PAY.JP (settings and secrets of stage `on`): it stays on the mock provider, because its execution role cannot read the two secrets, and with PAY.JP it would run the reconciliation jobs on the production database. [Carts and receipts](#carts-and-receipts-on-aws-230-229-code-only): the task has no role to call AWS with, so it keeps the carts in Valkey and offers no receipts. So a measurement does not include the memory of the PAY.JP client and jobs or of the DynamoDB and S3 clients (not measured). Two non-essential helpers join them, both on the pinned Valkey image as `65534:65534`, read-only, no capability, no new privileges, no port, 16 MiB reserved and 32 MiB hard:
 
 - `memory-probe`: `ecs-memory-probe.sh` (Phase 6C-5c S0);
 - `load-driver`: `ecs-measurement-load.sh`, started after the API container starts (runtime README).
@@ -1034,6 +1034,8 @@ No state machine is started by hand and no rehearsal runs after this apply. The 
   - #213 (the database's patch version) adds 11 mutants (1 check, 10 scope) and records them in the same change: 1048 records, the 1037 above unchanged and none missing. The local run that recorded them killed all 1048: the 1037 by their recorded killer alone, the 11 new ones by the whole suite.
   - P3-c8 (#205, #213, #214, #220, #222) adds 76 mutants (20 checks, 56 scope) and records them in the same change: 1124 records, the 1048 above unchanged and none missing.
   - The backend release modes add 76 mutants (56 checks, 20 scope) and record them in the same change: 1200 records, the 1124 above unchanged and none missing.
+  - The rule for a role's copy of its policies adds 17 mutants (6 checks, 11 scope) and records them in the same change: 1217 records, the 1200 above unchanged and none missing.
+  - `api-storage`, `api-storage-settle` and `api-switch` (#230, #229) add 63 mutants (39 checks, 24 scope) and record them in the same change: 1440 records, none missing. The local run killed all 1440.
   - `scripts/cold-standby-plan-gate.scope.sh` skips the mutants for a change whose every path is known not to be read by the gate or its suite. The Demo files it skips are listed one by one, so a new Demo file is unknown. Gate paths, unknown paths, schedules and manual runs run all of them. `scope.test.sh` checks the scope's gate list against what the exporter, the gate and the suite read (`scope.references.py`).
 
 ### Open points
@@ -3110,6 +3112,82 @@ needs a mode of its own: the versions have moved on.
 Not confirmed: the plan's shape is from an offline plan of provider 6.62.0 with MOCK values for the object and the parameter, and from the real bundle plan of
 2026-12-21 for the others.
 
+## Carts and receipts on AWS (#230, #229, code only)
+
+**Not applied.** The API can keep the carts in DynamoDB and the order receipts in S3; both are off by default. This change creates what it calls
+there and puts the settings into the task template. Applying it changes nothing for a member: the carts stay in Valkey and no receipt is offered. Each
+feature is turned on later, by its own plan and its own release. It comes after the adoption of the [`api-release` workflow](#backend-release-the-api-release-workflow).
+
+### The change
+
+- `aws_dynamodb_table.cart`: `userId` and `productId`, on demand, TTL on `expiresAt`, deletion protection. No stream, no backup.
+- `aws_s3_bucket.receipts`: private, HTTPS only, SSE-S3, no versioning, `receipts/` deleted after 7 days. The PDFs can be made again.
+- `aws_iam_role.api_task`: the one role of the API, taken by the Spot task and by the On-Demand host. `dynamodb:Query`, `PutItem` and `DeleteItem`
+  on the table; `s3:GetObject` and `PutObject` below `receipts/`; `s3:ListBucket` on the bucket, without which S3 answers 403 for a receipt that does
+  not exist yet. No `UpdateItem`, no `Scan`, no wildcard.
+- The task template gets seven variables and the role. A release brings them to the service. The measurement task gets neither, and no plan of these changes it.
+- `api-release` may pass that role to ECS beside the execution role. Without it every release of the changed template would be refused.
+- The On-Demand host may read the API service and its task definition (`ecs:DescribeServices` on that service, `ecs:DescribeTaskDefinition`). It takes the cart, receipt
+  and payment settings from the revision the service runs, so a failover never moves the carts: not between an apply and its release, and not after a release that was taken back.
+- The template waits for the table, the bucket policy, the role's policy and the grant of the host, so a release never takes settings that do not work yet.
+
+| Host | How the API gets the role |
+| --- | --- |
+| Spot | ECS task role |
+| On-Demand | `ec-portfolio-api-credentials.timer` assumes it as root and writes one-hour credentials to a file the container reads ([runtime README](../../runtime/demo/README.md)) |
+
+The IMDS guard, the hop limit and the host's roles stay as they are, and there is no static key.
+
+### Plan delta
+
+`Plan: 10 to add, 2 to change, 1 to destroy.`: the 9 new resources, the task template replaced, and `aws_iam_role_policy.ec2_deployment_state` and
+`aws_iam_role_policy.runtime_api_release` updated. The service and what runs do not change. A switch later is 1 / 0 / 1: the template.
+
+### Order
+
+1. An API image that has both features is released and settled, and #187 is applied.
+2. The [Access change](../access/README.md#standby-bundle-and-api-storage-permissions), merged and made before this change.
+3. `api-storage`: plan, gate, apply. The refresh-only plan of `api-storage-settle` follows at once: an apply does not store the copies that the
+   three roles and the bucket keep of their policies and settings, and every other mode would refuse them as drift. **Before any release**: the settle takes no moved revision.
+4. A settings release: the template on the service, both features off.
+5. The host files are installed, in the same maintenance as those of #187. `deploy-api-from-ssm.sh` needs the two reads of step 3, so not before it.
+   Then one start of the host shows that the credentials work.
+6. `api-switch` for one feature, then its settings release, on a weekday between 08:05 and 21:30. The members' carts move with the release, not with the apply, and the standby
+   follows the service. Not before step 5: the scripts it replaces know neither feature and would serve Valkey after a failover.
+7. Turning `cart-store` on or back leaves the carts where they were: a member starts with the cart the other store has, mostly an empty one.
+
+### Plan gate (`api-storage`, `api-storage-settle`, `api-switch`)
+
+```bash
+scripts/cold-standby-plan-gate.sh api-storage "$PRIVATE_DIR/api-storage.tfplan" "$PRIVATE_DIR/api-storage.plan.json" <sha256 of the 12-digit account id> <desired image SHA>@<its version>
+scripts/cold-standby-plan-gate.sh api-storage-settle "$PRIVATE_DIR/settle.tfplan" "$PRIVATE_DIR/settle.plan.json" <sha256 of the 12-digit account id> <desired image SHA>@<its version>
+scripts/cold-standby-plan-gate.sh api-switch "$PRIVATE_DIR/switch.tfplan" "$PRIVATE_DIR/switch.plan.json" <sha256 of the 12-digit account id> <desired image SHA>@<its version> cart-store=dynamodb
+```
+
+- `api-storage` holds every value of the 9 creates to the reviewed ones, the policies as documents, and what is left to the apply to the source it comes
+  from. The two grants gain exactly the reviewed statements and the service stays as it is. It takes the drift a PAY.JP step leaves in the two roles.
+- `api-storage-settle` takes only a refresh-only plan, and in it only those copies, each equal to the policy or setting it is a copy of.
+- `api-switch` takes the drift a PAY.JP step leaves in the two roles as well. It takes the feature and the new value from the command line, `cart-store=valkey|dynamodb` or `receipt-storage=none|s3`, and refuses a plan
+  that changes the other feature, another value or the image.
+- All three take `--runtime-posture`, and judge the state after the adoption only.
+  `measurement-plan-gate.sh` still refuses any task role.
+
+### Tests
+
+- `scripts/cold-standby-plan-test.py` (493 tests): `ApiStorageTests`, `ApiStorageSettleTests`, `ApiSwitchTests` and `ApiStorageEntryTests`, on
+  creates as the provider plans them (`fixtures/terraform116-provider662-api-storage.json`).
+- `refresh-api-credentials.test.sh` and the tests of the deployment scripts, with stubs.
+- `../access/scripts/standby-storage-policy.test.sh`: the Access statements against the names of this root.
+
+Not confirmed: anything on AWS or on a real host, among it the role on the On-Demand host and the time a renewal takes.
+
+### Rollback
+
+- A feature: `api-switch` with the old value, then its settings release. Members see the other store's cart again. A release that fails goes back by itself, and the template
+  stays ahead: put it back with the opposite switch. Until then `api-release` refuses every new image (`SETTINGS_PENDING`).
+- The host files: the previous ones go back, as for #187, and the timer is disabled ([runtime README](../../runtime/demo/README.md)).
+- The resources stay. The table has deletion protection, and the Apply role may delete none of them.
+
 ## Operator recovery of a failover stopped by the promotion limit (#206)
 
 A prepare whose promote-od child is refused by the limit of two promotions in 30 minutes does not complete. The mode stays
@@ -3173,7 +3251,7 @@ healthy.
 
 - **Template.** `aws_ecs_task_definition.api_template`, family `ec-portfolio-demo-api-template`: every setting of the API task, with `set-by-api-release` as the tag of the API image. The tag does not exist in the repository, so a task started from the template by mistake fails at the pull and runs nothing. A family of its own keeps a changed template from becoming the latest revision of `ec-portfolio-demo-api`.
 - **The revision that runs.** Family `ec-portfolio-demo-api`, as today. A `removed` block with `destroy = false` takes the current revision out of the state without deregistering it.
-- **A setting changed in Terraform** changes the template alone. It reaches the service with a release of the image that already runs (`Run workflow`, `settings`), and only with that one: see `SETTINGS_PENDING` below.
+- **A setting changed in Terraform** changes the template alone. It reaches the service with a release of the image that already runs (`Run workflow`, `settings`), and only with that one: see `SETTINGS_PENDING` below. The On-Demand standby follows the service, not the template, for the payment, cart and receipt settings.
 - **Measurement.** `aws_ecs_task_definition.measurement[0]` has a pin of its own, `measurement_api_image_sha`. It changes in the pull request that enables a measurement, to the image in service, and `measurement-plan-gate.sh` compares it with `desired-image-sha`. A release therefore never touches the measurement stack.
 
 ### One release
@@ -3233,7 +3311,7 @@ After the adoption every other mode reads the state without that revision. The m
 - `desired-image-sha`: from one SHA to another with the version up. The refreshed value and version are exactly the ones read back right before the plan (the mode's last argument);
 - `last-known-good-image-sha`: from one SHA to another with the version up. It moves when the On-Demand standby next boots.
 
-Of both parameters nothing but the value and the version may differ, as in the real plan of 2026-12-08, the one saved plan in which both values had moved. The marker `pending-migration-image-sha` is not taken: a drift of it is refused. Before the adoption nothing of this applies. The `api-*` and `api-code-*` modes below refuse this source, which has no pin; a later change removes them. The PAY.JP gate (`payjp-plan-gate.py`) still judges a new revision of `aws_ecs_task_definition.api` and refuses the adopted state: it changes before the first PAY.JP apply.
+Of both parameters nothing but the value and the version may differ, as in the real plan of 2026-12-08, the one saved plan in which both values had moved. The marker `pending-migration-image-sha` is not taken: a drift of it is refused. Before the adoption nothing of this applies. The `api-*` and `api-code-*` modes below refuse this source, which has no pin; a later change removes them. The PAY.JP gate (`payjp-plan-gate.py`) judges the template and refuses a state from before the adoption.
 
 ### Adoption
 
@@ -3289,7 +3367,7 @@ scripts/cold-standby-plan-gate.sh verify        <saved.tfplan> <saved_plan_sha25
 
 Each read-back is the value and version read from Parameter Store right before the plan, and the release SHA is always the one line of `ecs_application.tf` in the committed source the plan was made from, never an argument. `--runtime-posture` is accepted as in every mode.
 
-- `api-release`: exactly the two replacements and two updates above, on the state the earlier applies left (every definition and document the reviewed source, the P3-c schedules on), from the SHA `desired-image-sha` and `last-known-good-image-sha` both hold (the running image) to the pinned SHA, in the same repository; every other attribute and container as refreshed. Beyond the allow-list, exactly one drift: the marker `none` → the pinned SHA (value and version only). `desired-image-sha` may drift only as the same SHA written again. The allow-list holds a higher patch of the database (#213): when the database is upgraded before a release, that release's plan shows it and its apply stores it.
+- `api-release`: exactly the two replacements and two updates above, on the state the earlier applies left (every definition and document the reviewed source, the P3-c schedules on), from the SHA `desired-image-sha` and `last-known-good-image-sha` both hold (the running image) to the pinned SHA, in the same repository; every other attribute and container as refreshed. Beyond the allow-list, exactly one drift: the marker `none` → the pinned SHA (value and version only). `desired-image-sha` may drift only as the same SHA written again, and the two roles PAY.JP extends only as [a PAY.JP step left them](#plan-gate-a-roles-copy-of-its-policies-previous_inline_policies). The allow-list holds a higher patch of the database (#213): when the database is upgraded before a release, that release's plan shows it and its apply stores it.
 - `api-converged`: every resource and output no-op, both task definitions hold the pinned image and the services run them, and no drift beyond the allow-list. After a release, `desired-image-sha` and `last-known-good-image-sha` are still the previous SHA and the marker is the pin; after a rollback, both are the pin and the marker is the abandoned release. A plan passes as at most one of the two (`direction` in the result).
 - `api-rollback`: the same two replacements and updates, from the SHA the marker holds back to the pin, which `desired-image-sha` and `last-known-good-image-sha` already hold. The marker stays as it is: the database keeps the release's migrations.
 - `api-settle`: a refresh-only plan. Terraform writes no `resource_changes` and no planned resource for one, and a normal plan, even with no change, has both: the mode refuses a plan with either. `desired-image-sha` and `last-known-good-image-sha` both name the release, the marker is `none` (an open marker is refused, not settled), both task definitions hold the release image and the services run them, every output is unchanged, and the drift beyond the allow-list is exactly three transitions with the version up: `desired-image-sha` and `last-known-good-image-sha` from the previous SHA to the release, the marker from the release to `none`. The runner also requires `This is a refresh-only plan` in the plan output.
@@ -3436,7 +3514,10 @@ modes are unchanged:
   `cognito_user_pool_id` and `cognito_app_client_ids` from the pool and the
   clients;
 - no drift beyond the allow-list, but the `version` of the desired image
-  parameter, with the rule and the read-back argument of `p3c1`.
+  parameter, with the rule and the read-back argument of `p3c1`; and, after a PAY.JP
+  step, the copies `aws_iam_role.ec2` and `aws_iam_role.ecs_task_execution`
+  keep of their policies, only as that step left them
+  (["a role's copy of its policies"](#plan-gate-a-roles-copy-of-its-policies-previous_inline_policies)).
 
 **The source.** `prevent_destroy` and the precondition are not in the plan
 JSON. The mode runs the checks of `scripts/cognito.test.py` on the source of
@@ -3527,22 +3608,22 @@ Tests: `DatabasePatchTests` in `scripts/cold-standby-plan-test.py` (6 tests), wi
 - the copy was before the same but for the policies of one entry, each with exactly the document named there (`null` for a policy that apply created, which the copy did not have);
 - nothing else of the role drifts, and the configuration does not set `inline_policy`.
 
-The PAY.JP steps themselves are not judged here but by `scripts/payjp-plan-gate.py`. Of the modes of this gate, the five that can be the first plan of another change after a step pass it, by themselves and with no argument: `api-release`, `cognito`, `spot-alerts`, `origin-bundle` and `origin-bundle-rollback` (`role_policy_copies`). Every other mode still refuses such a drift, the converged, rollback and settle modes of a release included: the release's apply stored the copies, so a copy that moves after it was moved by someone else.
+`scripts/payjp-plan-gate.py` passes it for the PAY.JP steps. Of the modes of this gate, the seven that can be the first plan of another change after a step pass it, by themselves and with no argument: `api-release`, `cognito`, `spot-alerts`, `origin-bundle`, `origin-bundle-rollback`, `api-storage` and `api-switch` (`role_policy_copies`). Every other mode still refuses such a drift, the converged, rollback and settle modes of a release included: the release's apply stored the copies, so a copy that moves after it was moved by someone else.
 
-The five modes take the drift for `aws_iam_role.ec2` and `aws_iam_role.ecs_task_execution` alone, and only if, beside the conditions above:
+The eight modes take the drift for `aws_iam_role.ec2` and `aws_iam_role.ecs_task_execution` alone, and only if, beside the conditions above:
 
-- the role's policies in the state are exactly the reviewed ones by address and name (`PAYJP_ROLES`, seven and three), but one the plan itself creates (`origin-bundle` creates the seventh);
-- the plan leaves each of them as it is, nothing unknown: their content is what the reviewed source, the commit the plan was made from, renders to;
-- the PAY.JP parameters in the state are exactly the ones of one stage, and one step from a stage next to it explains every role that moved. The documents of that stage are built from the stored ones with its PAY.JP ARNs;
-- or `aws_iam_role.ec2` moved alone and its copy differs by `origin-runtime-bundle-read` only, missing before and there now: what the [`origin-bundle` apply](#on-demand-origin-bundle-187-code-only) leaves.
+- the role's policies in the state are exactly the reviewed ones by address and name (`PAYJP_ROLES`, seven and three; `payjp-plan-gate.test.py` compares the list with the `.tf` files), but one the plan itself creates (`origin-bundle` creates the seventh);
+- the plan leaves each of them as it is, nothing unknown: their content is what the reviewed source, the commit the plan was made from, renders to (`api-storage` updates one of the host's and judges that update itself);
+- the PAY.JP parameters in the state are exactly the ones of one stage, and one step from a stage next to it explains every role that moved. The documents of that stage are built from the stored ones with its PAY.JP ARNs, as `payjp-plan-gate.py` does with the same functions;
+- or `aws_iam_role.ec2` moved alone and its copy differs by `origin-runtime-bundle-read` only, missing before and there now: what the [`origin-bundle` apply](#on-demand-origin-bundle-187-code-only) leaves. `payjp-plan-gate.py` takes it too.
 
 The [`release-workflow` apply](#plan-gate-release-workflow) leaves the same drift in three other roles, each for the policy it created: `aws_iam_role.runtime_api_release`, `aws_iam_role.github_api_publish` and `aws_iam_role.github_backend_deploy` (`RELEASE_ROLES`, `RELEASE_ROLE_CREATED`, compared with the `.tf` files). The same modes take it, under the same first two conditions: the policies are the reviewed ones, the plan leaves them as they are, and the copy differed only by lacking the created policy. The result lists them as `release_roles`.
 
 The result then names the stage and the roles (`role_policy_copies`); a plan without the drift is judged, and reported, as before. The apply stores the copies, so only the first plan after a step shows them. A release whose apply stopped before it stored them is a STOP with its own recovery plan, not a reason to widen the other modes.
 
-**Not seen in a real plan yet**: the convergence plan right after the `parameters` step is the first one with this drift. Its shape is compared with the rule before a plan of one of the six modes relies on it.
+**Not seen in a real plan yet**: the convergence plan right after the `parameters` step is the first one with this drift. Its shape is compared with the rule before a plan of one of the eight modes relies on it.
 
-Tests: `RolePoliciesTests` and `RolePolicyCopyTests` in `scripts/cold-standby-plan-test.py` (404 tests, 391 before). The 18 mutants added with the first two modes are the checks and each condition above.
+Tests: `RolePoliciesTests` and `RolePolicyCopyTests` in `scripts/cold-standby-plan-test.py` (404 tests when it was added), and `SourceTests` in `scripts/payjp-plan-gate.test.py` for the list of the two roles' policies. The 18 mutants added with the first two modes are the checks and each condition above.
 
 ## PAY.JP test mode (`payjp_demo_stage`, code only)
 
@@ -3556,8 +3637,12 @@ take only `sk_test_` and `pk_test_` keys, the API refuses anything but mode
 | Stage | What exists |
 | --- | --- |
 | `off` (default) | Nothing PAY.JP. Every list, map and header it would extend is today's. |
-| `parameters` | The SecureString parameters `/ec-portfolio/demo/payjp/secret-key` and `/ec-portfolio/demo/payjp/webhook-token` (`alias/aws/ssm`, values write-only), the ECS execution role's read of exactly those two ARNs, and `X-Payjp-Webhook-Token` in the API origin request policy. The API is unchanged. |
-| `on` | Also the API settings on both serving paths. The Spot task gets `APP_PAYMENT_PROVIDER=payjp`, mode `test`, `APP_PAYMENT_PAYJP_DEMOTESTENABLED=true`, the public key and the new-checkout switch as environment, and the two secrets as parameter references. The On-Demand standby gets the same through the runtime parameters `payment-provider`, `payjp-public-key` and `payjp-new-checkouts-enabled`, and its host role reads those three and the two secrets. |
+| `parameters` | The SecureString parameters `/ec-portfolio/demo/payjp/secret-key` and `/ec-portfolio/demo/payjp/webhook-token` (`alias/aws/ssm`, values write-only), the read of exactly those two ARNs for the ECS execution role and for the On-Demand host's role, and `X-Payjp-Webhook-Token` in the API origin request policy. The task template is unchanged. |
+| `on` | Also the API settings, in the task template alone: `APP_PAYMENT_PROVIDER=payjp`, mode `test`, `APP_PAYMENT_PAYJP_DEMOTESTENABLED=true`, the public key and the new-checkout switch as environment, and the two secrets as parameter references. The measurement task and service do not change: they stay on the mock provider at every stage (`ecs_measurement.tf`). |
+
+**An apply changes what is configured, a settings release what serves.** After an apply that changes the template, `api-release` puts it on the service, and the On-Demand
+standby takes the payment settings from the revision the service runs (`deploy-api-from-ssm.sh`). So both hosts are on the same payment provider at every moment, a failover
+between the apply and its release and a release that was taken back included.
 
 The secret values are ephemeral variables (`payjp_secret_key`,
 `payjp_webhook_token`), written through `value_wo` and raised by their
@@ -3570,75 +3655,164 @@ returns against the built one.
 
 ### Steps, each approved and applied on its own
 
-1. Access (#216): the Apply role's grants for the five parameter names, as a
+1. Access (#216): the Apply role's grants for the two parameter names, as a
    new version of its existing customer managed policy
    `ECPortfolioTerraformApplyPhase5F2a`, written by an administrator. The
    inline policy has no room, and a new policy would take the last of the 20
-   the "Managed policies per role" quota allows. Create, read, update and tag
-   on all five; delete only on `payjp-public-key` and
-   `payjp-new-checkouts-enabled` (see "Drain and back"). Then the Plan role's
-   tag read of the same names.
-2. Install the reviewed `deploy-api-from-ssm.sh` and `deploy-api.sh` on the
-   On-Demand standby (no CI job delivers them), so a failover after step 5
-   serves the same setting.
-3. `payjp_demo_stage=parameters`. `payjp-plan-gate.py` must PASS with
-   `add 2 / change 2 / destroy 0`.
-4. PAY.JP dashboard (test mode): the webhook URL
-   `https://api.yoonec.dev/api/webhooks/payjp`; its token goes into step 3's
-   variable (raise `payjp_webhook_token_version` when it changes).
-5. `payjp_demo_stage=on` with `payjp_public_key`. The gate must PASS with
-   `add 4 / change 3 / destroy 1`: the three runtime parameters, a new task
-   definition revision (the old one deregistered), the service update, and the
-   two host role policies. The standby takes the setting only with a new API
-   container: a restart, or a boot with the same image, keeps the old one
-   (#196, fixed before this step).
+   the "Managed policies per role" quota allows. Create, read, update and tag;
+   no delete. Then the Plan role's tag read of the same names. Document and
+   steps: "PAY.JP parameter permissions" in `infra/terraform/access/README.md`.
+2. `payjp_demo_stage=parameters`, with both secrets. The webhook token is one
+   per PAY.JP account, shown in the account settings, not something a webhook
+   URL brings: it is stored in the protected local source before this step.
+   `payjp-plan-gate.py` must PASS with `add 2 / change 3 / destroy 0`. No
+   release follows: the template did not change.
+3. Install the reviewed `deploy-api-from-ssm.sh` and `deploy-api.sh` on the
+   On-Demand standby (no CI job delivers them), **after the apply of
+   [`api-storage`](#carts-and-receipts-on-aws-230-229-code-only)**, which brings
+   the host's two ECS reads they need, **and before step 5**: the scripts they
+   replace know nothing of PAY.JP and would serve the mock after a failover.
+   Then check one convergence: it logs the revision it took the settings from
+   and `The Demo uses the mock payment provider.`, and succeeds.
+4. PAY.JP dashboard: the webhook URL
+   `https://api.yoonec.dev/api/webhooks/payjp`, for test mode. No value changes
+   here. The API still runs the mock, so a test event is answered with 404.
+5. On one weekday between 08:05 and 21:30. Between the two steps `api-release` refuses a new image (`SETTINGS_PENDING`):
+   1. `payjp_demo_stage=on` with `payjp_public_key`. The gate must PASS with
+      `add 1 / change 0 / destroy 1`: the task template replaced, and nothing
+      else. The API still runs the mock.
+   2. A settings release. The API is away for one to two minutes. Go on only
+      after `RELEASED`; after `ROLLED_BACK` both hosts are on the mock, and no new
+      image is released until the template goes back (`on -> parameters`) or the
+      same settings are released after all.
 6. The store build: a reviewed PR that sets the two literals of the "Build
    Store for production" step in `ci.yml` (`VITE_PAYJP_DEMO_TEST_ENABLED:
    'true'` and the `pk_test_` public key) and the expectation in
-   `apps/store-web/.../payjp/contract.test.ts`. Its push starts the store
-   release, then the frontend deploy with its `demo-frontend` approval
-   (`ci.yml` is a backend release path too, so a Publish wait with no API
-   change comes with it). The store's build guard still refuses a secret or
-   live key. Between step 5 and this deploy, the API refuses the store's mock
+   `apps/store-web/.../payjp/contract.test.ts`. Its push starts the frontend
+   deploy with its `demo-frontend` approval, and no API release: nothing in the
+   API image changes. The store's build guard still refuses a secret or
+   live key. Between the release of step 5 and this deploy, the API refuses the store's mock
    payment methods with 400 `VALIDATION_FAILED` before anything is reserved
    (#195): keep the gap short.
 
 ### Drain and back
 
 - **Drain**: `payjp_new_checkouts_enabled=false` at stage `on`. Gate:
-  `add 1 / change 2 / destroy 1` (a new revision, the standby's switch, the
-  service). New checkouts get 503 `NEW_PAYMENTS_SUSPENDED`; open orders keep
-  every other path. Undoing it is the same step with `true`.
+  `add 1 / change 0 / destroy 1` (the template), then a settings release. From
+  the release on, new checkouts get 503 `NEW_PAYMENTS_SUSPENDED`; open orders
+  keep every other path. Undoing it is the same step with `true`, and its
+  release.
 - **Back to the mock**, after the drain is complete (design, section 6): set
   the two `ci.yml` literals back to `'false'` and `''` and deploy the store
   first (the drained API answers its mock methods with 503
   `NEW_PAYMENTS_SUSPENDED`, as before), remove the
   dashboard webhook URL, then `on -> parameters` (gate:
-  `add 1 / change 3 / destroy 4`), then `parameters -> off` (gate:
-  `add 0 / change 2 / destroy 2`). The gate refuses `off -> on` and
-  `on -> off` in one plan.
-- **Who may delete**: the Apply role may delete only the standby's public key
-  and new-checkout switch (#216).
-  - `on -> parameters` ends the fallback to the mock and is within that grant
-    once `payment-provider` stays at stage `parameters` as an explicit `mock`
-    (#217). Until then this step also deletes `payment-provider` and would
-    stop with AccessDenied, so #217 comes before stage `on`.
-  - `parameters -> off` deletes the two secrets, which the Apply role may not
-    do. It is an administrator's separate operation, approved on its own.
+  `add 1 / change 0 / destroy 1`) and its settings release, then
+  `parameters -> off` (gate: `add 0 / change 3 / destroy 2`). The gate refuses
+  `off -> on` and `on -> off` in one plan, and any step while the one before it
+  is not released.
+- **What stays until the release**: `on -> parameters` changes the template
+  alone. The secrets and both roles' reads of them stay, because the service,
+  and a standby that takes over, run PAY.JP until the release.
+- **Who may delete**: the Apply role may delete no PAY.JP parameter (#216).
+  `parameters -> off` deletes the two secrets. It is an administrator's separate
+  operation, approved on its own.
+
+### A new secret key or webhook token
+
+For a leaked key, or a value that was stored wrong. The stage and every other
+setting stay as they are.
+
+1. The new value.
+   - Secret key: reissue it in the PAY.JP dashboard. PAY.JP offers to stop the
+     old key at once or 12 hours later, and neither can be undone
+     ([help](https://help.pay.jp/ja/articles/3438149)). At once if it leaked.
+   - Webhook token: PAY.JP documents no way to reissue it.
+2. Replace the value in the protected local source and raise its version by
+   exactly 1: `payjp_secret_key_version` or `payjp_webhook_token_version`.
+   Terraform cannot see a changed value: without the raised version the plan
+   shows no change and nothing is delivered. Every later plan of this root
+   passes the raised version; with the old number it would write the value
+   again, and the gate refuses that.
+3. The saved plan. The gate must PASS with `add 0 / change 1 / destroy 0`
+   (`change 2` for both), and `new_secrets` names the parameters. It accepts
+   nothing else in the same plan: no stage step, no drain, no other setting.
+4. Apply, convergence `No changes`, then what the table below says for the
+   stage. A settings release does not help here: with the image and the template
+   unchanged it answers `ALREADY_LIVE` and restarts nothing. Leave `TF_LOG` unset: a debug log can hold the request.
+
+The apply changes the stored value only. A container keeps the values it
+started with:
+
+| Stage | Spot task (ECS) | On-Demand standby |
+| --- | --- | --- |
+| `parameters` | Reads neither secret: the API runs the mock. No restart. It takes the new value when stage `on` replaces the task. | Reads neither secret while its provider is `mock`. No restart. It takes the new value at its first convergence at stage `on`, which replaces the container. |
+| `on` | ECS reads the secrets when a task starts, and a new value makes no new task definition revision. The running task keeps the old value until it is replaced: by the next `day-open`, or by the restart below. | A stop and start of the host keep the container, and the convergence at boot compares the image and the non-secret settings only, so **it keeps the old value**, also after a failover, until its container is replaced: by the next image or setting change, or by the restart below. |
+
+At stage `on`, make the change after `day-close` (22:00): no API runs, the next
+`day-open` (07:15 on weekdays) starts a new Spot task by itself, and that is
+within the 12 hours. What is left is the standby. Each restart is a separate
+approval, the standby first:
+
+- **Standby.** On the host, while it does not serve the origin. Starting the
+  stopped host for it is part of that approval:
+
+  ```shell
+  sudo docker rm -f ec-portfolio-demo-api
+  sudo systemctl start ec-portfolio-api-converge.service
+  ```
+
+  With no container the convergence deploys the current image again and reads
+  both secrets. If it fails there is no old container to go back to; the
+  standby stays not ready, and od-readiness refuses it. Until this is done, a
+  failover serves the old value.
+- **Spot task by day**, only if the key cannot wait for the night, and after
+  the standby: a new deployment of the same revision.
+
+  ```shell
+  aws ecs update-service --cluster ec-portfolio-demo --service ec-portfolio-demo-api \
+    --force-new-deployment --profile ec-portfolio-apply
+  ```
+
+  It is not a Terraform change; the next plan must still say `No changes`. The
+  service is a DAEMON on a fixed host port, so the old task stops before the new
+  one starts: the API is down until the new task is ready. The stopped task is
+  also a signal for `origin-guard` and `od-standby`, which may bring up the
+  standby. This has not been tried on the Demo.
+
+What a container with an old value does: once PAY.JP stops the old key, its
+calls to PAY.JP are refused, so no payment, refund or lookup works on that
+host; with an old webhook token every delivery gets 401, and reconciliation
+settles the payments later. Open orders are settled by the lookups once the new
+value serves.
 
 ### Checks
 
 - `scripts/payjp-plan-gate.py`: every saved plan of a step, before its apply.
+  Its second argument is the revision the API service runs, as
+  `aws ecs describe-task-definition` prints it: the template of the state must be
+  what runs, before or after this very step, so an unreleased step is a refusal.
   It judges the step from the prior state and `payjp_demo_stage`: the
   parameters created, kept or deleted with their reviewed name, type and key,
-  the secrets write-only, the three policy statements extended by exactly the
+  the secrets write-only, the two policy statements extended by exactly the
   stage's ARNs, only the webhook header in the origin request policy, the task
-  definition replaced only for the `APP_PAYMENT_` environment and the two
-  secrets, nothing else changed, moved or imported, no drift beyond the ones
-  below, and no secret key anywhere in the plan.
-  `scripts/payjp-plan-gate.test.py --mutation`: 35 tests, and each of the 68
-  `check()` calls and the two shared drift rules disabled in turn fails them.
-- Drift: the two runtime-owned capacities (#161), and what the runtime, the
+  template replaced only for the `APP_PAYMENT_` environment and the two
+  secrets, the template waiting for both roles' grants, the service untouched,
+  nothing else changed, moved or imported, no drift beyond the ones below, and no
+  secret key anywhere in the plan. At the same stage it also accepts a new
+  value of the two secrets, alone and with the version up by exactly 1. A
+  refusal names the parameter, never a value.
+  Null in a planned replacement counts as the stored `""` only for the five
+  settings of `API_TASK_EMPTY_TO_NULL` in the cold standby gate.
+  The empty lists AWS adds to a stored container (`API_AWS_DEFAULTS`) may be
+  missing from the planned one, as in the real plan of 2026-12-07.
+  `scripts/payjp-plan-gate.test.py --mutation`: 55 tests, and 85 mutants (each
+  `check()` call disabled, and single conditions of its rules), all of which the
+  tests must catch.
+  The role rule is shared with `cold-standby-plan-gate.py`, and so are its
+  mutants.
+- Drift: the two runtime-owned capacities (#161), each only from 0 to 1 or
+  from 1 to 0 and with no other field, and what the runtime, the
   backups or AWS move with no Terraform change, judged by the allow-list and
   the functions of `scripts/cold-standby-plan-gate.py` itself: the next
   occurrence in the `start_time` of the Spot and the measurement backstop, the
@@ -3647,34 +3821,63 @@ returns against the built one.
   parameter written again with the same SHA. The database's engine version is
   refused here (#213), and so is every other address of that allow-list.
   `day-open` writes the desired image parameter again, so most plans
-  need the gate's second argument, `<SHA>@<version>` of that parameter as read
+  need the gate's third argument, `<SHA>@<version>` of that parameter as read
   right before the plan (the read-back argument of `p3c1`).
-- `tests/payjp.tftest.hcl`: each stage, the drain and 8 refused inputs,
+- Drift of the two roles whose policies a step changes
+  (`aws_iam_role.ecs_task_execution`, `aws_iam_role.ec2`): an apply stores the
+  policy but not the role's own copy of it (`inline_policy`), so the plan after
+  a step shows the role as moved: the first plan after `off -> parameters` or its
+  way back. The gate accepts
+  that copy only when it is now exactly the role's policies in the state, and
+  before was the same but for the policies the previous step changed, each with
+  exactly the document of the stage before (built from the stored one, with the
+  PAY.JP ARNs of that stage). One step must explain both roles. A grant added,
+  removed or changed by anyone else, on either side, is refused, and so is any
+  other field of a role. The rule is `previous_inline_policies` in the cold
+  standby gate; below.
+- `tests/payjp.tftest.hcl`: each stage, the drain, the way back to the mock
+  and 8 refused inputs,
   planned and applied by `terraform test` against mock providers (no
-  credential, no AWS call): 13 runs.
+  credential, no AWS call): 14 runs.
 - `infra/runtime/demo/deploy-api-payjp.test.sh` and
   `deploy-api-from-ssm.test.sh`: the host path, including the IAM contract
-  that the parameters the wrapper reads and the host role's grants match
-  exactly.
+  that what the wrapper reads and the host role's grants match exactly.
 
 ### Remaining limits
 
+- The plan after a step of any other change (a runtime apply after `on`, say)
+  shows the same moved roles. The cold standby gate takes them in seven modes,
+  `api-release`, `cognito`, `spot-alerts`, `origin-bundle`, `origin-bundle-rollback`, `api-storage` and `api-switch`, and refuses them in every
+  other one (["a role's copy of its policies"](#plan-gate-a-roles-copy-of-its-policies-previous_inline_policies)).
+  Any apply, a later PAY.JP step and the drain included, stores the copies and
+  ends that drift.
 - The gate's plans are synthetic (the SecureString shapes were taken from a
-  provider-local plan of the same arguments). The first real plan of each step
+  provider-local plan of the same arguments, and the stored ones from the
+  Demo's other write-only parameters). The first real plan of each step
   goes through the gate before anything is applied; a refusal is a stop, not
   an edit to the gate.
-- The standby reads "no provider parameter" and "no permission to read it"
-  as the mock provider, so that stage `off` needs no new grant. If the host
-  role lost that grant while PAY.JP is on, a standby would serve the mock and
-  log that PAY.JP is not configured; check that line after a failover.
-- The delete limit of step 1 is not a guard against a wrong plan: a refused
-  delete stops the apply after other changes of the same plan may already be
-  made. The gate and the reviewed stage are.
-- From step 3 on, every plan and apply of this root needs the applied
+- The standby never takes unreadable settings for the mock (#217): with the
+  service or its revision unreadable, the grant lost or the read throttled, its
+  convergence fails, its API container and the last known good image stay as
+  they are, and od-readiness refuses it. The cost: if the Spot host is gone at
+  that moment, the Demo is down until the read works again, instead of serving
+  the mock.
+- **No setting changes while the standby serves.** A release answers `NOT_NOW`
+  then, and the store is not deployed without its API release. So a drain waits
+  until the Spot serves again. Until then the only stop for new payments is to
+  stop the Demo.
+- The order "scripts before `on`" (step 3 before step 5) is held by the
+  approvals: no plan shows what is installed on the host. What a plan does show
+  is the grant the scripts need, and the gate refuses `parameters -> on` without
+  it (`PJ standby cannot read the settings of the service`). The drain and the
+  way back do not ask for it.
+- The Apply role can write a wrong plan's changes before a refused delete stops
+  it. The gate and the reviewed stage guard against that, not the missing grant.
+- From step 2 on, every plan and apply of this root needs the applied
   `payjp_demo_stage` and the two secrets, not only the PAY.JP steps: the cold
   standby, bundle and convergence plans too. The secret variables refuse to be
   unset while the stage is not `off`, and a plan left at the default `off`
-  deletes what the stage created. Update every local wrapper before step 3.
+  deletes what the stage created. Update every local wrapper before step 2.
 
 ## Local validation
 

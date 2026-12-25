@@ -54,7 +54,7 @@ case "${RUNTIME_SET:-origin}" in
         ARTIFACT_NAMES="configure-origin.sh origin-smoke-check.sh origin-token-rotation-check.sh"
         ;;
     boot)
-        ARTIFACT_NAMES="install-api-convergence.sh deploy-api-from-ssm.sh deploy-api.sh converge-origin-runtime.sh ec-portfolio-api-converge.service ec-portfolio-origin-tls-refresh.service"
+        ARTIFACT_NAMES="install-api-convergence.sh deploy-api-from-ssm.sh deploy-api.sh converge-origin-runtime.sh ec-portfolio-api-converge.service ec-portfolio-origin-tls-refresh.service refresh-api-credentials.sh ec-portfolio-api-credentials.service ec-portfolio-api-credentials.timer ec-portfolio-api-credentials.conf"
         ;;
     *)
         printf '[deploy-origin-runtime] ERROR: RUNTIME_SET must be origin or boot.\n' >&2
