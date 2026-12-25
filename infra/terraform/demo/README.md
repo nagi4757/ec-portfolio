@@ -3807,7 +3807,10 @@ value serves.
   settings of `API_TASK_EMPTY_TO_NULL` in the cold standby gate.
   The empty lists AWS adds to a stored container (`API_AWS_DEFAULTS`) may be
   missing from the planned one, as in the real plan of 2026-12-07.
-  `scripts/payjp-plan-gate.test.py --mutation`: 55 tests, and 85 mutants (each
+  A secret key is the prefix with something after it: the plan repeats the
+  descriptions, which name the prefix. The two secret variables are listed with
+  the value null, as in the real plan of 2026-12-25; any other value is refused.
+  `scripts/payjp-plan-gate.test.py --mutation`: 58 tests, and 93 mutants (each
   `check()` call disabled, and single conditions of its rules), all of which the
   tests must catch.
   The role rule is shared with `cold-standby-plan-gate.py`, and so are its
