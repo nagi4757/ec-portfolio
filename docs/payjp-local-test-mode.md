@@ -3,8 +3,7 @@
 This document covers PAY.JP (ADR-004) **on a developer machine, in test mode**. PAY.JP
 runs in test mode only: the production profile refuses to start with it, and the demo
 profile accepts it only through the reviewed Demo stages (`payjp_demo_stage`,
-`docs/payjp-demo-activation.md`). Those stages are implemented but not applied, so the
-Demo still uses the mock provider. The server decides every payment by asking PAY.JP
+`docs/payjp-demo-activation.md`). The Demo is at stage `on`. The server decides every payment by asking PAY.JP
 for the flow. Webhooks and the automatic reconciliation (step 4) only trigger
 those same lookups; no webhook reaches a developer machine (see
 [Webhooks and automatic reconciliation](#webhooks-and-automatic-reconciliation)).

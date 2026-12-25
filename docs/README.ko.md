@@ -310,10 +310,10 @@ docs              아키텍처 설계, ADR, 구성도
 ### 진행 중
 
 - Amazon Cognito 인증: 인증 설계 방침을 Auth0에서 Amazon Cognito로 바꾸고 착수했습니다. Terraform이 Cognito user pool을 생성·조회하기 위한 IAM 권한 설계와 Demo의 Cognito 리소스(user pool, Store / Admin App Client 등) Terraform 정의를 main에 Merge했습니다. IAM 권한은 2026-12-10에 AWS에 적용했습니다. 리소스 정의는 미적용이고 user pool은 미생성입니다. 정의는 user pool을 만들기 직전까지 Demo root에서 빼 두었습니다(`infra/terraform/demo/deferred/`). 설계는 [ADR-002](adr/ADR-002-cognito-authentication.md)에 정리했습니다. API의 Cognito access token 검증, ID 대응표(`user_identities`), 회원 등록과 이메일 주소 동기화 API와 Store / Admin의 Cognito 로그인(Authorization Code + PKCE, 토큰은 메모리에만 보관, 회원가입·로그인 ID·비밀번호 재설정 안내, 마이페이지)은 feature flag(기본 off) 뒤에 구현해 2026-12-16에 main에 Merge했습니다. Demo에는 아직 배포하지 않았고(배포하면 Flyway V14 / V15가 적용됩니다), Demo에서는 비활성입니다. 현재 인증은 자체 JWT입니다
+- PAY.JP test mode 결제: Demo의 결제를 mock에서 PAY.JP API v2의 test mode로 바꿨습니다(`payjp_demo_stage`는 `on`). 실제 청구는 없습니다. Payment Flow의 status lookup에 기반한 2단계 checkout이며, 전액 환불과 결과 불명 해소, webhook과 자동 reconciliation, 신규 checkout 중지를 포함합니다. 개발자 머신에서는 test mode의 실제 API로 E2E를 확인했습니다. Demo에서의 결제, 취소, 환불, webhook 확인은 이 전환 뒤에 합니다([ADR-004](adr/ADR-004-payjp-v2-payment-provider.md), [docs/payjp-demo-activation.md](payjp-demo-activation.md), [docs/payjp-local-test-mode.md](payjp-local-test-mode.md))
 
 ### 계획
 
-- Demo에서 PAY.JP test mode 활성화. PAY.JP API v2 Payment Flow의 status lookup에 기반한 2단계 checkout(전액 환불과 결과 불명 해소, webhook과 자동 reconciliation, 신규 checkout 중지 포함)은 2026-12-16에 main에 Merge했습니다. provider 기본값은 mock입니다. PAY.JP는 test mode에서만 동작하며, 개발자 머신에서는 명시적인 스위치로 켤 수 있습니다. 1~3단계는 test mode에서 실제 API로 E2E를 확인했고, webhook은 stub으로만 확인했습니다([ADR-004](adr/ADR-004-payjp-v2-payment-provider.md), [docs/payjp-local-test-mode.md](payjp-local-test-mode.md)). Demo용으로 `payjp_demo_stage`(`off` / `parameters` / `on`)에 따른 단계적 Terraform 변경과 전용 plan gate를 구현했지만(기본값 `off`) AWS에는 적용하지 않았으며, Demo는 여전히 mock gateway입니다. 활성화 전에 해결할 조건이 있습니다([docs/payjp-demo-activation.md](payjp-demo-activation.md))
 - 장바구니 저장소를 Amazon DynamoDB로 이전([#230](https://github.com/nagi4757/ec-portfolio/issues/230)). 현재 Valkey sidecar는 영속화하지 않으므로 host 교체와 야간 정지 시 장바구니 내용이 사라집니다(Demo로서 허용한 제약). API와 Store는 구현해 로컬에서 확인했습니다(기본값은 Valkey 그대로). 테이블, IAM role, 영수증용 S3 bucket은 Terraform 코드에 있지만 AWS에는 미적용입니다([ADR-005](adr/ADR-005-dynamodb-cart.md))
 
 ### 알려진 문제
@@ -339,7 +339,7 @@ docs              아키텍처 설계, ADR, 구성도
 - [ADR-001](adr/ADR-001-cost-optimized-demo-aws.md) — 초기 단일 EC2 구성에서 ALB / ECS / NAT Gateway를 채택하지 않은 판단(ECS는 이후 EC2 Spot 위에서 채택. 영어)
 - [ADR-002](adr/ADR-002-cognito-authentication.md) — Amazon Cognito 인증 전환 설계(내부 ID 유지, 관리자 권한의 3가지 조건, 토큰 검증과 보관, 회원가입과 계정 복구, 전환과 롤백. 영어)
 - [ADR-003](adr/ADR-003-cognito-account-management.md) — 이메일 주소 변경과 비밀번호 변경 방식의 비교와 권장안(제안 단계, #145. 영어)
-- [ADR-004](adr/ADR-004-payjp-v2-payment-provider.md) — PAY.JP API v2의 멱등성과 status lookup 계약 확인, Payment Flow 기반 결제 설계(개발자 머신의 test mode까지 구현해 2026-12-16에 Merge, Demo는 미적용으로 mock gateway 그대로. 영어)
+- [ADR-004](adr/ADR-004-payjp-v2-payment-provider.md) — PAY.JP API v2의 멱등성과 status lookup 계약 확인, Payment Flow 기반 결제 설계(Demo는 test mode로 사용. 영어)
 - [ADR-005](adr/ADR-005-dynamodb-cart.md) — 장바구니를 DynamoDB에 저장하는 설계(저장소 비교, 응답을 잃어도 한 번만 반영되는 쓰기, 만료, 장애 시 동작. API와 Store는 로컬에서 확인, AWS는 미적용. 영어)
 - [Phase 5F-3c boot smoke](phase5f3c-boot-smoke.md) — 기동 시 자동 수렴을 실제 환경에서 확인한 기록(영어)
 - [Cognito rollout](cognito-rollout.md) — Cognito PR의 Merge 순서와 실제 결과, 설정 전달, User Pool 생성 후 Demo E2E 절차(PR Merge는 2026-12-16 완료. AWS 적용, Demo 배포, Demo E2E는 미실시. flag 활성화 전 조건 포함. 영어)
