@@ -39,6 +39,12 @@ family, revision, image reference, host network mode, and loopback-only API and
 Valkey listeners. It rejects the measurement cluster/family, and never reads the
 convergence unit, so it can never report not ready.
 
+The Spot check accepts the image reference as `<repository>:<tag>` and as
+`<repository>:<tag>@sha256:<digest>`: ECS resolves the tag with the first task of
+a deployment and starts the later ones with that digest (#253). The tag must be the
+expected one in both. The On-Demand host is started from the tag, so its reference
+is compared as a whole.
+
 `ec-portfolio-api-converge.service` is `Type=oneshot` with `Restart=no` and no
 `ExecStartPre`. The first On-Demand check reads six named properties and reaches
 one of these results. A state not listed here, and any missing or malformed

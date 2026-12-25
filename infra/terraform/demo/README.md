@@ -1037,6 +1037,7 @@ No state machine is started by hand and no rehearsal runs after this apply. The 
   - The rule for a role's copy of its policies adds 17 mutants (6 checks, 11 scope) and records them in the same change: 1217 records, the 1200 above unchanged and none missing.
   - `api-storage`, `api-storage-settle` and `api-switch` (#230, #229) add 63 mutants (39 checks, 24 scope) and record them in the same change: 1440 records, none missing. The local run killed all 1440.
   - `definitions` (#252) adds 19 mutants (9 checks, 10 scope) and records them in the same change. The local run killed all 19 with the mode's own tests.
+  - `documents` (#253) adds 17 mutants (8 checks, 9 scope) and records them in the same change: 1577 records. The local run killed all 17, and the 19 above again, with the two modes' own tests.
   - `scripts/cold-standby-plan-gate.scope.sh` skips the mutants for a change whose every path is known not to be read by the gate or its suite. The Demo files it skips are listed one by one, so a new Demo file is unknown. Gate paths, unknown paths, schedules and manual runs run all of them. `scope.test.sh` checks the scope's gate list against what the exporter, the gate and the suite read (`scope.references.py`).
 
 ### Open points
@@ -3631,7 +3632,30 @@ definitions adds its states there.
 
 ### Tests
 
-`cold-standby-plan-test.py`: `DefinitionsTests` (11 tests), 19 mutants (9 checks, 10 scope).
+`cold-standby-plan-test.py`: `DefinitionsTests` (11 tests), 19 mutants (9 checks, 10 scope). The checks are shared with `documents`.
+
+## Plan gate: a new version of the readiness documents (`documents`)
+
+The two SSM documents embed `scripts/ssm/ssm_runtime.py`, and each definition that sends one names its exact version. So a change of the
+check moves both documents and every such definition in one apply, which `definitions` refuses:
+
+```
+scripts/cold-standby-plan-gate.sh documents "$PRIVATE_DIR/change.tfplan" "$PRIVATE_DIR/change.plan.json" <sha256 of the 12-digit account id> <desired image SHA>@<its version>
+```
+
+- 0 add / 3 to 8 change / 0 destroy: both documents, and the machines, held to the same rules as in `definitions`.
+- Each document: the committed content, from the version before the one the definitions name, and no field moves but the content and what
+  SSM derives from it. A shared document is refused.
+- Every machine that sends a document changes with it, and all commands name one version. Terraform updates the documents first
+  (`depends_on`), so a document update that fails leaves the old pins, whose version stays.
+- The way back is the same mode, on a commit with the content before and the **next** version number: SSM never goes back to a number.
+
+The version is in one place, `DOCUMENT_VERSIONS` of `scripts/runtime-asl-build.py`; the gate reads it from the definitions. The older modes
+stay judged on version 2, which they were written for (`before_definition_changes` in the tests).
+
+### Tests
+
+`cold-standby-plan-test.py`: `DocumentsTests` (7 tests), 17 mutants of its own (8 checks, 9 scope).
 
 ## A Spot host that ends without a warning (#252, code only)
 
@@ -3657,6 +3681,33 @@ Not applied and not seen in production.
 Apply: one plan, 0 / 1 / 0 (`origin_guard`, `states`: `SignalDispatch` changed), judged with `definitions`, then `No changes`. Merge it right
 before the apply: until then the plan of any other change contains it and is refused.
 
+## The image of a Spot host that replaced another one (#253, code only)
+
+ECS resolves the image tag with the first task of a deployment and keeps the digest for the deployment (`versionConsistency`, on by
+default). The first task runs `<repository>:<tag>`, every later one `<repository>:<tag>@sha256:<digest>`. `spot-smoke` compared the whole
+reference with `<repository>:<tag>`, so after a release a host that replaced another one was refused. On 2026-12-25 the Spot host was
+replaced at 14:42 after the release of 14:31, and the return at 16:30 failed with `running-image-mismatch`. The On-Demand host kept serving.
+The same check runs when the day opens, on a host that is always new.
+
+`runs_image` in `scripts/ssm/ssm_runtime.py` accepts both forms for the Spot host. The tag still has to be the expected one, and what
+follows it can only be `@sha256:` and 64 hexadecimal digits. The On-Demand host is started from the tag, not by ECS, and is checked as before.
+
+| Case | Result (`scripts/ssm/ssm_test.py`) |
+| --- | --- |
+| the first task of a deployment, `<tag>` | accepted, as before |
+| the host is replaced after the release, `<tag>@sha256:<digest>` | accepted |
+| another tag, with or without a digest; a digest alone; a digest of another length; text after it | `running-image-mismatch` |
+| the On-Demand host with a digest | `running-image-mismatch`, as before |
+
+The other way was `versionConsistency: disabled` in the task definition. It would take effect only at the next release, and it would let ECS
+resolve the tag again for each task. Until this is applied, a new deployment of the same revision (`update-service --force-new-deployment`)
+is needed after every release.
+
+Not applied and not seen in production.
+
+Apply: one plan, 0 / 5 / 0 (both documents; `day_open`, `od_standby` and `api-release`), judged with `documents`, then `No changes`.
+Merge it right before the apply, after #252 is applied: until then the plan of any other change contains it and is refused.
+
 ## Plan gate: a role's copy of its policies (`previous_inline_policies`)
 
 `aws_iam_role` reads the separate policies attached to it back as `inline_policy`. An apply that changes an `aws_iam_role_policy` does not store that copy again, so the next plan shows the role as drifted. It was seen twice here: `aws_iam_role.ecs_spot` after P3-a2 and `aws_iam_role.scheduler` after P3-c0. `observed_inline_policy` and `policy_mirror` accept it for a role with one policy; the roles PAY.JP extends have three and six.
@@ -3667,9 +3718,9 @@ before the apply: until then the plan of any other change contains it and is ref
 - the copy was before the same but for the policies of one entry, each with exactly the document named there (`null` for a policy that apply created, which the copy did not have);
 - nothing else of the role drifts, and the configuration does not set `inline_policy`.
 
-`scripts/payjp-plan-gate.py` passes it for the PAY.JP steps. Of the modes of this gate, the eight that can be the first plan of another change after a step pass it, by themselves and with no argument: `api-release`, `cognito`, `spot-alerts`, `origin-bundle`, `origin-bundle-rollback`, `api-storage`, `api-switch` and `definitions` (`role_policy_copies`). Every other mode still refuses such a drift, the converged, rollback and settle modes of a release included: the release's apply stored the copies, so a copy that moves after it was moved by someone else.
+`scripts/payjp-plan-gate.py` passes it for the PAY.JP steps. Of the modes of this gate, the nine that can be the first plan of another change after a step pass it, by themselves and with no argument: `api-release`, `cognito`, `spot-alerts`, `origin-bundle`, `origin-bundle-rollback`, `api-storage`, `api-switch`, `definitions` and `documents` (`role_policy_copies`). Every other mode still refuses such a drift, the converged, rollback and settle modes of a release included: the release's apply stored the copies, so a copy that moves after it was moved by someone else.
 
-The nine modes take the drift for `aws_iam_role.ec2` and `aws_iam_role.ecs_task_execution` alone, and only if, beside the conditions above:
+The ten modes take the drift for `aws_iam_role.ec2` and `aws_iam_role.ecs_task_execution` alone, and only if, beside the conditions above:
 
 - the role's policies in the state are exactly the reviewed ones by address and name (`PAYJP_ROLES`, seven and three; `payjp-plan-gate.test.py` compares the list with the `.tf` files), but one the plan itself creates (`origin-bundle` creates the seventh);
 - the plan leaves each of them as it is, nothing unknown: their content is what the reviewed source, the commit the plan was made from, renders to (`api-storage` updates one of the host's and judges that update itself);
@@ -3910,8 +3961,8 @@ value serves.
 ### Remaining limits
 
 - The plan after a step of any other change (a runtime apply after `on`, say)
-  shows the same moved roles. The cold standby gate takes them in eight modes,
-  `api-release`, `cognito`, `spot-alerts`, `origin-bundle`, `origin-bundle-rollback`, `api-storage`, `api-switch` and `definitions`, and refuses them in every
+  shows the same moved roles. The cold standby gate takes them in nine modes,
+  `api-release`, `cognito`, `spot-alerts`, `origin-bundle`, `origin-bundle-rollback`, `api-storage`, `api-switch`, `definitions` and `documents`, and refuses them in every
   other one (["a role's copy of its policies"](#plan-gate-a-roles-copy-of-its-policies-previous_inline_policies)).
   Any apply, a later PAY.JP step and the drain included, stores the copies and
   ends that drift.

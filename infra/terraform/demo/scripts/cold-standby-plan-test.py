@@ -1174,6 +1174,7 @@ def bind_refreshed_only(plan, address):
 
 # The modes that are judged on today's source: the change being applied now, and what came before it is in the state.
 LATEST = (("release-workflow",), ("origin-bundle",), ("origin-bundle-rollback",))
+COMMITTED_MODES = (("definitions",), ("documents",))
 
 
 class EntryTests(unittest.TestCase):
@@ -1211,12 +1212,12 @@ class EntryTests(unittest.TestCase):
         and rules are DISABLED; p3c, p3c1 to p3c9, cognito and the backend release modes against today's without the change of
         spot-alerts and release-workflow, spot-alerts against today's without that of release-workflow, and release-workflow,
         origin-bundle and origin-bundle-rollback against today's. adopted: every mode against today's. demo= runs the gate on another source tree instead.
-        "Today's" is without the later changes of the definitions alone (before_definition_changes) for every mode but definitions."""
+        "Today's" is without the later changes of the definitions alone (before_definition_changes) for every mode but definitions and documents."""
         stdout, stderr = io.StringIO(), io.StringIO()
         committed_export = G.exporter.export
-        source_export = committed_export if argv[:1] == ("definitions",) else (lambda *a, **k: before_definition_changes(committed_export(*a, **k)))
-        merged_export = source_export if argv[:1] in (("definitions",), *LATEST) or self.adopted else (lambda *a, **k: before_release_workflow(source_export(*a, **k)))
-        live_export = merged_export if argv[:1] in (("spot-alerts",), ("definitions",), *LATEST) or self.adopted else (lambda *a, **k: before_spot_alerts(merged_export(*a, **k)))
+        source_export = committed_export if argv[:1] in COMMITTED_MODES else (lambda *a, **k: before_definition_changes(committed_export(*a, **k)))
+        merged_export = source_export if argv[:1] in (*COMMITTED_MODES, *LATEST) or self.adopted else (lambda *a, **k: before_release_workflow(source_export(*a, **k)))
+        live_export = merged_export if argv[:1] in (("spot-alerts",), *COMMITTED_MODES, *LATEST) or self.adopted else (lambda *a, **k: before_spot_alerts(merged_export(*a, **k)))
         with contextlib.ExitStack() as stack:
             stack.enter_context(mock.patch.object(G.subprocess, "run", side_effect=self.fake_run))
             stack.enter_context(mock.patch.object(sys, "stdout", stdout))
@@ -1224,7 +1225,7 @@ class EntryTests(unittest.TestCase):
             stack.enter_context(mock.patch.object(G.exporter, "export", side_effect=live_export))
             if demo is not None:
                 stack.enter_context(mock.patch.object(G.exporter, "DEMO", demo))
-            elif argv[:1] not in (("p3c",), ("p3c1",), ("p3c2",), ("p3c3",), ("p3c4",), ("p3c5",), ("p3c6",), ("p3c7",), ("p3c9",), ("p3c8",), ("spot-alerts",), ("definitions",), ("cognito",), ("release-workflow",), ("origin-bundle",), ("origin-bundle-rollback",), *((mode,) for mode in G.API_ARGUMENTS)):
+            elif argv[:1] not in (("p3c",), ("p3c1",), ("p3c2",), ("p3c3",), ("p3c4",), ("p3c5",), ("p3c6",), ("p3c7",), ("p3c9",), ("p3c8",), ("spot-alerts",), *COMMITTED_MODES, ("cognito",), ("release-workflow",), ("origin-bundle",), ("origin-bundle-rollback",), *((mode,) for mode in G.API_ARGUMENTS)):
                 planned_from = p3a7_reviewed if argv[:1] == ("p3a7",) else (lambda rendered: rendered)
                 stack.enter_context(mock.patch.object(G.exporter, "export", side_effect=lambda *a, **k: planned_from(inert(live_export(*a, **k)))))
             code = G.main(["cold-standby-plan-gate.py", *argv])
@@ -2853,6 +2854,7 @@ def suite():
                                unittest.defaultTestLoader.loadTestsFromTestCase(ApiStorageSettleTests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(ApiSwitchTests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(DefinitionsTests),
+                               unittest.defaultTestLoader.loadTestsFromTestCase(DocumentsTests),
                                                           unittest.defaultTestLoader.loadTestsFromTestCase(ApiStorageEntryTests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(RuntimePostureTests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(EntryTests),
@@ -4077,8 +4079,21 @@ EARLIER_DEFINITIONS = {OPEN: "d1f8ff4935a3876d49f04524be1dcd84bc611dce150c6bb0d4
                        'aws_sfn_state_machine.runtime["ready_check"]': "922c693ce3936a5316f460532ecf7f42ee1c7ea34e24f64dcaec5d262f3bfe00"}
 
 
+def with_document_version(definition, version):
+    """The definition with every command on this version of its document."""
+    document = json.loads(definition)
+    for state in document["States"].values():
+        if state.get("Resource", "").endswith(":sendCommand"):
+            state["Arguments"]["DocumentVersion"] = version
+    return json.dumps(document)
+
+
 def before_definition_changes(rendered):
+    """Also the version of the readiness documents (#253 made it 3): the modes before were written for 2."""
     result = copy.deepcopy(rendered)
+    for resource_ in result["resources"].values():
+        if ":sendCommand" in resource_.get("definition", ""):
+            resource_["definition"] = with_document_version(resource_["definition"], "2")
     for address, earlier in EARLIER_STATES.items():
         document = json.loads(result["resources"][address]["definition"])
         for name, state in earlier.items():
@@ -9906,14 +9921,23 @@ class ApiEntryTests(CutoverCase):
 
 
 SCOPE_MUTATIONS = [
-    ('definitions: a plan with no update passes the scope', 'check(bool(changed) and changed <= set(DEFINITION_MACHINES)', 'check(changed <= set(DEFINITION_MACHINES)'),
-    ('definitions: any resource may change', 'check(bool(changed) and changed <= set(DEFINITION_MACHINES)', 'check(bool(changed)'),
+    ('documents: a document may stay', 'bool(updated) and set(documents) <= changed and ', 'bool(updated) and '),
+    ('documents: the three versions may differ', 'check(len(held) == 1 and ', 'check('),
+    ('documents: any version before', ' and int(before["latest_version"]) + 1 == int(version), "DOCUMENTS', ', "DOCUMENTS'),
+    ('documents: another document', '(before.get("name"), before.get("permissions") or {}) == (name, {})', 'not before.get("permissions")'),
+    ('documents: a shared document', '(before.get("name"), before.get("permissions") or {}) == (name, {})', 'before.get("name") == name'),
+    ('documents: the order of api-release', ' and "aws_ssm_document.spot_smoke" in released', ''),
+    ('documents: the order of the runtime', 'set(P3A3_DOCUMENTS) <= set(runtime) and ', ''),
+    ('documents: no read-back taken', '"cognito", "definitions", "documents")\n    posture', '"cognito", "definitions")\n    posture'),
+    ('cutover: a source that names two versions', 'check(len(versions) == 1, label + " document pins "', 'check(versions, label + " document pins "'),
+    ('definitions: a plan with no update passes the scope', 'check(bool(updated) and set(documents) <= changed and updated <= set(DEFINITION_MACHINES)', 'check(set(documents) <= changed and updated <= set(DEFINITION_MACHINES)'),
+    ('definitions: any resource may change', 'check(bool(updated) and set(documents) <= changed and updated <= set(DEFINITION_MACHINES)', 'check(bool(updated) and set(documents) <= changed'),
     ('definitions: api-release left out', 'DEFINITION_MACHINES = (*P3C0_MACHINES, RELEASE_MACHINE)', 'DEFINITION_MACHINES = P3C0_MACHINES'),
-    ('definitions: a machine that stays not compared', 'cutover_common(plan, rendered, grants, "DEFINITIONS", updating=changed)',
-     'cutover_common(plan, rendered, grants, "DEFINITIONS", updating=set(P3C0_MACHINES))'),
+    ('definitions: a machine that stays not compared', 'cutover_common(plan, rendered, grants, label, updating=changed)',
+     'cutover_common(plan, rendered, grants, label, updating=changed | set(P3C0_MACHINES))'),
     ('definitions: api-release has to be the committed one while it changes', 'check(RELEASE_MACHINE in changed or strict_json(', 'check(strict_json('),
-    ('definitions: the role copies not reported', '"mode": "definitions", **copies,', '"mode": "definitions",'),
-    ('definitions: no read-back taken', '"origin-bundle", "cognito", "definitions")\n    posture', '"origin-bundle", "cognito")\n    posture'),
+    ('definitions: the role copies not reported', '{**copies, "creates": 0, "changes": len(changed), "destroys": 0, "states"', '{"creates": 0, "changes": len(changed), "destroys": 0, "states"'),
+    ('definitions: no read-back taken', '"origin-bundle", "cognito", "definitions", "documents")\n    posture', '"origin-bundle", "cognito", "documents")\n    posture'),
     ('definitions: an added state not named', '{"added": sorted(set(after) - set(before)),', '{"added": [],'),
     ('definitions: a removed state not named', '"removed": sorted(set(before) - set(after)),', '"removed": [],'),
     ('definitions: a changed state not named', 'if before[name] != after[name])}', 'if False)}'),
@@ -10158,7 +10182,7 @@ SCOPE_MUTATIONS = [
     ("p3c5: the previous keeps the dispatch edge", '    states["Dispatch"]["Default"] = "WaitStable"\n    states["ReadHolderRecord"]', '    states["ReadHolderRecord"]'),
     ("p3c5: the previous keeps the variable", '    del states["Init"]["Assign"]["stableSkip"]\n', ''),
     ("p3c6: the mode has no entry", 'elif mode == "p3c6":', 'elif mode == "never":'),
-    ("p3c6: no read-back taken", '"spot-bundle", "p3c6", "p3c7", "p3c9", "p3c8", "spot-alerts", "release-workflow", "origin-bundle", "cognito", "definitions")', '"spot-bundle", "p3c7", "p3c9", "p3c8", "spot-alerts", "release-workflow", "origin-bundle", "cognito", "definitions")'),
+    ("p3c6: no read-back taken", '"spot-bundle", "p3c6", "p3c7", "p3c9", "p3c8", "spot-alerts", "release-workflow", "origin-bundle", "cognito", "definitions", "documents")', '"spot-bundle", "p3c7", "p3c9", "p3c8", "spot-alerts", "release-workflow", "origin-bundle", "cognito", "definitions", "documents")'),
     ("p3c6: od_standby judged as an unchanged machine", 'grants, "P3C6", updating={P3C6_STANDBY})', 'grants, "P3C6")'),
     ("p3c6: more than od_standby changes", 'check(changed == {P3C6_STANDBY}, "P3C6 exact updates")', 'check(P3C6_STANDBY in changed, "P3C6 exact updates")'),
     ("p3c6: a prior resource left out", 'check(set(managed) == set(prior_managed), "P3C6 all prior resources represented")', 'check(set(managed) <= set(prior_managed), "P3C6 all prior resources represented")'),
@@ -10206,7 +10230,7 @@ SCOPE_MUTATIONS = [
     ("p3c6: the measurement group not read", '\n              and prior_managed[BUNDLE_MEASURE_GROUP].get("values", {}).get("launch_template")\n              == [{"id": measure.get("id"), "name": BUNDLE_MEASURE_NAME, "version": str(P3C6_MEASURE_VERSION)}]', ''),
     ("p3c6: the measurement loader not read", '        bundle_loader(measure["user_data"], bundle)\n', ''),
     ("p3c7: the mode has no entry", 'elif mode == "p3c7":', 'elif mode == "never":'),
-    ("p3c7: no read-back taken", '"p3c6", "p3c7", "p3c9", "p3c8", "spot-alerts", "release-workflow", "origin-bundle", "cognito", "definitions")', '"p3c6", "p3c9", "p3c8", "spot-alerts", "release-workflow", "origin-bundle", "cognito", "definitions")'),
+    ("p3c7: no read-back taken", '"p3c6", "p3c7", "p3c9", "p3c8", "spot-alerts", "release-workflow", "origin-bundle", "cognito", "definitions", "documents")', '"p3c6", "p3c9", "p3c8", "spot-alerts", "release-workflow", "origin-bundle", "cognito", "definitions", "documents")'),
     ("p3c7: origin_guard judged as an unchanged machine", 'grants, "P3C7", updating={P3C7_GUARD})', 'grants, "P3C7")'),
     ("p3c7: more than origin_guard changes", 'check(changed == {P3C7_GUARD}, "P3C7 exact updates")', 'check(P3C7_GUARD in changed, "P3C7 exact updates")'),
     ("p3c7: a prior resource left out", 'check(set(managed) == set(prior_managed), "P3C7 all prior resources represented")', 'check(set(managed) <= set(prior_managed), "P3C7 all prior resources represented")'),
@@ -10251,7 +10275,7 @@ SCOPE_MUTATIONS = [
     ("p3c7: a lower count accepted", 'P3C7_HEALTH = "($exists($holderRecord.healthFailures.N) and $number($holderRecord.healthFailures.N)>=2)"',
      'P3C7_HEALTH = "($exists($holderRecord.healthFailures.N) and $number($holderRecord.healthFailures.N)>=1)"'),
     ("p3c9: the mode has no entry", 'elif mode == "p3c9":', 'elif mode == "never":'),
-    ("p3c9: no read-back taken", '"p3c7", "p3c9", "p3c8", "spot-alerts", "release-workflow", "origin-bundle", "cognito", "definitions")', '"p3c7", "p3c8", "spot-alerts", "release-workflow", "origin-bundle", "cognito", "definitions")'),
+    ("p3c9: no read-back taken", '"p3c7", "p3c9", "p3c8", "spot-alerts", "release-workflow", "origin-bundle", "cognito", "definitions", "documents")', '"p3c7", "p3c8", "spot-alerts", "release-workflow", "origin-bundle", "cognito", "definitions", "documents")'),
     ("p3c9: od_standby judged as an unchanged machine", 'grants, "P3C9", updating={P3C9_STANDBY})', 'grants, "P3C9")'),
     ("p3c9: more than od_standby changes", 'check(changed == {P3C9_STANDBY}, "P3C9 exact updates")', 'check(P3C9_STANDBY in changed, "P3C9 exact updates")'),
     ("p3c9: a prior resource left out", 'check(set(managed) == set(prior_managed), "P3C9 all prior resources represented")', 'check(set(managed) <= set(prior_managed), "P3C9 all prior resources represented")'),
@@ -10291,7 +10315,7 @@ SCOPE_MUTATIONS = [
     ("p3c9: the previous keeps the branch", '    states["PathChoice"]["Choices"] = [choice for choice in states["PathChoice"]["Choices"] if choice.get("Next") != "ReadPlannedHolder"]\n', ''),
     ("p3c9: the previous keeps the states", '    for name in P3C9_ADDED:\n        del states[name]\n', ''),
     ("p3c8: the mode has no entry", 'elif mode == "p3c8":', 'elif mode == "never":'),
-    ("p3c8: no read-back taken", '"p3c7", "p3c9", "p3c8", "spot-alerts", "release-workflow", "origin-bundle", "cognito", "definitions")', '"p3c7", "p3c9", "spot-alerts", "release-workflow", "origin-bundle", "cognito", "definitions")'),
+    ("p3c8: no read-back taken", '"p3c7", "p3c9", "p3c8", "spot-alerts", "release-workflow", "origin-bundle", "cognito", "definitions", "documents")', '"p3c7", "p3c9", "spot-alerts", "release-workflow", "origin-bundle", "cognito", "definitions", "documents")'),
     ("p3c8: the two machines judged as unchanged ones", 'grants, "P3C8", updating=machines)', 'grants, "P3C8")'),
     ("p3c8: more than the two machines change", 'check(changed == machines, "P3C8 exact updates")', 'check(machines <= changed, "P3C8 exact updates")'),
     ("p3c8: one of the two machines alone", 'check(changed == machines, "P3C8 exact updates")', 'check(changed <= machines, "P3C8 exact updates")'),
@@ -10348,7 +10372,7 @@ SCOPE_MUTATIONS = [
     ("p3c8: the previous keeps the holder", '    states["PlannedHolderChoice"] = json.loads(json.dumps(P3C9_HOLDER))\n', ''),
     ("p3c8: the previous keeps the states", '    for name in P3C8_ADDED[address]:\n        del states[name]\n', ''),
     ("origin-bundle: the mode has no entry", 'elif mode == "origin-bundle":', 'elif mode == "never":'),
-    ("origin-bundle: no read-back taken", '"release-workflow", "origin-bundle", "cognito", "definitions")\n    posture', '"release-workflow", "cognito")\n    posture'),
+    ("origin-bundle: no read-back taken", '"release-workflow", "origin-bundle", "cognito", "definitions", "documents")\n    posture', '"release-workflow", "cognito")\n    posture'),
     ("origin-bundle: more creates", 'check(created == ORIGIN_BUNDLE_CREATES,', 'check(created >= ORIGIN_BUNDLE_CREATES,'),
     ("origin-bundle: fewer creates", 'check(created == ORIGIN_BUNDLE_CREATES,', 'check(created <= ORIGIN_BUNDLE_CREATES,'),
     ("origin-bundle: more updates", 'check(changed == {BUNDLE_OBJECT, BUNDLE_TEMPLATE, BUNDLE_GROUP} | measured, "ORIGINBUNDLE', 'check(changed >= {BUNDLE_OBJECT, BUNDLE_TEMPLATE, BUNDLE_GROUP} | measured, "ORIGINBUNDLE'),
@@ -10408,7 +10432,7 @@ SCOPE_MUTATIONS = [
     ("origin-bundle-rollback: the role copies refused", '    rules, copies = role_policy_copies(settled, prior_managed)\n    drift_check(settled, rules)\n    desired = prior_managed[P3C1_DESIRED]["values"]\n    return {"result": "PASS", "mode": "origin-bundle-rollback", ', '    rules, copies = {}, {}\n    drift_check(settled, rules)\n    desired = prior_managed[P3C1_DESIRED]["values"]\n    return {"result": "PASS", "mode": "origin-bundle-rollback", '),
     ("origin-bundle-rollback: the group's posture not bound to its update", '        return api_release_posture(plan, posture, BUNDLE_GROUP)\n', '        return plan\n'),
     ("origin-bundle-rollback: the service's posture in place of the group's", 'return api_release_posture(plan, posture, BUNDLE_GROUP)', 'return api_release_posture(plan, posture)'),
-    ("spot-alerts: no read-back taken", '"p3c8", "spot-alerts", "release-workflow", "origin-bundle", "cognito", "definitions")\n    posture', '"p3c8", "release-workflow", "origin-bundle", "cognito", "definitions")\n    posture'),
+    ("spot-alerts: no read-back taken", '"p3c8", "spot-alerts", "release-workflow", "origin-bundle", "cognito", "definitions", "documents")\n    posture', '"p3c8", "release-workflow", "origin-bundle", "cognito", "definitions", "documents")\n    posture'),
     ("spot-alerts: the two machines judged as unchanged ones", 'grants, "SPOTALERTS", updating=machines)', 'grants, "SPOTALERTS")'),
     ("spot-alerts: more than the four resources change", 'check(changed == machines | set(SPOT_ALERTS_BEFORE), "SPOTALERTS exact updates")', 'check(machines | set(SPOT_ALERTS_BEFORE) <= changed, "SPOTALERTS exact updates")'),
     ("spot-alerts: fewer than the four resources change", 'check(changed == machines | set(SPOT_ALERTS_BEFORE), "SPOTALERTS exact updates")', 'check(changed <= machines | set(SPOT_ALERTS_BEFORE), "SPOTALERTS exact updates")'),
@@ -10701,7 +10725,7 @@ SCOPE_MUTATIONS = [
     ("spot-mixed: the group already on a policy", '\n          and before.get("mixed_instances_policy") in SPOTMIX_EMPTY and after.get("launch_template") == template, "SPOTMIX group template reference"',
      '\n          and after.get("launch_template") == template, "SPOTMIX group template reference"'),
     ("spot-bundle: the mode has no entry", 'elif mode == "spot-bundle":', 'elif mode == "never":'),
-    ("spot-bundle: no read-back taken", '"p3c5", "spot-mixed", "spot-bundle", "p3c6", "p3c7", "p3c9", "p3c8", "spot-alerts", "release-workflow", "origin-bundle", "cognito", "definitions")', '"p3c5", "spot-mixed", "p3c6", "p3c7", "p3c9", "p3c8", "spot-alerts", "release-workflow", "origin-bundle", "cognito", "definitions")'),
+    ("spot-bundle: no read-back taken", '"p3c5", "spot-mixed", "spot-bundle", "p3c6", "p3c7", "p3c9", "p3c8", "spot-alerts", "release-workflow", "origin-bundle", "cognito", "definitions", "documents")', '"p3c5", "spot-mixed", "p3c6", "p3c7", "p3c9", "p3c8", "spot-alerts", "release-workflow", "origin-bundle", "cognito", "definitions", "documents")'),
     ("spot-bundle: the drift check skipped", '    settled = p3c1_desired(plan, prior_managed, read_back)\n    drift_check(settled)\n    desired = prior_managed[P3C1_DESIRED]["values"]\n    return {"result": "PASS", "mode": "spot-bundle"',
      '    settled = p3c1_desired(plan, prior_managed, read_back)\n    desired = prior_managed[P3C1_DESIRED]["values"]\n    return {"result": "PASS", "mode": "spot-bundle"'),
     ("spot-bundle: the mode accepts the mirrors", '    drift_check(settled)\n    desired = prior_managed[P3C1_DESIRED]["values"]\n    return {"result": "PASS", "mode": "spot-bundle"',
@@ -12737,6 +12761,29 @@ def definitions_plan(stored=None, stage="on"):
         bind_definition(plan, address, stored.get(address, committed_definition(address)))
         if address in stored:
             resource(plan, address)["change"].update(actions=["update"], after={**after(plan, address), "definition": committed_definition(address)}, after_unknown={})
+    for address in ORIGINAL.P3A3_DOCUMENTS:
+        bind_refreshed(plan, address, {**after(plan, address), **{key: "3" for key in DOCUMENT_VERSION_FIELDS}})
+        resource(plan, address)["change"].update(after=copy.deepcopy(after(plan, address)))
+    p3a3_sync(plan)
+    return plan
+
+
+DOCUMENT_VERSION_FIELDS = ("default_version", "document_version", "latest_version")
+DOCUMENT_SENDERS = (OPEN, STANDBY, RELEASE_MACHINE)
+
+
+def documents_plan(stage="on", also=None):
+    """The exact 0 / 5 / 0 plan of #253: both documents 2 -> 3 and the three definitions that send them; `also`: other machines."""
+    plan = definitions_plan({**{address: with_document_version(committed_definition(address), "2") for address in DOCUMENT_SENDERS}, **(also or {})}, stage)
+    for address in ORIGINAL.P3A3_DOCUMENTS:
+        committed = after(plan, address)
+        stored = {**committed, "content": committed["content"].replace("runs_image", "MOCK_before"), "hash": "MOCK-hash-2", **{key: "2" for key in DOCUMENT_VERSION_FIELDS}}
+        bind_refreshed(plan, address, stored)
+        unknown = (*DOCUMENT_VERSION_FIELDS, "hash", "parameter")
+        resource(plan, address)["change"].update(actions=["update"], after={**{key: value for key, value in stored.items() if key not in unknown}, "content": committed["content"]},
+                                                 after_unknown={**{key: True for key in unknown}, "permissions": {}, "tags": {}})
+    plan["configuration"]["root_module"]["resources"].append({"address": RELEASE_MACHINE, "mode": "managed", "type": "aws_sfn_state_machine", "name": "api_release",
+                                                              "depends_on": ["aws_iam_role_policy.runtime_api_release", "aws_ssm_document.spot_smoke"]})
     p3a3_sync(plan)
     return plan
 
@@ -12801,7 +12848,7 @@ class DefinitionsTests(CutoverCase):
         plan = definitions_plan({GUARD: committed_definition(GUARD)})
         self.change(plan, GUARD)["after"]["definition"] = SOURCE_ADOPTED["resources"][GUARD]["definition"]
         p3a3_sync(plan)
-        self.assertEqual(self.passes(plan, rendered=SOURCE_ADOPTED)["states"], {GUARD: {"added": [], "removed": [], "changed": ["SignalDispatch"]}})
+        self.assertEqual(self.passes(plan, rendered=with_definition(SOURCE_COMMITTED, GUARD, SOURCE_ADOPTED["resources"][GUARD]["definition"]))["states"], {GUARD: {"added": [], "removed": [], "changed": ["SignalDispatch"]}})
         self.judge(lambda: self.judged(plan), "DEFINITIONS machine committed definition " + GUARD)
 
     def test_nothing_else_moves(self):
@@ -12855,6 +12902,9 @@ class DefinitionsTests(CutoverCase):
         plan = spot_alerts_applied(cognito_plan())
         for address in EARLIER_DEFINITIONS:
             bind_definition(plan, address, committed_definition(address))
+        for address in ORIGINAL.P3A3_DOCUMENTS:
+            bind_refreshed(plan, address, {**after(plan, address), **{key: "3" for key in DOCUMENT_VERSION_FIELDS}})
+            resource(plan, address)["change"].update(after=copy.deepcopy(after(plan, address)))
         for item in plan["resource_changes"]:
             if item["change"]["actions"] != ["no-op"]:
                 item["change"]["actions"] = ["no-op"]
@@ -12912,6 +12962,103 @@ class DefinitionsTests(CutoverCase):
             self.assertEqual((code, out), (1, ""))
             self.assertIn("REJECT PG4 unexpected drift", err)
             self.assertEqual(entry.call("definitions", str(saved), str(path), ACCOUNT_SHA)[0], 2)
+
+
+class DocumentsTests(CutoverCase):
+    """validate_documents: the readiness documents one version up with every definition that sends them, and nothing else."""
+    READ_BACK = API_NEW + "@31"
+    OD, SPOT = ORIGINAL.P3A3_DOCUMENTS
+
+    def judged(self, plan, rendered=None, release=None, read_back=READ_BACK, mode="documents"):
+        view = G.runtime_posture(G.api_posture_view(G.released_service(plan), mode, None), None)
+        return getattr(G, "validate_" + mode)(view, rendered or SOURCE_COMMITTED, GRANTS, release or RELEASE_SOURCE, read_back)
+
+    def passes(self, plan):
+        try:
+            return self.judged(plan)
+        except G.Rejected as error:
+            self.fail("the exact plan was refused: %s" % error)
+
+    def reject(self, mutate, prefix, sync=True, **options):
+        plan = documents_plan()
+        mutate(plan)
+        if sync:
+            p3a3_sync(plan)
+        self.judge(lambda: self.judged(plan, **options), prefix)
+
+    def stored(self, plan, address, **values):
+        self.change(plan, address)["before"].update(values)
+        bind_refreshed_keep(plan, address)
+
+    def test_253_is_the_first_one(self):
+        for stage in PAYJP_STAGE_PARAMETERS:
+            result = self.passes(documents_plan(stage))
+            sends = {address: sorted(name for name, state in json.loads(committed_definition(address))["States"].items() if state.get("Resource", "").endswith(":sendCommand"))
+                     for address in DOCUMENT_SENDERS}
+            self.assertEqual((result["result"], result["mode"], result["creates"], result["changes"], result["destroys"], result["desired"]), ("PASS", "documents", 0, 5, 0, self.READ_BACK))
+            self.assertEqual(result["documents"], {name: ["2", "3"] for name in ORIGINAL.P3A3_DOCUMENTS.values()})
+            self.assertEqual(result["states"], {address: {"added": [], "removed": [], "changed": names} for address, names in sends.items()})
+            self.assertEqual([len(sends[address]) for address in DOCUMENT_SENDERS], [4, 8, 3])
+
+    def test_with_another_definition(self):
+        result = self.passes(documents_plan(also={GUARD: SOURCE_ADOPTED["resources"][GUARD]["definition"]}))
+        self.assertEqual((result["changes"], result["states"][GUARD]["changed"]), (6, ["SignalDispatch"]))
+
+    def test_documents_and_senders_move_together(self):
+        exact = "DOCUMENTS exact updates"
+        for address in ORIGINAL.P3A3_DOCUMENTS:
+            self.reject(lambda p: noop(p, address), exact)
+        self.reject(lambda p: [noop(p, address) for address in DOCUMENT_SENDERS], exact)
+        self.reject(lambda p: self.change(p, STORAGE_TABLE).update(actions=["update"]), exact)
+        for address in DOCUMENT_SENDERS:
+            self.reject(lambda p: noop(p, address), "DOCUMENTS machine definition " + address)
+            self.reject(lambda p: (bind_definition(p, address, committed_definition(address)), noop(p, address)), "DOCUMENTS a machine left on the old version")
+        self.judge(lambda: self.judged(documents_plan(), mode="definitions"), "DEFINITIONS exact updates")
+        self.judge(lambda: self.judged(definitions_plan()), exact)
+
+    def test_the_documents(self):
+        for address in ORIGINAL.P3A3_DOCUMENTS:
+            self.reject(lambda p: self.change(p, address)["after"].update(content="{}"), "DOCUMENTS committed content " + address)
+            for versions in (("1", "1", "1"), ("3", "3", "3"), ("2", "2", "1"), ("1", "2", "2"), ("2", "1", "2"), ("x", "x", "x"), (None, None, None)):
+                self.reject(lambda p: self.stored(p, address, **dict(zip(DOCUMENT_VERSION_FIELDS, versions))), "DOCUMENTS version " + address)
+            self.reject(lambda p: self.change(p, address)["after"].update(target_type="/AWS::EC2::Instance"), "DOCUMENTS changed fields " + address)
+            for field, value in (("name", "other"), ("permissions", {"type": "Share", "account_ids": "all"})):
+                self.reject(lambda p: (self.stored(p, address, **{field: value}), self.change(p, address)["after"].update({field: value})), "DOCUMENTS identity " + address)
+            self.reject(lambda p: (self.change(p, address)["after"].pop("name"), self.change(p, address)["after_unknown"].update(name=True)), "P3A3 update unknown " + address, sync=False)
+            for actions, refused in ((["create"], "P3A3 update action " + address), (["delete", "create"], "P3A3 update action " + address), (["delete"], "DOCUMENTS planned resource coverage")):
+                self.reject(lambda p: self.change(p, address).update(actions=actions), refused, sync=False)
+
+    def test_the_versions_the_definitions_name(self):
+        document = json.loads(committed_definition(OPEN))
+        document["States"]["SpotSmoke"]["Arguments"]["DocumentVersion"] = "2"
+        plan = documents_plan()
+        self.change(plan, OPEN)["after"]["definition"] = json.dumps(document)
+        p3a3_sync(plan)
+        self.judge(lambda: self.judged(plan, rendered=with_definition(SOURCE_COMMITTED, OPEN, json.dumps(document))), "DOCUMENTS document pins " + ORIGINAL.P3A3_DOCUMENTS[self.SPOT])
+        older = with_document_version(committed_definition(RELEASE_MACHINE), "2")
+        plan = documents_plan(also={RELEASE_MACHINE: other_definition(RELEASE_MACHINE)})
+        self.change(plan, RELEASE_MACHINE)["after"]["definition"] = older
+        p3a3_sync(plan)
+        self.judge(lambda: self.judged(plan, release=with_definition(RELEASE_SOURCE, RELEASE_MACHINE, older)), "DOCUMENTS machine pins " + ORIGINAL.P3A3_DOCUMENTS[self.SPOT])
+
+    def test_the_documents_come_first(self):
+        for address, document in (("aws_sfn_state_machine.runtime", self.OD), ("aws_sfn_state_machine.runtime", self.SPOT), (RELEASE_MACHINE, self.SPOT)):
+            def unordered(plan):
+                item = next(r for r in plan["configuration"]["root_module"]["resources"] if r["address"] == address)
+                item["depends_on"] = [name for name in item["depends_on"] if name != document]
+            self.reject(unordered, "DOCUMENTS ordering")
+
+    def test_the_command_line_on_a_day_off(self):
+        entry = EntryTests("test_p3a3_mode_runs_its_own_validation")
+        entry.setUp()
+        with tempfile.TemporaryDirectory() as temporary:
+            plan = documents_plan()
+            plan["resource_drift"] = [night_drift(plan, GROUP), released_drift(plan, before=1, desired_count=1)]
+            entry.show_plan = plan
+            saved, path = entry.files(temporary, plan)
+            code, out, err = entry.call("documents", "--runtime-posture", "rest", str(saved), str(path), ACCOUNT_SHA, self.READ_BACK)
+            self.assertEqual((code, json.loads(out or "{}").get("mode")), (0, "documents"), err)
+            self.assertEqual(entry.call("documents", str(saved), str(path), ACCOUNT_SHA)[0], 2)
 
 
 def suite_tests():
@@ -13062,7 +13209,7 @@ def mutation_runs(source):
         if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name) or call.func.id != "check" or len(call.args) != 2:
             continue
         code = message_code(call.args[1])
-        if code in selected or code in prefixes or (code or "").startswith(("P3A2 ", "P3A3 ", "P3A6 ", "P3C0 ", "P3A7 ", "P3A8 ", "P3C ", "P3R ", "P3C1 ", "P3C2 ", "P3C3 ", "P3C4 ", "P3C5 ", "P3C6 ", "P3C7 ", "P3C9 ", "P3C8 ", "SPOTALERTS ", "RELEASE ", "RELEASED ", "ORIGINBUNDLE ", "ORIGINROLLBACK ", "SPOTMIX ", "BUNDLE ", "COGNITO ", "API ", "APISTORAGE ", "APISWITCH ", "DEFINITIONS ", "STORAGE ", "POSTURE ", "ROLECOPY ", "PJ ", "<label> ", "PG4 removed inline")):
+        if code in selected or code in prefixes or (code or "").startswith(("P3A2 ", "P3A3 ", "P3A6 ", "P3C0 ", "P3A7 ", "P3A8 ", "P3C ", "P3R ", "P3C1 ", "P3C2 ", "P3C3 ", "P3C4 ", "P3C5 ", "P3C6 ", "P3C7 ", "P3C9 ", "P3C8 ", "SPOTALERTS ", "RELEASE ", "RELEASED ", "ORIGINBUNDLE ", "ORIGINROLLBACK ", "SPOTMIX ", "BUNDLE ", "COGNITO ", "API ", "APISTORAGE ", "APISWITCH ", "DEFINITIONS ", "DOCUMENTS ", "STORAGE ", "POSTURE ", "ROLECOPY ", "PJ ", "<label> ", "PG4 removed inline")):
             chosen.append((call, code))
     lines = source.splitlines(keepends=True)
     runs = []
