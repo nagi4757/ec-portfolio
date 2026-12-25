@@ -179,7 +179,7 @@ def service():
 
 
 def parameter(address):
-    return {"name": G.PARAMETERS[address], "type": "SecureString", "tier": "Standard", "key_id": "alias/aws/ssm", "allowed_pattern": None, "description": "MOCK",
+    return {"name": G.PARAMETERS[address], "type": "SecureString", "tier": "Standard", "key_id": "alias/aws/ssm", "allowed_pattern": None, "description": DESCRIPTIONS[address],
             "region": "ap-northeast-1", "value_wo": None, "value_wo_version": 1, "overwrite": None,
             "tags": {"Name": "MOCK"}, "tags_all": {"Name": "MOCK"}}
 
@@ -247,6 +247,17 @@ def world(stage, **settings):
     return resources
 
 
+def described(name, kind, pattern=r'description\s*=\s*"([^"]*)"'):
+    """The description the configuration gives: the plan repeats it, so the gate has to read past what it says."""
+    text = (HERE.parent / name).read_text(encoding="utf-8")
+    return re.search(pattern, text[text.index(kind + " {"):]).group(1)
+
+
+# What the real plan of 2026-12-25 held beside the change itself: the descriptions, and each ephemeral variable as null.
+DESCRIPTIONS = {address: described("payjp.tf", 'resource "aws_ssm_parameter" "%s"' % address.split(".")[1].split("[")[0]) for address in (SECRET_KEY, WEBHOOK_TOKEN)}
+EPHEMERAL = {name: described("variables.tf", 'variable "%s"' % name) for name in ("payjp_secret_key", "payjp_webhook_token")}
+
+
 def build(before, after, public_key=PUBLIC_KEY, new_checkouts=True, before_settings=None):
     """The saved plan of the step before -> after, as the provider would plan it."""
     switch = "true" if new_checkouts else "false"
@@ -278,9 +289,10 @@ def build(before, after, public_key=PUBLIC_KEY, new_checkouts=True, before_setti
                                    "before_sensitive": {}, "after_sensitive": {"value": True, "value_wo": True}}})
     plan = {"format_version": "1.2", "terraform_version": "1.16.0", "errored": False, "complete": True, "timestamp": PLANNED_AT,
             "variables": {"payjp_demo_stage": {"value": after}, "payjp_public_key": {"value": public_key if after == "on" else ""},
-                          "payjp_new_checkouts_enabled": {"value": new_checkouts}, "owner": {"value": "MOCK"}},
+                          "payjp_new_checkouts_enabled": {"value": new_checkouts}, "owner": {"value": "MOCK"},
+                          **{name: {"value": None} for name in EPHEMERAL}},
             "prior_state": {"format_version": "1.0", "values": {"root_module": {"resources": [resource(a, v) for a, v in sorted(prior.items())]}}},
-            "configuration": {"root_module": {"resources": [
+            "configuration": {"root_module": {"variables": {name: {"description": text, "sensitive": True} for name, text in EPHEMERAL.items()}, "resources": [
                 {"address": G.TASK, "mode": "managed", "depends_on": ["aws_iam_role_policy.ec2_deployment_state", *GRANTS_FIRST]},
                 {"address": BACKSTOP, "mode": "managed", "expressions": {
                     "recurrence": {"constant_value": "15 0-6,22-23 * * *"}, "time_zone": {"constant_value": "Asia/Tokyo"}}},
@@ -529,6 +541,27 @@ class RefusalTests(GateCase):
             plan["variables"]["note"] = {"value": "x " + key}
             self.refuses(plan, "PJ secret key in the plan")
 
+    def test_the_prefix_in_a_description_is_no_key(self):
+        """The first real plan was refused for it (2026-12-25): the words are there, and only a key after the prefix counts."""
+        self.assertIn("sk_test_", DESCRIPTIONS[SECRET_KEY])
+        self.assertIn("sk_test_", EPHEMERAL["payjp_secret_key"])
+        for before, after in (("off", "parameters"), ("parameters", "on")):
+            self.assertGreaterEqual(json.dumps(build(before, after)).count("sk_test_"), 2)
+            self.passes(build(before, after))
+        for key in ("sk_test_0", "sk_live_z"):
+            plan = build("off", "parameters")
+            plan["configuration"]["root_module"]["variables"]["payjp_secret_key"]["description"] += key
+            self.refuses(plan, "PJ secret key in the plan")
+
+    def test_an_ephemeral_variable_is_there_without_its_value(self):
+        for name in EPHEMERAL:
+            plan = build("off", "parameters")
+            del plan["variables"][name]
+            self.passes(plan)
+            for held in ({"value": "MOCK"}, {"value": ""}, {"value": None, "note": "MOCK"}, {}, None, "MOCK"):
+                plan["variables"][name] = held
+                self.refuses(plan, "PJ ephemeral variable in the plan " + name)
+
     def test_variables(self):
         plan = build("off", "parameters")
         plan["variables"]["payjp_demo_stage"]["value"] = "live"
@@ -536,9 +569,6 @@ class RefusalTests(GateCase):
         plan = build("off", "parameters")
         del plan["variables"]["payjp_demo_stage"]
         self.refuses(plan, "PJ stage variable")
-        plan = build("off", "parameters")
-        plan["variables"]["payjp_webhook_token"] = {"value": "MOCK"}
-        self.refuses(plan, "PJ ephemeral variable in the plan")
         plan = build("off", "parameters")
         plan["variables"]["payjp_new_checkouts_enabled"]["value"] = "true"
         self.refuses(plan, "PJ switch variable")
@@ -1206,6 +1236,10 @@ def mutation():
                           ('if task_change["actions"] != ["no-op"]:', "if True:"),
                           # The standby's grant: a denied one, and asked for in every step.
                           ('statement.get("Effect") == "Allow" and ', ""), ('    if stage == "on" and before_stage != "on":\n        judge_standby(prior)', "    judge_standby(prior)"),
+                          # A key: the prefix alone, one of the two kinds. An ephemeral variable: any name listed, any value.
+                          ('sk_(test|live)_[A-Za-z0-9]"', 'sk_(test|live)_"'), ("(test|live)", "(test)"), ("(test|live)", "(live)"),
+                          ('raw.get(ephemeral, {"value": None}) == {"value": None}', "ephemeral not in raw"),
+                          ('raw.get(ephemeral, {"value": None}) == {"value": None}', "not (raw.get(ephemeral) or {}).get('value')"),
                           # The two capacities: any number, any type.
                           ("set(values) == {0, 1}", "True"), ("all(type(value) is int for value in values) and ", "")):
         assert source.count(call) == 1, call

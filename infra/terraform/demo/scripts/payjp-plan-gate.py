@@ -82,7 +82,8 @@ SHARED_DRIFT = {"aws_autoscaling_schedule.ecs_spot_backstop", "aws_autoscaling_s
 # The database's engine version stays refused here, also once the cold standby gate accepts a minor upgrade (#213).
 DATABASE_DRIFT = {"latest_restorable_time", "status"}
 TOUCHED = set(PARAMETERS) | set(POLICIES) | {ORIGIN_POLICY, TASK}
-SECRET_KEY = re.compile(r"sk_(test|live)_")
+# A key, not its prefix alone: the plan repeats the descriptions of the configuration, which name the prefix.
+SECRET_KEY = re.compile(r"sk_(test|live)_[A-Za-z0-9]")
 PUBLIC_KEY = re.compile(r"^pk_test_[A-Za-z0-9]+$")
 
 
@@ -310,7 +311,8 @@ def gate(plan, revision, read_back=None):
     stage = (raw.get("payjp_demo_stage") or {}).get("value")
     check(stage in STAGES, "PJ stage variable")
     for ephemeral in ("payjp_secret_key", "payjp_webhook_token"):
-        check(ephemeral not in raw, "PJ ephemeral variable in the plan " + ephemeral)
+        # Terraform lists an ephemeral variable with the value null, never with what it was given.
+        check(raw.get(ephemeral, {"value": None}) == {"value": None}, "PJ ephemeral variable in the plan " + ephemeral)
     switch = (raw.get("payjp_new_checkouts_enabled") or {}).get("value")
     public_key = (raw.get("payjp_public_key") or {}).get("value")
     check(isinstance(switch, bool), "PJ switch variable")
