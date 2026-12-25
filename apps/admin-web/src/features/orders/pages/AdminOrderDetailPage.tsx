@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Link, useNavigate, useParams } from 'react-router-dom'
+import { formatDateTime } from '@ec/i18n'
 import { OrderAdminApi } from '@/features/orders/api'
 import { PaymentAdminApi } from '@/features/payment/api'
 import {
@@ -219,7 +220,7 @@ export default function AdminOrderDetailPage() {
                 </div>
                 <div>
                     <div style={label}>{t('admin.order.columns.orderedAt')}</div>
-                    <div>{order.createdAt ?? '-'}</div>
+                    <div>{formatDateTime(order.createdAt)}</div>
                 </div>
                 <div>
                     <div style={label}>{t('admin.order.columns.totalAmount')}</div>

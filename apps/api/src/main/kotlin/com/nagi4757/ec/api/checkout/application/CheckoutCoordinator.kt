@@ -85,9 +85,9 @@ class CheckoutCoordinator(
             // reservation rolled back, including the stock it took, so the only thing
             // left to do is adopt the winner's attempt. The reload happens here,
             // outside any transaction, rather than being papered over inside T1.
-            log.info("Idempotency key {} was claimed concurrently; adopting stored attempt", command.idempotencyKey)
             val winner = paymentAttemptRepository.findByIdempotencyKey(command.idempotencyKey)
                 ?: throw conflict
+            log.info("The idempotency key was claimed concurrently; adopting stored attempt {}", winner.id)
             return resume(command, winner)
         }
 

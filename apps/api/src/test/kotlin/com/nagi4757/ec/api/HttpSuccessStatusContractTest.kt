@@ -20,6 +20,7 @@ import com.nagi4757.ec.api.order.domain.model.OrderStatus
 import com.nagi4757.ec.api.order.domain.model.ShippingAddress
 import com.nagi4757.ec.api.order.presentation.user.OrderUserController
 import com.nagi4757.ec.api.product.application.ProductService
+import com.nagi4757.ec.api.receipt.application.ReceiptService
 import com.nagi4757.ec.api.product.application.command.CreateProductCommand
 import com.nagi4757.ec.api.product.domain.model.Product
 import com.nagi4757.ec.api.product.presentation.admin.ProductAdminController
@@ -55,7 +56,7 @@ class HttpSuccessStatusContractTest {
             .standaloneSetup(
                 CategoryAdminController(categoryService),
                 ProductAdminController(productService),
-                OrderUserController(orderService),
+                OrderUserController(orderService, mock(ReceiptService::class.java)),
                 CheckoutController(
                     checkoutCoordinator,
                     // The mock provider: no payment-flow checkout is registered.

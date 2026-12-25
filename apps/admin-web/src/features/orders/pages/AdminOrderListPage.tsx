@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Link } from 'react-router-dom'
+import { formatDateTime } from '@ec/i18n'
 import { OrderAdminApi } from '@/features/orders/api'
 import { isApiErrorCode } from '@/lib/api'
 import { ORDER_STATUS_TRANSITIONS, ORDER_STATUS_TRANSLATION_KEY } from '@/types/order'
@@ -116,7 +117,7 @@ export default function AdminOrderListPage() {
                                         <td style={{ ...td, fontWeight: 600 }}>
                                             {t('money.JPY', { amount: order.totalAmount })}
                                         </td>
-                                        <td style={td}>{order.createdAt ?? '-'}</td>
+                                        <td style={td}>{formatDateTime(order.createdAt)}</td>
                                         <td style={td}>
                                             {nextStatuses.length > 0 ? (
                                                 <select

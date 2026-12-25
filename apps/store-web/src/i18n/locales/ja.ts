@@ -284,6 +284,14 @@ export const storeJa = {
                 inProgress: 'この注文の返金はすでに進行中です。',
                 notEligible: 'この注文は現在の状態では返金できません。',
             },
+            receipt: {
+                download: '領収書（見本）をダウンロード',
+                issuing: '領収書を準備中...',
+                demoNotice: 'デモ用の見本です。実際の決済は行われていません。',
+                notAvailable: 'この注文の領収書は現在発行できません。ページを再読み込みして注文の状態を確認してください。',
+                temporarilyUnavailable: '領収書を一時的に発行できません。時間をおいて再度お試しください。',
+                failed: '領収書のダウンロードに失敗しました。',
+            },
             cancel: {
                 confirm: 'この注文をキャンセルしますか？',
                 success: '注文をキャンセルしました。',
@@ -296,6 +304,7 @@ export const storeJa = {
                 orderNotFound: '注文が見つかりません。',
                 productNotFound: '商品が見つかりません。',
                 productNotAvailable: 'この商品は現在販売されていません。',
+                cartUnavailable: '現在カートをご利用いただけません。しばらくしてからカートをご確認ください。',
             },
         },
     },

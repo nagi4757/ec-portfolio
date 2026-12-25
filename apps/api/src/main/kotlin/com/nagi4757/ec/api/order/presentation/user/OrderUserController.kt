@@ -8,6 +8,7 @@ import com.nagi4757.ec.api.order.application.OrderService
 import com.nagi4757.ec.api.order.presentation.shared.OrderResponse
 import com.nagi4757.ec.api.order.presentation.shared.OrderSummaryResponse
 import com.nagi4757.ec.api.order.presentation.shared.toResponse
+import com.nagi4757.ec.api.receipt.application.ReceiptService
 import io.swagger.v3.oas.annotations.Operation
 import io.swagger.v3.oas.annotations.security.SecurityRequirement
 import io.swagger.v3.oas.annotations.tags.Tag
@@ -26,7 +27,8 @@ import org.springframework.web.server.ResponseStatusException
 @SecurityRequirement(name = OpenApiConfig.BEARER_AUTH_NAME)
 @ApiErrorCodes(ApiErrorCode.UNAUTHORIZED)
 class OrderUserController(
-    private val orderService: OrderService
+    private val orderService: OrderService,
+    private val receiptService: ReceiptService
 ) {
     /* 내 주문 목록 */
     @GetMapping
@@ -38,7 +40,7 @@ class OrderUserController(
     @Operation(operationId = "getUserOrder")
     @ApiErrorCodes(ApiErrorCode.ORDER_NOT_FOUND)
     fun getOrder(@PathVariable id: Long): OrderResponse =
-        orderService.getOrder(currentUserId(), id).toResponse()
+        orderService.getOrder(currentUserId(), id).let { it.toResponse(receiptAvailable = receiptService.isAvailableFor(it)) }
 
     @PostMapping("/{id}/cancel")
     @Operation(

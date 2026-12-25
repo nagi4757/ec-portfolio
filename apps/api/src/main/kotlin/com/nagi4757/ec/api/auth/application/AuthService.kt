@@ -14,6 +14,7 @@ import com.nagi4757.ec.api.common.error.SignUpClosedException
 import com.nagi4757.ec.api.common.error.UserCreationFailedException
 import org.slf4j.LoggerFactory
 import org.springframework.beans.factory.annotation.Value
+import org.springframework.dao.DuplicateKeyException
 import org.springframework.security.crypto.password.PasswordEncoder
 import org.springframework.stereotype.Service
 import org.springframework.transaction.annotation.Transactional
@@ -48,14 +49,18 @@ class AuthService(
             throw EmailAlreadyExistsException()
         }
 
-        val id = userRepository.create(
-            User(
-                email = cmd.email,
-                passwordHash = passwordEncoder.encode(cmd.password),
-                name = cmd.name,
-                role = UserRole.USER
-            )
+        val user = User(
+            email = cmd.email,
+            passwordHash = passwordEncoder.encode(cmd.password),
+            name = cmd.name,
+            role = UserRole.USER
         )
+        val id = try {
+            userRepository.create(user)
+        } catch (e: DuplicateKeyException) {
+            // Another sign-up took the address after the check above.
+            throw EmailAlreadyExistsException()
+        }
 
         val created = userRepository.findById(id)
             ?: throw UserCreationFailedException()

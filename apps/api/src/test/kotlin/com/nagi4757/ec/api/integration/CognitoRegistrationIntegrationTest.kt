@@ -15,9 +15,12 @@ import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
+import org.junit.jupiter.api.extension.ExtendWith
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc
 import org.springframework.boot.test.context.SpringBootTest
+import org.springframework.boot.test.system.CapturedOutput
+import org.springframework.boot.test.system.OutputCaptureExtension
 import org.springframework.boot.testcontainers.service.connection.ServiceConnection
 import org.springframework.http.MediaType
 import org.springframework.jdbc.core.JdbcTemplate
@@ -27,6 +30,7 @@ import org.springframework.test.context.DynamicPropertySource
 import org.springframework.test.web.servlet.MockMvc
 import org.springframework.test.web.servlet.get
 import org.springframework.test.web.servlet.post
+import org.springframework.transaction.support.TransactionTemplate
 import org.testcontainers.containers.GenericContainer
 import org.testcontainers.containers.MariaDBContainer
 import org.testcontainers.junit.jupiter.Container
@@ -46,10 +50,12 @@ import java.util.concurrent.TimeUnit
 @SpringBootTest
 @ActiveProfiles("integration-test")
 @AutoConfigureMockMvc
+@ExtendWith(OutputCaptureExtension::class)
 class CognitoRegistrationIntegrationTest @Autowired constructor(
     private val mockMvc: MockMvc,
     private val jdbcTemplate: JdbcTemplate,
-    private val userIdentityService: UserIdentityService
+    private val userIdentityService: UserIdentityService,
+    private val transactions: TransactionTemplate
 ) {
     private val emails = mutableListOf<String>()
     private val products = mutableListOf<Long>()
@@ -189,7 +195,7 @@ class CognitoRegistrationIntegrationTest @Autowired constructor(
     }
 
     @Test
-    fun `the address of an existing member is refused and that member is neither linked nor changed`() {
+    fun `the address of an existing member is refused and that member is neither linked nor changed`(output: CapturedOutput) {
         val legacyEmail = legacyUser()
         val before = jdbcTemplate.queryForMap("SELECT id, password_hash, name FROM users WHERE email = ?", legacyEmail)
         val member = cognitoUser(email = legacyEmail)
@@ -204,6 +210,26 @@ class CognitoRegistrationIntegrationTest @Autowired constructor(
         assertThat(identitiesOf(member.subject)).isZero()
         assertThat(jdbcTemplate.queryForObject("SELECT COUNT(*) FROM user_identities WHERE user_id = ?", Int::class.java, before["id"]))
             .isZero()
+        assertThat(output).doesNotContain(legacyEmail)
+    }
+
+    @Test
+    fun `a legacy sign-up that loses the race for an address is answered like one for a registered address`(output: CapturedOutput) {
+        val email = "raced-${UUID.randomUUID()}@example.test".also { emails += it }
+
+        val raced = transactions.loseInsertRace(
+            jdbcTemplate,
+            "users",
+            first = {
+                jdbcTemplate.update("INSERT INTO users (email, password_hash, name, role) VALUES (?, 'x', 'First', 'USER')", email)
+            },
+            second = { legacySignUp(email) }
+        )
+
+        assertThat(raced).isEqualTo(legacySignUp(email))
+        assertThat(raced).startsWith("409 ").contains("EMAIL_ALREADY_EXISTS")
+        assertThat(usersWithEmail(email)).isEqualTo(1)
+        assertThat(output).doesNotContain(email)
     }
 
     @Test
@@ -346,6 +372,16 @@ class CognitoRegistrationIntegrationTest @Autowired constructor(
             header("Authorization", "Bearer $token")
             contentType = MediaType.APPLICATION_JSON
             content = """{"name":"Member"}"""
+        }
+
+    /** The status and the body, without what differs between any two answers. */
+    private fun legacySignUp(email: String): String =
+        mockMvc.post("/api/public/auth/signup") {
+            contentType = MediaType.APPLICATION_JSON
+            content = """{"email":"$email","password":"any password at all","name":"Second"}"""
+        }.andReturn().response.let { response ->
+            "${response.status} " + response.contentAsString
+                .replace(Regex("\"(timestamp|correlationId)\":\"[^\"]*\""), "")
         }
 
     private fun emailSync(token: String) =

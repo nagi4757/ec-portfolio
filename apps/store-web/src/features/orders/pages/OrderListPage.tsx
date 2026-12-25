@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Link, useNavigate } from 'react-router-dom'
+import { formatDateTime } from '@ec/i18n'
 import { OrderAPI } from '@/features/orders/api'
 import { authStore } from '@/lib/authStore'
 import { ORDER_STATUS_TRANSLATION_KEY } from '@/types/order'
@@ -73,7 +74,7 @@ export default function OrderListPage() {
                                     </span>
                                 </div>
                                 <div style={{ marginTop: 8, display: 'flex', justifyContent: 'space-between', fontSize: 14, color: '#555', gap: 8, flexWrap: 'wrap' }}>
-                                    <span>{order.createdAt ?? '-'}</span>
+                                    <span>{formatDateTime(order.createdAt)}</span>
                                     <span style={{ fontWeight: 700, color: '#111' }}>
                                         {t('money.JPY', { amount: order.totalAmount })}
                                     </span>

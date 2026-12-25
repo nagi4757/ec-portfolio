@@ -15,6 +15,9 @@ class InvalidCartQuantityException : ApplicationException(ApiErrorCode.INVALID_C
 
 class InsufficientStockException : ApplicationException(ApiErrorCode.INSUFFICIENT_STOCK)
 
+/** The cart's store did not answer in time or refused the call. A change may still have been applied. */
+class CartUnavailableException : ApplicationException(ApiErrorCode.CART_UNAVAILABLE)
+
 class ProductNotAvailableException : ApplicationException(ApiErrorCode.PRODUCT_NOT_AVAILABLE)
 
 /**

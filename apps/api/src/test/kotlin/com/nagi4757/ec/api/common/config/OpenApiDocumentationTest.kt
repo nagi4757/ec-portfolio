@@ -63,8 +63,9 @@ class OpenApiDocumentationTest(
     fun `document contains exactly the business API operations without actuator paths`() {
         assertTrue(document.path("openapi").asText().matches(Regex("^3\\.1\\.\\d+$")))
         // 31 before the two refund reconcile endpoints, one for the customer and one
-        // for the operator.
-        assertEquals(33, operations().size)
+        // for the operator; then the order receipt (#229).
+        assertEquals(34, operations().size)
+        assertTrue(document.path("paths").has("/api/user/orders/{id}/receipt"))
         assertTrue(document.path("paths").has("/api/user/orders/{id}/refund/reconcile"))
         assertTrue(document.path("paths").has("/api/admin/orders/{id}/refund/reconcile"))
         assertTrue(document.path("paths").fieldNames().asSequence().all { it.startsWith("/api/") })
@@ -133,6 +134,10 @@ class OpenApiDocumentationTest(
         val orderCancelConflict = operation("/api/user/orders/{id}/cancel", "post").path("responses").path("409")
         assertTrue(orderCancelConflict.path("description").asText().contains("INVALID_ORDER_TRANSITION"))
         assertTrue(orderCancelConflict.path("description").asText().contains("ORDER_CANCELLATION_REQUIRES_REFUND"))
+
+        val receipt = operation("/api/user/orders/{id}/receipt", "post").path("responses")
+        assertTrue(receipt.path("409").path("description").asText().contains("RECEIPT_NOT_AVAILABLE"))
+        assertTrue(receipt.path("503").path("description").asText().contains("RECEIPT_TEMPORARILY_UNAVAILABLE"))
 
         val productNotFound = operation("/api/public/products/{id}", "get").path("responses").path("404")
         assertEquals("PRODUCT_NOT_FOUND", productNotFound.path("description").asText())

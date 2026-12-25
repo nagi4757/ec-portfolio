@@ -1,9 +1,11 @@
 import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Link, useParams } from 'react-router-dom'
+import { formatDateTime } from '@ec/i18n'
 import { OrderAPI } from '@/features/orders/api'
 import { RefundAPI } from '@/features/refund/api'
 import { clearRefundKey, resolveRefundKey } from '@/features/refund/idempotency'
+import { ReceiptButton } from '@/features/receipt/ReceiptButton'
 import { isApiErrorCode } from '@/lib/api'
 import { ORDER_STATUS_TRANSLATION_KEY } from '@/types/order'
 import type { Order, OrderStatus } from '@/types/order'
@@ -195,7 +197,7 @@ export default function OrderDetailPage() {
             </div>
 
             <div style={{ color: '#666', fontSize: 13, marginBottom: 20 }}>
-                {t('store.order.orderedAt', { date: order.createdAt ?? '-' })}
+                {t('store.order.orderedAt', { date: formatDateTime(order.createdAt) })}
             </div>
 
             <section style={shippingStyle}>
@@ -235,6 +237,8 @@ export default function OrderDetailPage() {
                     {t('store.order.total', { amount: t('money.JPY', { amount: order.totalAmount }) })}
                 </span>
             </div>
+
+            {order.receiptAvailable && <ReceiptButton key={order.id} orderId={order.id} />}
 
             {isRefundable(order.status) && (
                 <div style={{ marginTop: 20, textAlign: 'right' }}>

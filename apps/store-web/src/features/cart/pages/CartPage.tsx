@@ -19,6 +19,9 @@ function toActionError(error: unknown, fallbackKey: string): ActionError {
     if (isApiErrorCode(error, 'INSUFFICIENT_STOCK')) {
         return { messageKey: 'store.stock.insufficient' }
     }
+    if (isApiErrorCode(error, 'CART_UNAVAILABLE')) {
+        return { messageKey: 'store.errors.api.cartUnavailable' }
+    }
     return error instanceof Error ? { fallback: error.message } : { messageKey: fallbackKey }
 }
 
@@ -43,7 +46,7 @@ export default function CartPage() {
             const data = await CartAPI.get()
             applyCart(data)
         } catch (e) {
-            setError(e instanceof Error ? { fallback: e.message } : { messageKey: 'store.checkout.loadFailed' })
+            setError(toActionError(e, 'store.checkout.loadFailed'))
         } finally {
             setLoading(false)
         }

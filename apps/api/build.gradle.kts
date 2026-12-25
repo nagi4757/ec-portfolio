@@ -28,6 +28,20 @@ dependencies {
 	runtimeOnly("io.jsonwebtoken:jjwt-impl:0.12.6")
 	runtimeOnly("io.jsonwebtoken:jjwt-jackson:0.12.6")
 
+	// Order receipts (#229): the PDF (Apache-2.0) and its storage. The synchronous S3 client only: the async HTTP
+	// client (Netty) is left out.
+	implementation("org.apache.pdfbox:pdfbox:3.0.8")
+	implementation(platform("software.amazon.awssdk:bom:2.60.4"))
+	implementation("software.amazon.awssdk:s3") {
+		exclude(group = "software.amazon.awssdk", module = "netty-nio-client")
+	}
+
+	// Carts in DynamoDB (#230), with explicit time limits on the same HTTP client.
+	implementation("software.amazon.awssdk:dynamodb") {
+		exclude(group = "software.amazon.awssdk", module = "netty-nio-client")
+	}
+	implementation("software.amazon.awssdk:apache5-client")
+
 	// MyBatis + MariaDB
 	implementation("org.mybatis.spring.boot:mybatis-spring-boot-starter:3.0.5")
 	runtimeOnly("org.mariadb.jdbc:mariadb-java-client:3.5.6")

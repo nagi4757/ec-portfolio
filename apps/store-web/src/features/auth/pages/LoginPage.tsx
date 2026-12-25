@@ -4,6 +4,7 @@ import { authApi } from '@/features/auth/api'
 import { authStore } from '@/lib/authStore'
 import { ApiError } from '@/lib/api'
 import { useTranslation } from 'react-i18next'
+import { safeReturnTo } from '@ec/auth'
 import CognitoSignIn from '@/features/auth/components/CognitoSignIn'
 import { infoBox, subTitle, text } from '@/features/auth/components/authStyles'
 import { cognitoSession } from '@/lib/cognitoAuth'
@@ -24,7 +25,8 @@ export default function LoginPage() {
         try {
             const res = await authApi.login({ email, password })
             authStore.save(res.accessToken, res.user)
-            navigate('/', { replace: true })
+            // Back to where the sign-in was asked for, as the Cognito callback does (#169).
+            navigate(safeReturnTo(params.get('returnTo')), { replace: true })
         } catch (cause) {
             setError(cause instanceof ApiError && cause.status === 401
                 ? 'store.auth.invalidCredentials'

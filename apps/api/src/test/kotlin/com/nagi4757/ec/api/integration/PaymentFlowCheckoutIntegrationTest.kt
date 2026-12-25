@@ -26,6 +26,7 @@ import com.nagi4757.ec.api.payment.application.PaymentFlowPageResult
 import com.nagi4757.ec.api.payment.application.PaymentFlowProvider
 import com.nagi4757.ec.api.payment.application.PaymentFlowStatus
 import com.nagi4757.ec.api.payment.application.ProviderCallLimiter
+import com.nagi4757.ec.api.payment.domain.model.PaymentProvider
 import com.nagi4757.ec.api.payment.domain.repository.PaymentAttemptRepository
 import com.nagi4757.ec.api.payment.infra.payjp.PayjpPaymentFlowProvider
 import com.nagi4757.ec.api.payment.infra.payjp.PayjpProperties
@@ -36,6 +37,7 @@ import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
+import org.junit.jupiter.api.extension.ExtendWith
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.beans.factory.config.BeanDefinitionCustomizer
 import org.springframework.boot.builder.SpringApplicationBuilder
@@ -43,6 +45,8 @@ import org.springframework.boot.context.TypeExcludeFilter
 import org.springframework.boot.test.context.SpringBootTest
 import org.springframework.boot.test.context.TestComponent
 import org.springframework.boot.test.context.TestConfiguration
+import org.springframework.boot.test.system.CapturedOutput
+import org.springframework.boot.test.system.OutputCaptureExtension
 import org.springframework.boot.testcontainers.service.connection.ServiceConnection
 import org.springframework.context.ApplicationContextInitializer
 import org.springframework.context.ConfigurableApplicationContext
@@ -64,6 +68,7 @@ import org.springframework.test.web.client.match.MockRestRequestMatchers.method
 import org.springframework.test.web.client.match.MockRestRequestMatchers.requestTo
 import org.springframework.test.web.client.response.MockRestResponseCreators.withStatus
 import org.springframework.test.web.client.response.MockRestResponseCreators.withSuccess
+import org.springframework.transaction.support.TransactionTemplate
 import org.springframework.web.client.RestClient
 import org.testcontainers.containers.GenericContainer
 import org.testcontainers.containers.MariaDBContainer
@@ -98,6 +103,7 @@ import java.util.concurrent.TimeUnit
     ]
 )
 @ActiveProfiles("integration-test")
+@ExtendWith(OutputCaptureExtension::class)
 class PaymentFlowCheckoutIntegrationTest @Autowired constructor(
     private val jdbcTemplate: JdbcTemplate,
     private val productRepository: ProductRepository,
@@ -110,7 +116,8 @@ class PaymentFlowCheckoutIntegrationTest @Autowired constructor(
     private val settlement: CheckoutSettlement,
     private val paymentAttemptRepository: PaymentAttemptRepository,
     private val orderRepository: OrderRepository,
-    private val limiter: ProviderCallLimiter
+    private val limiter: ProviderCallLimiter,
+    private val transactions: TransactionTemplate
 ) {
     @BeforeEach
     fun reset() = provider.reset()
@@ -589,6 +596,27 @@ class PaymentFlowCheckoutIntegrationTest @Autowired constructor(
         assertThat(provider.creates).hasSize(1)
 
         cleanup(userId, productId)
+    }
+
+    @Test
+    fun `two accounts that send one key at the same time leave no key in the log`(output: CapturedOutput) {
+        val (owner, ownersProduct) = customerWithCart(stock = 5, quantity = 1)
+        val (other, othersProduct) = customerWithCart(stock = 5, quantity = 1)
+        val command = command(owner)
+
+        val refused = transactions.loseInsertRace(
+            jdbcTemplate,
+            "payment_attempts",
+            first = { reservationService.reserve(command, PaymentProvider.PAYJP) },
+            second = { runCatching { checkout.start(command.copy(userId = other)) }.exceptionOrNull() }
+        )
+
+        assertThat(refused).isInstanceOf(PaymentIdempotencyConflictException::class.java)
+        assertThat(stockOf(othersProduct)).isEqualTo(5)
+        assertThat(output).contains("was claimed concurrently").doesNotContain(command.idempotencyKey)
+
+        cleanup(owner, ownersProduct)
+        cleanup(other, othersProduct)
     }
 
     @Test

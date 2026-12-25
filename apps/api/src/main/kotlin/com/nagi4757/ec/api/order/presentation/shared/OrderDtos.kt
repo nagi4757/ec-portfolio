@@ -85,7 +85,9 @@ data class OrderResponse(
         description = "Order creation time formatted as yyyy-MM-dd HH:mm:ss.",
         pattern = "^\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}$"
     )
-    val createdAt: String?
+    val createdAt: String?,
+    @field:Schema(description = "Whether the member can get a receipt now. Only the member's own order detail answers true.")
+    val receiptAvailable: Boolean
 )
 
 data class OrderSummaryResponse(
@@ -138,13 +140,14 @@ fun DomainShippingAddress.toResponse() = ShippingAddressResponse(
     phoneNumber = phoneNumber
 )
 
-fun Order.toResponse() = OrderResponse(
+fun Order.toResponse(receiptAvailable: Boolean = false) = OrderResponse(
     id = id!!,
     status = status.name,
     items = items.map { it.toResponse() },
     totalAmount = totalAmount,
     shippingAddress = shippingAddress?.toResponse(),
-    createdAt = createdAt?.format(DT_FORMAT)
+    createdAt = createdAt?.format(DT_FORMAT),
+    receiptAvailable = receiptAvailable
 )
 
 fun OrderSummary.toResponse() = OrderSummaryResponse(

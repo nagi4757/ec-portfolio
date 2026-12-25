@@ -4,9 +4,7 @@ import com.nagi4757.ec.api.cart.domain.model.CartItem
 import com.nagi4757.ec.api.cart.domain.repository.CartRepository
 import org.springframework.data.redis.core.StringRedisTemplate
 import org.springframework.data.redis.core.script.RedisScript
-import org.springframework.stereotype.Repository
 
-@Repository
 class RedisCartRepository(
     private val redis: StringRedisTemplate
 ) : CartRepository {

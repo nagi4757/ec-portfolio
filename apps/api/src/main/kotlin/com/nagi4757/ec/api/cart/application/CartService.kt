@@ -9,17 +9,20 @@ import com.nagi4757.ec.api.common.error.ResourceNotFoundException
 import com.nagi4757.ec.api.product.application.ProductService
 import com.nagi4757.ec.api.product.domain.model.Product
 import org.springframework.stereotype.Service
-import org.springframework.transaction.annotation.Transactional
 
+/**
+ * No transaction spans these methods: they write nothing to the database, and one would
+ * hold a database connection while the cart's store is slow to answer.
+ */
 @Service
 class CartService(
     private val cartRepository: CartRepository,
-    private val productService: ProductService
+    private val productService: ProductService,
+    private val timeLimit: CartTimeLimit
 ) {
-    @Transactional(readOnly = true)
-    fun getCart(userId: Long): CartView {
+    fun getCart(userId: Long): CartView = timeLimit.share {
         val cartItems = cartRepository.findAll(userId)
-        if (cartItems.isEmpty()) return CartView(emptyList(), 0, 0L)
+        if (cartItems.isEmpty()) return@share CartView(emptyList(), 0, 0L)
 
         val productsById = productService.getByIds(cartItems.map { it.productId }.distinct())
             .associateBy { requireNotNull(it.id) { "Persisted product id is required" } }
@@ -37,15 +40,14 @@ class CartService(
             )
         }
 
-        return CartView(
+        CartView(
             items = items,
             totalQuantity = items.sumOf { it.quantity },
             totalAmount = items.sumOf { it.lineAmount }
         )
     }
 
-    @Transactional
-    fun addItem(userId: Long, productId: Long, quantity: Int): CartView {
+    fun addItem(userId: Long, productId: Long, quantity: Int): CartView = timeLimit.share {
         if (quantity <= 0) throw InvalidCartQuantityException()
         val product = getRequiredProduct(productId)
         ensureAvailable(product)
@@ -55,11 +57,10 @@ class CartService(
             ?: 0
         ensureStockAvailable(product, currentQuantity.toLong() + quantity)
         cartRepository.increment(userId, productId, quantity)
-        return getCart(userId)
+        getCart(userId)
     }
 
-    @Transactional
-    fun updateItem(userId: Long, productId: Long, quantity: Int): CartView {
+    fun updateItem(userId: Long, productId: Long, quantity: Int): CartView = timeLimit.share {
         val product = getRequiredProduct(productId)
         if (quantity <= 0) {
             cartRepository.remove(userId, productId)
@@ -68,19 +69,17 @@ class CartService(
             ensureStockAvailable(product, quantity.toLong())
             cartRepository.setQuantity(userId, productId, quantity)
         }
-        return getCart(userId)
+        getCart(userId)
     }
 
-    @Transactional
-    fun removeItem(userId: Long, productId: Long): CartView {
+    fun removeItem(userId: Long, productId: Long): CartView = timeLimit.share {
         cartRepository.remove(userId, productId)
-        return getCart(userId)
+        getCart(userId)
     }
 
-    @Transactional
-    fun clear(userId: Long): CartView {
+    fun clear(userId: Long): CartView = timeLimit.share {
         cartRepository.clear(userId)
-        return CartView(emptyList(), 0, 0L)
+        CartView(emptyList(), 0, 0L)
     }
 
     private fun getRequiredProduct(productId: Long): Product =
