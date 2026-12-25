@@ -325,7 +325,7 @@ failed_reason() { cat "$last_root/run/ec-portfolio-demo/spot-eip-promotion-faile
 # association was called, no AWS error text reached the output, and no child
 # saw the caller's identity, endpoint or seam variables.
 assert_case_invariants() {
-    local contents name
+    local contents name other_regions
     contents="$(cat "$current_markers")"
     assert_absent "$contents" "aws-unexpected" "Only the allowlisted AWS operations may run ($1)."
     assert_absent "$contents" "curl-unexpected" "Only IMDS may be fetched ($1)."
@@ -339,9 +339,8 @@ assert_case_invariants() {
                 fail "The smoke child must not inherit $name ($1)."
         fi
     done
-    if grep -E '^(aws|smoke)-region ' <<<"$contents" | grep -vqx '.*-region ap-northeast-1/ap-northeast-1'; then
-        fail "Every child must be given the Region explicitly ($1)."
-    fi
+    other_regions="$(grep -E '^(aws|smoke)-region ' <<<"$contents" | grep -vx '.*-region ap-northeast-1/ap-northeast-1' || true)"
+    [[ -z "$other_regions" ]] || fail "Every child must be given the Region explicitly ($1): $other_regions"
     local output
     output="$(cat "$last_root/output")"
     for leaked in "123456789012" "SECRETENCODED" "leaked-static-key" "is not authorized"; do

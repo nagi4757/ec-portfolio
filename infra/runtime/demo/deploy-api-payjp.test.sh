@@ -82,10 +82,10 @@ expect_refusal() {
     local description="$1" body="$2" message="$3" output status=0
     output="$(run_case "$body")" || status=$?
     (( status != 0 )) || fail "$description: accepted."
-    printf '%s' "$output" | grep -Fq -- "$message" || fail "$description: refused without '$message': $output"
+    [[ "$output" == *"$message"* ]] || fail "$description: refused without '$message': $output"
     for value in "$MOCK_SECRET_KEY" "$MOCK_WEBHOOK_TOKEN" "${MOCK_AWS_SECRET_KEY-}" "${MOCK_AWS_WEBHOOK_TOKEN-}"; do
         [[ -z "$value" || "$value" == "fail" ]] && continue
-        printf '%s' "$output" | grep -Fq -- "$value" && fail "$description: the message printed a secret value."
+        [[ "$output" == *"$value"* ]] && fail "$description: the message printed a secret value."
     done
     return 0
 }
@@ -122,8 +122,8 @@ grep -Fq -- '--name /ec-portfolio/demo/payjp/webhook-token' "$work_directory/aws
 
 output="$(run_case "PAYMENT_PROVIDER=payjp; PAYJP_PUBLIC_KEY=$MOCK_PUBLIC_KEY; PAYJP_NEW_CHECKOUTS_ENABLED=true
 load_payjp_secrets")"
-printf '%s' "$output" | grep -Fq -- "$MOCK_SECRET_KEY" && fail "Reading the secrets printed the secret key."
-printf '%s' "$output" | grep -Fq -- "$MOCK_WEBHOOK_TOKEN" && fail "Reading the secrets printed the webhook token."
+[[ "$output" == *"$MOCK_SECRET_KEY"* ]] && fail "Reading the secrets printed the secret key."
+[[ "$output" == *"$MOCK_WEBHOOK_TOKEN"* ]] && fail "Reading the secrets printed the webhook token."
 
 # The env file is the public lines and then the secret lines, nothing else, so
 # every line that is not a secret is part of the settings digest.
@@ -187,7 +187,7 @@ secret_keys="$(run_case "$settings; $secrets; secret_runtime_environment" | cut 
 
 output="$(run_case "$settings; $secrets; public_runtime_environment; compute_config_digest")"
 for value in "$MOCK_DB_PASSWORD" "$MOCK_JWT_SECRET" "$MOCK_SECRET_KEY" "$MOCK_WEBHOOK_TOKEN"; do
-    printf '%s' "$output" | grep -Fq -- "$value" && fail "A secret reached the digested lines."
+    [[ "$output" == *"$value"* ]] && fail "A secret reached the digested lines."
 done
 
 # The digest is the SHA-256 of the public lines, the same whatever the secrets.

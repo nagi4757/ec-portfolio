@@ -321,7 +321,7 @@ if [[ "$with_image" == "true" ]]; then
     name="memory-probe-test-$$"
     "${in_image[@]}" -d --name "$name" "${fixture_env[@]}" -e MEMORY_PROBE_FAST_INTERVAL_SECONDS=60 \
         "$image" /probe/ecs-memory-probe.sh >/dev/null
-    for _ in 1 2 3 4 5 6 7 8 9 10; do docker logs "$name" 2>&1 | grep -q ' seq=1 ' && break; sleep 0.5; done
+    for _ in 1 2 3 4 5 6 7 8 9 10; do [[ "$(docker logs "$name" 2>&1)" == *' seq=1 '* ]] && break; sleep 0.5; done
     started="$(date +%s)"
     docker stop -t 20 "$name" >/dev/null
     stopped_after=$(($(date +%s) - started))

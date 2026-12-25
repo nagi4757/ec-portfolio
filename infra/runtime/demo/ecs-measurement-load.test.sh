@@ -438,7 +438,7 @@ EOF
     start_server ok
     name="measurement-load-test-$$"
     "${in_image[@]}" -d --name "$name" -e LOAD_START_DELAY_SECONDS=60 "$image" /driver/ecs-measurement-load.sh >/dev/null
-    for _ in 1 2 3 4 5 6 7 8 9 10; do docker logs "$name" 2>&1 | grep -q 'event=ready' && break; sleep 0.5; done
+    for _ in 1 2 3 4 5 6 7 8 9 10; do [[ "$(docker logs "$name" 2>&1)" == *'event=ready'* ]] && break; sleep 0.5; done
     started="$(date +%s)"
     docker stop -t 20 "$name" >/dev/null
     stopped_after=$(($(date +%s) - started))

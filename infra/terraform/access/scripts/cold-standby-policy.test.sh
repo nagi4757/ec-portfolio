@@ -372,11 +372,11 @@ check_plan_change() {
     local heading="$1" previous_sha="$2" change
     change="$(awk -v heading="$heading" '$0 == heading { found = 1; next } found && /^#/ { exit } found { print }' "$README")"
     [[ -n "$change" ]] || fail "no section: $heading"
-    printf '%s' "$change" | grep -Fq "\`$previous_sha\`" ||
+    [[ "$change" == *"\`$previous_sha\`"* ]] ||
         fail "$heading: the change does not name the previous version's digest for the read-back"
-    printf '%s' "$change" | grep -Fq 'iam:SetDefaultPolicyVersion' ||
+    [[ "$change" == *'iam:SetDefaultPolicyVersion'* ]] ||
         fail "$heading: the change does not roll back by making the previous version the default"
-    if printf '%s' "$change" | grep -Eiq 'DeletePolicyVersion|delete-policy-version'; then
+    if grep -Eiq 'DeletePolicyVersion|delete-policy-version' <<<"$change"; then
         fail "$heading: the change must not delete a policy version"
     fi
 }

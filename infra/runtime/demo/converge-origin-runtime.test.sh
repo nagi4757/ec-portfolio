@@ -541,7 +541,7 @@ total="$(bash -c 'source "$1"; restore_steps="$(declare -f restore_saved_configu
     fail "The boot unit must run the API convergence, then the origin convergence, and nothing else: od-readiness reads any other systemd state as a failure."
 [[ "$(grep '^Exec' "$REFRESH_UNIT")" == $'ExecStartPre=-/opt/ec-portfolio/runtime/demo/converge-origin-runtime.sh recover\nExecStart=/usr/local/sbin/ec-portfolio-refresh-origin-tls' ]] ||
     fail "The refresh unit must undo an unfinished change first, without depending on it."
-grep '^Before=' "$REFRESH_UNIT" | grep -q 'nginx.service' || fail "The recovery must run before Nginx starts."
+grep -q '^Before=.*nginx.service' "$REFRESH_UNIT" || fail "The recovery must run before Nginx starts."
 
 # --- 12. this host only ----------------------------------------------------------------------------
 # The Spot bundle carries neither the script nor these units, so none of this
