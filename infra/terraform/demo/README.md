@@ -3250,6 +3250,30 @@ The gate changes no plan and upgrades nothing; the next apply stores the new ver
 
 Tests: `DatabasePatchTests` in `scripts/cold-standby-plan-test.py` (6 tests), with `p3c9`, `p3c8` and `cognito` as the modes still ahead. Mutants: the check, and 10 for the rule, the direction, the number, the family on each side and the shape of the version.
 
+## Plan gate: a role's copy of its policies (`previous_inline_policies`)
+
+`aws_iam_role` reads the separate policies attached to it back as `inline_policy`. An apply that changes an `aws_iam_role_policy` does not store that copy again, so the next plan shows the role as drifted. It was seen twice here: `aws_iam_role.ecs_spot` after P3-a2 and `aws_iam_role.scheduler` after P3-c0. `observed_inline_policy` and `policy_mirror` accept it for a role with one policy; the roles PAY.JP extends have three and six.
+
+`drift_check` takes a third form from its caller, with the role's address: `{"fields": ["inline_policy"], "previous_inline_policies": [{policy address: document}, ...]}`, one entry for each apply that can have been the last, with the documents that apply replaced. It is accepted only if:
+
+- the copy is now exactly the role's `aws_iam_role_policy` resources in the refreshed state, by name and JSON content, and the plan starts from them (it may change them again);
+- the copy was before the same but for the policies of one entry, each with exactly the document named there;
+- nothing else of the role drifts, and the configuration does not set `inline_policy`.
+
+The PAY.JP steps themselves are not judged here but by `scripts/payjp-plan-gate.py`. Of the modes of this gate, the two that can be the first plan of another change after a step pass it, by themselves and with no argument: `api-release` and `cognito` (`role_policy_copies`). Every other mode still refuses such a drift, the converged, rollback and settle modes of a release included: the release's apply stored the copies, so a copy that moves after it was moved by someone else.
+
+The two modes take the drift for `aws_iam_role.ec2` and `aws_iam_role.ecs_task_execution` alone, and only if, beside the conditions above:
+
+- the role's policies in the state are exactly the reviewed ones by address and name (`PAYJP_ROLES`, six and three);
+- the plan leaves each of them as it is, nothing unknown: their content is what the reviewed source, the commit the plan was made from, renders to;
+- the PAY.JP parameters in the state are exactly the ones of one stage, and one step from a stage next to it explains every role that moved. The documents of that stage are built from the stored ones with its PAY.JP ARNs.
+
+The result then names the stage and the roles (`role_policy_copies`); a plan without the drift is judged, and reported, as before. The apply stores the copies, so only the first plan after a step shows them. A release whose apply stopped before it stored them is a STOP with its own recovery plan, not a reason to widen the other modes.
+
+**Not seen in a real plan yet**: the convergence plan right after the `parameters` step is the first one with this drift. Its shape is compared with the rule before a plan of one of the three modes relies on it.
+
+Tests: `RolePoliciesTests` and `RolePolicyCopyTests` in `scripts/cold-standby-plan-test.py` (404 tests, 391 before). The 18 mutants added with the two modes are the checks and each condition above.
+
 ## PAY.JP test mode (`payjp_demo_stage`, code only)
 
 The Demo keeps the mock payment provider until PAY.JP test mode is switched on

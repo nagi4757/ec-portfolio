@@ -670,6 +670,24 @@ def drift_check(plan, first_refresh=None):
             check(strict_json(observation["policy"]) == strict_json(policy["policy"]), "PG4 inline policy content")
             config = indexed(plan.get("configuration", {}).get("root_module", {}).get("resources", []), "PG4 config")
             check("inline_policy" not in config.get(address.split("[")[0], {}).get("expressions", {}), "PG4 configured inline policy")
+        elif "previous_inline_policies" in rule:
+            # The same observation for a role with several separate policies, after an apply that changed some of them: an
+            # apply stores each policy but not the role's copy of it, so the next refresh moves the copy. Now it is exactly
+            # the role's policies in the refreshed state; before it was that but for the policies the last apply changed,
+            # each with exactly the document it had. The caller names them: one {policy address: that document} for each
+            # apply that can have been the last. The plan itself may change those policies again, from the refreshed state.
+            separate = {name: item.get("values", {}) for name, item in prior.items()
+                        if name.startswith("aws_iam_role_policy.") and item.get("values", {}).get("role") == after.get("name")}
+            check(changed == {"inline_policy"} and bool(separate) and
+                  all(changes.get(name, {}).get("change", {}).get("before") == values for name, values in separate.items()), "PG4 role policies binding")
+            stored = inline_documents([{key: values.get(key) for key in ("name", "policy")} for values in separate.values()])
+            check(inline_documents(after["inline_policy"]) == stored, "PG4 role policies refreshed value")
+            old = inline_documents(before["inline_policy"])
+            check(any(bool(last) and set(last) <= set(separate) and
+                      old == {**stored, **{separate[name]["name"]: document for name, document in last.items()}}
+                      for last in rule["previous_inline_policies"]), "PG4 role policies previous value")
+            config = indexed(plan.get("configuration", {}).get("root_module", {}).get("resources", []), "PG4 config")
+            check("inline_policy" not in config.get(address, {}).get("expressions", {}), "PG4 configured role policies")
         elif "removed_inline_policy" in rule:
             old, new = before.get("inline_policy"), after.get("inline_policy")
             check(isinstance(old, list) and isinstance(new, list) and len(old) == len(new) + 1 and
@@ -730,6 +748,144 @@ def drift_check(plan, first_refresh=None):
             old_time = datetime.datetime.fromtimestamp(old, datetime.timezone.utc)
             check(old <= timestamp < new and new == candidate.timestamp() and old_time.minute == minute and old_time.second == 0 and
                   old_time.microsecond == 0 and (old_time.hour + 9) % 24 in hours, "PG4 backstop next occurrence")
+
+
+def inline_documents(policies):
+    """{name: document} of a role's inline policies, in whatever order and spacing AWS returned them."""
+    check(isinstance(policies, list) and all(isinstance(item, dict) and set(item) == {"name", "policy"} and
+                                             all(isinstance(value, str) for value in item.values()) for item in policies), "PG4 role policies shape")
+    documents = {item["name"]: strict_json(item["policy"]) for item in policies}
+    check(len(documents) == len(policies), "PG4 role policies duplicate name")
+    return documents
+
+
+# The PAY.JP stages (payjp.tf, #179): the two secrets that exist from the stage parameters on, the one statement of each
+# role policy that names them from then on, and the two roles of those policies. The stage on is the task template's
+# settings alone. payjp-plan-gate.py judges the stage steps with the same tables. Here
+# they say what the last step left behind: an apply stores the policies it changes but not the copy each role keeps of
+# them (inline_policy), so the next plan, of whatever change, shows the role as drifted.
+# The task template of the API release workflow (#235). Until it is in the state, the API runs the mock.
+RELEASE_TEMPLATE = "aws_ecs_task_definition.api_template"
+PAYJP_STAGES = ["off", "parameters", "on"]
+PAYJP_PARAMETERS = {
+    "aws_ssm_parameter.payjp_secret_key[0]": "/ec-portfolio/demo/payjp/secret-key",
+    "aws_ssm_parameter.payjp_webhook_token[0]": "/ec-portfolio/demo/payjp/webhook-token",
+}
+# address: Sid of the statement that names both secrets
+PAYJP_POLICIES = {
+    "aws_iam_role_policy.ecs_task_execution_runtime_secrets": "ReadApiRuntimeSecrets",
+    "aws_iam_role_policy.ec2_runtime_deployment": "ReadDemoApplicationSecrets",
+}
+# The two roles, each with every separate policy the reviewed source gives it (address: name).
+PAYJP_ROLES = {
+    "aws_iam_role.ecs_task_execution": {
+        "aws_iam_role_policy.ecs_task_execution_ecr_pull": "ecr-image-pull",
+        "aws_iam_role_policy.ecs_task_execution_runtime_secrets": "runtime-secrets-read",
+        "aws_iam_role_policy.ecs_task_execution_logs": "api-task-logs-write",
+    },
+    "aws_iam_role.ec2": {
+        "aws_iam_role_policy.ec2_session_manager": "session-manager-core",
+        "aws_iam_role_policy.ec2_runtime_deployment": "runtime-deployment-read",
+        "aws_iam_role_policy.ec2_deployment_state": "deployment-state",
+        "aws_iam_role_policy.ec2_origin_tls_backup": "origin-tls-backup",
+        "aws_iam_role_policy.ec2_origin_verification": "origin-verification-read",
+        "aws_iam_role_policy.ec2_acme_dns_route53": "acme-dns-route53",
+    },
+}
+PAYJP_PARAMETER_ARN = re.compile(r"(arn:[a-z-]+:ssm:[a-z0-9-]+:[0-9]{12}:parameter)/ec-portfolio/demo/")
+
+
+def payjp_list(value):
+    return value if isinstance(value, list) else [value]
+
+
+def payjp_statements(document, label):
+    try:
+        parsed = json.loads(document)
+    except (TypeError, ValueError):
+        raise Rejected(label + " not JSON")
+    check(isinstance(parsed, dict) and isinstance(parsed.get("Statement"), list), label + " shape")
+    return parsed
+
+
+def payjp_provider(prior):
+    """The payment provider of the task template, or None: a state without the template (before api_release.tf) or a
+    template without the setting is the mock."""
+    containers = json.loads((prior.get(RELEASE_TEMPLATE) or {}).get("container_definitions") or "[]")
+    return next((item.get("value") for container in containers if container.get("name") == "api"
+                 for item in container.get("environment") or [] if item.get("name") == "APP_PAYMENT_PROVIDER"), None)
+
+
+def payjp_stage(prior):
+    """The stage of the state: whether both secrets are there, and whether the template runs PAY.JP."""
+    present, provider = {address for address in PAYJP_PARAMETERS if address in prior}, payjp_provider(prior)
+    if not present and provider is None:
+        return "off"
+    if present == set(PAYJP_PARAMETERS) and provider in (None, "payjp"):
+        return "parameters" if provider is None else "on"
+    raise Rejected("PJ prior state")
+
+
+def payjp_arns(prior):
+    """{address: ARN} of the PAY.JP parameters, under the one prefix of the Demo parameters the two policies name."""
+    prefixes = set()
+    for address in PAYJP_POLICIES:
+        for statement in payjp_statements((prior.get(address) or {}).get("policy"), "PJ policy before " + address)["Statement"]:
+            matches = [PAYJP_PARAMETER_ARN.match(str(arn)) for arn in payjp_list(statement.get("Resource"))]
+            prefixes |= {match[1] for match in matches if match}
+    check(len(prefixes) == 1, "PJ parameter ARN prefix")
+    return {address: min(prefixes) + name for address, name in PAYJP_PARAMETERS.items()}
+
+
+def payjp_resources(statement, stage, arns):
+    """What the statement a policy extends names at `stage`: what it names beside PAY.JP, then both secrets."""
+    payjp = set(arns.values())
+    return [arn for arn in payjp_list(statement.get("Resource")) if arn not in payjp] + ([] if stage == "off" else list(arns.values()))
+
+
+def payjp_previous_policies(stage, prior, arns):
+    """The policies the step from `stage` to the stage of the state changed, each with the document it had at `stage`."""
+    changed = {}
+    for address, sid in PAYJP_POLICIES.items():
+        document = payjp_statements(prior[address].get("policy"), "PJ policy before " + address)
+        before = {**document, "Statement": [{**statement, "Resource": payjp_resources(statement, stage, arns)}
+                                            if statement.get("Sid") == sid else statement for statement in document["Statement"]]}
+        if before != document:
+            changed[address] = before
+    return changed
+
+
+def payjp_role_rules(prior, stage, arns, roles):
+    """The drift_check rule of each of the moved `roles`. The last step came from a neighbour of the state's stage, and
+    one such step explains every role that moved."""
+    steps = [payjp_previous_policies(previous, prior, arns) for previous in PAYJP_STAGES
+             if abs(PAYJP_STAGES.index(previous) - PAYJP_STAGES.index(stage)) == 1]
+    return {role: {"fields": ["inline_policy"], "previous_inline_policies": [
+        {address: document for address, document in step.items() if address in PAYJP_ROLES[role]} for step in steps]} for role in roles}
+
+
+def role_policy_copies(plan, prior_managed):
+    """For the first plan of another change after a PAY.JP step (api-release, cognito; every other mode
+    refuses the drift): the drift_check rules of the two roles that moved, and the entry for the result. Both are empty
+    when neither did, and the mode then judges the plan as without this rule.
+    A moved role has exactly the reviewed policies, by address and name, and the plan leaves each as it is: the
+    refreshed document is the one the reviewed source renders to. drift_check then holds the role's copy to those
+    documents now, and to the ones of the stage before."""
+    roles = sorted({drift.get("address") for drift in plan.get("resource_drift", []) if isinstance(drift, dict)} & set(PAYJP_ROLES))
+    if not roles:
+        return {}, {}
+    prior = {address: item.get("values") or {} for address, item in prior_managed.items()}
+    changes = indexed(plan.get("resource_changes", []), "ROLECOPY changes")
+    for role in roles:
+        separate = {address: values for address, values in prior.items()
+                    if address.startswith("aws_iam_role_policy.") and values.get("role") == prior.get(role, {}).get("name")}
+        check({address: values.get("name") for address, values in separate.items()} == PAYJP_ROLES[role], "ROLECOPY reviewed policies " + role)
+        for address, values in separate.items():
+            change = changes.get(address, {}).get("change", {})
+            check(change.get("actions") == ["no-op"] and change.get("before") == change.get("after") == values and not change.get("after_unknown"),
+                  "ROLECOPY policy not as reviewed " + address)
+    stage = payjp_stage(prior)
+    return payjp_role_rules(prior, stage, payjp_arns(prior), roles), {"role_policy_copies": {"payjp_stage": stage, "roles": roles}}
 
 
 def patch_raised(old, new, family):
@@ -2917,7 +3073,8 @@ def validate_cognito(plan, rendered, grants, read_back, source, ignores=None):
     values of the contract, unknown only where AWS assigns the value, the source leaves it to the provider, or it refers
     to the new pool or client, and the four new outputs. Every other resource and output no-op, the state P3-c left with
     the reviewed definitions, documents and grants, and no drift beyond the allow-list but the desired image parameter
-    written again with the same SHA (as p3c1). The plan JSON carries no lifecycle, so the source must also keep its
+    written again with the same SHA (as p3c1) and the role copies a PAY.JP step left (role_policy_copies). The plan JSON
+    carries no lifecycle, so the source must also keep its
     contract (cognito.test.py), prevent_destroy on every Cognito resource included."""
     check(cognito_contract.check(*source) == [], "COGNITO source contract")
     changes, managed, prior, prior_managed = cutover_common(plan, rendered, grants, "COGNITO")
@@ -2969,9 +3126,11 @@ def validate_cognito(plan, rendered, grants, read_back, source, ignores=None):
         expression = (configured_outputs.get(name) or {}).get("expression")
         check(isinstance(expression, dict) and set(expression) == {"references"} and exporter.canonical_refs(expression["references"]) == references,
               "COGNITO output reference " + name)
-    drift_check(p3c1_desired(plan, prior_managed, read_back))
+    rest = p3c1_desired(plan, prior_managed, read_back)
+    rules, copies = role_policy_copies(rest, prior_managed)
+    drift_check(rest, rules)
     desired = prior_managed[P3C1_DESIRED]["values"]
-    return {"result": "PASS", "mode": "cognito", "creates": len(COGNITO_CREATES), "changes": 0, "destroys": 0, "output_creates": len(COGNITO_OUTPUTS),
+    return {"result": "PASS", "mode": "cognito", **copies, "creates": len(COGNITO_CREATES), "changes": 0, "destroys": 0, "output_creates": len(COGNITO_OUTPUTS),
             "desired_image_sha": desired["value"], "desired_version": desired["version"],
             "scope": "saved-plan gate only; apply still requires separate approval"}
 
@@ -3182,7 +3341,7 @@ def validate_api_release(plan, rendered, grants, read_back, release_sha, ignores
     """2 add / 2 change / 2 destroy, made right after the Publish of the release SHA: the two task definitions from the
     previous SHA (desired == last-known-good == the running task, read back) to the pinned one, the services to them.
     The pending migration marker the Publish wrote (none -> release SHA, read back) is the one drift beyond the
-    allow-list and a same-SHA rewrite of the desired image."""
+    allow-list, a same-SHA rewrite of the desired image and the role copies a PAY.JP step left (role_policy_copies)."""
     check(isinstance(release_sha, str) and API_SHA.fullmatch(release_sha) is not None, "API release SHA format")
     managed, prior_managed = api_replacements(plan, rendered, grants, "API release", ignores)
     settled = p3c1_desired(plan, prior_managed, read_back[0])
@@ -3195,8 +3354,9 @@ def validate_api_release(plan, rendered, grants, read_back, release_sha, ignores
     drift, settled = api_take_drift(settled, API_PENDING, "API release pending")
     check(drift is not None, "API release pending drift missing")
     api_parameter_drift(drift, pending, "none", release_sha, "API release pending")
-    drift_check(settled)
-    return {"result": "PASS", "mode": "api-release", "creates": 2, "changes": 2, "destroys": 2, "image_sha_before": previous, "image_sha_after": release_sha,
+    rules, copies = role_policy_copies(settled, prior_managed)
+    drift_check(settled, rules)
+    return {"result": "PASS", "mode": "api-release", **copies, "creates": 2, "changes": 2, "destroys": 2, "image_sha_before": previous, "image_sha_after": release_sha,
             "task_revisions_before": {task: prior_managed[task]["values"]["revision"] for task in API_TASKS},
             "desired": read_back[0], "pending": read_back[1],
             "scope": "saved-plan gate only; apply still requires separate approval; the post-check reads every task definition revision"}

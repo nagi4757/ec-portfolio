@@ -269,6 +269,8 @@ data "aws_iam_policy_document" "plan_baseline" {
     resources = [
       "arn:aws:ssm:ap-northeast-1:${local.account_id}:parameter/ec-portfolio/demo/db/master-password",
       "arn:aws:ssm:ap-northeast-1:${local.account_id}:parameter/ec-portfolio/demo/app/auth-jwt-secret",
+      "arn:aws:ssm:ap-northeast-1:${local.account_id}:parameter/ec-portfolio/demo/payjp/secret-key",
+      "arn:aws:ssm:ap-northeast-1:${local.account_id}:parameter/ec-portfolio/demo/payjp/webhook-token",
     ]
   }
 

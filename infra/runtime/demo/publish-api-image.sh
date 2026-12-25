@@ -22,6 +22,9 @@ readonly FLYWAY_BUILD_FILE="apps/api/build.gradle.kts"
 readonly FLYWAY_ENABLED_LINE="spring.flyway.enabled=true"
 readonly FLYWAY_LOCATIONS_LINE="spring.flyway.locations=classpath:db/migration"
 readonly FLYWAY_CONFIGURATION_PATTERN='spring[.]flyway[.]|org[.]flywaydb|flyway-core|flyway-mysql'
+# The API source outside its resources: a change to a file here that names
+# Flyway, in either commit, is a Flyway change (migration_guard, rule 2b).
+readonly FLYWAY_SOURCE_PATH="apps/api/src/main"
 
 # The reviewed API release: the Terraform pin of the release commit. A manual
 # migration release is complete only when the pin, the desired image and the
@@ -293,6 +296,10 @@ migration_guard() {
     local changed_migrations
     local configuration_diff
     local changed_configuration
+    local flyway_sources
+    local changed_flyway_sources
+    local -a flyway_source_paths=()
+    local flyway_source
     local configured_locations
     local release_properties
     local block_reasons=""
@@ -323,16 +330,39 @@ migration_guard() {
 
     # 2. Flyway configuration or dependency lines anywhere in the API resources
     #    and build file, so the gate cannot be bypassed by repointing Flyway.
+    #    Every changed line is read from its first character; the lines before
+    #    a file's first hunk (its diff headers) are not changed lines. Only grep
+    #    finding no line (status 1) means none; any other failure of the
+    #    pipeline stops the guard and is never read as no change.
     configuration_diff="$(
-        git diff -U0 "$last_known_good" "$IMAGE_TAG" \
+        git diff -U0 --no-color "$last_known_good" "$IMAGE_TAG" \
             -- "$FLYWAY_RESOURCES_PATH" "$FLYWAY_BUILD_FILE"
     )" || fail "Unable to compare Flyway configuration between $last_known_good and $IMAGE_TAG."
     changed_configuration="$(
         printf '%s\n' "$configuration_diff" |
-            grep -E "^[+-][^+-].*($FLYWAY_CONFIGURATION_PATTERN)" || true
-    )"
+            awk '/^diff --git /{header=1; next} /^@@/{header=0; next} !header' |
+            { grep -E "^[+-].*($FLYWAY_CONFIGURATION_PATTERN)" || (($? == 1)); }
+    )" || fail "Unable to read the Flyway configuration changes between $last_known_good and $IMAGE_TAG."
     [[ -z "$changed_configuration" ]] ||
         block_reasons+="Flyway configuration or dependency changed."$'\n'
+
+    # 2b. Any change to an API source file that names Flyway, in any case, in
+    #     either commit: code can configure Flyway on a line that does not name
+    #     it, under imports that stay. A Git failure is never taken as no file.
+    flyway_sources="$(
+        { git grep -l -i -e flyway "$last_known_good" -- "$FLYWAY_SOURCE_PATH" ":(exclude)$FLYWAY_RESOURCES_PATH" || (($? == 1)); } &&
+            { git grep -l -i -e flyway "$IMAGE_TAG" -- "$FLYWAY_SOURCE_PATH" ":(exclude)$FLYWAY_RESOURCES_PATH" || (($? == 1)); }
+    )" || fail "Unable to read the API source of $last_known_good and $IMAGE_TAG."
+    if [[ -n "$flyway_sources" ]]; then
+        while IFS= read -r flyway_source; do
+            flyway_source_paths+=(":(literal)${flyway_source#*:}")
+        done <<<"$flyway_sources"
+        changed_flyway_sources="$(
+            git diff --no-renames --name-only "$last_known_good" "$IMAGE_TAG" -- "${flyway_source_paths[@]}"
+        )" || fail "Unable to compare the API source between $last_known_good and $IMAGE_TAG."
+        [[ -z "$changed_flyway_sources" ]] ||
+            block_reasons+="API source that names Flyway changed."$'\n'
+    fi
 
     # 3. Invariants that must still hold in the release commit.
     release_properties="$(git show "$IMAGE_TAG:$FLYWAY_PROPERTIES_PATH")" ||
@@ -342,14 +372,16 @@ migration_guard() {
     printf '%s\n' "$release_properties" | grep -qxF "$FLYWAY_LOCATIONS_LINE" ||
         block_reasons+="$FLYWAY_LOCATIONS_LINE is no longer declared."$'\n'
 
-    # 4. Flyway must stay configured in exactly one file.
+    # 4. Flyway must stay configured in exactly one file: Flyway named, in any
+    #    case, in no other resource but the migrations (a YAML profile names it
+    #    without `spring.flyway.`). A Git failure is never taken as no file.
     configured_locations="$(
-        git grep -l -E 'spring[.]flyway[.]' "$IMAGE_TAG" -- "$FLYWAY_RESOURCES_PATH" || true
-    )"
+        git grep -l -i -e flyway "$IMAGE_TAG" -- "$FLYWAY_RESOURCES_PATH" ":(exclude)$MIGRATION_PATH" || (($? == 1))
+    )" || fail "Unable to read the API resources of $IMAGE_TAG."
     configured_locations="$(
         printf '%s' "$configured_locations" | sed "s|^$IMAGE_TAG:||" |
             LC_ALL=C sort | tr '\n' ' ' | sed 's/ *$//'
-    )"
+    )" || fail "Unable to read the API resources of $IMAGE_TAG."
     [[ "$configured_locations" == "$FLYWAY_PROPERTIES_PATH" ]] ||
         block_reasons+="Flyway is configured outside $FLYWAY_PROPERTIES_PATH."$'\n'
 

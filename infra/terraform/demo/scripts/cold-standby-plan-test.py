@@ -2825,6 +2825,8 @@ def suite():
                                unittest.defaultTestLoader.loadTestsFromTestCase(P3c8Tests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(CutoverDriftTests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(DatabasePatchTests),
+                               unittest.defaultTestLoader.loadTestsFromTestCase(RolePoliciesTests),
+                               unittest.defaultTestLoader.loadTestsFromTestCase(RolePolicyCopyTests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(CognitoTests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(ApiReleaseTests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(ApiConvergedTests),
@@ -7735,6 +7737,134 @@ def with_existing_output(plan):
                                            "before_sensitive": False, "after_sensitive": False}
 
 
+class RolePoliciesTests(CutoverCase):
+    """A role's own copy of its separate policies, after an apply that changed some of them (PAY.JP's stages, #179): it may
+    move only for a caller that names what that apply changed, and only between exactly those documents and the state's."""
+    ROLE, NAME = "aws_iam_role.ec2", "MOCK-ec2"
+    STATE, DEPLOY, TLS = ("aws_iam_role_policy." + name for name in ("ec2_deployment_state", "ec2_runtime_deployment", "ec2_origin_tls_backup"))
+
+    @staticmethod
+    def document(*resources):
+        return {"Version": "2012-10-17", "Statement": [{"Sid": "Read", "Effect": "Allow", "Action": "ssm:GetParameter", "Resource": list(resources)}]}
+
+    @classmethod
+    def now(cls):
+        return {cls.STATE: cls.document("host", "provider"), cls.DEPLOY: cls.document("db", "secret"), cls.TLS: cls.document("tls")}
+
+    @classmethod
+    def steps(cls):
+        """Two applies that can have been the last: one changed one policy, the other two."""
+        return [{cls.STATE: cls.document("host")}, {cls.STATE: cls.document("host", "provider", "key"), cls.DEPLOY: cls.document("db")}]
+
+    @staticmethod
+    def role_copy(documents):
+        return [{"name": address.split(".")[1], "policy": json.dumps(document)} for address, document in documents.items()]
+
+    def plan(self, step=0, before=None, now=None, policies=None):
+        """The refresh after the apply steps()[step]. before, now: the copy on either side; policies: the separate ones."""
+        separate = {address: {"id": self.NAME + ":" + address, "name": address.split(".")[1], "role": self.NAME, "policy": json.dumps(document)}
+                    for address, document in (self.now() if policies is None else policies).items()}
+        # Neither is a policy of this role: one of another role under a name of this one's, and an attachment.
+        separate["aws_iam_role_policy.other"] = {"id": "MOCK-other:x", "name": "ec2_deployment_state", "role": "MOCK-other", "policy": json.dumps(self.document("other"))}
+        separate["aws_iam_role_policy_attachment.ec2"] = {"id": "MOCK", "role": self.NAME, "policy_arn": "MOCK"}
+        role = {"id": self.NAME, "name": self.NAME, "tags": {"Name": "MOCK"}, "inline_policy": self.role_copy(self.now()) if now is None else now}
+        stored = {self.ROLE: role, **separate}
+        old = {**role, "inline_policy": self.role_copy({**self.now(), **self.steps()[step]}) if before is None else before}
+        entry = lambda address: {"address": address, "mode": "managed", "type": address.split(".")[0], "name": address.split(".")[1]}
+        return {"prior_state": {"values": {"root_module": {"resources": [{**entry(a), "values": copy.deepcopy(v)} for a, v in stored.items()]}}},
+                "resource_changes": [{**entry(a), "change": {"actions": ["no-op"], "before": copy.deepcopy(v), "after": copy.deepcopy(v), "after_unknown": {}}} for a, v in stored.items()],
+                "resource_drift": [{**entry(self.ROLE), "change": {"actions": ["update"], "before": old, "after": copy.deepcopy(role), "after_unknown": {}}}],
+                "configuration": {"root_module": {"resources": [{**entry(self.ROLE), "expressions": {"name": {"constant_value": self.NAME}}}]}}}
+
+    def rules(self, steps=None, **more):
+        return {self.ROLE: {"fields": ["inline_policy"], "previous_inline_policies": self.steps() if steps is None else steps, **more}}
+
+    def passes(self, plan, rules=None):
+        try:
+            G.drift_check(plan, rules or self.rules())
+        except G.Rejected as error:
+            self.fail("valid plan rejected: %s" % error)
+
+    def refused(self, plan, prefix, rules=None):
+        self.judge(lambda: G.drift_check(plan, rules or self.rules()), prefix)
+
+    def test_each_apply_that_can_have_been_the_last(self):
+        for step in (0, 1):
+            with self.subTest(step=step):
+                self.passes(self.plan(step))
+                plan = self.plan(step)
+                before = plan["resource_drift"][0]["change"]["before"]
+                before["inline_policy"] = [{**item, "policy": json.dumps(json.loads(item["policy"]), indent=1)} for item in reversed(before["inline_policy"])]
+                self.passes(plan)
+        # The plan may change one of the policies again, from the refreshed state.
+        plan = self.plan()
+        change = resource(plan, self.STATE)["change"]
+        change.update(actions=["update"], after={**change["after"], "policy": json.dumps(self.document("host"))})
+        self.passes(plan)
+
+    def test_only_for_a_caller_that_names_it(self):
+        self.judge(lambda: G.drift_check(self.plan()), "PG4 unexpected drift")
+        self.judge(lambda: G.drift_check(self.plan(), {}), "PG4 unexpected drift")
+        self.refused(self.plan(), "PG4 role policies previous value", self.rules([]))
+        self.assertFalse([address for address in G.DRIFT if address in (self.ROLE, "aws_iam_role.ecs_task_execution")])
+
+    def test_the_copy_now_is_the_policies_of_the_state(self):
+        now = self.now()
+        for name, value in {"one more": {**now, "aws_iam_role_policy.added": self.document("x")}, "one less": {self.STATE: now[self.STATE], self.DEPLOY: now[self.DEPLOY]},
+                            "another document": {**now, self.TLS: self.document("*")}, "a changed one as it was": {**now, **self.steps()[0]}, "none": {}}.items():
+            with self.subTest(name):
+                self.refused(self.plan(1, now=self.role_copy(value)), "PG4 role policies refreshed value")
+
+    def test_the_copy_before_is_exactly_what_the_apply_found(self):
+        now, (one, two) = self.now(), self.steps()
+        cases = {"another document of the changed one": {**now, self.STATE: self.document("host", "x")}, "one that no apply changed": {**now, **one, self.TLS: self.document("*")},
+                 "that one alone": {**now, self.TLS: self.document("*")}, "one more": {**now, **one, "aws_iam_role_policy.added": self.document("x")},
+                 "one less": {self.STATE: one[self.STATE], self.DEPLOY: now[self.DEPLOY]}, "none": {}, "half of the second apply": {**now, self.DEPLOY: two[self.DEPLOY]},
+                 "one of each apply": {**now, **one, self.DEPLOY: two[self.DEPLOY]}}
+        for name, value in cases.items():
+            with self.subTest(name):
+                self.refused(self.plan(before=self.role_copy(value)), "PG4 role policies previous value")
+        # An apply that changed nothing explains no move, and one that names a policy the state does not hold is not this role's.
+        self.refused(self.plan(before=list(reversed(self.role_copy(now)))), "PG4 role policies previous value", self.rules([{}]))
+        self.refused(self.plan(), "PG4 role policies previous value", self.rules([{**one, "aws_iam_role_policy.gone": self.document("x")}]))
+        self.refused(self.plan(), "PG4 role policies previous value", self.rules([{**one, "aws_iam_role_policy.other": self.document("host")}]))
+
+    def test_the_binding(self):
+        plan = self.plan()
+        resource(plan, self.TLS)["change"]["before"]["policy"] = json.dumps(self.document("*"))
+        self.refused(plan, "PG4 role policies binding")
+        plan = self.plan()
+        plan["resource_changes"] = [entry for entry in plan["resource_changes"] if entry["address"] != self.TLS]
+        self.refused(plan, "PG4 role policies binding")
+        self.refused(self.plan(now=[], policies={}), "PG4 role policies binding")
+        plan = self.plan()
+        plan["resource_drift"][0]["change"]["before"]["tags"] = {"Name": "other"}
+        self.refused(plan, "PG4 role policies binding", self.rules(fields=["inline_policy", "tags"]))
+        self.refused(plan, "PG4 unexpected drift fields")
+        plan = self.plan()
+        plan["configuration"]["root_module"]["resources"][0]["expressions"]["inline_policy"] = [{}]
+        self.refused(plan, "PG4 configured role policies")
+        plan = self.plan()
+        resource(plan, self.ROLE)["change"]["actions"] = ["update"]
+        self.refused(plan, "PG4 drift refreshed no-op binding")
+
+    def test_the_shape(self):
+        now = self.role_copy(self.now())
+        old = self.role_copy({**self.now(), **self.steps()[0]})
+        self.refused(self.plan(before=[{**item, "extra": "x"} for item in old], now=[{**item, "extra": "x"} for item in now]), "PG4 role policies shape")
+        # A key only one side has does not even compare.
+        self.refused(self.plan(before=[{**old[0], "extra": "x"}, *old[1:]]), "PG4 drift object keys")
+        self.refused(self.plan(now=now + [now[0]]), "PG4 role policies duplicate name")
+        # Two policies of the state under one name: the last one would hide the other.
+        plan = self.plan()
+        for values in (prior_entry(plan, self.TLS)["values"], resource(plan, self.TLS)["change"]["before"], resource(plan, self.TLS)["change"]["after"]):
+            values["name"] = "ec2_runtime_deployment"
+        self.refused(plan, "PG4 role policies duplicate name")
+        for value in ("x", {}, [None], [{"name": "x"}], [{"name": "x", "policy": None}], [{"name": None, "policy": "{}"}]):
+            with self.subTest(value=value):
+                self.refused(self.plan(before=value), "PG4 role policies shape")
+
+
 class CognitoTests(CutoverCase):
     """validate_cognito on the exact 7 / 0 / 0 plan over the converged runtime state, and on one violation at a time."""
 
@@ -8886,6 +9016,37 @@ class ApiEntryTests(CutoverCase):
 
 
 SCOPE_MUTATIONS = [
+    ("role copies: api-release does not read them", 'rules, copies = role_policy_copies(settled, prior_managed)', 'rules, copies = {}, {}'),
+    ("role copies: cognito does not read them", 'rules, copies = role_policy_copies(rest, prior_managed)\n    drift_check(rest, rules)\n    desired =', 'rules, copies = {}, {}\n    drift_check(rest, rules)\n    desired ='),
+    ("role copies: read without a moved role", '    if not roles:\n        return {}, {}\n', ''),
+    ("role copies: any policy name", 'check({address: values.get("name") for address, values in separate.items()} == PAYJP_ROLES[role],', 'check(set(separate) == set(PAYJP_ROLES[role]),'),
+    ("role copies: a policy the plan changes", 'check(change.get("actions") == ["no-op"] and change.get("before") == change.get("after") == values and not change.get("after_unknown"),\n                  "ROLECOPY',
+     'check(change.get("before") == change.get("after") == values and not change.get("after_unknown"),\n                  "ROLECOPY'),
+    ("role copies: a policy planned with another document", 'check(change.get("actions") == ["no-op"] and change.get("before") == change.get("after") == values and not change.get("after_unknown"),\n                  "ROLECOPY',
+     'check(change.get("actions") == ["no-op"] and not change.get("after_unknown"),\n                  "ROLECOPY'),
+    ("role copies: a policy planned unknown", 'check(change.get("actions") == ["no-op"] and change.get("before") == change.get("after") == values and not change.get("after_unknown"),\n                  "ROLECOPY',
+     'check(change.get("actions") == ["no-op"] and change.get("before") == change.get("after") == values,\n                  "ROLECOPY'),
+    ("role copies: a state of no stage read as off", '    raise Rejected("PJ prior state")\n', '    return "off"\n'),
+    ("role copies: a step from any stage", '\n             if abs(PAYJP_STAGES.index(previous) - PAYJP_STAGES.index(stage)) == 1]', ']'),
+    ("role copies: the policies of the other role", ' for address, document in step.items() if address in PAYJP_ROLES[role]}', ' for address, document in step.items()}'),
+    ("role copies: the secrets at stage off too", '([] if stage == "off" else list(arns.values()))', 'list(arns.values())'),
+    ("role copies: a template with a provider read as off", 'if not present and provider is None:', 'if not present:'),
+    ("role copies: any provider read as on", 'if present == set(PAYJP_PARAMETERS) and provider in (None, "payjp"):', 'if present == set(PAYJP_PARAMETERS):'),
+    ("role copies: one secret read as both", 'if present == set(PAYJP_PARAMETERS) and provider in (None, "payjp"):', 'if present and provider in (None, "payjp"):'),
+    ("role copies: the provider of any container", ' if container.get("name") == "api"\n                 for item', '\n                 for item'),
+    ("role copies: every statement of a policy", 'if statement.get("Sid") == sid else statement for statement', 'if True else statement for statement'),
+    ("role policies: more than the copy may move", 'check(changed == {"inline_policy"} and bool(separate) and', 'check(bool(separate) and'),
+    ("role policies: a role without policies", '{"inline_policy"} and bool(separate) and', '{"inline_policy"} and'),
+    ("role policies: the policies as the plan sees them", 'get("before") == values for name, values in separate.items()', 'get("before") is not None for name, values in separate.items()'),
+    ("role policies: the policies of every role", ' and item.get("values", {}).get("role") == after.get("name")}', '}'),
+    ("role policies: an attachment as a policy", 'name.startswith("aws_iam_role_policy.")', 'name.startswith("aws_iam_role_policy")'),
+    ("role policies: an apply that changed nothing", 'check(any(bool(last) and set(last)', 'check(any(set(last)'),
+    ("role policies: any apply's policies", 'old == {**stored, **{separate[name]["name"]: document for name, document in last.items()}}',
+     'all(old.get(separate[name]["name"]) == document for name, document in last.items())'),
+    ("role policies: any document of the changed ones", '{separate[name]["name"]: document for name, document in last.items()}', '{separate[name]["name"]: old.get(separate[name]["name"]) for name in last}'),
+    ("role policies: only the first apply", 'for last in rule["previous_inline_policies"])', 'for last in rule["previous_inline_policies"][:1])'),
+    ("role policies: documents compared as text", '{item["name"]: strict_json(item["policy"]) for item in policies}', '{item["name"]: item["policy"] for item in policies}'),
+    ("role policies: more keys in an entry", 'set(item) == {"name", "policy"} and\n                                             all(', '{"name", "policy"} <= set(item) and\n                                             all('),
     ("database: the patch rule not read", '**ADDRESSES["DATABASE_DRIFT_RULES"], ', ''),
     ("database: a version required to move", 'check(field not in changed or patch_raised(', 'check(patch_raised('),
     ("database: a lower patch", 'int(patches[0][1]) < int(patches[1][1])', 'int(patches[0][1]) != int(patches[1][1])'),
@@ -9486,9 +9647,9 @@ SCOPE_MUTATIONS = [
      'value.get("actions") == ["no-op"]\n              for name, value in outputs.items() if name not in BUNDLE_OUTPUTS'),
     ("spot-bundle: the planned digest not read", '\n          and planned.get(BUNDLE_DIGEST_OUTPUT, {}).get("value") == new["source_hash"], "BUNDLE planned outputs")', ', "BUNDLE planned outputs")'),
     ("cognito: the mode has no entry", 'elif mode == "cognito":', 'elif mode == "never":'),
-    ("cognito: the drift check skipped", '    drift_check(p3c1_desired(plan, prior_managed, read_back))\n', '    p3c1_desired(plan, prior_managed, read_back)\n'),
-    ("cognito: the mode accepts the mirrors", 'drift_check(p3c1_desired(plan, prior_managed, read_back))', 'drift_check(p3c1_desired(plan, prior_managed, read_back), P3A7_DRIFT_RULES)'),
-    ("cognito: the desired drift not taken out", 'drift_check(p3c1_desired(plan, prior_managed, read_back))', 'drift_check(plan)'),
+    ("cognito: the drift check skipped", '    drift_check(rest, rules)\n    desired = ', '    desired = '),
+    ("cognito: the mode accepts the mirrors", 'drift_check(rest, rules)\n    desired = ', 'drift_check(rest, {**rules, **P3A7_DRIFT_RULES})\n    desired = '),
+    ("cognito: the desired drift not taken out", '    rest = p3c1_desired(plan, prior_managed, read_back)\n', '    rest = plan\n    p3c1_desired(plan, prior_managed, read_back)\n'),
     ("cognito: the state P3-c left not read", '    p3c_state(prior_managed, rendered, ignores, "COGNITO")\n', ''),
     ("cognito: the planned values not compared", '    planned_check(plan, managed, "COGNITO")\n', ''),
     ("cognito: a Cognito data source in the state", 'address.startswith(("aws_cognito_", "data.aws_cognito_"))', 'address.startswith("aws_cognito_")'),
@@ -9523,8 +9684,7 @@ SCOPE_MUTATIONS = [
     ("api: the state P3-c left not read", '    p3c_state(prior_managed, rendered, ignores, label)\n    return managed, prior_managed\n', '    return managed, prior_managed\n'),
     ("api: the release desired drift not taken out", '    settled = p3c1_desired(plan, prior_managed, read_back[0])\n', '    settled = plan\n    p3c1_desired(plan, prior_managed, read_back[0])\n'),
     ("api: the release marker drift not taken out", 'drift, settled = api_take_drift(settled, API_PENDING, "API release pending")', 'drift, _ = api_take_drift(settled, API_PENDING, "API release pending")'),
-    ("api: the release drift check skipped", '    api_parameter_drift(drift, pending, "none", release_sha, "API release pending")\n    drift_check(settled)\n',
-     '    api_parameter_drift(drift, pending, "none", release_sha, "API release pending")\n'),
+    ("api: the release drift check skipped", '    drift_check(settled, rules)\n', ''),
     ("api: the release tail not checked", '    cutover_tail(plan, managed, "API release")\n', ''),
     ("api: the rollback tail not checked", '    cutover_tail(plan, managed, "API rollback")\n', ''),
     ("api: the rollback desired drift may change its SHA", 'api_parameter_drift(drift, desired, rollback_sha, rollback_sha, "API rollback desired")',
@@ -9565,6 +9725,327 @@ KILLED_STATUSES = (RUN_KILLED, RUN_KILLED_ALONE)
 # recorded killer alone first, and the whole suite when that does not kill it.
 KILLERS = HERE / "cold-standby-plan-gate.killers.json"
 KILLERS_FORMAT = 1
+
+# -- The copies two roles keep of their policies, after a PAY.JP step (api-release, cognito) --------
+EXECUTION_ROLE, HOST_ROLE = "aws_iam_role.ecs_task_execution", "aws_iam_role.ec2"
+PAYJP_ROLE_NAMES = {EXECUTION_ROLE: "ec-portfolio-demo-ecs-task-execution", HOST_ROLE: "ec-portfolio-demo-ec2"}
+PAYJP_PREFIX = "arn:aws:ssm:ap-northeast-1:000000000000:parameter/ec-portfolio/demo/"
+PAYJP_PARAMETER_NAMES = {
+    "aws_ssm_parameter.payjp_secret_key[0]": "payjp/secret-key", "aws_ssm_parameter.payjp_webhook_token[0]": "payjp/webhook-token"}
+# How many of them each stage has.
+PAYJP_STAGE_PARAMETERS = {"off": 0, "parameters": 2, "on": 2}
+# (the stage before, the stage of the state, the roles whose policies the step between them changes); the steps to and from
+# on change the task template alone.
+PAYJP_STEPS = (("off", "parameters", (HOST_ROLE, EXECUTION_ROLE)), ("parameters", "off", (HOST_ROLE, EXECUTION_ROLE)))
+
+
+def payjp_documents(stage):
+    """{role: {policy address: (name, document)}} as iam.tf, ecs_application.tf and payjp.tf render them at a stage, MOCK
+    values. Written out here, not taken from the gate."""
+    named = lambda *names: [PAYJP_PREFIX + name for name in names]
+    allow = lambda sid, action, resources: {"Sid": sid, "Effect": "Allow", "Action": action, "Resource": resources}
+    document = lambda *statements: {"Version": "2012-10-17", "Statement": list(statements)}
+    secrets, stored = named("payjp/secret-key", "payjp/webhook-token"), named("db/master-password", "app/auth-jwt-secret")
+    state = named(*("runtime/" + name for name in ("db-host", "db-port", "db-name", "db-username", "cors-allowed-origins")),
+                  "deploy/desired-image-sha", "deploy/last-known-good-image-sha")
+    pull = document(allow("GetEcrAuthorizationToken", "ecr:GetAuthorizationToken", "*"), allow("PullDemoApiImage", ["ecr:BatchGetImage"], "MOCK-repository"))
+    return {
+        EXECUTION_ROLE: {
+            "aws_iam_role_policy.ecs_task_execution_ecr_pull": ("ecr-image-pull", pull),
+            "aws_iam_role_policy.ecs_task_execution_runtime_secrets": ("runtime-secrets-read", document(
+                allow("ReadApiRuntimeSecrets", "ssm:GetParameters", stored + ([] if stage == "off" else secrets)))),
+            "aws_iam_role_policy.ecs_task_execution_logs": ("api-task-logs-write", document(allow("WriteApiTaskLogs", ["logs:CreateLogStream"], "MOCK-log-group"))),
+        },
+        HOST_ROLE: {
+            "aws_iam_role_policy.ec2_session_manager": ("session-manager-core", document(allow("RegisterManagedInstance", "ssm:UpdateInstanceInformation", "*"))),
+            "aws_iam_role_policy.ec2_runtime_deployment": ("runtime-deployment-read", document(
+                *pull["Statement"], allow("ReadDemoApplicationSecrets", "ssm:GetParameter", stored + ([] if stage == "off" else secrets)))),
+            "aws_iam_role_policy.ec2_deployment_state": ("deployment-state", document(
+                allow("ReadDeploymentState", "ssm:GetParameter", state), allow("RecordLastKnownGoodImage", "ssm:PutParameter", state[-1]))),
+            "aws_iam_role_policy.ec2_origin_tls_backup": ("origin-tls-backup", document(allow("ReadWriteOriginTlsArchive", ["s3:GetObject"], "MOCK-archive"))),
+            "aws_iam_role_policy.ec2_origin_verification": ("origin-verification-read", document(
+                allow("ReadOriginVerificationToken", "ssm:GetParameter", named("origin/verify-token")[0]))),
+            "aws_iam_role_policy.ec2_acme_dns_route53": ("acme-dns-route53", document(allow("PollDnsChange", "route53:GetChange", "MOCK-change"))),
+        }}
+
+
+def payjp_copy(role, stage):
+    """The role's inline_policy at a stage, as AWS lists it."""
+    return [{"name": name, "policy": json.dumps(document)} for name, document in payjp_documents(stage)[role].values()]
+
+
+def payjp_put(plan, address, values):
+    """A refreshed resource the plan leaves as it is, in place of the one of that address or added. A refresh-only plan
+    has neither changes nor planned resources, and gets neither."""
+    kind, name = address.split("[")[0].split(".")
+    entry = lambda **rest: {"address": address, "mode": "managed", "type": kind, "name": name, **copy.deepcopy(rest)}
+    others = lambda items: [item for item in items if item["address"] != address]
+    prior, planned = plan["prior_state"]["values"]["root_module"], plan.get("planned_values", {}).get("root_module", {})
+    prior["resources"] = others(prior["resources"]) + [entry(values=values)]
+    if "resource_changes" in plan:
+        plan["resource_changes"] = others(plan["resource_changes"]) + [entry(change={"actions": ["no-op"], "before": values, "after": values, "after_unknown": {}})]
+    if "resources" in planned:
+        planned["resources"] = others(planned["resources"]) + [entry(values=values)]
+
+
+def payjp_state(plan, stage):
+    """The plan on the state of a PAY.JP stage: its secrets, the template's provider, and the two roles with their policies and
+    their copies."""
+    if stage == "on":
+        payjp_put(plan, "aws_ecs_task_definition.api_template", {"container_definitions": json.dumps([
+            {"name": "valkey", "environment": []}, {"name": "api", "environment": [{"name": "APP_PAYMENT_PROVIDER", "value": "payjp"}]}])})
+    for address in list(PAYJP_PARAMETER_NAMES)[:PAYJP_STAGE_PARAMETERS[stage]]:
+        payjp_put(plan, address, {"name": "/ec-portfolio/demo/" + PAYJP_PARAMETER_NAMES[address], "version": 1})
+    for role, policies in payjp_documents(stage).items():
+        name = PAYJP_ROLE_NAMES[role]
+        for address, (policy, document) in policies.items():
+            payjp_put(plan, address, {"id": name + ":" + policy, "name": policy, "role": name, "policy": json.dumps(document)})
+        payjp_put(plan, role, {"id": name, "name": name, "tags": {"Name": name}, "inline_policy": payjp_copy(role, stage)})
+    return plan
+
+
+def payjp_left(plan, previous, *roles):
+    """The drift the step from `previous` leaves in the next plan: the recorded copy of each role is still that stage's."""
+    for role in roles:
+        values = copy.deepcopy(prior_entry(plan, role)["values"])
+        plan["resource_drift"] = plan["resource_drift"] + [{"address": role, "mode": "managed", "type": "aws_iam_role", "name": role.split(".")[1], "change": {
+            "actions": ["update"], "before": {**copy.deepcopy(values), "inline_policy": payjp_copy(role, previous)}, "after": values, "after_unknown": {}}}]
+    return plan
+
+
+def payjp_only(stage, previous=None, *roles):
+    """Only the state of a stage and the drift of a step to it, for the rule by itself."""
+    plan = {"prior_state": {"values": {"root_module": {"resources": []}}}, "resource_changes": [], "resource_drift": [],
+            "configuration": {"root_module": {"resources": [{"address": role, "mode": "managed", "expressions": {"name": {"constant_value": name}}}
+                                                            for role, name in PAYJP_ROLE_NAMES.items()]}}}
+    return payjp_left(payjp_state(plan, stage), previous, *roles)
+
+
+class RolePolicyCopyTests(CutoverCase):
+    """role_policy_copies: the drift a PAY.JP step leaves in two roles, in the first plan of another change. Two modes
+    take it, for those two roles alone, and only between exactly the reviewed policies and the ones of the stage before."""
+    MODES = {"api-release": (api_release_plan, lambda plan: api_judge("api-release", plan)),
+             "cognito": (cognito_plan, lambda plan: G.validate_cognito(plan, RENDERED_LIVE, GRANTS, P3C1_READ_BACK, COGNITO_INPUTS))}
+
+    @staticmethod
+    def rule(plan):
+        """The rule and the drift check behind it, as each of the two modes runs them."""
+        rules, copies = G.role_policy_copies(plan, {item["address"]: item for item in plan["prior_state"]["values"]["root_module"]["resources"]})
+        G.drift_check(plan, rules)
+        return copies
+
+    def passes(self, call):
+        try:
+            return call()
+        except G.Rejected as error:
+            self.fail("valid plan rejected: %s" % error)
+
+    def refused(self, plan, prefix):
+        self.judge(lambda: self.rule(plan), prefix)
+
+    def test_each_step_in_the_three_modes(self):
+        for mode, (factory, validate) in self.MODES.items():
+            for previous, stage, roles in PAYJP_STEPS:
+                with self.subTest(mode=mode, step=(previous, stage)):
+                    clean = self.passes(lambda: validate(payjp_state(factory(), stage)))
+                    self.assertEqual((clean["result"], clean["mode"], "role_policy_copies" in clean), ("PASS", mode, False))
+                    result = self.passes(lambda: validate(payjp_left(payjp_state(factory(), stage), previous, *roles)))
+                    self.assertEqual(result, {**clean, "role_policy_copies": {"payjp_stage": stage, "roles": sorted(roles)}})
+
+    def test_beside_the_drift_each_mode_takes_already(self):
+        desired = lambda plan: api_parameter_drift(plan, DESIRED, API_OLD, 30)
+        for mode, others in {"api-release": (desired,), "cognito": (desired_drift, backstop_drift)}.items():
+            factory, validate = self.MODES[mode]
+            with self.subTest(mode=mode):
+                plan = payjp_left(payjp_state(factory(), "parameters"), "off", HOST_ROLE, EXECUTION_ROLE)
+                plan["resource_drift"] = plan["resource_drift"] + [other(plan) for other in others]
+                self.assertEqual(self.passes(lambda: validate(plan))["role_policy_copies"]["payjp_stage"], "parameters")
+
+    def test_every_other_mode_still_refuses_it(self):
+        api = {mode: (factory, lambda plan, mode=mode: api_judge(mode, plan)) for mode, factory in
+               {"api-converged": api_converged_plan, "api-rollback": api_rollback_plan, "api-settle": api_settle_plan}.items()}
+        later = {"p3c9": (p3c9_plan, lambda plan: G.validate_p3c9(plan, before_runtime_recovery(RENDERED_LIVE), GRANTS, P3C1_READ_BACK)),
+                 "p3c8": (p3c8_plan, lambda plan: G.validate_p3c8(plan, RENDERED_LIVE, GRANTS, P3C1_READ_BACK))}
+        earlier = {mode: judged for mode, judged in posture_modes().items() if mode not in self.MODES}
+        for mode, (factory, validate) in {**earlier, **later, **api}.items():
+            with self.subTest(mode=mode):
+                clean = outcome(lambda: validate(payjp_state(factory(), "parameters")))
+                if mode not in earlier:
+                    self.assertIsInstance(clean, dict, clean)
+                moved = outcome(lambda: validate(payjp_left(payjp_state(factory(), "parameters"), "off", HOST_ROLE)))
+                self.assertTrue(isinstance(moved, str) and moved.startswith("REJECT"), moved)
+                if isinstance(clean, dict):
+                    self.assertEqual(moved, "REJECT PG4 unexpected drift")
+
+    def test_nothing_for_a_plan_without_such_a_drift(self):
+        for stage in PAYJP_STAGE_PARAMETERS:
+            self.assertEqual(self.passes(lambda: self.rule(payjp_only(stage))), {})
+        # Not even the state is read: it can be one of no stage.
+        self.assertEqual(self.passes(lambda: G.role_policy_copies({"resource_drift": []}, {})), ({}, {}))
+
+    def test_one_role_alone_and_another_order_and_spacing(self):
+        for previous, stage, roles in PAYJP_STEPS:
+            for role in roles:
+                with self.subTest(step=(previous, stage), role=role):
+                    plan = payjp_only(stage, previous, role)
+                    self.assertEqual(self.passes(lambda: self.rule(plan)), {"role_policy_copies": {"payjp_stage": stage, "roles": [role]}})
+                    before = plan["resource_drift"][0]["change"]["before"]
+                    before["inline_policy"] = [{**item, "policy": json.dumps(json.loads(item["policy"]), indent=2)} for item in reversed(before["inline_policy"])]
+                    self.passes(lambda: self.rule(plan))
+
+    def test_the_policies_are_the_reviewed_ones(self):
+        address, changed = "aws_iam_role_policy.ec2_origin_tls_backup", "runtime-deployment-read"
+        name = PAYJP_ROLE_NAMES[HOST_ROLE]
+
+        def edited(edit):
+            """The state after `edit` of the separate policies, with the role's copy on both sides following it."""
+            plan = payjp_only("parameters")
+            edit(plan)
+            separate = [item["values"] for item in plan["prior_state"]["values"]["root_module"]["resources"]
+                        if item["address"].startswith("aws_iam_role_policy.") and item["values"]["role"] == name]
+            now = [{"name": values["name"], "policy": values["policy"]} for values in separate]
+            payjp_put(plan, HOST_ROLE, {**prior_entry(plan, HOST_ROLE)["values"], "inline_policy": now})
+            before = {item["name"]: item["policy"] for item in payjp_copy(HOST_ROLE, "off")}
+            payjp_left(plan, "off", HOST_ROLE)
+            plan["resource_drift"][0]["change"]["before"]["inline_policy"] = [
+                {**item, "policy": before[changed]} if item["name"] == changed else item for item in now]
+            return plan
+
+        def gone(plan):
+            for items in (plan["prior_state"]["values"]["root_module"]["resources"], plan["resource_changes"]):
+                items[:] = [item for item in items if item["address"] != address]
+
+        self.passes(lambda: self.rule(edited(lambda plan: None)))
+        values = {"id": "MOCK", "name": "added", "role": name, "policy": json.dumps({"Version": "2012-10-17", "Statement": []})}
+        cases = {"one more": lambda plan: payjp_put(plan, "aws_iam_role_policy.added", values), "one less": gone,
+                 "another name": lambda plan: payjp_put(plan, address, {**prior_entry(plan, address)["values"], "name": "renamed"})}
+        for case, edit in cases.items():
+            with self.subTest(case):
+                self.refused(edited(edit), "ROLECOPY reviewed policies " + HOST_ROLE)
+
+    def test_the_plan_leaves_each_policy_as_it_is(self):
+        address = "aws_iam_role_policy.ec2_origin_tls_backup"
+        other = json.dumps({"Version": "2012-10-17", "Statement": []})
+        for case, edit in {
+                "an update": lambda change: change.update(actions=["update"], after={**change["after"], "policy": other}),
+                "an update to the same": lambda change: change.update(actions=["update"]),
+                "another document after": lambda change: change.update(after={**change["after"], "policy": other}),
+                "an unknown document": lambda change: change.update(after_unknown={"policy": True})}.items():
+            with self.subTest(case):
+                plan = payjp_only("parameters", "off", HOST_ROLE)
+                edit(resource(plan, address)["change"])
+                self.refused(plan, "ROLECOPY policy not as reviewed " + address)
+        plan = payjp_only("parameters", "off", HOST_ROLE)
+        plan["resource_changes"].remove(resource(plan, address))
+        self.refused(plan, "ROLECOPY policy not as reviewed " + address)
+
+    def test_the_copy_now_is_exactly_those_policies(self):
+        for role, name in ((EXECUTION_ROLE, "api-task-logs-write"), (HOST_ROLE, "origin-tls-backup")):
+            now = payjp_copy(role, "parameters")
+            for case, value in {"one more": now + [{"name": "added", "policy": "{}"}], "one less": [item for item in now if item["name"] != name],
+                                "another document": [{**item, "policy": "{}"} if item["name"] == name else item for item in now],
+                                "a changed one as it was": payjp_copy(role, "off")}.items():
+                with self.subTest(case, role=role):
+                    plan = payjp_only("parameters")
+                    payjp_put(plan, role, {**prior_entry(plan, role)["values"], "inline_policy": value})
+                    payjp_left(plan, "off", role)
+                    if case == "a changed one as it was":
+                        plan["resource_drift"][0]["change"]["before"]["inline_policy"] = now
+                    self.refused(plan, "PG4 role policies refreshed value")
+
+    def test_the_copy_before_is_exactly_the_one_of_the_stage_before(self):
+        def document(name, edit):
+            def apply(policies):
+                item = next(item for item in policies if item["name"] == name)
+                content = json.loads(item["policy"])
+                edit(content["Statement"])
+                item["policy"] = json.dumps(content)
+            return apply
+
+        for role, changed, other in ((EXECUTION_ROLE, "runtime-secrets-read", "api-task-logs-write"), (HOST_ROLE, "runtime-deployment-read", "origin-tls-backup")):
+            cases = {
+                "one more grant": document(changed, lambda s: s.append({"Sid": "Other", "Effect": "Allow", "Action": "s3:*", "Resource": "*"})),
+                "a wider action": document(changed, lambda s: s[-1].update(Action="ssm:*")),
+                "a wildcard": document(changed, lambda s: s[-1]["Resource"].append("*")),
+                "one parameter less": document(changed, lambda s: s[-1]["Resource"].pop()),
+                "another order": document(changed, lambda s: s[-1]["Resource"].reverse()),
+                "a policy no step changes": document(other, lambda s: s[0].update(Resource="*")),
+                "one more policy": lambda policies: policies.append({"name": "added", "policy": "{}"}),
+                "one policy less": lambda policies: policies.pop(0),
+                "a renamed policy": lambda policies: policies[0].update(name="renamed"),
+                "none": lambda policies: policies.clear(),
+            }
+            for case, edit in cases.items():
+                with self.subTest(case, role=role):
+                    plan = payjp_only("parameters", "off", role)
+                    edit(plan["resource_drift"][0]["change"]["before"]["inline_policy"])
+                    self.refused(plan, "PG4 role policies previous value")
+
+    def test_one_step_from_a_neighbour_explains_every_role(self):
+        for role in (HOST_ROLE, EXECUTION_ROLE):
+            self.refused(payjp_only("on", "off", role), "PG4 role policies previous value")
+            # The step to on moves neither.
+            self.refused(payjp_only("on", "parameters", role), "PG4 empty drift")
+
+    def test_the_stage_of_the_state(self):
+        def refused(stage, edit):
+            plan = payjp_only(stage, "off", HOST_ROLE)
+            edit(plan)
+            self.refused(plan, "PJ prior state")
+
+        def without(*addresses):
+            def edit(plan):
+                for items in (plan["prior_state"]["values"]["root_module"]["resources"], plan["resource_changes"]):
+                    items[:] = [item for item in items if item["address"] not in addresses]
+            return edit
+
+        def provider(value):
+            return lambda plan: payjp_put(plan, "aws_ecs_task_definition.api_template", {"container_definitions": json.dumps([
+                {"name": "api", "environment": [{"name": "APP_PAYMENT_PROVIDER", "value": value}]}])})
+        for stage in ("parameters", "on"):
+            for address in PAYJP_PARAMETER_NAMES:
+                refused(stage, without(address))
+        # A template that names secrets which are not there, and a provider no stage has.
+        refused("on", without(*PAYJP_PARAMETER_NAMES))
+        refused("parameters", provider("stripe"))
+        refused("parameters", provider("mock"))
+        # A template without the setting, without the api container, and none at all.
+        for definitions in ([{"name": "api"}], [{"name": "api", "environment": [{"name": "OTHER", "value": "payjp"}]}], [{"name": "valkey", "environment": [{"name": "APP_PAYMENT_PROVIDER", "value": "payjp"}]}]):
+            plan = payjp_only("parameters", "off", HOST_ROLE)
+            payjp_put(plan, "aws_ecs_task_definition.api_template", {"container_definitions": json.dumps(definitions)})
+            self.assertEqual(self.passes(lambda: self.rule(plan))["role_policy_copies"]["payjp_stage"], "parameters")
+
+    def test_the_documents_and_their_prefix(self):
+        prior = {address: {"policy": json.dumps(document)} for policies in payjp_documents("on").values() for address, (_, document) in policies.items()}
+        address = "aws_iam_role_policy.ec2_runtime_deployment"
+        self.assertEqual(self.passes(lambda: G.payjp_arns(prior)), {parameter: PAYJP_PREFIX + name for parameter, name in PAYJP_PARAMETER_NAMES.items()})
+        for policy, prefix in ((None, "PJ policy before " + address + " not JSON"), ("{", "PJ policy before " + address + " not JSON"),
+                               ("[]", "PJ policy before " + address + " shape"), ('{"Statement": {}}', "PJ policy before " + address + " shape"),
+                               (prior[address]["policy"].replace(":000000000000:", ":111111111111:"), "PJ parameter ARN prefix")):
+            with self.subTest(policy=policy):
+                self.judge(lambda: G.payjp_arns({**prior, address: {"policy": policy}}), prefix)
+        self.judge(lambda: G.payjp_arns({name: {"policy": '{"Statement": [{"Resource": "*"}]}'} for name in prior}), "PJ parameter ARN prefix")
+
+    def test_these_two_roles_and_this_field_alone(self):
+        plan = payjp_only("parameters", "off", HOST_ROLE)
+        plan["resource_drift"][0]["change"]["before"]["tags"] = {"Name": "other"}
+        self.refused(plan, "PG4 unexpected drift fields")
+        plan = payjp_only("parameters", "off", HOST_ROLE)
+        resource(plan, HOST_ROLE)["change"]["actions"] = ["update"]
+        self.refused(plan, "PG4 drift refreshed no-op binding")
+        plan = payjp_only("parameters", "off", HOST_ROLE)
+        configuration(plan, HOST_ROLE)["expressions"]["inline_policy"] = [{}]
+        self.refused(plan, "PG4 configured role policies")
+        # The same move of another role, alone and beside one of the two.
+        for beside in ((), (HOST_ROLE,)):
+            plan = payjp_only("parameters", "off", *beside)
+            other = "aws_iam_role.github_backend_deploy"
+            payjp_put(plan, other, {"name": "MOCK-deploy", "inline_policy": [{"name": "deploy", "policy": "{}"}]})
+            values = copy.deepcopy(prior_entry(plan, other)["values"])
+            plan["resource_drift"].append({"address": other, "mode": "managed", "type": "aws_iam_role", "change": {
+                "actions": ["update"], "before": {**values, "inline_policy": []}, "after": values, "after_unknown": {}}})
+            self.refused(plan, "PG4 unexpected drift")
+
 
 # The two capacities the runtime owns (#161), refreshed in the posture a plan is made in.
 POSTURE_GROUP, POSTURE_SERVICE = "aws_autoscaling_group.ecs_spot", "aws_ecs_service.api"
@@ -9965,7 +10446,9 @@ def mutation_runs(source):
                 "PG5 table extras", "PG5 shared SSM document", "PG5 target extras", "PG5 role extra permissions", "PG0 instance context", "PG0 ENI context", "PG0 EIP context", "PG0 unapproved account", "PG0 planned caller account mismatch",
                 "PG0 database scope", "PG0 ASG scope", "PG0 CloudFront context", "PG2 unknown leaf has concrete value",
                 "PG4 mirror separate-policy binding", "PG4 mirror inline binding", "PG4 mirror topic binding", "PG4 mirror refreshed value",
-                "PG4 mirror previous value", "PG4 configured mirror", "PG4 database patch upgrade"}
+                "PG4 mirror previous value", "PG4 configured mirror", "PG4 database patch upgrade",
+                "PG4 role policies binding", "PG4 role policies refreshed value", "PG4 role policies previous value", "PG4 configured role policies",
+                "PG4 role policies shape", "PG4 role policies duplicate name"}
     # "PG4 mirror document shape" is not mutated: without it a document that is not a string still fails, as a
     # TypeError the entry point reports as NOT VERIFIED; it stays as the named second line.
     # "PG5 computed setting with a planned value " and "PG5 computed setting
@@ -9980,7 +10463,7 @@ def mutation_runs(source):
         if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name) or call.func.id != "check" or len(call.args) != 2:
             continue
         code = message_code(call.args[1])
-        if code in selected or code in prefixes or (code or "").startswith(("P3A2 ", "P3A3 ", "P3A6 ", "P3C0 ", "P3A7 ", "P3A8 ", "P3C ", "P3R ", "P3C1 ", "P3C2 ", "P3C3 ", "P3C4 ", "P3C5 ", "P3C6 ", "P3C7 ", "P3C9 ", "P3C8 ", "SPOTMIX ", "BUNDLE ", "COGNITO ", "API ", "POSTURE ", "<label> ", "PG4 removed inline")):
+        if code in selected or code in prefixes or (code or "").startswith(("P3A2 ", "P3A3 ", "P3A6 ", "P3C0 ", "P3A7 ", "P3A8 ", "P3C ", "P3R ", "P3C1 ", "P3C2 ", "P3C3 ", "P3C4 ", "P3C5 ", "P3C6 ", "P3C7 ", "P3C9 ", "P3C8 ", "SPOTMIX ", "BUNDLE ", "COGNITO ", "API ", "POSTURE ", "ROLECOPY ", "PJ ", "<label> ", "PG4 removed inline")):
             chosen.append((call, code))
     lines = source.splitlines(keepends=True)
     runs = []

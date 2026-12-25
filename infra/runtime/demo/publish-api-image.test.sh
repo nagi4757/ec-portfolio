@@ -10,12 +10,23 @@ readonly LAST_KNOWN_GOOD_PARAMETER="/ec-portfolio/demo/deploy/last-known-good-im
 readonly PENDING_PARAMETER="/ec-portfolio/demo/deploy/pending-migration-image-sha"
 readonly FLYWAY_PROPERTIES_PATH="apps/api/src/main/resources/application.properties"
 readonly FLYWAY_BUILD_FILE="apps/api/build.gradle.kts"
+readonly FLYWAY_KOTLIN_PATH="apps/api/src/main/kotlin/MigrationSettings.kt"
 
 readonly BASE_PROPERTIES='spring.application.name=ec-api
 
 # Flyway
 spring.flyway.enabled=true
 spring.flyway.locations=classpath:db/migration
+'
+# Flyway configured in code: a later line of it can change without naming Flyway.
+readonly FLYWAY_KOTLIN='import org.flywaydb.core.api.configuration.FluentConfiguration
+import org.springframework.boot.autoconfigure.flyway.FlywayConfigurationCustomizer
+
+class MigrationSettings : FlywayConfigurationCustomizer {
+    override fun customize(configuration: FluentConfiguration) {
+        configuration.baselineOnMigrate(false)
+    }
+}
 '
 readonly BASE_GRADLE='plugins {
     id("org.springframework.boot") version "3.5.7"
@@ -630,6 +641,53 @@ flyway_dependency_sha="$(commit_variant "$repository" "$base_sha" "$FLYWAY_BUILD
 flyway_blocked "A Flyway dependency change" "$flyway_dependency_sha" \
     "Flyway configuration or dependency changed"
 
+# A property line that starts with the Flyway key is a changed Flyway line too
+# (the guard once required a character before the match).
+flyway_added_sha="$(commit_variant "$repository" "$base_sha" "$FLYWAY_PROPERTIES_PATH" \
+    "${BASE_PROPERTIES}spring.flyway.baseline-on-migrate=true"$'\n' "add a flyway property")"
+flyway_blocked "An added Flyway property" "$flyway_added_sha" "Flyway configuration or dependency changed"
+
+flyway_overridden_sha="$(commit_variant "$repository" "$base_sha" "$FLYWAY_PROPERTIES_PATH" \
+    "${BASE_PROPERTIES}spring.flyway.enabled=false"$'\n' "disable flyway after the required line")"
+flyway_blocked "Disabling Flyway after the required line" "$flyway_overridden_sha" \
+    "Flyway configuration or dependency changed"
+
+flyway_yaml_sha="$(commit_variant "$repository" "$base_sha" \
+    "apps/api/src/main/resources/application-demo.yml" \
+    "spring:"$'\n'"  flyway:"$'\n'"    baseline-on-migrate: true"$'\n' "override flyway in a YAML profile")"
+flyway_blocked "A YAML profile Flyway override" "$flyway_yaml_sha" "Flyway is configured outside"
+
+flyway_code_sha="$(commit_variant "$repository" "$base_sha" "$FLYWAY_KOTLIN_PATH" "$FLYWAY_KOTLIN" \
+    "configure flyway in code")"
+flyway_blocked "Flyway configured in code" "$flyway_code_sha" "API source that names Flyway changed"
+
+# From an image that already configures Flyway in code: a changed line of it
+# that does not name Flyway, and its removal, change Flyway too.
+flyway_blocked_after() {
+    local description="$1"
+    local previous_sha="$2"
+    local variant_sha="$3"
+    local blocked_output
+
+    blocked_output="$(run_publish "$repository" migration-guard IMAGE_TAG="$variant_sha" \
+        MOCK_PARAMETER_VALUE="$previous_sha" MOCK_PENDING_VALUE=none 2>&1)" &&
+        fail "$description must block automatic deployment."
+    assert_contains "$blocked_output" "API source that names Flyway changed" "$description must report its reason."
+    assert_contains "$(cat "$work_directory/calls.log")" "--name $PENDING_PARAMETER --value $variant_sha" \
+        "$description must record the pending migration image."
+}
+
+flyway_method_sha="$(commit_variant "$repository" "$flyway_code_sha" "$FLYWAY_KOTLIN_PATH" \
+    "${FLYWAY_KOTLIN/baselineOnMigrate(false)/baselineOnMigrate(true)}" "change flyway in code under the same imports")"
+flyway_blocked_after "A Flyway setting changed in code" "$flyway_code_sha" "$flyway_method_sha"
+
+git -C "$repository" checkout -f --quiet --detach "$flyway_code_sha"
+git -C "$repository" rm --quiet -- "$FLYWAY_KOTLIN_PATH"
+git -C "$repository" -c user.name=test -c user.email=test@example.invalid \
+    commit --quiet -m "remove flyway code"
+flyway_removed_sha="$(git -C "$repository" rev-parse HEAD)"
+flyway_blocked_after "Flyway code removed" "$flyway_code_sha" "$flyway_removed_sha"
+
 # --- migration-guard: unrelated changes must not be false positives ----------
 unrelated_property_sha="$(commit_variant "$repository" "$base_sha" "$FLYWAY_PROPERTIES_PATH" \
     "${BASE_PROPERTIES}server.port=8080"$'\n' "unrelated property")"
@@ -647,7 +705,110 @@ output="$(run_publish "$repository" migration-guard IMAGE_TAG="$unrelated_depend
 calls="$(cat "$work_directory/calls.log")"
 assert_absent "$calls" "put-parameter" "A clean guard must not write deployment state."
 
+# Code releases beside Flyway: nothing here changes how Flyway runs.
+code_release() {
+    local description="$1"
+    local previous_sha="$2"
+    local variant_sha="$3"
+    local clean_output
+
+    clean_output="$(run_publish "$repository" migration-guard IMAGE_TAG="$variant_sha" \
+        MOCK_PARAMETER_VALUE="$previous_sha" 2>&1)" ||
+        fail "$description must not block the release."
+    assert_contains "$clean_output" "No Flyway migration, configuration, or dependency change" \
+        "$description must report a clean comparison."
+    assert_absent "$(cat "$work_directory/calls.log")" "put-parameter" "$description must not write deployment state."
+}
+
+code_release "Other code beside Flyway code" "$flyway_code_sha" \
+    "$(commit_variant "$repository" "$flyway_code_sha" "apps/api/src/main/kotlin/App.kt" "fun main() {}"$'\n' "other code")"
+code_release "A mapper" "$base_sha" \
+    "$(commit_variant "$repository" "$base_sha" "apps/api/src/main/resources/mapper/OrderMapper.xml" "<mapper/>"$'\n' "mapper")"
+code_release "Test properties naming Flyway" "$base_sha" \
+    "$(commit_variant "$repository" "$base_sha" "apps/api/src/test/resources/application-test.properties" \
+        "spring.flyway.enabled=false"$'\n' "test properties")"
+code_release "The API README naming Flyway" "$base_sha" \
+    "$(commit_variant "$repository" "$base_sha" "apps/api/README.md" "Flyway runs at start-up."$'\n' "readme")"
+
 git -C "$repository" checkout -f --quiet --detach "$code_sha"
+
+# --- migration-guard: a tool failure is neither "no change" nor "changed" -----
+# Only grep or git grep finding nothing (status 1) means none. An awk, grep, git
+# grep or sort that fails, even after printing part of its answer, stops the
+# guard: the release is neither passed nor blocked, and nothing is recorded. Each
+# variant below is one that only the rule under test catches.
+tool_mock_directory="$work_directory/tool-mock"
+mkdir -p "$tool_mock_directory"
+real_awk="$(command -v awk)"
+real_grep="$(command -v grep)"
+real_git="$(command -v git)"
+
+guard_fails() {
+    local description="$1"
+    local variant_sha="$2"
+    local expected_message="$3"
+    local failed_output
+
+    failed_output="$(run_publish "$repository" migration-guard IMAGE_TAG="$variant_sha" \
+        MOCK_PARAMETER_VALUE="$base_sha" MOCK_PENDING_VALUE=none PATH="$tool_mock_directory:$PATH" 2>&1)" &&
+        fail "$description must fail closed."
+    assert_contains "$failed_output" "$expected_message" "$description must report its reason."
+    assert_absent "$failed_output" "No Flyway migration, configuration, or dependency change" \
+        "$description must never pass the release."
+    assert_absent "$failed_output" "Flyway migration change detected" \
+        "$description must not be taken for a Flyway change."
+    assert_absent "$(cat "$work_directory/calls.log")" "put-parameter" "$description must not write deployment state."
+    rm -f "$tool_mock_directory"/*
+}
+
+# Rule 2, on a Flyway dependency bump: the awk that drops the diff headers fails.
+cat >"$tool_mock_directory/awk" <<MOCK
+#!/usr/bin/env bash
+for argument in "\$@"; do
+    [[ "\$argument" != *"^diff --git"* ]] || { echo "awk: simulated failure" >&2; exit 2; }
+done
+exec "$real_awk" "\$@"
+MOCK
+chmod 755 "$tool_mock_directory/awk"
+guard_fails "An awk failure in the Flyway line rule" "$flyway_dependency_sha" \
+    "Unable to read the Flyway configuration changes"
+
+# Rule 2: the grep of the Flyway lines fails (status 2), as on a bad pattern.
+cat >"$tool_mock_directory/grep" <<MOCK
+#!/usr/bin/env bash
+for argument in "\$@"; do
+    [[ "\$argument" != "^[+-].*("* ]] || { echo "grep: simulated failure" >&2; exit 2; }
+done
+exec "$real_grep" "\$@"
+MOCK
+chmod 755 "$tool_mock_directory/grep"
+guard_fails "A grep failure in the Flyway line rule" "$flyway_dependency_sha" \
+    "Unable to read the Flyway configuration changes"
+
+# Rule 4, on a YAML profile that configures Flyway: the git grep of the resources
+# fails, with no answer and after the answer's first file.
+git_grep_failure() {
+    local printed="$1"
+    cat >"$tool_mock_directory/git" <<MOCK
+#!/usr/bin/env bash
+if [[ "\${1-}" == grep && " \$* " == *" :(exclude)$MIGRATION_PATH "* ]]; then
+    [[ -z "$printed" ]] || printf '%s:%s\n' "\$6" "$printed"
+    echo "fatal: simulated git grep failure" >&2
+    exit 128
+fi
+exec "$real_git" "\$@"
+MOCK
+    chmod 755 "$tool_mock_directory/git"
+}
+git_grep_failure ""
+guard_fails "A git grep failure in the Flyway file rule" "$flyway_yaml_sha" "Unable to read the API resources"
+git_grep_failure "$FLYWAY_PROPERTIES_PATH"
+guard_fails "A git grep that fails after part of its answer" "$flyway_yaml_sha" "Unable to read the API resources"
+
+# Rule 4: the sort of the files it found fails.
+printf '#!/usr/bin/env bash\necho "sort: simulated failure" >&2\nexit 2\n' >"$tool_mock_directory/sort"
+chmod 755 "$tool_mock_directory/sort"
+guard_fails "A sort failure in the Flyway file rule" "$flyway_yaml_sha" "Unable to read the API resources"
 
 # --- input validation -------------------------------------------------------
 for invalid_tag in "latest" "799FDDBFA5ED7F663182347F6291163FC4F57983" "799fddbf"; do

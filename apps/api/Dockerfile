@@ -5,7 +5,15 @@ COPY gradlew gradlew
 COPY gradle gradle
 COPY build.gradle.kts settings.gradle.kts ./
 RUN chmod +x gradlew
-RUN ./gradlew dependencies --no-daemon
+# Download everything the jar build below needs, so that this layer, which CI
+# keeps in its cache (#182), holds the jars as well: `gradlew dependencies` alone
+# resolves only the POMs. A stub main is compiled and packaged once, then removed
+# with everything it produced; the image gets only the jar built below.
+RUN set -eu; \
+    mkdir -p src/main/kotlin; \
+    printf 'fun main() {}\n' > src/main/kotlin/DependencyWarmUp.kt; \
+    ./gradlew bootJar --no-daemon; \
+    rm -rf src build .gradle .kotlin
 
 COPY src/main src/main
 RUN set -eu; \
