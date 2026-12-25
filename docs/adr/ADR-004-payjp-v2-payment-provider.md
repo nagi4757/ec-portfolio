@@ -2,7 +2,7 @@
 
 <!-- markdownlint-disable MD013 MD060 -->
 
-- Status: Proposed. The direction (option 3, a two-step checkout decided by a server-side status lookup) was approved on 2026-12-12, and test mode confirmed what it relies on (below). Steps 1 to 4 of the delivery plan (#165, #166, #167, #168), the Cognito return fix for #169 (#194) and the drain with the admin re-check (#170) merged to main on 2026-12-16, and a local test-mode E2E of steps 1 to 3 (E1 to E7) passed on 2026-12-13. Step 4 (B5, B7) is verified against a stub only; no real webhook was received. The provider stays off by default. It starts in a local test setup (Configuration) and on the Demo, which runs it in test mode since `payjp_demo_stage=on` (docs/payjp-demo-activation.md). No live-mode call is made.
+- Status: Proposed. The direction (option 3, a two-step checkout decided by a server-side status lookup) was approved on 2026-12-12, and test mode confirmed what it relies on (below). Steps 1 to 4 of the delivery plan (#165, #166, #167, #168), the Cognito return fix for #169 (#194) and the drain with the admin re-check (#170) merged to main on 2026-12-16, and a local test-mode E2E of steps 1 to 3 (E1 to E7) passed on 2026-12-13. Step 4 (B5, B7) was verified against a stub, and since 2026-12-25 with real webhooks of payments on the Demo. The provider stays off by default. It starts in a local test setup (Configuration) and on the Demo, which runs it in test mode since `payjp_demo_stage=on` (docs/payjp-demo-activation.md). No live-mode call is made.
 - Date: 2026-12-12 (revised the same day: the official OpenAPI specification, the safety contract B1 to B6; revised 2026-12-13: resume, local activation, card only, re-sends refused for the credentials, the local E2E, then B5 as implemented and B7, the call limits)
 - Decision owners: Architect / Backend / Frontend
 - Related: #163; README "計画"; `PaymentGateway`, `CheckoutCoordinator` (T1 to T4), `RefundCoordinator` (R1 to R3)
@@ -165,7 +165,7 @@ Receipt (`PayjpWebhookController`, `PayjpWebhookReceiver`):
   - The documented source IPs are not used as the check: CloudFront is the origin's only client.
 - The body is limited to 64 KiB, by `Content-Length` and by a bounded read; a larger body answers 413.
 - Only `id`, `type`, `livemode` and `data.id` are read; an id or type outside `[A-Za-z0-9_]` / `[a-z0-9_.]` answers 400. **The payload is never stored or logged**: `data` is the resource, and a Payment Flow event carries its `client_secret` (seen in test mode).
-- Types that can change something: `payment_flow.created`, `payment_flow.succeeded`, `payment_flow.canceled`, `refund.created`, `refund.updated` and `refund.failed`. Other types, and a `livemode` other than the configured mode, are stored as `IGNORED` and never looked up.
+- Types that can change something: `payment_flow.created`, `payment_flow.succeeded`, `payment_flow.canceled`, `refund.created`, `refund.updated` and `refund.failed` (the names of the guide; test mode sent `payment_refund.created` and `payment_refund.completed` on 2026-12-25, which are not taken yet). Other types, and a `livemode` other than the configured mode, are stored as `IGNORED` and never looked up.
 - The event is committed to `payjp_webhook_events` (unique `event_id`), **then** 2xx is answered, with `Cache-Control: no-store`.
   - A failed commit answers 500, and PAY.JP sends the event again (every 3 minutes, at most 3 times, per its guide).
   - An event id already stored answers 200 and is stored once, so an answer lost after the commit costs nothing.

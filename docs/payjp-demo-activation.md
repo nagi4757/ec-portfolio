@@ -2,9 +2,16 @@
 
 <!-- markdownlint-configure-file { "MD013": { "tables": false } } -->
 
-Status: **stage `on`**. The API and the Store of the Demo use PAY.JP in test
-mode. The checks of section 8 follow the switch; their results are recorded in
-#163. Every later step (drain, back) still needs its own approval. Live mode and the `prod` profile stay refused.
+Status: **stage `on`**. The API and the Store of the Demo use PAY.JP in test mode since
+2026-12-25 at 18:56 JST. Of section 8, checks 1, 2 and 4 were made that evening, read
+from the API log and the screens: three payments with 3-D Secure, one full refund, one
+cancellation before payment, every webhook answered 200. The refund events came as
+`payment_refund.created` and `payment_refund.completed`, not as the `refund.*` of the
+guide, and were recorded as `IGNORED`; the answer to the request had decided the refund.
+Of check 6 only the API log was read (no secret in it). Not done: 3 (a payment while the
+API is stopped), 5 (a delivery sent twice), 7 (the count of calls), 8 (Cognito is off)
+and 9 (drain). Every later step (drain, back) still needs its own approval. Live mode
+and the `prod` profile stay refused.
 
 Read with [ADR-004](adr/ADR-004-payjp-v2-payment-provider.md) (B5 to B7) and the
 local runbook [payjp-local-test-mode.md](payjp-local-test-mode.md). The facts
@@ -17,7 +24,7 @@ GitHub workflows at main `95ce286` (2026-12-13). No AWS call was made.
   #147, #148, #144, #149 (with #164; flags off); then PAY.JP #162, #165, #166,
   #167, #168; then the #169 fix (#194, cut from main once both #144 and #167
   were in); then #170 (drain and admin button). Each merged on its own CI run
-  against the latest main. None of it is deployed to the Demo. The activation
+  against the latest main. All of it is deployed to the Demo since 2026-12-25. The activation
   code of section 1 is #179; its default stage `off` changes nothing on AWS.
 - The Flyway numbers settled with Cognito: PAY.JP uses V16 to V18, and
   Cognito's V14 and V15 are on main since 2026-12-16. Flyway refuses a lower
@@ -32,7 +39,8 @@ All must hold before step 1 of section 5. Any one missing is a stop.
 - Test mode only: an `sk_test_` secret key and a `pk_test_` public key; the
   API refuses any other prefix, live mode and the `prod` profile at startup,
   before any PAY.JP call.
-- The merges above are on main, and the Demo runs a backend built from it.
+- The merges above are on main, and the Demo runs a backend built from it
+  (met since 2026-12-25).
 - The fallback works before it is needed: the drain switch (#170) is merged,
   and its behaviour was checked locally (refused before reserving; open orders
   keep paying, cancelling and refunding).
