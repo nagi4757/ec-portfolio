@@ -58,7 +58,7 @@ main branch에 구현된 기능입니다.
 | 카테고리 | 필터 | CRUD |
 | 장바구니 | Valkey에 보관. 추가 / 수량 변경 / 삭제 / 전체 비우기 | — |
 | Checkout | 장바구니에서 주문을 생성하고 결제. 금액은 서버가 장바구니에서 산출 | — |
-| 주문 | 목록 / 상세, 미결제 legacy 주문 취소 | 목록 / 상세, 서버 측 전이표를 따르는 상태 변경 |
+| 주문 | 목록 / 상세, 영수증 PDF(일본어, 한국어) 다운로드, 미결제 legacy 주문 취소 | 목록 / 상세, 서버 측 전이표를 따르는 상태 변경 |
 | Refund | 환불 신청, 미확정 환불 재개(reconcile) | 고객이 시작한 환불을 포함한 처리와 reconcile |
 
 Demo 화면(2026-12-09 촬영):
@@ -91,7 +91,7 @@ Admin 화면은 헤더의 계정 표시를 마스킹했습니다. ID 4는 판매
 | Component | 역할 |
 |---|---|
 | CloudFront | Store / Admin / API를 별도 distribution으로 제공. 독자 도메인과 ACM 인증서(us-east-1, DNS 검증), TLS 종료, 일본과 한국만 허용하는 geo restriction. API는 필요한 header만 origin으로 전달하고 `X-Origin-Verify`를 부여 |
-| S3 | Store / Admin 정적 산출물(private bucket + OAC)과 origin TLS state(Let's Encrypt 인증서와 ACME account, versioning이 켜진 private bucket) |
+| S3 | Store / Admin 정적 산출물(private bucket + OAC)과 origin TLS state(Let's Encrypt 인증서와 ACME account, versioning이 켜진 private bucket), 주문 영수증 PDF(private bucket, 7일 뒤 삭제하고 필요할 때 다시 만듦) |
 | Elastic IP / Route 53 | `demo` / `admin` / `api.yoonec.dev`는 Route 53 alias로 각 distribution을 가리키고, origin용 `origin-demo.yoonec.dev`는 고정 Elastic IP를 가리킴. origin 전환은 EIP를 옮기는 것만으로 하며 DNS와 CloudFront는 바꾸지 않음 |
 | ECS on EC2 Spot | Auto Scaling group(t3a.medium, 0~2대)의 Spot host에서 ECS service(DAEMON)를 실행. Spring Boot API와 Valkey를 하나의 task(host network, Valkey는 127.0.0.1만)로 실행하고, host의 Nginx가 TLS 종료와 `X-Origin-Verify` 검증을 수행 |
 | On-Demand EC2 | cold standby(t3a.medium). 평소에는 정지 상태이며, Spot을 쓸 수 없을 때만 workflow가 기동해 같은 API를 Docker로 제공 |
@@ -314,7 +314,7 @@ docs              아키텍처 설계, ADR, 구성도
 
 ### 계획
 
-- 장바구니 저장소를 Amazon DynamoDB로 이전([#230](https://github.com/nagi4757/ec-portfolio/issues/230)). 현재 Valkey sidecar는 영속화하지 않으므로 host 교체와 야간 정지 시 장바구니 내용이 사라집니다(Demo로서 허용한 제약). API와 Store는 구현해 로컬에서 확인했습니다(기본값은 Valkey 그대로). 테이블, IAM role, 영수증용 S3 bucket은 Terraform 코드에 있지만 AWS에는 미적용입니다([ADR-005](adr/ADR-005-dynamodb-cart.md))
+- 장바구니 저장소를 Amazon DynamoDB로 이전([#230](https://github.com/nagi4757/ec-portfolio/issues/230)). 현재 Valkey sidecar는 영속화하지 않으므로 host 교체와 야간 정지 시 장바구니 내용이 사라집니다(Demo로서 허용한 제약). API와 Store는 구현해 로컬에서 확인했습니다(기본값은 Valkey 그대로). 테이블과 IAM role은 AWS에 있고, 전환만 남았습니다([ADR-005](adr/ADR-005-dynamodb-cart.md))
 
 ### 알려진 문제
 

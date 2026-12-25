@@ -58,7 +58,7 @@ Implemented on the main branch:
 | Categories | Filter | CRUD |
 | Cart | Held in Valkey. Add / change quantity / remove / clear | — |
 | Checkout | Creates an order from the cart and charges it. The server computes the amount from the cart | — |
-| Orders | List / detail, cancel an unpaid legacy order | List / detail, status changes along a server-side transition table |
+| Orders | List / detail, receipt PDF (Japanese, Korean), cancel an unpaid legacy order | List / detail, status changes along a server-side transition table |
 | Refunds | Request a refund, resume an unsettled refund (reconcile) | Process refunds, including customer-initiated ones, and reconcile |
 
 Demo screens (captured 2026-12-09):
@@ -91,7 +91,7 @@ Solid lines are the normal request path, dashed orange lines the failover path a
 | Component | Role |
 |---|---|
 | CloudFront | Separate distributions for the Store, Admin and API, with custom domains and ACM certificates (us-east-1, DNS validation), TLS termination and a geo restriction allowing only Japan and Korea. The API distribution forwards only the headers the API needs and adds `X-Origin-Verify` |
-| S3 | Static files of the Store and Admin (private buckets with OAC), and the origin TLS state (Let's Encrypt certificate and ACME account, in a versioned private bucket) |
+| S3 | Static files of the Store and Admin (private buckets with OAC), and the origin TLS state (Let's Encrypt certificate and ACME account, in a versioned private bucket), and the receipt PDFs (private bucket, deleted after 7 days and made again when needed) |
 | Elastic IP / Route 53 | `demo`, `admin` and `api.yoonec.dev` are Route 53 aliases to the distributions; `origin-demo.yoonec.dev` points to the fixed Elastic IP. Switching the origin only moves the Elastic IP; DNS and CloudFront stay unchanged |
 | ECS on EC2 Spot | An Auto Scaling group of Spot hosts (t3a.medium, 0–2) runs an ECS service (DAEMON). One task runs the Spring Boot API and Valkey (host network, Valkey on 127.0.0.1 only); Nginx on the host terminates TLS and checks `X-Origin-Verify` |
 | On-Demand EC2 | The cold standby (t3a.medium). Normally stopped; a workflow starts it only when Spot cannot serve, and it runs the same API with Docker |
@@ -314,7 +314,7 @@ Deployment and operations: [infra/runtime/demo/README.md](../infra/runtime/demo/
 
 ### Planned
 
-- Move the carts to Amazon DynamoDB ([#230](https://github.com/nagi4757/ec-portfolio/issues/230)). The Valkey sidecar does not persist, so a host replacement or the night stop loses the carts (an accepted Demo limitation). The API and the Store are implemented and tested locally, with Valkey still the default. The table, the IAM role and the receipts bucket are in the Terraform code, but nothing is applied on AWS ([ADR-005](adr/ADR-005-dynamodb-cart.md))
+- Move the carts to Amazon DynamoDB ([#230](https://github.com/nagi4757/ec-portfolio/issues/230)). The Valkey sidecar does not persist, so a host replacement or the night stop loses the carts (an accepted Demo limitation). The API and the Store are implemented and tested locally, with Valkey still the default. The table and the IAM role exist on AWS; only the switch is left ([ADR-005](adr/ADR-005-dynamodb-cart.md))
 
 ### Known issues
 
