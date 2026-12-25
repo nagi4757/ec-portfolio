@@ -406,6 +406,7 @@ USAGE = ("usage: cold-standby-plan-gate.sh p3a <saved.tfplan> <plan.json> <appro
          "       cold-standby-plan-gate.sh p3c7 <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>\n"
          "       cold-standby-plan-gate.sh p3c9 <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>\n"
          "       cold-standby-plan-gate.sh p3c8 <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>\n"
+         "       cold-standby-plan-gate.sh spot-alerts <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>\n"
          "       cold-standby-plan-gate.sh cognito <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>\n"
          "       cold-standby-plan-gate.sh api-release <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version> <pending-migration-image-sha>@<pending-version>\n"
          "       cold-standby-plan-gate.sh api-converged <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version> <pending-migration-image-sha|none>@<pending-version>\n"
@@ -865,7 +866,7 @@ def payjp_role_rules(prior, stage, arns, roles):
 
 
 def role_policy_copies(plan, prior_managed):
-    """For the first plan of another change after a PAY.JP step (api-release, cognito; every other mode
+    """For the first plan of another change after a PAY.JP step (api-release, cognito, spot-alerts; every other mode
     refuses the drift): the drift_check rules of the two roles that moved, and the entry for the result. Both are empty
     when neither did, and the mode then judges the plan as without this rule.
     A moved role has exactly the reviewed policies, by address and name, and the plan leaves each as it is: the
@@ -3023,6 +3024,119 @@ def validate_p3c8(plan, rendered, grants, read_back, ignores=None):
             "scope": "saved-plan gate only; apply still requires separate approval"}
 
 
+# #184: one mail per milestone of a Spot shortage instead of one per failed launch, on the state P3-c8 left. After the work
+# that records a launch, the pause of the launches and their resume, origin_guard and od_standby release their lease in a
+# state of their own and can end with an outcome; the rule spot_capacity_unavailable matches those outcomes in place of
+# Auto Scaling's failures, and its target sends the execution's output. No recovery step, grant or other resource changes.
+SPOT_ALERTS_GUARD, SPOT_ALERTS_STANDBY = P3C1_GUARD, P3C1_STANDBY
+SPOT_ALERTS_RULE, SPOT_ALERTS_TARGET = "aws_cloudwatch_event_rule.spot_capacity_unavailable", "aws_cloudwatch_event_target.spot_capacity_unavailable"
+# (the last state of the work, its release, what follows the release); the work went to the shared Release before.
+SPOT_ALERTS_STEPS = {SPOT_ALERTS_GUARD: (("RecordLaunchDay", "ReleaseLaunchTally", "LaunchNoticeChoice"),),
+                     SPOT_ALERTS_STANDBY: (("CoolSpot", "ReleaseCooldown", "SpotCooldownStarted"), ("ResetCooldown", "ReleaseResume", "SpotResumed"))}
+SPOT_ALERTS_ENDS = {SPOT_ALERTS_GUARD: {"SpotLaunchFailing": "spot-launch-failing"},
+                    SPOT_ALERTS_STANDBY: {"SpotCooldownStarted": "spot-cooldown-started", "SpotResumed": "spot-resumed"}}
+SPOT_ALERTS_BEFORE = {
+    SPOT_ALERTS_RULE: {"description": "A production Spot launch failed", "event_pattern": {
+        "source": ["aws.autoscaling"], "detail-type": ["EC2 Instance Launch Unsuccessful"], "detail": {"AutoScalingGroupName": ["ec-portfolio-demo-ecs-spot"]}}},
+    SPOT_ALERTS_TARGET: {"input_path": "", "input_transformer": [{"input_paths": {"group": "$.detail.AutoScalingGroupName"}, "input_template": (
+        "\"Demo Spot launch failed in <group>. The cold standby decides whether the On-Demand host takes the origin; see the group's activity history.\"")}]}}
+
+
+def spot_alerts_added(address):
+    """The states the change adds to one definition: the releases, the choice after a recorded launch, and the ends."""
+    return {name for _, *steps in SPOT_ALERTS_STEPS[address] for name in steps} | set(SPOT_ALERTS_ENDS[address])
+
+
+def spot_alerts_reviewed(address, states):
+    """What the gate reads in the new content itself: each work state leads to a release that is the shared one but for its
+    successor, and each end is a Succeed with its outcome. After a recorded launch the choice ends in Done or in the mail."""
+    for work, release, follow in SPOT_ALERTS_STEPS[address]:
+        check(states[work].get("Next") == release and states[release] == {**states["Release"], "Next": follow}, "SPOTALERTS release " + release)
+    for name, outcome in SPOT_ALERTS_ENDS[address].items():
+        end = states[name]
+        check(set(end) == {"Type", "Comment", "Output"} and end["Type"] == "Succeed" and end["Output"].get("outcome") == outcome, "SPOTALERTS end " + name)
+    if address == SPOT_ALERTS_GUARD:
+        choice = states["LaunchNoticeChoice"]
+        check(choice.get("Type") == "Choice" and choice.get("Default") == "Done" and [item.get("Next") for item in choice.get("Choices", [])] == ["SpotLaunchFailing"],
+              "SPOTALERTS launch choice")
+
+
+def spot_alerts_previous(address, definition):
+    """The definition the reviewed one replaces: without the added states, the work states back on the shared Release."""
+    document = json.loads(json.dumps(definition))
+    for work, _, _ in SPOT_ALERTS_STEPS[address]:
+        document["States"][work]["Next"] = "Release"
+    for name in spot_alerts_added(address):
+        del document["States"][name]
+    return document
+
+
+def spot_alerts_definition(address, old, new):
+    old_states, new_states = p3c1_states(old, "before"), p3c1_states(new, "after")
+    check(set(new_states) - set(old_states) == spot_alerts_added(address) and set(old_states) <= set(new_states), "SPOTALERTS added states " + address)
+    spot_alerts_reviewed(address, new_states)
+    check(spot_alerts_previous(address, new) == old, "SPOTALERTS definition changes beyond the reviewed states " + address)
+
+
+def spot_alerts_notification(address, before, after, reviewed):
+    """The rule or its target: exactly the two fields, from the values P3-c left to the reviewed source."""
+    kept = SPOT_ALERTS_BEFORE[address]
+    check(p3a2_changed_keys(before, after) == set(kept), "SPOTALERTS changed fields " + address)
+    read = lambda values: {key: strict_json(values[key]) if key == "event_pattern" else values[key] for key in kept}
+    check(read(before) == kept, "SPOTALERTS previous values " + address)
+    check(read(after) == read({"input_transformer": [], **reviewed}), "SPOTALERTS reviewed values " + address)
+
+
+def spot_alerts_pattern(pattern):
+    """The rule takes the outcomes of the ends, from the two workflows that give them, and nothing else."""
+    outcomes = [outcome for ends in SPOT_ALERTS_ENDS.values() for outcome in ends.values()]
+    detail = pattern.get("detail", {})
+    check(pattern.get("source") == ["aws.states"] and detail.get("status") == ["SUCCEEDED"]
+          and detail.get("output") == [{"wildcard": "*" + outcome + "*"} for outcome in outcomes]
+          and [arn.rsplit(":", 1)[-1] for arn in detail.get("stateMachineArn", [])] == ["ec-portfolio-demo-origin-guard", "ec-portfolio-demo-od-standby"],
+          "SPOTALERTS rule outcomes")
+
+
+def validate_spot_alerts(plan, rendered, grants, read_back, ignores=None):
+    """0 add / 4 change / 0 destroy on the state P3-c8 left: origin_guard and od_standby, definition only, and the rule and
+    the target of the Spot mails, two fields each, every one from exactly the reviewed value before to the reviewed
+    source. The other three machines must be the reviewed ones already. Every other resource and output no-op, and no
+    drift beyond the allow-list except the desired image parameter written again with the same SHA it was read back with
+    and the role copies a PAY.JP step left (role_policy_copies)."""
+    machines = set(SPOT_ALERTS_STEPS)
+    changes, managed, prior, prior_managed = cutover_common(plan, rendered, grants, "SPOTALERTS", updating=machines)
+    actions = {address: value.get("change", {}).get("actions") for address, value in managed.items()}
+    changed = {address for address, action in actions.items() if action != ["no-op"]}
+    check(changed == machines | set(SPOT_ALERTS_BEFORE), "SPOTALERTS exact updates")
+    check(set(managed) == set(prior_managed), "SPOTALERTS all prior resources represented")
+    for address, resource in prior_managed.items():
+        if address in changed:
+            continue
+        change = managed[address]["change"]
+        check(change.get("before") == change.get("after") == resource.get("values"), "SPOTALERTS existing changed " + address)
+        check(not change.get("after_unknown") and not managed[address].get("previous_address") and not change.get("importing"), "SPOTALERTS existing unknown/moved")
+    p3c_state(prior_managed, rendered, ignores, "SPOTALERTS")
+    for address in sorted(changed):
+        before, after = p3a3_update(managed, prior, address, set())
+        reviewed = rendered["resources"][address]
+        if address in SPOT_ALERTS_BEFORE:
+            spot_alerts_notification(address, before, after, reviewed)
+            continue
+        check(p3a2_changed_keys(before, after) == {"definition"}, "SPOTALERTS machine changed fields " + address)
+        old, new = strict_json(before["definition"]), strict_json(after["definition"])
+        check(new == strict_json(reviewed["definition"]), "SPOTALERTS machine reviewed definition " + address)
+        spot_alerts_definition(address, old, new)
+    spot_alerts_pattern(strict_json(managed[SPOT_ALERTS_RULE]["change"]["after"]["event_pattern"]))
+    cutover_tail(plan, managed, "SPOTALERTS")
+    remaining = p3c1_desired(plan, prior_managed, read_back)
+    rules, copies = role_policy_copies(remaining, prior_managed)
+    drift_check(remaining, rules)
+    desired = prior_managed[P3C1_DESIRED]["values"]
+    return {"result": "PASS", "mode": "spot-alerts", **copies, "creates": 0, "changes": len(changed), "destroys": 0,
+            "desired_image_sha": desired["value"], "desired_version": desired["version"],
+            "scope": "saved-plan gate only; apply still requires separate approval"}
+
+
 def cognito_planned(owner):
     """Every value the plan knows for each Cognito create; the unknown ones are COGNITO_COMPUTED and COGNITO_REFERENCES.
     The pool: Essentials tier, deletion protection, email as the sign-in name, self sign-up closed, MFA required with
@@ -3575,6 +3689,8 @@ def gate(saved_value, plan_value, approved_account_sha, mode="p3a", read_back=No
         result = validate_p3c9(plan, exporter.export(context), exporter.export_grants(context), read_back)
     elif mode == "p3c8":
         result = validate_p3c8(plan, exporter.export(context), exporter.export_grants(context), read_back)
+    elif mode == "spot-alerts":
+        result = validate_spot_alerts(plan, exporter.export(context), exporter.export_grants(context), read_back)
     elif mode == "cognito":
         result = validate_cognito(plan, exporter.export(context), exporter.export_grants(context), read_back, cognito_contract.real_inputs())
     elif mode in API_ARGUMENTS:
@@ -3604,13 +3720,13 @@ def verify(saved_value, saved_sha, commit):
 
 
 def main(argv):
-    # p3c1 to p3c9, spot-mixed, spot-bundle and cognito alone take a fifth argument: the desired image parameter read back right before the plan.
+    # p3c1 to p3c9, spot-mixed, spot-bundle, spot-alerts and cognito alone take a fifth argument: the desired image parameter read back right before the plan.
     # The backend release modes take the arguments API_ARGUMENTS names.
-    read_back_modes = ("p3c1", "p3c2", "p3c3", "p3c4", "p3c5", "spot-mixed", "spot-bundle", "p3c6", "p3c7", "p3c9", "p3c8", "cognito")
+    read_back_modes = ("p3c1", "p3c2", "p3c3", "p3c4", "p3c5", "spot-mixed", "spot-bundle", "p3c6", "p3c7", "p3c9", "p3c8", "spot-alerts", "cognito")
     posture = None
     if len(argv) > 3 and argv[1] != "verify" and argv[2] == "--runtime-posture":
         posture, argv = argv[3], argv[:2] + argv[4:]
-    if len(argv) < 2 or argv[1] not in ("p3a", "p3a2", "p3a3", "p3a4", "p3a5", "p3a6", "p3c0", "p3a7", "p3a8", "p3c", "p3r", "p3c1", "p3c2", "p3c3", "p3c4", "p3c5", "spot-mixed", "spot-bundle", "p3c6", "p3c7", "p3c9", "p3c8", "cognito", *API_ARGUMENTS, "verify") \
+    if len(argv) < 2 or argv[1] not in ("p3a", "p3a2", "p3a3", "p3a4", "p3a5", "p3a6", "p3c0", "p3a7", "p3a8", "p3c", "p3r", "p3c1", "p3c2", "p3c3", "p3c4", "p3c5", "spot-mixed", "spot-bundle", "p3c6", "p3c7", "p3c9", "p3c8", "spot-alerts", "cognito", *API_ARGUMENTS, "verify") \
             or len(argv) != (6 if argv[1] in read_back_modes else 5 + len(API_ARGUMENTS.get(argv[1], ()))) or posture not in (None, *RUNTIME_POSTURES):
         print(USAGE, file=sys.stderr)
         return 2

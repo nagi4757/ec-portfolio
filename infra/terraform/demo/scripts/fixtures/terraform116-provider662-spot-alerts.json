@@ -1,0 +1,109 @@
+{
+  "aws_cloudwatch_event_rule.spot_capacity_unavailable": {
+    "after": {
+      "arn": "arn:aws:events:ap-northeast-1:000000000000:rule/ec-portfolio-demo-spot-capacity-unavailable",
+      "description": "A Spot shortage started, paused the launches or ended",
+      "event_bus_name": "default",
+      "event_pattern": "{\"detail\":{\"output\":[{\"wildcard\":\"*spot-launch-failing*\"},{\"wildcard\":\"*spot-cooldown-started*\"},{\"wildcard\":\"*spot-resumed*\"}],\"stateMachineArn\":[\"arn:aws:states:ap-northeast-1:000000000000:stateMachine:ec-portfolio-demo-origin-guard\",\"arn:aws:states:ap-northeast-1:000000000000:stateMachine:ec-portfolio-demo-od-standby\"],\"status\":[\"SUCCEEDED\"]},\"detail-type\":[\"Step Functions Execution Status Change\"],\"source\":[\"aws.states\"]}",
+      "force_destroy": false,
+      "id": "ec-portfolio-demo-spot-capacity-unavailable",
+      "is_enabled": true,
+      "name": "ec-portfolio-demo-spot-capacity-unavailable",
+      "name_prefix": "",
+      "region": "ap-northeast-1",
+      "role_arn": "",
+      "schedule_expression": "",
+      "state": "ENABLED",
+      "tags": {
+        "Name": "ec-portfolio-demo-spot-capacity-unavailable"
+      },
+      "tags_all": {
+        "Environment": "demo",
+        "Name": "ec-portfolio-demo-spot-capacity-unavailable",
+        "Owner": "ec-portfolio-infra",
+        "Project": "ec-portfolio"
+      }
+    },
+    "before": {
+      "arn": "arn:aws:events:ap-northeast-1:000000000000:rule/ec-portfolio-demo-spot-capacity-unavailable",
+      "description": "A production Spot launch failed",
+      "event_bus_name": "default",
+      "event_pattern": "{\"detail\":{\"AutoScalingGroupName\":[\"ec-portfolio-demo-ecs-spot\"]},\"detail-type\":[\"EC2 Instance Launch Unsuccessful\"],\"source\":[\"aws.autoscaling\"]}",
+      "force_destroy": false,
+      "id": "ec-portfolio-demo-spot-capacity-unavailable",
+      "is_enabled": true,
+      "name": "ec-portfolio-demo-spot-capacity-unavailable",
+      "name_prefix": "",
+      "region": "ap-northeast-1",
+      "role_arn": "",
+      "schedule_expression": "",
+      "state": "ENABLED",
+      "tags": {
+        "Name": "ec-portfolio-demo-spot-capacity-unavailable"
+      },
+      "tags_all": {
+        "Environment": "demo",
+        "Name": "ec-portfolio-demo-spot-capacity-unavailable",
+        "Owner": "ec-portfolio-infra",
+        "Project": "ec-portfolio"
+      }
+    }
+  },
+  "aws_cloudwatch_event_target.spot_capacity_unavailable": {
+    "after": {
+      "appsync_target": [],
+      "arn": "arn:aws:sns:ap-northeast-1:000000000000:ec-portfolio-demo-alerts",
+      "batch_target": [],
+      "dead_letter_config": [],
+      "ecs_target": [],
+      "event_bus_name": "default",
+      "force_destroy": false,
+      "http_target": [],
+      "id": "ec-portfolio-demo-spot-capacity-unavailable-alerts",
+      "input": "",
+      "input_path": "$.detail.output",
+      "input_transformer": [],
+      "kinesis_target": [],
+      "redshift_target": [],
+      "region": "ap-northeast-1",
+      "retry_policy": [],
+      "role_arn": "",
+      "rule": "ec-portfolio-demo-spot-capacity-unavailable",
+      "run_command_targets": [],
+      "sagemaker_pipeline_target": [],
+      "sqs_target": [],
+      "target_id": "alerts"
+    },
+    "before": {
+      "appsync_target": [],
+      "arn": "arn:aws:sns:ap-northeast-1:000000000000:ec-portfolio-demo-alerts",
+      "batch_target": [],
+      "dead_letter_config": [],
+      "ecs_target": [],
+      "event_bus_name": "default",
+      "force_destroy": false,
+      "http_target": [],
+      "id": "ec-portfolio-demo-spot-capacity-unavailable-alerts",
+      "input": "",
+      "input_path": "",
+      "input_transformer": [
+        {
+          "input_paths": {
+            "group": "$.detail.AutoScalingGroupName"
+          },
+          "input_template": "\"Demo Spot launch failed in <group>. The cold standby decides whether the On-Demand host takes the origin; see the group's activity history.\""
+        }
+      ],
+      "kinesis_target": [],
+      "redshift_target": [],
+      "region": "ap-northeast-1",
+      "retry_policy": [],
+      "role_arn": "",
+      "rule": "ec-portfolio-demo-spot-capacity-unavailable",
+      "run_command_targets": [],
+      "sagemaker_pipeline_target": [],
+      "sqs_target": [],
+      "target_id": "alerts"
+    }
+  }
+}

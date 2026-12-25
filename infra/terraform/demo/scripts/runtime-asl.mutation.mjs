@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Offline mutations execute real generated JSONata and the strict fixture's atomic DynamoDB condition interpreter.
 import assert from 'node:assert/strict';
-import {doomedHolder,launchDocs,noon1210,failuresOnly,churn,graceFixture,superviseNow,launchRun,odActiveAt,jst,LAUNCH_DAY,scaledIn,resumedSpot,racing,racingTick,raceWhile,unobserved} from './runtime-asl.test.mjs';
+import {doomedHolder,launchDocs,noon1210,failuresOnly,churn,graceFixture,superviseNow,launchRun,odActiveAt,jst,LAUNCH_DAY,scaledIn,resumedSpot,racing,racingTick,raceWhile,unobserved,mailRun,mailed,cooledDown,NO_CAPACITY} from './runtime-asl.test.mjs';
 import {unheldSpotSpentStarts} from './runtime-asl.test.mjs';
 import {guardPrepareAt,guardStopAt,operatorStop,runningOd,operatorPrepare,plannedSpot,protectedState,refreshRace} from './runtime-asl.test.mjs';
 import {spotAttestations,attestRun,failOnce,lateDay,spentDay,duplicatePrepares} from './runtime-asl.test.mjs';
@@ -586,6 +586,22 @@ await behavioral('approval-reset-no-write','origin-guard',()=>fixture({mode:md()
  // D3: 60 minutes after the last real failure, not after the recording run.
  await lm('d3',d=>failuresOnly(d,{ticks:['12:30:05','13:30:05'],stepMs:200}),d=>{dayUpdate(d,'RecordCooldown').ExpressionAttributeValues[':until']={N:'{% $string($millis()+3600000) %}'}},r=>!resumedSpot(r.ticks['13:30:05']));
  // ResetCooldown clears what the new conditions read.
+ // #184: which failures are mailed, what the pause says, and that a mail comes after the released lease.
+ const choice=(part,to)=>d=>{const c=d.guard.States.LaunchNoticeChoice.Choices[0];c.Condition=cut(c.Condition,part,to)};
+ const mails=(...events)=>async d=>{const m=odActiveAt(jst('12:08:00')),out=[];for(const[t,ok=false,message=NO_CAPACITY[0],processedAt]of events){m.o.spots=ok?[SPOT]:[];out.push(mailed(await mailRun(m,jst(t),ok,{doc:d.guard,message,processedAt:processedAt&&jst(processedAt)}))?.cause??'-')}return{m,out:out.join()}};
+ const quota='You have requested more vCPU capacity than your current vCPU limit of 32 allows. Launching EC2 instance failed.';
+ await lm('mail-first-only',mails(['12:08:39'],['12:09:39']),choice('$launchTally.failures=1','true'),x=>x.out!=='capacity,-');
+ await lm('mail-late-failure',mails(['12:10:00',true],['12:11:00'],['12:09:30',false,NO_CAPACITY[0],'12:11:05']),choice(' and $toMillis($request.scheduledTime)>$launchTally.since',''),x=>x.out!=='-,capacity,-');
+ await lm('mail-other-cause',mails(['12:08:39'],['12:09:39',false,quota]),choice('$not($contains(','false and $not($contains('),x=>x.out!=='capacity,other');
+ await lm('mail-capacity-words',mails(['12:08:39'],['12:09:39',false,quota]),choice('/no spot capacity available|do not have sufficient .* capacity/','/capacity/'),x=>x.out!=='capacity,other');
+ await lm('mail-both-capacity-messages',mails(['12:08:39'],['12:09:39',false,NO_CAPACITY[1]]),choice('|do not have sufficient .* capacity',''),x=>x.out!=='capacity,-');
+ await lm('mail-no-success',mails(['12:08:39',true]),choice('$event."detail-type"=\'EC2 Instance Launch Unsuccessful\' and ',''),x=>x.out!=='-');
+ await lm('mail-after-release',mails(['12:08:39']),d=>{d.guard.States.RecordLaunchDay.Next='LaunchNoticeChoice'},x=>x.m.store.has('lock#runtime'));
+ for(const[state,next]of [['CoolSpot','SpotCooldownStarted'],['ResetCooldown','SpotResumed']])await lm('mail-after-release-'+state,async d=>{const{m}=await cooledDown(d);await superviseNow(m,d.standby,'x-'+state);m.now=jst('13:30:05');await superviseNow(m,d.standby,'y-'+state);return m},d=>{d.standby.States[state].Next=next},m=>m.store.has('lock#runtime'));
+ const pause=(part,to)=>d=>{const o=d.standby.States.SpotCooldownStarted.Output;o.notice=cut(o.notice,part,to)},gives=(expected,opts)=>[d=>cooledDown(d,opts),x=>mailed(x.r)?.notice.includes('No tick is expected')!==expected];
+ for(const[label,opts,part,to]of [['starts',{day:{starts:{N:'3'}}},'$number($coolDay.starts.N)<3','true'],['failbacks',{day:{failbacks:{N:'2'}}},'$number($coolDay.failbacks.N)<2','true'],['ban',{day:{failbackBanUntil:{N:String(jst('13:10:14'))}}},'$number($coolDay.failbackBanUntil.N)<=$until','true']]){const[run,bad]=gives(true,opts);await lm('mail-no-resume-'+label,run,pause(part,to),bad)}
+ {const[run,bad]=gives(false,{day:{failbackBanUntil:{N:String(jst('13:10:13'))}}});await lm('mail-resume-after-ban',run,pause('<=$until','<=$millis()'),bad)}
+ {const late={times:['19:28:00','19:29:00','19:30:00'],tick:'19:30:05',odStartedAt:jst('19:00:00'),day:{odDeadline:{N:String(jst('22:00:00'))}}},[run,bad]=gives(true,late);await lm('mail-last-tick',run,pause("<'20:30'","<'21:00'"),bad)}
  const resume=({day:extra={},late}={})=>async d=>{const m=odActiveAt(fixed,{desired:0,day:{cooldownUntil:{N:String(fixed-1)},launchWindowStart:{N:String(fixed-1000)},launchFailures:{N:'5'},launchFailureTimes:{S:'1,2,3,4,5'},launchSuccesses:{N:'3'},...extra}});
   await superviseNow(m,d.standby,'resume');if(late){await launchRun(m,fixed-30000,false,{doc:d.guard,processedAt:fixed+10000});return m}m.now=fixed+1800000;await superviseNow(m,d.standby,'after-resume');return m};
  await lm('reset-failures',resume(),resetWithout('launchFailures=:zero, '),m=>m.o.desired===0);

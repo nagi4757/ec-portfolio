@@ -2937,6 +2937,85 @@ changed with it: the mode accepts exactly the states above.
 Revert the change and apply the previous definitions (its own reviewed check). The change adds no attribute. The previous definition
 accepts an operator's stop with `expectedHolder` too, without its check.
 
+## Spot shortage mails (#184, code only)
+
+**Not applied.** When Spot capacity is short, Auto Scaling retries every minute or so, and the rule `spot-capacity-unavailable` mailed
+each failed launch: 14 mails on 2026-12-14 (11:07:52 to 11:28:33 JST) for one shortage. The mails now follow the shortage, not the launches.
+
+### What is mailed
+
+| Mail | When | From |
+| --- | --- | --- |
+| `spot-launch-failing`, `cause` = `capacity` | the first failure counted since the latest successful launch or resume; once more if failures go on into a new 60-minute window | `origin-guard`, `SpotLaunchFailing` |
+| `spot-launch-failing`, `cause` = `other` | every failure whose message is not one of the two capacity messages Auto Scaling gives: a quota, a permission, a template or an abandoned launch needs a person | the same |
+| `spot-cooldown-started` | the launches are paused after three failures (or churn), with the time the pause ends and whether a tick is expected to resume them today | `od-standby`, `SpotCooldownStarted` |
+| `spot-resumed` | the launches are resumed | `od-standby`, `SpotResumed` |
+| a workflow `FAILED`, `TIMED_OUT` or `ABORTED` | unchanged: `runtime-orchestration-failed` | all five workflows |
+
+The shortage of 2026-12-14 gives two mails up to its pause instead of 14 (replay), and one more at the resume.
+
+### The change
+
+- `origin-guard` and `od-standby` already decide each of these moments. After the work (`RecordLaunchDay`, `CoolSpot`, `ResetCooldown`) the run
+  now releases its lease in a state of its own (`ReleaseLaunchTally`, `ReleaseCooldown`, `ReleaseResume`, each the shared `Release` but for its
+  successor) and ends `SUCCEEDED` with an outcome and a short text. No condition, write, fence or recovery step changes.
+- The rule `spot-capacity-unavailable` keeps its name and matches those outcomes of the two workflows (`Step Functions Execution Status Change`,
+  `SUCCEEDED`, `detail.output`) in place of Auto Scaling's failures. The target sends `$.detail.output` as the message. The text names no
+  instance, ARN or address.
+- No permission changes: the topic policy and the Apply role name this rule already, and no workflow publishes to SNS.
+
+Why not the other two ways: a workflow that publishes to SNS needs a new grant and a decision on what a failed publish does to a recovery;
+a CloudWatch alarm on the rule's metric knows neither the pause nor the resume, and the Plan role cannot read a second alarm's tags.
+
+### What can be missed
+
+- A mail comes from the run that recorded the event. A run that cannot record a failure or release its lease ends `FAILED` and is mailed by the
+  other rule; the next failure is then the first one counted. An `origin-guard` that never starts sends nothing from either rule: before this
+  change such a failure was still mailed. The ticks use the same workflow, and the Scheduler's own alarm (`InvocationDroppedCount`) covers
+  their start.
+- Step Functions sends these events to EventBridge on a best-effort basis, as Auto Scaling did.
+- If the caps are used up during the pause, the resume the mail announced does not come; no further mail says so. The On-Demand host serves until day-close.
+- A capacity message AWS words differently counts as another cause: more mails, not fewer.
+
+### Plan delta
+
+`Plan: 0 to add, 4 to change, 0 to destroy.`: the `definition` of `aws_sfn_state_machine.runtime["origin_guard"]` and `["od_standby"]`, the
+`description` and `event_pattern` of `aws_cloudwatch_event_rule.spot_capacity_unavailable`, and `input_path` and `input_transformer` of its
+target. Expected, from the source and an offline plan of the rule and the target with provider 6.62.0 and MOCK credentials.
+
+Merged and not applied, the other modes that compare the workflow definitions refuse any plan (`machine definition`): merge it right before
+its own apply.
+
+### Plan gate (`spot-alerts`)
+
+```bash
+scripts/cold-standby-plan-gate.sh spot-alerts "$PRIVATE_DIR/spot-alerts.tfplan" "$PRIVATE_DIR/spot-alerts.plan.json" <sha256 of the 12-digit account id> <desired image SHA>@<its version>
+```
+
+The mode accepts exactly those four in-place updates. The two definitions go from the ones P3-c7 (`origin_guard`) and P3-c8 (`od_standby`) left
+to the reviewed source, with the added states only and the three work states leading to them; the gate reads that each release equals the
+shared one but for its successor, that each end is a `Succeed` with its outcome, and that the rule takes those outcomes from the two
+workflows. The rule and the target start from exactly their old values. Everything else is a no-op, the other three machines are the reviewed ones.
+
+It adds no drift rule of its own: `drift_check`, `p3c1_desired` and, because it can be the first plan after a PAY.JP step,
+`role_policy_copies`. The Spot group's `desired_capacity` needs `--runtime-posture`, as in every mode.
+
+### Tests
+
+- `runtime-asl.test.mjs`: 18 tests (`#184`), which apply the rule's own pattern from the source to the output of each replay: the shortage of
+  2026-12-14, a second shortage of the day, late and repeated events, both capacity messages on record and five other causes, the pause with and
+  without a resume, and the runs that end `FAILED`. 14 mutants in `runtime-asl.mutation.mjs`.
+- `cold-standby-plan-test.py`: `SpotAlertsTests` (12 tests). The older modes are judged on the source without this change. 53 mutants.
+
+### Not verified
+
+- In production, all of it. Whether EventBridge gives `detail.output` to the wildcard and to `input_path` as the documentation describes, and how the
+  mail looks. The count of mails is checked in the next real shortage.
+
+### Rollback
+
+Revert the change and apply (its own reviewed check). The change adds no attribute, so either version of a workflow reads the other's day item.
+
 ## Operator recovery of a failover stopped by the promotion limit (#206)
 
 A prepare whose promote-od child is refused by the limit of two promotions in 30 minutes does not complete. The mode stays
@@ -3260,9 +3339,9 @@ Tests: `DatabasePatchTests` in `scripts/cold-standby-plan-test.py` (6 tests), wi
 - the copy was before the same but for the policies of one entry, each with exactly the document named there;
 - nothing else of the role drifts, and the configuration does not set `inline_policy`.
 
-The PAY.JP steps themselves are not judged here but by `scripts/payjp-plan-gate.py`. Of the modes of this gate, the two that can be the first plan of another change after a step pass it, by themselves and with no argument: `api-release` and `cognito` (`role_policy_copies`). Every other mode still refuses such a drift, the converged, rollback and settle modes of a release included: the release's apply stored the copies, so a copy that moves after it was moved by someone else.
+The PAY.JP steps themselves are not judged here but by `scripts/payjp-plan-gate.py`. Of the modes of this gate, the three that can be the first plan of another change after a step pass it, by themselves and with no argument: `api-release`, `cognito` and `spot-alerts` (`role_policy_copies`). Every other mode still refuses such a drift, the converged, rollback and settle modes of a release included: the release's apply stored the copies, so a copy that moves after it was moved by someone else.
 
-The two modes take the drift for `aws_iam_role.ec2` and `aws_iam_role.ecs_task_execution` alone, and only if, beside the conditions above:
+The three modes take the drift for `aws_iam_role.ec2` and `aws_iam_role.ecs_task_execution` alone, and only if, beside the conditions above:
 
 - the role's policies in the state are exactly the reviewed ones by address and name (`PAYJP_ROLES`, six and three);
 - the plan leaves each of them as it is, nothing unknown: their content is what the reviewed source, the commit the plan was made from, renders to;
@@ -3270,9 +3349,9 @@ The two modes take the drift for `aws_iam_role.ec2` and `aws_iam_role.ecs_task_e
 
 The result then names the stage and the roles (`role_policy_copies`); a plan without the drift is judged, and reported, as before. The apply stores the copies, so only the first plan after a step shows them. A release whose apply stopped before it stored them is a STOP with its own recovery plan, not a reason to widen the other modes.
 
-**Not seen in a real plan yet**: the convergence plan right after the `parameters` step is the first one with this drift. Its shape is compared with the rule before a plan of one of the three modes relies on it.
+**Not seen in a real plan yet**: the convergence plan right after the `parameters` step is the first one with this drift. Its shape is compared with the rule before a plan of one of the four modes relies on it.
 
-Tests: `RolePoliciesTests` and `RolePolicyCopyTests` in `scripts/cold-standby-plan-test.py` (404 tests, 391 before). The 18 mutants added with the two modes are the checks and each condition above.
+Tests: `RolePoliciesTests` and `RolePolicyCopyTests` in `scripts/cold-standby-plan-test.py` (404 tests, 391 before). The 18 mutants added with the first two modes are the checks and each condition above.
 
 ## PAY.JP test mode (`payjp_demo_stage`, code only)
 
