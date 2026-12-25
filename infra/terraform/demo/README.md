@@ -3660,7 +3660,7 @@ stay judged on version 2, which they were written for (`before_definition_change
 
 `cold-standby-plan-test.py`: `DocumentsTests` (7 tests), 17 mutants of its own (8 checks, 9 scope).
 
-## A Spot host that ends without a warning (#252, code only)
+## A Spot host that ends without a warning (#252)
 
 `origin-guard` asked for the failover at an interruption warning, or at the terminate hook of a host that still held the Elastic IP. A host
 that ends with no warning has lost the address when its hook is delivered, so the run only recorded it, and the On-Demand host waited for the
@@ -3679,12 +3679,11 @@ than 3 starts that day, and the prepare window. Otherwise the run records the si
 | 3 starts already that day, or the On-Demand host not stopped | the hook only records |
 
 The scheduled run stays the second line: a hook that never arrives is still handled at the next tick. 20 replay tests and 17 mutants are new.
-Not applied and not seen in production.
 
-Apply: one plan, 0 / 1 / 0 (`origin_guard`, `states`: `SignalDispatch` changed), judged with `definitions`, then `No changes`. Merge it right
-before the apply: until then the plan of any other change contains it and is refused.
+Applied on 2026-12-26 at 02:40 JST: one plan, 0 / 1 / 0 (`origin_guard`, `states`: `SignalDispatch` changed), judged with `definitions`; state
+serial 94, then `No changes`. The new branch has not run in production yet.
 
-## The image of a Spot host that replaced another one (#253, code only)
+## The image of a Spot host that replaced another one (#253)
 
 ECS resolves the image tag with the first task of a deployment and keeps the digest for the deployment (`versionConsistency`, on by
 default). The first task runs `<repository>:<tag>`, every later one `<repository>:<tag>@sha256:<digest>`. `spot-smoke` compared the whole
@@ -3703,13 +3702,12 @@ follows it can only be `@sha256:` and 64 hexadecimal digits. The On-Demand host 
 | the On-Demand host with a digest | `running-image-mismatch`, as before |
 
 The other way was `versionConsistency: disabled` in the task definition. It would take effect only at the next release, and it would let ECS
-resolve the tag again for each task. Until this is applied, a new deployment of the same revision (`update-service --force-new-deployment`)
-is needed after every release.
+resolve the tag again for each task. Before this was applied, a new deployment of the same revision (`update-service --force-new-deployment`)
+was needed after a release.
 
-Not applied and not seen in production.
-
-Apply: one plan, 0 / 5 / 0 (both documents; `day_open`, `od_standby` and `api-release`), judged with `documents`, then `No changes`.
-Merge it right before the apply, after #252 is applied: until then the plan of any other change contains it and is refused.
+Applied on 2026-12-26 at 03:05 JST: one plan, 0 / 5 / 0 (both documents, now at version 3; `day_open`, `od_standby` and `api-release`), judged
+with `documents`; state serial 95, then `No changes`. No host has been checked with version 3 in production yet: the first is the one of the
+next day-open.
 
 ## Plan gate: a role's copy of its policies (`previous_inline_policies`)
 
