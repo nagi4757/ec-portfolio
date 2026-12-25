@@ -118,7 +118,7 @@ PAY.JP を使う時だけ、次の 3 つも渡します。`deploy-api-from-ssm.s
 
 ### カートと領収書の保存先（#230、#229）
 
-> **現在の状態**: コードだけです。table、bucket、role は Terraform のコードにあり、AWS には未適用です（[Demo Terraform README](../../terraform/demo/README.md#carts-and-receipts-on-aws-230-229-code-only)）。host への導入もまだです。
+> **現在の状態**: 領収書は S3、カートは DynamoDB を使います（[Demo Terraform README](../../terraform/demo/README.md#carts-and-receipts-on-aws-230-229)）。
 
 `deploy-api-from-ssm.sh`は、service の revision の`APP_CART_STORE`、`APP_RECEIPT_STORAGE`、`APP_RECEIPT_S3_BUCKET`を上の 3 つの変数で渡します。Spot の task と同じ値です。
 

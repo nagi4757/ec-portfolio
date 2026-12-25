@@ -37,9 +37,11 @@ export const adminKo = {
             delete: '삭제',
             save: '저장',
             saving: '저장 중...',
+            cancel: '취소',
             previous: '이전',
             next: '다음',
             summary: '총 {{total}}건 / {{page}}페이지',
+            count: '총 {{total}}건',
         },
         category: {
             title: '카테고리 관리',

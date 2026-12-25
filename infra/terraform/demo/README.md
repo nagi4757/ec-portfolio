@@ -717,7 +717,7 @@ Applied since: it is part of the runtime in production since 2026-12-07 ([status
 | `aws_iam_role_policy.ecs_task_execution_ecr_pull` | `ecr-image-pull` | `ecr:GetAuthorizationToken` on `*`; the three pull actions on `ec-portfolio-demo-api` only |
 | `aws_iam_role_policy.ecs_task_execution_runtime_secrets` | `runtime-secrets-read` | `ssm:GetParameters` on the DB password and the JWT secret only; no `kms:Decrypt` (`alias/aws/ssm`) |
 | `aws_iam_role_policy.ecs_task_execution_logs` | `api-task-logs-write` | `logs:CreateLogStream`, `logs:PutLogEvents` on the log group's streams only |
-| `aws_ecs_task_definition.api` | family `ec-portfolio-demo-api` | `host` network, `EC2`, execution role only; the API's own task role is in [api_storage.tf](#carts-and-receipts-on-aws-230-229-code-only), not applied |
+| `aws_ecs_task_definition.api` | family `ec-portfolio-demo-api` | `host` network, `EC2`, execution role only; the API's own task role is in [api_storage.tf](#carts-and-receipts-on-aws-230-229) |
 | `aws_ecs_service.api` | `ec-portfolio-demo-api` in `ec-portfolio-demo` | `DAEMON`, launch type `EC2`, no desired count, no capacity provider strategy, no load balancer, no service connect, execute command off, AZ rebalancing off, no wait for steady state |
 
 The names are the ones the Access IaC grants on (Phase 6C-4 ECS application permissions in `infra/terraform/access/README.md`); a different name fails with an AccessDenied. The three inline policies are the reviewed task execution role document (canonical `77dcb0cccd66dd1b32d4c59bd4a8ebbc1752c957f7b7f90c758aa2bcb9da3374`).
@@ -865,7 +865,7 @@ The names are fixed by the Access IaC ("Phase 6C-5c measurement stack permission
 | `aws_autoscaling_lifecycle_hook.ecs_spot_measurement_launching[0]` | `ec-portfolio-demo-ecs-spot-measure-launching` | LAUNCHING, ABANDON, 3600 s (the production contract) |
 | `aws_autoscaling_schedule.ecs_spot_measurement_backstop[0]` | `ec-portfolio-demo-ecs-spot-measure-backstop` | `30 0-11,16-23 * * *` Asia/Tokyo to 0/0/1 (see cost control) |
 
-The task definition is derived from `local.ecs_api_container_definitions`, the container list `aws_ecs_task_definition.api` encodes, so the measurement runs the production API image and Valkey. Only three things change on them: every container logs to the measurement group under a `measure-` prefix, the API's `JAVA_TOOL_OPTIONS` gains ` -Xlog:gc,gc+init:stdout:uptime,level,tags`, and the API never gets the settings of two features. PAY.JP (settings and secrets of stage `on`): it stays on the mock provider, because its execution role cannot read the two secrets, and with PAY.JP it would run the reconciliation jobs on the production database. [Carts and receipts](#carts-and-receipts-on-aws-230-229-code-only): the task has no role to call AWS with, so it keeps the carts in Valkey and offers no receipts. So a measurement does not include the memory of the PAY.JP client and jobs or of the DynamoDB and S3 clients (not measured). Two non-essential helpers join them, both on the pinned Valkey image as `65534:65534`, read-only, no capability, no new privileges, no port, 16 MiB reserved and 32 MiB hard:
+The task definition is derived from `local.ecs_api_container_definitions`, the container list `aws_ecs_task_definition.api` encodes, so the measurement runs the production API image and Valkey. Only three things change on them: every container logs to the measurement group under a `measure-` prefix, the API's `JAVA_TOOL_OPTIONS` gains ` -Xlog:gc,gc+init:stdout:uptime,level,tags`, and the API never gets the settings of two features. PAY.JP (settings and secrets of stage `on`): it stays on the mock provider, because its execution role cannot read the two secrets, and with PAY.JP it would run the reconciliation jobs on the production database. [Carts and receipts](#carts-and-receipts-on-aws-230-229): the task has no role to call AWS with, so it keeps the carts in Valkey and offers no receipts. So a measurement does not include the memory of the PAY.JP client and jobs or of the DynamoDB and S3 clients (not measured). Two non-essential helpers join them, both on the pinned Valkey image as `65534:65534`, read-only, no capability, no new privileges, no port, 16 MiB reserved and 32 MiB hard:
 
 - `memory-probe`: `ecs-memory-probe.sh` (Phase 6C-5c S0);
 - `load-driver`: `ecs-measurement-load.sh`, started after the API container starts (runtime README).
@@ -3113,11 +3113,10 @@ needs a mode of its own: the versions have moved on.
 Not confirmed: the plan's shape is from an offline plan of provider 6.62.0 with MOCK values for the object and the parameter, and from the real bundle plan of
 2026-12-21 for the others.
 
-## Carts and receipts on AWS (#230, #229, code only)
+## Carts and receipts on AWS (#230, #229)
 
-**Not applied.** The API can keep the carts in DynamoDB and the order receipts in S3; both are off by default. This change creates what it calls
-there and puts the settings into the task template. Applying it changes nothing for a member: the carts stay in Valkey and no receipt is offered. Each
-feature is turned on later, by its own plan and its own release. It comes after the adoption of the [`api-release` workflow](#backend-release-the-api-release-workflow).
+The API can keep the carts in DynamoDB and the order receipts in S3. The table, the bucket, the role and the settings came first and changed nothing for a member. Each
+feature is then switched by its own plan and its own release: **both are on** (the two values in `api_storage.tf`). It comes after the adoption of the [`api-release` workflow](#backend-release-the-api-release-workflow).
 
 ### The change
 
@@ -3585,6 +3584,12 @@ Without the option, every mode judges exactly as before, and its output is uncha
 
 Tests (`scripts/cold-standby-plan-test.py`, 265 tests, 255 on main): in each of the 15 modes other than `spot-mixed`, a plan refreshed in a posture with no drift is judged as before, and the same plan with the drift of an apply in the other posture is judged exactly the same with the matching posture, refused without one (`PG4 unexpected drift` where the plan otherwise passes) and refused with the other one; the Cognito daytime plan after an apply at rest (the case of #161); each refused value, field, shape and binding; the command line. Mutants: each of the 6 `POSTURE` checks, and 12 for the direction, the values, the field, the binding, the order in the gate, the output and the command line: 18/18 killed.
 
+## Plan gate: the distribution's ETag
+
+CloudFront gives a distribution a new ETag also when a policy it uses changes. The PAY.JP steps `off → parameters` and back update the origin request policy, so the next plan finds `etag` of `aws_cloudfront_distribution.api` moved and nothing else, first seen in the convergence plan of 2026-12-25 18:04 JST. Every mode and `payjp-plan-gate.py` accept that one field (`DRIFT_ALLOWLIST`), bound to the refreshed state and to a no-op planned change; any other field of the distribution is refused. The next apply stores the new value.
+
+Tests: `DistributionEtagTests` in `scripts/cold-standby-plan-test.py`, and the drift tables of `scripts/payjp-plan-gate.test.py`.
+
 ## Plan gate: the database's patch version (#213)
 
 RDS raises the database's patch version by itself (`auto_minor_version_upgrade = true`), or an operator does ahead of it. `engine_version = "10.11"` then stays as it is in the state and AWS provider 6.62 refreshes only the computed `engine_version_actual`, which no mode accepted: every later plan would have been refused with `PG4 unexpected drift fields`, also one that has nothing to do with the database ([#213](https://github.com/nagi4757/ec-portfolio/issues/213)).
@@ -3679,12 +3684,12 @@ The result then names the stage and the roles (`role_policy_copies`); a plan wit
 
 Tests: `RolePoliciesTests` and `RolePolicyCopyTests` in `scripts/cold-standby-plan-test.py` (404 tests when it was added), and `SourceTests` in `scripts/payjp-plan-gate.test.py` for the list of the two roles' policies. The 18 mutants added with the first two modes are the checks and each condition above.
 
-## PAY.JP test mode (`payjp_demo_stage`, code only)
+## PAY.JP test mode (`payjp_demo_stage`)
 
-The Demo keeps the mock payment provider until PAY.JP test mode is switched on
-in reviewed steps (`payjp.tf`; design: `docs/payjp-demo-activation.md`,
-ADR-004). Nothing here is applied yet: the default stage is `off`, and a plan
-of a merged build has no change. Live mode is never accepted: the variables
+The Demo is at stage `on`, switched in the reviewed steps below (`payjp.tf`;
+design: `docs/payjp-demo-activation.md`, ADR-004). The default of the variable
+stays `off`, so every plan of this root now needs the stage and its values: a
+plan without them would take PAY.JP away, and the plan gates refuse it. Live mode is never accepted: the variables
 take only `sk_test_` and `pk_test_` keys, the API refuses anything but mode
 `test`, and the `prod` profile refuses PAY.JP altogether.
 
@@ -3723,7 +3728,7 @@ returns against the built one.
    release follows: the template did not change.
 3. Install the reviewed `deploy-api-from-ssm.sh` and `deploy-api.sh` on the
    On-Demand standby (no CI job delivers them), **after the apply of
-   [`api-storage`](#carts-and-receipts-on-aws-230-229-code-only)**, which brings
+   [`api-storage`](#carts-and-receipts-on-aws-230-229)**, which brings
    the host's two ECS reads they need, **and before step 5**: the scripts they
    replace know nothing of PAY.JP and would serve the mock after a failover.
    Then check one convergence: it logs the revision it took the settings from
@@ -3861,7 +3866,10 @@ value serves.
   settings of `API_TASK_EMPTY_TO_NULL` in the cold standby gate.
   The empty lists AWS adds to a stored container (`API_AWS_DEFAULTS`) may be
   missing from the planned one, as in the real plan of 2026-12-07.
-  `scripts/payjp-plan-gate.test.py --mutation`: 55 tests, and 85 mutants (each
+  A secret key is the prefix with something after it: the plan repeats the
+  descriptions, which name the prefix. The two secret variables are listed with
+  the value null, as in the real plan of 2026-12-25; any other value is refused.
+  `scripts/payjp-plan-gate.test.py --mutation`: 58 tests, and 93 mutants (each
   `check()` call disabled, and single conditions of its rules), all of which the
   tests must catch.
   The role rule is shared with `cold-standby-plan-gate.py`, and so are its
@@ -3872,7 +3880,8 @@ value serves.
   the functions of `scripts/cold-standby-plan-gate.py` itself: the next
   occurrence in the `start_time` of the Spot and the measurement backstop, the
   origin address's association, the standby's state and public address, the
-  database's `status` and `latest_restorable_time`, and the desired image
+  database's `status` and `latest_restorable_time`, the distribution's `etag`,
+  and the desired image
   parameter written again with the same SHA. The database's engine version is
   refused here (#213), and so is every other address of that allow-list.
   `day-open` writes the desired image parameter again, so most plans

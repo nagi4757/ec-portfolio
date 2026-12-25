@@ -13,8 +13,8 @@
 # and its own release. The On-Demand host starts with the settings of the revision
 # the service runs, so a failover never shows a member another cart.
 locals {
-  cart_store      = "valkey" # valkey or dynamodb
-  receipt_storage = "none"   # none or s3
+  cart_store      = "dynamodb" # valkey or dynamodb
+  receipt_storage = "s3"       # none or s3
 
   cart_table_name    = "${local.name_prefix}-cart"
   api_task_role_name = "${local.name_prefix}-api-task"

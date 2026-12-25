@@ -55,6 +55,7 @@ STORED_SECRET = {"value": "", "insecure_value": None, "allowed_pattern": "", "ha
 EXECUTION_ROLE, HOST_ROLE = "aws_iam_role.ecs_task_execution", "aws_iam_role.ec2"
 SPOT_GROUP = "aws_autoscaling_group.ecs_spot"
 DATABASE = "aws_db_instance.demo"
+DISTRIBUTION = "aws_cloudfront_distribution.api"
 BACKSTOP = "aws_autoscaling_schedule.ecs_spot_backstop"
 MEASUREMENT_BACKSTOP = "aws_autoscaling_schedule.ecs_spot_measurement_backstop[0]"
 ORIGIN = "aws_eip.ec2_origin"
@@ -70,6 +71,7 @@ IMAGE = "RELEASED "
 PLANNED_AT = "2026-12-22T14:30:00Z"
 # What the state held before the refresh, where it differs from what untouched() says AWS reports.
 MOVED = {
+    DISTRIBUTION: {"etag": "MOCK-ETAG-OLD"},
     BACKSTOP: {"start_time": "2026-12-22T14:15:00Z"},
     MEASUREMENT_BACKSTOP: {"start_time": "2026-12-22T12:30:00Z"},
     DATABASE: {"status": "available", "latest_restorable_time": "2026-12-21T22:20:00Z"},
@@ -179,7 +181,7 @@ def service():
 
 
 def parameter(address):
-    return {"name": G.PARAMETERS[address], "type": "SecureString", "tier": "Standard", "key_id": "alias/aws/ssm", "allowed_pattern": None, "description": "MOCK",
+    return {"name": G.PARAMETERS[address], "type": "SecureString", "tier": "Standard", "key_id": "alias/aws/ssm", "allowed_pattern": None, "description": DESCRIPTIONS[address],
             "region": "ap-northeast-1", "value_wo": None, "value_wo_version": 1, "overwrite": None,
             "tags": {"Name": "MOCK"}, "tags_all": {"Name": "MOCK"}}
 
@@ -214,6 +216,8 @@ def untouched():
                "private_ip": "10.0.0.5", "instance_state": "stopped", "public_ip": "", "public_dns": "", "associate_public_ip_address": False},
         ORIGIN: {"id": "eipalloc-MOCK", "allocation_id": "eipalloc-MOCK", "domain": "vpc", "public_ip": "192.0.2.10", "tags": {"Name": "MOCK"},
                  "association_id": "", "instance": "", "network_interface": "", "private_ip": "", "private_dns": None, "public_dns": "ec2-MOCK"},
+        DISTRIBUTION: {"id": "MOCK-distribution", "etag": "MOCK-ETAG", "status": "Deployed", "enabled": True, "web_acl_id": "", "aliases": ["MOCK.example.invalid"],
+                       "default_cache_behavior": [{"origin_request_policy_id": "MOCK-api-policy"}]},
         BACKSTOP: {"id": "MOCK-backstop", "scheduled_action_name": "MOCK-backstop", "autoscaling_group_name": "MOCK-spot",
                    "recurrence": "15 0-6,22-23 * * *", "time_zone": "Asia/Tokyo", "min_size": 0, "max_size": 2, "desired_capacity": 0,
                    "start_time": "2026-12-22T15:15:00Z", "end_time": None},
@@ -247,6 +251,17 @@ def world(stage, **settings):
     return resources
 
 
+def described(name, kind, pattern=r'description\s*=\s*"([^"]*)"'):
+    """The description the configuration gives: the plan repeats it, so the gate has to read past what it says."""
+    text = (HERE.parent / name).read_text(encoding="utf-8")
+    return re.search(pattern, text[text.index(kind + " {"):]).group(1)
+
+
+# What the real plan of 2026-12-25 held beside the change itself: the descriptions, and each ephemeral variable as null.
+DESCRIPTIONS = {address: described("payjp.tf", 'resource "aws_ssm_parameter" "%s"' % address.split(".")[1].split("[")[0]) for address in (SECRET_KEY, WEBHOOK_TOKEN)}
+EPHEMERAL = {name: described("variables.tf", 'variable "%s"' % name) for name in ("payjp_secret_key", "payjp_webhook_token")}
+
+
 def build(before, after, public_key=PUBLIC_KEY, new_checkouts=True, before_settings=None):
     """The saved plan of the step before -> after, as the provider would plan it."""
     switch = "true" if new_checkouts else "false"
@@ -278,9 +293,10 @@ def build(before, after, public_key=PUBLIC_KEY, new_checkouts=True, before_setti
                                    "before_sensitive": {}, "after_sensitive": {"value": True, "value_wo": True}}})
     plan = {"format_version": "1.2", "terraform_version": "1.16.0", "errored": False, "complete": True, "timestamp": PLANNED_AT,
             "variables": {"payjp_demo_stage": {"value": after}, "payjp_public_key": {"value": public_key if after == "on" else ""},
-                          "payjp_new_checkouts_enabled": {"value": new_checkouts}, "owner": {"value": "MOCK"}},
+                          "payjp_new_checkouts_enabled": {"value": new_checkouts}, "owner": {"value": "MOCK"},
+                          **{name: {"value": None} for name in EPHEMERAL}},
             "prior_state": {"format_version": "1.0", "values": {"root_module": {"resources": [resource(a, v) for a, v in sorted(prior.items())]}}},
-            "configuration": {"root_module": {"resources": [
+            "configuration": {"root_module": {"variables": {name: {"description": text, "sensitive": True} for name, text in EPHEMERAL.items()}, "resources": [
                 {"address": G.TASK, "mode": "managed", "depends_on": ["aws_iam_role_policy.ec2_deployment_state", *GRANTS_FIRST]},
                 {"address": BACKSTOP, "mode": "managed", "expressions": {
                     "recurrence": {"constant_value": "15 0-6,22-23 * * *"}, "time_zone": {"constant_value": "Asia/Tokyo"}}},
@@ -529,6 +545,27 @@ class RefusalTests(GateCase):
             plan["variables"]["note"] = {"value": "x " + key}
             self.refuses(plan, "PJ secret key in the plan")
 
+    def test_the_prefix_in_a_description_is_no_key(self):
+        """The first real plan was refused for it (2026-12-25): the words are there, and only a key after the prefix counts."""
+        self.assertIn("sk_test_", DESCRIPTIONS[SECRET_KEY])
+        self.assertIn("sk_test_", EPHEMERAL["payjp_secret_key"])
+        for before, after in (("off", "parameters"), ("parameters", "on")):
+            self.assertGreaterEqual(json.dumps(build(before, after)).count("sk_test_"), 2)
+            self.passes(build(before, after))
+        for key in ("sk_test_0", "sk_live_z"):
+            plan = build("off", "parameters")
+            plan["configuration"]["root_module"]["variables"]["payjp_secret_key"]["description"] += key
+            self.refuses(plan, "PJ secret key in the plan")
+
+    def test_an_ephemeral_variable_is_there_without_its_value(self):
+        for name in EPHEMERAL:
+            plan = build("off", "parameters")
+            del plan["variables"][name]
+            self.passes(plan)
+            for held in ({"value": "MOCK"}, {"value": ""}, {"value": None, "note": "MOCK"}, {}, None, "MOCK"):
+                plan["variables"][name] = held
+                self.refuses(plan, "PJ ephemeral variable in the plan " + name)
+
     def test_variables(self):
         plan = build("off", "parameters")
         plan["variables"]["payjp_demo_stage"]["value"] = "live"
@@ -536,9 +573,6 @@ class RefusalTests(GateCase):
         plan = build("off", "parameters")
         del plan["variables"]["payjp_demo_stage"]
         self.refuses(plan, "PJ stage variable")
-        plan = build("off", "parameters")
-        plan["variables"]["payjp_webhook_token"] = {"value": "MOCK"}
-        self.refuses(plan, "PJ ephemeral variable in the plan")
         plan = build("off", "parameters")
         plan["variables"]["payjp_new_checkouts_enabled"]["value"] = "true"
         self.refuses(plan, "PJ switch variable")
@@ -673,6 +707,7 @@ class RefusalTests(GateCase):
         others = {
             BACKSTOP: {"end_time": "2026-12-31T15:15:00Z", "autoscaling_group_name": "MOCK-other"},
             MEASUREMENT_BACKSTOP: {"end_time": "2026-12-31T15:30:00Z", "autoscaling_group_name": "MOCK-other"},
+            DISTRIBUTION: {"status": "InProgress", "enabled": False, "web_acl_id": "OTHER", "aliases": [], "default_cache_behavior": [{"origin_request_policy_id": "OTHER"}]},
             DATABASE: {"engine_version_actual": "10.11.17", "engine_version": "10.6", "instance_class": "db.t4g.small", "allocated_storage": 30,
                        "backup_retention_period": 0, "deletion_protection": False, "publicly_accessible": True, "vpc_security_group_ids": ["sg-OTHER"]},
             ORIGIN: {"allocation_id": "eipalloc-OTHER", "public_ip": "192.0.2.20", "domain": "standard", "tags": {"Name": "other"}},
@@ -1206,6 +1241,10 @@ def mutation():
                           ('if task_change["actions"] != ["no-op"]:', "if True:"),
                           # The standby's grant: a denied one, and asked for in every step.
                           ('statement.get("Effect") == "Allow" and ', ""), ('    if stage == "on" and before_stage != "on":\n        judge_standby(prior)', "    judge_standby(prior)"),
+                          # A key: the prefix alone, one of the two kinds. An ephemeral variable: any name listed, any value.
+                          ('sk_(test|live)_[A-Za-z0-9]"', 'sk_(test|live)_"'), ("(test|live)", "(test)"), ("(test|live)", "(live)"),
+                          ('raw.get(ephemeral, {"value": None}) == {"value": None}', "ephemeral not in raw"),
+                          ('raw.get(ephemeral, {"value": None}) == {"value": None}', "not (raw.get(ephemeral) or {}).get('value')"),
                           # The two capacities: any number, any type.
                           ("set(values) == {0, 1}", "True"), ("all(type(value) is int for value in values) and ", "")):
         assert source.count(call) == 1, call

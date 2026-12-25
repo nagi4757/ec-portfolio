@@ -986,7 +986,7 @@ class P3a2FirstRefreshTests(unittest.TestCase):
         self.assertLessEqual(FIRST_REFRESH_ADDRESSES, G.NEW)
         self.assertFalse(FIRST_REFRESH_ADDRESSES & set(G.DRIFT))
         self.assertFalse(FIRST_REFRESH_ADDRESSES & set(G.ADDRESSES["MEASUREMENT_DRIFT_RULES"]))
-        self.assertEqual(len(G.DRIFT), 9)
+        self.assertEqual(len(G.DRIFT), 10)
         self.assertEqual(len(G.ADDRESSES["MEASUREMENT_DRIFT_RULES"]), 5)
         self.assertEqual(set(G.ADDRESSES["CUTOVER_DRIFT_RULES"]), {"aws_autoscaling_schedule.ecs_spot_backstop"})
         self.assertFalse(FIRST_REFRESH_ADDRESSES & set(G.ADDRESSES["CUTOVER_DRIFT_RULES"]))
@@ -2839,6 +2839,7 @@ def suite():
                                unittest.defaultTestLoader.loadTestsFromTestCase(OriginBundleTests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(OriginBundleRollbackTests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(CutoverDriftTests),
+                               unittest.defaultTestLoader.loadTestsFromTestCase(DistributionEtagTests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(DatabasePatchTests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(RolePoliciesTests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(RolePolicyCopyTests),
@@ -8447,6 +8448,41 @@ class CutoverDriftTests(CutoverCase):
 
 
 DATABASE = "aws_db_instance.demo"
+DISTRIBUTION = "aws_cloudfront_distribution.api"
+
+
+class DistributionEtagTests(CutoverCase):
+    """CloudFront gives a distribution a new ETag when a policy it uses changes, so the plan after such an apply (the PAY.JP
+    parameters and off steps) finds that one field moved: accepted alone, and nothing else of the distribution."""
+
+    @staticmethod
+    def drifted(before):
+        plan = p3c_converged()
+        refreshed = {**after(plan, DISTRIBUTION), "etag": "ENEW", "status": "Deployed", "enabled": True, "web_acl_id": "", "default_cache_behavior": [{}],
+                     "origin": [{}], "viewer_certificate": [{}]}
+        bind_refreshed(plan, DISTRIBUTION, refreshed)
+        plan["resource_drift"].append({"address": DISTRIBUTION, "mode": "managed", "type": "aws_cloudfront_distribution", "name": "api", "change": {
+            "actions": ["update"], "before": {**refreshed, **before}, "after": copy.deepcopy(refreshed), "after_unknown": {}}})
+        return plan
+
+    def test_the_etag_alone(self):
+        self.assertEqual(G.DRIFT[DISTRIBUTION], ["etag"])
+        try:
+            G.drift_check(self.drifted({"etag": "EOLD"}))
+        except G.Rejected as error:
+            self.fail("valid plan rejected: %s" % error)
+
+    def test_any_other_field_is_refused(self):
+        for field, old in (("status", "InProgress"), ("enabled", False), ("web_acl_id", "OTHER"), ("domain_name", "other.cloudfront.net"),
+                           ("default_cache_behavior", []), ("origin", []), ("viewer_certificate", [])):
+            for before in ({field: old}, {field: old, "etag": "EOLD"}):
+                with self.subTest(field=field, moved=sorted(before)):
+                    self.judge(lambda: G.drift_check(self.drifted(before)), "PG4 unexpected drift fields")
+
+    def test_a_distribution_the_plan_changes_is_refused(self):
+        plan = self.drifted({"etag": "EOLD"})
+        resource(plan, DISTRIBUTION)["change"]["actions"] = ["update"]
+        self.judge(lambda: G.drift_check(plan), "PG4 drift refreshed no-op binding")
 
 
 class DatabasePatchTests(CutoverCase):

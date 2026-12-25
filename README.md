@@ -56,9 +56,9 @@ main branch に実装済みの機能です。
 | 認証 | 会員登録 / ログイン（JWT） | 管理者ログイン、`ROLE_ADMIN` によるルートガード |
 | 商品 | 一覧・詳細、キーワード検索、価格帯フィルタ、並び替え、ページネーション | CRUD、在庫・公開状態の管理 |
 | カテゴリ | 絞り込み | CRUD |
-| カート | Valkey 上で保持。追加 / 数量変更 / 削除 / 全消去 | — |
+| カート | DynamoDB に保存し、host の置き換えと夜間停止の後も残る。追加 / 数量変更 / 削除 / 全消去 | — |
 | Checkout | カートから注文を作成し決済。金額はサーバー側でカートから算出 | — |
-| 注文 | 一覧 / 詳細、未決済の legacy 注文のキャンセル | 一覧 / 詳細、サーバー側の遷移表に従う状態変更 |
+| 注文 | 一覧 / 詳細、領収書 PDF（日本語、韓国語）のダウンロード、未決済の legacy 注文のキャンセル | 一覧 / 詳細、サーバー側の遷移表に従う状態変更 |
 | Refund | 返金申請、未確定の返金の再開（reconcile） | 顧客が開始した返金を含む処理と reconcile |
 
 Demo の画面（2026-12-09 撮影）:
@@ -91,10 +91,11 @@ Admin の画面はヘッダーのアカウント表示をマスキングして�
 | Component | 役割 |
 |---|---|
 | CloudFront | Store / Admin / API を別 distribution で配信。独自ドメインと ACM 証明書（us-east-1、DNS 検証）、TLS 終端、日本と韓国のみ許可する geo restriction。API は必要な header だけを origin へ転送し、`X-Origin-Verify` を付与 |
-| S3 | Store / Admin の静的成果物（private bucket + OAC）と、origin TLS state（Let's Encrypt 証明書と ACME account、versioning 付き private bucket） |
+| S3 | Store / Admin の静的成果物（private bucket + OAC）と、origin TLS state（Let's Encrypt 証明書と ACME account、versioning 付き private bucket）、注文の領収書 PDF（private bucket、7 日で削除し、必要な時に作り直す） |
 | Elastic IP / Route 53 | `demo` / `admin` / `api.yoonec.dev` は Route 53 の alias で各 distribution を指し、origin 用の `origin-demo.yoonec.dev` は固定の Elastic IP を指す。origin の切り替えは EIP の付け替えだけで行い、DNS と CloudFront は変更しない |
 | ECS on EC2 Spot | Auto Scaling group（t3a.medium、0〜2 台）の Spot host で ECS service（DAEMON）を実行。Spring Boot API と Valkey を 1 つの task（host network、Valkey は 127.0.0.1 のみ）で動かし、host の Nginx が TLS 終端と `X-Origin-Verify` の検証を行う |
 | On-Demand EC2 | cold standby（t3a.medium）。通常は停止しており、Spot が使えないときだけ workflow が起動して同じ API を Docker で提供 |
+| DynamoDB | 会員のカート。1 商品 1 item、on-demand、期限切れは TTL で削除。API 専用の IAM role だけが読み書きする |
 | RDS | MariaDB 10.11（db.t4g.micro、Single-AZ）、private subnet、暗号化、public access 無効。アプリは `sslMode=verify-full` で接続。夜間と週末は停止 |
 | ECR / Parameter Store | API イメージを full Git SHA の immutable tag で保持。runtime 設定と DB password / JWT secret などの SecureString、release state を Parameter Store で管理 |
 
@@ -310,11 +311,7 @@ docs              アーキテクチャ設計、ADR、構成図
 ### 進行中
 
 - Amazon Cognito による認証: 認証設計の方針を Auth0 から Amazon Cognito に変更し、着手しています。Terraform が Cognito user pool を作成・参照するための IAM 権限の設計と、Demo の Cognito リソース（user pool、Store / Admin の App Client など）の Terraform 定義を main に Merge しました。IAM 権限は 2026-12-10 に AWS へ適用しました。リソースの定義は未適用で、user pool は未作成です。定義は、user pool を作成する直前まで Demo root から外しています（`infra/terraform/demo/deferred/`）。設計は [ADR-002](docs/adr/ADR-002-cognito-authentication.md) にまとめています。API 側の Cognito access token の検証、ID の対応表（`user_identities`）、会員登録とメールアドレスの同期の API と、Store / Admin の Cognito ログイン（Authorization Code + PKCE、トークンはメモリだけに保持、会員登録・ログイン ID・パスワード再設定の案内、マイページ）は feature flag（既定 off）の後ろに実装し、2026-12-16 に main に Merge しました。Demo にはまだ配布しておらず（配布すると Flyway の V14 / V15 が適用されます）、Demo では無効です。現在の認証は自前の JWT です
-
-### 計画
-
-- PAY.JP test mode の Demo での有効化。PAY.JP API v2 の Payment Flow の status lookup に基づく 2 段階の checkout（全額返金と結果不明の解消、Webhook と自動 reconciliation、新規 checkout の停止を含む）は 2026-12-16 に main に Merge しました。provider の既定は mock です。PAY.JP は test mode でだけ動き、開発者マシンでは明示的な切り替えで有効にできます。段階 1〜3 は test mode で実 API の E2E を確認し、Webhook は stub での確認だけです（[ADR-004](docs/adr/ADR-004-payjp-v2-payment-provider.md)、[docs/payjp-local-test-mode.md](docs/payjp-local-test-mode.md)）。Demo 向けには `payjp_demo_stage`（`off` / `parameters` / `on`）による段階的な Terraform 変更と専用の plan gate を実装しましたが（既定 `off`）、AWS には未適用で、Demo は mock gateway のままです。有効化の前に解決する条件があります（[docs/payjp-demo-activation.md](docs/payjp-demo-activation.md)）
-- カートの保存先の Amazon DynamoDB への移行（[#230](https://github.com/nagi4757/ec-portfolio/issues/230)）。現在の Valkey sidecar は永続化しないため、host の置き換えと夜間停止でカートの内容は失われます（Demo として許容している制約）。API と Store は実装し、ローカルで確認しました（既定は Valkey のまま）。テーブル、IAM role、領収書用の S3 bucketは Terraform のコードにありますが、AWS には未適用です（[ADR-005](docs/adr/ADR-005-dynamodb-cart.md)）
+- PAY.JP test mode による決済: Demo の決済を mock から PAY.JP API v2 の test mode に切り替えました（`payjp_demo_stage` は `on`）。実際の請求はありません。Payment Flow の status lookup に基づく 2 段階の checkout で、全額返金と結果不明の解消、Webhook と自動 reconciliation、新規 checkout の停止を含みます。開発者マシンでは test mode の実 API で E2E を確認しました。Demo での決済、キャンセル、返金、Webhook の確認はこの切り替えの後に行います（[ADR-004](docs/adr/ADR-004-payjp-v2-payment-provider.md)、[docs/payjp-demo-activation.md](docs/payjp-demo-activation.md)、[docs/payjp-local-test-mode.md](docs/payjp-local-test-mode.md)）
 
 ### 既知の課題
 
@@ -339,8 +336,8 @@ docs              アーキテクチャ設計、ADR、構成図
 - [ADR-001](docs/adr/ADR-001-cost-optimized-demo-aws.md) — 当初の単一 EC2 構成で ALB / ECS / NAT Gateway を採用しなかった判断（ECS は後に EC2 Spot 上で採用。英語）
 - [ADR-002](docs/adr/ADR-002-cognito-authentication.md) — Amazon Cognito による認証への移行の設計（内部 ID の維持、管理者権限の 3 条件、トークンの検証と保管、会員登録とアカウント復旧、移行とロールバック。英語）
 - [ADR-003](docs/adr/ADR-003-cognito-account-management.md) — メールアドレス変更とパスワード変更の方式の比較と推奨案（提案中、#145。英語）
-- [ADR-004](docs/adr/ADR-004-payjp-v2-payment-provider.md) — PAY.JP API v2 の冪等性と status lookup の契約の確認、Payment Flow による決済の設計（開発者マシンの test mode まで実装し 2026-12-16 に Merge、Demo は未適用で mock gateway のまま。英語）
-- [ADR-005](docs/adr/ADR-005-dynamodb-cart.md) — カートを DynamoDB に保存する設計（保存先の比較、応答が失われても 1 回だけ数える書き込み、期限、障害時の動作。API と Store はローカルで確認済み、AWS は未適用。英語）
+- [ADR-004](docs/adr/ADR-004-payjp-v2-payment-provider.md) — PAY.JP API v2 の冪等性と status lookup の契約の確認、Payment Flow による決済の設計（Demo は test mode で使用。英語）
+- [ADR-005](docs/adr/ADR-005-dynamodb-cart.md) — カートを DynamoDB に保存する設計（保存先の比較、応答が失われても 1 回だけ数える書き込み、期限、障害時の動作。Demo で使用。英語）
 - [Phase 5F-3c boot smoke](docs/phase5f3c-boot-smoke.md) — 起動時の自動収束を実環境で確認した記録（英語）
 - [Cognito rollout](docs/cognito-rollout.md) — Cognito の PR の Merge 順序と実際の結果、設定の受け渡し、User Pool 作成後の Demo E2E の手順（PR の Merge は 2026-12-16 に完了。AWS への適用、Demo への配布、Demo E2E は未実施。flag を有効にする前の条件を含みます。英語）
 - [Access Terraform](infra/terraform/access/README.md) — Terraform の Plan / Apply 権限と guardrail

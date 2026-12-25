@@ -39,7 +39,8 @@ What a plan must be:
     0 and 1, the revision a release put on the service (released_service), and what SHARED_DRIFT names, by the rules of
     cold-standby-plan-gate.py: the next occurrence of the Spot
     and the measurement backstop, the origin address's association, the standby's state and public address, the
-    database's status and latest restorable time, the two image parameters a release moves, and
+    database's status and latest restorable time, the two image parameters a release moves, the ETag CloudFront gives the
+    distribution when the origin request policy it uses changes (the step before does that), and
     the copy two roles keep of their policies, moved by the previous step (payjp_role_rules there);
   - no PAY.JP secret key anywhere in the plan.
 The provider shapes are those of AWS provider 6.62 and Terraform 1.16 (README, "PAY.JP test mode"); the
@@ -77,12 +78,13 @@ SECRET_NAMES = {"APP_PAYMENT_PAYJP_SECRETKEY": "aws_ssm_parameter.payjp_secret_k
                 "APP_PAYMENT_PAYJP_WEBHOOKTOKEN": "aws_ssm_parameter.payjp_webhook_token[0]"}
 # The drifts judged by the cold standby gate's rules. Its allow-list names more addresses; those are refused here.
 DATABASE = "aws_db_instance.demo"
-SHARED_DRIFT = {"aws_autoscaling_schedule.ecs_spot_backstop", "aws_autoscaling_schedule.ecs_spot_measurement_backstop[0]",
+SHARED_DRIFT = {"aws_cloudfront_distribution.api", "aws_autoscaling_schedule.ecs_spot_backstop", "aws_autoscaling_schedule.ecs_spot_measurement_backstop[0]",
                 "aws_eip.ec2_origin", "aws_instance.demo", DATABASE, COLD.P3C1_DESIRED, COLD.P3C1_LAST_GOOD}
 # The database's engine version stays refused here, also once the cold standby gate accepts a minor upgrade (#213).
 DATABASE_DRIFT = {"latest_restorable_time", "status"}
 TOUCHED = set(PARAMETERS) | set(POLICIES) | {ORIGIN_POLICY, TASK}
-SECRET_KEY = re.compile(r"sk_(test|live)_")
+# A key, not its prefix alone: the plan repeats the descriptions of the configuration, which name the prefix.
+SECRET_KEY = re.compile(r"sk_(test|live)_[A-Za-z0-9]")
 PUBLIC_KEY = re.compile(r"^pk_test_[A-Za-z0-9]+$")
 
 
@@ -310,7 +312,8 @@ def gate(plan, revision, read_back=None):
     stage = (raw.get("payjp_demo_stage") or {}).get("value")
     check(stage in STAGES, "PJ stage variable")
     for ephemeral in ("payjp_secret_key", "payjp_webhook_token"):
-        check(ephemeral not in raw, "PJ ephemeral variable in the plan " + ephemeral)
+        # Terraform lists an ephemeral variable with the value null, never with what it was given.
+        check(raw.get(ephemeral, {"value": None}) == {"value": None}, "PJ ephemeral variable in the plan " + ephemeral)
     switch = (raw.get("payjp_new_checkouts_enabled") or {}).get("value")
     public_key = (raw.get("payjp_public_key") or {}).get("value")
     check(isinstance(switch, bool), "PJ switch variable")
