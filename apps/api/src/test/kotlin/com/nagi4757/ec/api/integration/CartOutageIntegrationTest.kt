@@ -39,7 +39,6 @@ import org.springframework.test.context.DynamicPropertySource
 import org.springframework.test.web.servlet.MockMvc
 import org.springframework.test.web.servlet.request
 import org.testcontainers.containers.GenericContainer
-import org.testcontainers.containers.MariaDBContainer
 import org.testcontainers.junit.jupiter.Container
 import org.testcontainers.junit.jupiter.Testcontainers
 import java.nio.file.Files
@@ -233,7 +232,7 @@ class CartOutageIntegrationTest @Autowired constructor(
         @Container
         @ServiceConnection
         @JvmField
-        val mariaDb = MariaDBContainer<Nothing>("mariadb:10.11")
+        val mariaDb = DemoMariaDb()
 
         @Container
         @ServiceConnection(name = "redis")

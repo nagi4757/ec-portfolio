@@ -71,7 +71,6 @@ import org.springframework.test.web.client.response.MockRestResponseCreators.wit
 import org.springframework.transaction.support.TransactionTemplate
 import org.springframework.web.client.RestClient
 import org.testcontainers.containers.GenericContainer
-import org.testcontainers.containers.MariaDBContainer
 import org.testcontainers.junit.jupiter.Container
 import org.testcontainers.junit.jupiter.Testcontainers
 import java.util.UUID
@@ -1020,7 +1019,7 @@ class PaymentFlowCheckoutIntegrationTest @Autowired constructor(
         @Container
         @ServiceConnection
         @JvmField
-        val mariaDb = MariaDBContainer<Nothing>("mariadb:10.11")
+        val mariaDb = DemoMariaDb()
 
         @Container
         @ServiceConnection(name = "redis")

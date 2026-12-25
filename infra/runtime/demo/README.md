@@ -445,10 +445,10 @@ gh api "repos/{owner}/{repo}/actions/runs/$RUN_ID/pending_deployments" --jq '.[]
 
 | 確認 | 内容 | 満たさない場合 |
 | --- | --- | --- |
-| `ci-migration-rule.py` | 人の確認なしに反映してよい、追加だけの migration か | `stop` と行番号・理由を表示。Merge はできるが、自動では反映しない |
+| `ci-migration-rule.py` | 人の確認なしに反映してよい migration か（下の例外 1 つを除き、追加だけ） | `stop` と行番号・理由を表示。Merge はできるが、自動では反映しない |
 | `ci-migration-compat.py` | 反映済みの API が、新しい schema の上でも動くか | job が失敗し、Merge できない |
 
-`automatic` になるのは、反映済みの API に影響せず、かつ**既存の行の内容によって失敗することがない**文だけです。判定できない文はすべて `stop` です。
+`automatic` になるのは、反映済みの API に影響せず、かつ**既存の行の内容によって失敗することがない**文です（例外は表の最後の 1 つ）。判定できない文はすべて `stop` です。
 
 | `automatic` | `stop` の例 |
 | --- | --- |
@@ -457,15 +457,18 @@ gh api "repos/{owner}/{repo}/actions/runs/$RUN_ID/pending_deployments" --jq '.[]
 | 同じファイルで追加した列だけを見る `CHECK` | 既存の列を見る `CHECK`、関数を呼ぶ `CHECK` |
 | 同じファイルで追加した NULL の列の `FOREIGN KEY` | 既存の列、default のある列、`CASCADE` の `FOREIGN KEY` |
 | `UNIQUE` でない index | 既存 table への `UNIQUE`（列が新しくても、default が同じ値になり 2 行目で失敗する） |
+| 既存 table の `ALTER TABLE t CONVERT TO CHARACTER SET utf8mb4`（この形だけ。例外） | ほかの文字コード、`COLLATE` の指定、ほかの句との組み合わせ、文字コードや照合順序を自分で指定した列（`ascii_bin` など）がある table |
 | | `V<番号>__<名前>.sql` でないファイル、Flyway の設定・version・Flyway を扱うコードの変更 |
 
-V1〜V18 に当てると `automatic` は V2、V5、V8、V9、V14、V16、V17、V18 の 8 件です。
+`CONVERT TO CHARACTER SET utf8mb4` は追加ではなく既存の列の変更ですが、`utf8mb4` はほかの文字コードの文字をすべて含むため、値は変わりません。行の内容によって失敗するのは、`UNIQUE` の列に、新しい照合順序でだけ同じとみなされる値（`o` と `ö` など）がある場合だけです。
+
+V1〜V19 に当てると `automatic` は V2、V5、V8、V9、V14、V16、V17、V18、V19 の 9 件です。
 
 `ci-migration-compat.py` は rollback 後の状態を再現します。migration は戻さないため、rollback した API は新しい schema の上で動きます。
 
 1. 反映済みの commit の統合テストを、新しい migration を加えて実行します。migration 自体を対象とするテスト（件数を数えるものなど）は `@Tag("migration")` を付けて除きます。
 2. 反映済みの API で会員、商品、注文、返金などを作り、新しい API を起動して migration を適用し、反映済みの API をもう一度起動して、前のデータの表示と新しい注文を確認します。
-3. 適用の前後で `information_schema` と既存の行を比べます。`automatic` なのに既存の列・制約・index・行が変わっていれば、判定の誤りとして失敗します。
+3. 適用の前後で `information_schema` と既存の行を比べます。`automatic` なのに既存の列・制約・index・行が変わっていれば、判定の誤りとして失敗します。文字コードだけが `utf8mb4` に変わり、大文字と小文字を区別しない比較のままの列は、変わったとみなしません。DB は Demo の RDS と同じく、既定の文字コードを `latin1` にして起動します。
 4. migration が変えた table には 2 行以上あることを求めます。足りない場合は失敗し、`Shop.fill` にその table の行を足します。
 
 列の削除や改名は、通常 2 で失敗します。先にその列を使わない版を反映し、次の release で削除します。

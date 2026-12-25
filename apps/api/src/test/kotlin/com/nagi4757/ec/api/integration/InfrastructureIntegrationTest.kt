@@ -41,6 +41,7 @@ import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMock
 import org.springframework.boot.test.context.SpringBootTest
 import org.springframework.boot.testcontainers.service.connection.ServiceConnection
 import org.springframework.dao.DataIntegrityViolationException
+import org.springframework.dao.DuplicateKeyException
 import org.springframework.jdbc.core.JdbcTemplate
 import org.springframework.jdbc.datasource.DriverManagerDataSource
 import org.springframework.test.context.ActiveProfiles
@@ -49,7 +50,6 @@ import org.springframework.test.web.servlet.get
 import org.springframework.test.web.servlet.post
 import org.springframework.transaction.annotation.Transactional
 import org.testcontainers.containers.GenericContainer
-import org.testcontainers.containers.MariaDBContainer
 import org.testcontainers.junit.jupiter.Container
 import org.testcontainers.junit.jupiter.Testcontainers
 import java.util.UUID
@@ -123,12 +123,12 @@ class InfrastructureIntegrationTest @Autowired constructor(
 
     @Test
     @Tag("migration")
-    fun `applies Flyway migrations V1 through V18 and initializes existing products`() {
+    fun `applies Flyway migrations V1 through V19 and initializes existing products`() {
         val appliedVersions = flyway.info().applied()
             .mapNotNull { it.version?.version }
 
         assertThat(appliedVersions).containsExactly(
-            "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18"
+            "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19"
         )
         val existingStock = jdbcTemplate.queryForList(
             "SELECT stock_quantity FROM products WHERE id IN (1, 2, 3) ORDER BY id",
@@ -160,7 +160,7 @@ class InfrastructureIntegrationTest @Autowired constructor(
         // V11 matches nothing and the CHECK it has to satisfy is never exercised. This
         // test stops at V10, seeds the rows a real demo database holds, and only then
         // applies V11 -- which is the only way the ordering bug becomes visible.
-        val legacyDatabase = MariaDBContainer<Nothing>("mariadb:10.11")
+        val legacyDatabase = DemoMariaDb()
         legacyDatabase.start()
         try {
             val dataSource = DriverManagerDataSource(
@@ -242,7 +242,7 @@ class InfrastructureIntegrationTest @Autowired constructor(
     @Test
     @Tag("migration")
     fun `V15 keeps every stored password hash and only lets a new row omit one`() {
-        val v14Database = MariaDBContainer<Nothing>("mariadb:10.11")
+        val v14Database = DemoMariaDb()
         v14Database.start()
         try {
             val dataSource = DriverManagerDataSource(v14Database.jdbcUrl, v14Database.username, v14Database.password)
@@ -277,12 +277,100 @@ class InfrastructureIntegrationTest @Autowired constructor(
 
     @Test
     @Tag("migration")
+    fun `every table stores text in utf8mb4 whatever the database defaults to`() {
+        // The database of this test defaults to latin1, so a table or a column that names no
+        // character set shows here (#247). ascii is always named, for identifiers.
+        assertThat(jdbcTemplate.queryForObject("SELECT @@character_set_database", String::class.java)).isEqualTo("latin1")
+        val others = jdbcTemplate.queryForList(
+            """
+            SELECT CONCAT(table_name, '.', column_name, ':', character_set_name) FROM information_schema.columns
+            WHERE table_schema = DATABASE() AND table_name <> 'flyway_schema_history' AND character_set_name NOT IN ('utf8mb4', 'ascii')
+            UNION ALL
+            SELECT CONCAT(table_name, ':', table_collation) FROM information_schema.tables
+            WHERE table_schema = DATABASE() AND table_name <> 'flyway_schema_history' AND table_collation NOT LIKE 'utf8mb4%'
+            """.trimIndent(),
+            String::class.java
+        )
+        assertThat(others).isEmpty()
+    }
+
+    @Test
+    fun `a member with a Japanese name signs up and reads the same name back`() {
+        val email = "japanese-name-${UUID.randomUUID()}@example.test"
+        try {
+            mockMvc.post("/api/public/auth/signup") {
+                contentType = org.springframework.http.MediaType.APPLICATION_JSON
+                content = """{"email":"$email","password":"password-123","name":"見本 会員 😀"}"""
+            }.andExpect {
+                status { isCreated() }
+                jsonPath("$.user.name") { value("見本 会員 😀") }
+            }
+            assertThat(jdbcTemplate.queryForObject("SELECT name FROM users WHERE email = ?", String::class.java, email))
+                .isEqualTo("見本 会員 😀")
+        } finally {
+            jdbcTemplate.update("DELETE FROM users WHERE email = ?", email)
+        }
+    }
+
+    @Test
+    @Tag("migration")
+    fun `V19 keeps every member and category, keeps emails unique and stores Japanese`() {
+        val v18Database = DemoMariaDb()
+        v18Database.start()
+        try {
+            val dataSource = DriverManagerDataSource(v18Database.jdbcUrl, v18Database.username, v18Database.password)
+            Flyway.configure().dataSource(dataSource).target(MigrationVersion.fromVersion("18")).load().migrate()
+            val jdbc = JdbcTemplate(dataSource)
+            val addMember = "INSERT INTO users (email, password_hash, name, role) VALUES (?, ?, ?, ?)"
+            jdbc.update(addMember, "first@example.test", "\$2a\$10\$hash", "First", "ADMIN")
+            // latin1 holds this name, in other bytes than utf8mb4.
+            jdbc.update(addMember, "second@example.test", null, "José Müller", "USER")
+            jdbc.update("INSERT INTO categories (name, description) VALUES ('Café', 'Crème'), ('Tea', NULL)")
+            // What the Demo answered with a 500.
+            org.junit.jupiter.api.assertThrows<org.springframework.jdbc.BadSqlGrammarException> {
+                jdbc.update(addMember, "third@example.test", null, "見本 会員", "USER")
+            }
+            org.junit.jupiter.api.assertThrows<org.springframework.jdbc.BadSqlGrammarException> {
+                jdbc.update("INSERT INTO categories (name) VALUES ('食器')")
+            }
+            val rows = { listOf("users", "categories").map { jdbc.queryForList("SELECT * FROM $it ORDER BY id") } }
+            // Everything about the columns and the keys but the character set and its collation.
+            val shape = {
+                listOf(
+                    """
+                    SELECT table_name, column_name, column_type, is_nullable, column_default, extra, ordinal_position
+                    FROM information_schema.columns
+                    """,
+                    "SELECT table_name, index_name, seq_in_index, column_name, non_unique, sub_part FROM information_schema.statistics"
+                ).map { jdbc.queryForList("$it WHERE table_schema = DATABASE() AND table_name IN ('users', 'categories') ORDER BY 1, 2, 3") }
+            }
+            val (rowsBefore, shapeBefore) = rows() to shape()
+
+            val result = Flyway.configure().dataSource(dataSource).target(MigrationVersion.fromVersion("19")).load().migrate()
+
+            assertThat(result.migrationsExecuted).isEqualTo(1)
+            assertThat(rows()).isEqualTo(rowsBefore)
+            assertThat(shape()).isEqualTo(shapeBefore)
+            listOf("first@example.test", "FIRST@example.test").forEach { taken ->
+                org.junit.jupiter.api.assertThrows<DuplicateKeyException> { jdbc.update(addMember, taken, null, "Again", "USER") }
+            }
+            jdbc.update(addMember, "third@example.test", null, "見本 会員", "USER")
+            jdbc.update("INSERT INTO categories (name) VALUES ('食器')")
+            assertThat(jdbc.queryForObject("SELECT name FROM users WHERE email = 'third@example.test'", String::class.java)).isEqualTo("見本 会員")
+            assertThat(jdbc.queryForObject("SELECT name FROM categories WHERE name = '食器'", String::class.java)).isEqualTo("食器")
+        } finally {
+            v18Database.stop()
+        }
+    }
+
+    @Test
+    @Tag("migration")
     fun `upgrades a populated V11 database through V12 and V13`() {
         // The whole-history test migrates empty tables, so V12's constraint swap and
         // V13's uniqueness index never meet rows that could violate them. This stops
         // at V11, seeds a database shaped like the deployed one, and only then applies
         // V12 and V13.
-        val v11Database = MariaDBContainer<Nothing>("mariadb:10.11")
+        val v11Database = DemoMariaDb()
         v11Database.start()
         try {
             val dataSource = DriverManagerDataSource(
@@ -435,7 +523,7 @@ class InfrastructureIntegrationTest @Autowired constructor(
     @Test
     @Tag("migration")
     fun `migrates existing confirmed orders to preparing before adding status constraint`() {
-        val legacyDatabase = MariaDBContainer<Nothing>("mariadb:10.11")
+        val legacyDatabase = DemoMariaDb()
         legacyDatabase.start()
         try {
             val dataSource = DriverManagerDataSource(
@@ -460,8 +548,8 @@ class InfrastructureIntegrationTest @Autowired constructor(
                 .load()
                 .migrate()
 
-            // V6 through V18.
-            assertThat(migrationResult.migrationsExecuted).isEqualTo(13)
+            // V6 through V19.
+            assertThat(migrationResult.migrationsExecuted).isEqualTo(14)
             assertThat(legacyJdbcTemplate.queryForObject(
                 "SELECT status FROM orders LIMIT 1",
                 String::class.java
@@ -1566,7 +1654,7 @@ class InfrastructureIntegrationTest @Autowired constructor(
         @Container
         @ServiceConnection
         @JvmField
-        val mariaDb = MariaDBContainer<Nothing>("mariadb:10.11")
+        val mariaDb = DemoMariaDb()
 
         @Container
         @ServiceConnection(name = "redis")

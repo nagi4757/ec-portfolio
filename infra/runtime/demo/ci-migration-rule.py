@@ -6,6 +6,9 @@ usage: ci-migration-rule.py <released commit> <new commit>
 automatic: every new migration only adds what the released version does not notice, and no statement can fail because of the
 rows a table holds. That is CREATE TABLE, and on a table that exists already: ADD COLUMN that is NULL or has a constant
 default, a CHECK or FOREIGN KEY on columns added in the same file, and an index that is not unique.
+One form changes what is there: ALTER TABLE t CONVERT TO CHARACTER SET utf8mb4, as the only clause, on a table whose columns
+name no character set of their own. utf8mb4 holds every text of the other sets, so the values stay. The rows can still make it
+fail in one case: two values of a UNIQUE column that are equal in the new collation only.
 stop: everything else, and everything this script does not recognize. A stopped migration can be merged; it is released only
 after a person has reviewed it. Whether the released version still works is a separate question: ci-migration-compat.py.
 
@@ -41,6 +44,8 @@ INDEX_COLUMNS = r"\((?:[\w`, ]|\( ?\d+ ?\))+\)"
 CREATE_TABLE = re.compile(rf"CREATE TABLE {NAME} ?(\(.*\))((?: {OPTION})*)", re.I)
 CREATE_INDEX = re.compile(rf"CREATE INDEX `?\w+`? ON {NAME} ?{INDEX_COLUMNS}", re.I)
 ALTER_TABLE = re.compile(rf"ALTER TABLE {NAME} (.+)", re.I)
+TO_UTF8MB4 = re.compile(r"CONVERT TO CHARACTER SET utf8mb4", re.I)
+OWN_CHARACTERS = re.compile(r"\b(?:CHARACTER SET|CHARSET|COLLATE)\b", re.I)
 ADD_COLUMN = re.compile(rf"ADD COLUMN {NAME} ({TYPE})((?: {ATTRIBUTE})*)", re.I)
 ADD_INDEX = re.compile(rf"ADD (?:INDEX|KEY) `?\w+`? ?{INDEX_COLUMNS}", re.I)
 ADD_CHECK = re.compile(r"ADD (?:CONSTRAINT `?\w+`? )?CHECK ?\((.*)\)", re.I)
@@ -129,6 +134,19 @@ def names(text):
     return [name.strip(" `").lower() for name in text.split(",")]
 
 
+def has_own_characters(table, texts):
+    """Whether a column of this table names a character set or collation, such as ascii_bin for an identifier. CONVERT replaces it."""
+    for text in texts:
+        for _, raw in split(without_comments(text), ";"):
+            found = re.fullmatch(r"(CREATE|ALTER) TABLE (?:IF (?:NOT )?EXISTS )?`?(\w+)`? ?(.*)", one_line(raw), re.I)
+            if found and found[2].lower() == table:
+                # Behind the columns of CREATE TABLE are the defaults of the table.
+                columns = found[3][:found[3].rfind(")")] if found[1].upper() == "CREATE" else found[3]
+                if OWN_CHARACTERS.search(columns):
+                    return True
+    return False
+
+
 def stop_reason_of_clause(clause, new_columns):
     """Why a clause of ALTER TABLE on a table that exists already stops, or None. Records the columns it adds."""
     column = ADD_COLUMN.fullmatch(clause)
@@ -159,8 +177,8 @@ def stop_reason_of_clause(clause, new_columns):
     return "not one of the forms that are released automatically"
 
 
-def judge(text):
-    """[(line, reason)] of what stops this migration; empty when it is automatic."""
+def judge(text, earlier=()):
+    """[(line, reason)] of what stops this migration; empty when it is automatic. `earlier`: the migrations before it."""
     try:
         clean = without_comments(text)
         statements = split(clean, ";")
@@ -179,6 +197,10 @@ def judge(text):
                 clauses = split(raw, ",")
                 skipped = re.match(r"ALTER\s+TABLE\s+`?\w+`?\s+", clauses[0][1], re.I).end()
                 clauses[0] = (clauses[0][0] + skipped, clauses[0][1][skipped:])
+                if table not in new_tables and len(clauses) == 1 and TO_UTF8MB4.fullmatch(one_line(clauses[0][1])):
+                    if has_own_characters(table, [*earlier, text[:offset]]):
+                        stops.append((clean.count("\n", 0, offset) + 1, "a table with a column that names its own character set or collation: CONVERT replaces it"))
+                    continue
                 for at, clause in clauses:
                     if table in new_tables:  # Empty until the release: any rule can be added.
                         reason = None if re.match(r"ADD\b", clause, re.I) else "a change of a table other than adding to it"
@@ -242,6 +264,7 @@ def main(old, new):
         fail("%s has no migration under %s" % (old, MIGRATIONS))
 
     lines, rows, stopped = [], [], []
+    earlier = [show(old, path) for path in git("ls-tree", "-r", "--name-only", old, "--", MIGRATIONS).splitlines()]
     for path in sorted((path for _, path in changed), key=lambda path: (version(path) or 0, path)):
         name, number = path.rsplit("/", 1)[1], version(path)
         if number is None:
@@ -249,7 +272,9 @@ def main(old, new):
         elif number <= max(released):
             fail("%s is not newer than the released V%d, so Flyway refuses to start" % (name, max(released)))
         else:
-            stops = judge(show(new, path))
+            text = show(new, path)
+            stops = judge(text, earlier)
+            earlier.append(text)
         for line, reason in stops:
             lines.append("%s:%d: stop: %s" % (name, line, reason))
             if os.environ.get("GITHUB_ACTIONS") == "true":
@@ -258,7 +283,7 @@ def main(old, new):
             stopped.append("V%d" % number if number else name)
         else:
             lines.append("%s: automatic" % name)
-        rows.append((name, "stop" if stops else "automatic", "<br>".join("line %d: %s" % stop for stop in stops) or "only adds"))
+        rows.append((name, "stop" if stops else "automatic", "<br>".join("line %d: %s" % stop for stop in stops) or "nothing to stop for"))
     settings = flyway_changes(old, new)
     for reason in settings:
         lines.append("stop: " + reason)
