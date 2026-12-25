@@ -222,7 +222,7 @@ unitは`KillMode=control-group`、`KillSignal=SIGTERM`、`SendSIGKILL=yes`、`Fi
 
 ## CI駆動deployment（Phase 5F-2b）
 
-> **Phase 6C-5c D3 以降、CI は build-only です。** `deploy-api` job は削除され、どの workflow も`deploy-runtime.sh`を実行せず、desired image SHA も記録しません（`deploy-runtime.test.sh`が検証します）。API の release は Terraform の`ecs_api_image_sha`で行い、desired image SHA は cold standby の`od-standby`が live の task definition から設定します。この節は`deploy-runtime.sh`自体の契約として残しています。`deploy-runtime.sh`、`publish-api-image.sh`の`read-desired` / `record-desired` / `restore-desired`、backend deploy role の対応する grant は後続で整理します。
+> **この節は、使わなくなった`deploy-runtime.sh`の契約の記録です。** どの workflow も`deploy-runtime.sh`を実行せず、CI は desired image SHA を記録しません（`deploy-runtime.test.sh`が検証します）。今の release は下の「API の release」のとおりです。`deploy-runtime.sh`、`publish-api-image.sh`の`ensure-image`以外の mode、対応する grant は、自動の release が 2 回成功した後に削除します（#235）。
 
 `main`へのpush時、GitHub Actionsの`deploy-api` jobが`deploy-runtime.sh`を実行していました。checkout済みのwrapper、deploy script、convergence installer、systemd unitの4 artifactをbase64で送り、host側で4つすべてのSHA256を検証します。検証はtemporary directoryの作成より前に行い、1つでも不一致ならinstallerもwrapperも実行せず、hostへfileを作成・installしません。
 
@@ -243,18 +243,77 @@ hostでの同時deploymentは`flock`による非待機lock（`/var/lock/ec-portf
 
 CI側は`concurrency` groupでもjobの重複を抑止しますが、hostのlockはSSM Run Commandの再送や手動実行など、CI以外の経路も含めて保護します。
 
-### main の Publish・Frontend 配信の承認待ち
+### API の release（#235）
 
-CI の `Release scope` は GitHub の読み取り権限で、各 Environment の直近の成功記録と今回の main の入力を比較します。Backend は API のビルドコンテキストと公開スクリプト、Frontend は両アプリ、共通 npm workspace と配信スクリプトが対象です。CI workflow と共通の判定スクリプトの変更は両方を対象にします。判定の結果は次の 2 種類に分かれます。
+main に Merge すると、テスト、image の保存、反映まで 1 つの run で進みます。人の操作は `demo-backend` の承認 1 回です。Terraform の PR も apply も要りません。
+
+| job | 承認 | role | すること |
+| --- | --- | --- | --- |
+| `publish-api` | なし | `ec-portfolio-demo-github-api-publish`（main だけ） | 反映するものを決め、migration があれば互換テストを行い、image を ECR に保存 |
+| `deploy-api` | `demo-backend` | `ec-portfolio-demo-github-backend-deploy` | Step Functions の `api-release` を開始し、結果を待つ |
+| `deploy-frontends` | `demo-frontend` | （これまでと同じ） | API の反映が不要、または成功したときだけ配信 |
+
+`ci-api-release-plan.py` は、サービス中の image（SSM の `desired-image-sha`）と今回の commit を比べます。
+
+| 結果 | 条件 | 承認待ち |
+| --- | --- | --- |
+| `none` | image の入力（`apps/api`、`publish-api-image.sh`）に差がない | できない |
+| `start` | 差がある。migration はない、またはすべて `automatic` | できる |
+| `stop` | 人の確認が必要な migration がある。または `automatic` でも、直前の release が失敗している | できない |
+| `superseded` | main が先に進んだ。新しい commit の run が判断する | できない |
+
+ECR は新しい順に 30 個の image だけを残します。反映しないまま Merge を続けると、サービス中の image が消え、翌朝のサーバーが起動できなくなります。そのため `publish-api` は、保存する前にサービス中の image より新しい image を数えます。
+
+| 新しい image の数 | 動作 | 次にすること |
+| --- | --- | --- |
+| 20 未満 | 保存する | なし |
+| 20〜24 | push の run は保存せずに失敗する | 失敗した job を再実行し、`demo-backend` を承認する。再実行と `Run workflow` では保存できる |
+| 25 以上 | 再実行でも保存しない | 反映していない image を ECR から削除し、再実行する。サービス中の image は削除しない |
+
+サービス中の image が ECR にない場合と、ECR を読めない場合も、保存せずに失敗します。失敗している間は、画面も配信しません。
+
+`api-release` の結果は次のとおりです。image がサービス中のとき（上の 2 つ）だけ job が成功します。
+
+| 結果 | 意味 | 次にすること |
+| --- | --- | --- |
+| `RELEASED` | 新しい image がサービス中 | なし |
+| `ALREADY_LIVE` | もともとその image がサービス中。何も変えていない | なし |
+| `NOT_NOW` | 何も変えていない。稼働時間外、On-Demand が稼働中、または maintenance | 稼働時間に job を再実行 |
+| `BASE_CHANGED` | 何も変えていない。テストした相手と違う image がサービス中 | run のすべての job を再実行 |
+| `SETTINGS_PENDING` | 何も変えていない。Terraform で変えた設定がまだサービス中でなく、新しい image と一緒には反映しない | 先に `Run workflow` の `settings` を反映し、その後で job を再実行 |
+| `NO_IMAGE` | 何も変えていない。新しい image か戻す image が ECR にない | image を確認 |
+| `NO_BACKUP` | 何も変えていない。migration の前に必要な、新しい復元ポイントがない | RDS の自動バックアップを確認 |
+| `ROLLED_BACK` | 新しい image が正常でなく、前の image に戻した。DB は戻していない | 原因を直して新しい commit を Merge |
+| `ROLLBACK_FAILED` | 前の image も正常でない | `origin-guard` の切り替えを確認 |
+
+1 回の release で変わるのは、image か設定のどちらか一方だけです。`rollback` も同じです。`settings` の結果が `ROLLED_BACK` だった場合は、Terraform の設定を元に戻すまで、新しい image は `SETTINGS_PENDING` になります。`api-release` が自動で前の revision に戻す動作は、この確認の対象外です。
+
+入れ替えの間、API は約 1〜2 分止まる見込みです（推定。未計測）。runner が途中で止まっても、`api-release` は AWS で最後まで進みます。job を再実行すると `ALREADY_LIVE` になります。
+
+#### Run workflow
+
+Actions の `CI` の `Run workflow` で、main から始めます。承認と経路は push と同じです。
+
+| `release` | 使うとき | 入力 |
+| --- | --- | --- |
+| `migration` | `stop` になった migration を確認した後 | `migrations`: summary に表示された version をすべて（例: `V19,V21`）。1 つでも違えば失敗 |
+| `settings` | Terraform で API の設定だけを変えた後。同じ image を新しい設定で反映 | なし |
+| `rollback` | 前の image に戻すとき | `rollback_sha`: サービス中の image より前の commit。間に migration があれば互換テストを行う |
+
+`migration` の前に、SQL を確認し、RDS の snapshot を作ります。
+
+`settings` と `rollback` の後は、GitHub の deployment の記録が main の commit を指し、サービス中の image と違います。main の判断は SSM を使うため影響しませんが、PR の migration の判定は、その記録と比べます。
+
+### Frontend 配信の承認待ち
+
+CI の `Release scope` は GitHub の読み取り権限で、`demo-frontend` の直近の成功記録と今回の main の入力を比較します。両アプリ、共通 npm workspace、配信スクリプト、CI workflow、判定スクリプトが対象です。判定の結果は次の 2 種類に分かれます。
 
 - **承認が必要（`required=true`）**: 対象の入力に差分がある場合に加えて、直近 30 件に成功記録がない場合、成功記録より新しい記録が実行中（`in_progress`）の場合、成功記録のコミットがこの checkout にない、または今回の main の祖先でない場合も、保守的に承認を求めます。判定ジョブ自体は成功し、保護されたジョブは通常どおり承認待ちになります。
-- **STOP（判定ジョブの失敗）**: GitHub API の読み取りの失敗、想定外の deployment 記録・状態、Git の差分計算の失敗では `Release scope` ジョブが失敗します。Publish と Frontend 配信は開始せず、run は失敗します。原因を確認してから run を再実行します。
+- **STOP（判定ジョブの失敗）**: GitHub API の読み取りの失敗、想定外の deployment 記録・状態、Git の差分計算の失敗では `Release scope` ジョブが失敗します。Frontend 配信は開始せず、run は失敗します。原因を確認してから run を再実行します。
 
-- 文書だけの push で保留中の差分もなければ、両ジョブをスキップします。以前の変更がまだ反映されていれば、次の文書 push でも該当する承認が必要です。
-- Frontend のみの場合は Publish を省略し、必要なテストの成功後に配信の承認を求めます。両方に差分がある場合は Publish の成功が必要です。対象 API の新機能が必要な Frontend は、対応する image SHA を Terraform で反映してから配信を承認します。
-- `demo-backend` の成功記録は Publish ジョブの成功（公開前の確認の完了。image を公開しない no-op を含む）を示し、稼働中の Backend への配信の成功ではありません。実際の image 公開は承認後も既存の desired SHA 比較に従い、稼働中の API は Terraform の `ecs_api_image_sha` の pin で決まります。
-- 既存の Backend 互換性の確認（stale な run の拒否、Flyway migration guard、rollback image の確認）と Environment の手動承認は変更しません。
-- 上の Flyway migration guard は、release の時に migration の差分を見つけて Publish を止めます。これとは別に、PR では `Backend` job の `ci-migration-files.sh` が、main にある migration ファイルの変更・改名・削除を失敗にします（新しいファイルの追加は通ります）。Flyway は適用済みの migration の checksum をコメントも含めて照合するため、コメントを 1 か所変えただけでも、適用済みの DB では API が起動しません。修正は新しい migration で行います。
+- 文書だけの push で保留中の差分もなければ、配信をスキップします。以前の変更がまだ反映されていれば、次の文書 push でも該当する承認が必要です。
+- API にも差分がある場合は、API の反映が成功した後に配信の承認を求めます。API が `stop` のときは配信も始めません。確認した後の `Run workflow`（`migration`）が、止めていた画面も配信します。`settings` と `rollback` は画面を配信しません。
+- PR では `Backend` job の `ci-migration-files.sh` が、main にある migration ファイルの変更・改名・削除を失敗にします（新しいファイルの追加は通ります）。Flyway は適用済みの migration の checksum をコメントも含めて照合するため、コメントを 1 か所変えただけでも、適用済みの DB では API が起動しません。修正は新しい migration で行います。
 - migration、Flyway の設定、またはこの判定自体を変える PR では、続けて `ci-migration-gate.sh` が下の「新しい migration の判定」の 2 つを確認します。結果は run の summary に表示されます。
 
 承認が滞留したときは Actions の CI run と Environment を照合します。以下は読み取り専用です。
@@ -265,15 +324,15 @@ gh run view "$RUN_ID" --json headSha,status,conclusion,jobs
 gh api "repos/{owner}/{repo}/actions/runs/$RUN_ID/pending_deployments" --jq '.[].environment.name'
 ```
 
-対象 SHA、承認待ちの Environment、必須 CI の成功、Publish・配信で AWS 認証以降のステップが未実行であることを確認します。対象 run のキャンセルが承認された場合に限り、その run をキャンセルします。終了後にジョブの conclusion、承認待ち 0 件、後続 run の状態を確認します。後続 run の承認は個別に判断します。
+対象 SHA、承認待ちの Environment、必須 CI の成功、release・配信で AWS 認証以降のステップが未実行であることを確認します。対象 run のキャンセルが承認された場合に限り、その run をキャンセルします。終了後にジョブの conclusion、承認待ち 0 件、後続 run の状態を確認します。後続 run の承認は個別に判断します。
 
 #### 新しい migration の判定（PR）
 
-`Backend` job の `Judge new migrations` が、最後に成功した `demo-backend` の deployment の commit（main ではなく、反映済みの版）と比べます。AWS の権限は使いません。**現時点では判定の表示だけで、Publish の Flyway migration guard はこれまでどおりすべての migration で止まります。**
+`Backend` job の `Judge new migrations` が、最後に成功した `demo-backend` の deployment の commit（main ではなく、反映済みの版）と比べます。AWS の権限は使いません。main の `publish-api` は、サービス中の image を相手に同じ判定と互換テストをもう一度行い、その結果で反映を始めるか止めるかを決めます。
 
 | 確認 | 内容 | 満たさない場合 |
 | --- | --- | --- |
-| `ci-migration-rule.py` | 人の確認なしに反映してよい、追加だけの migration か | `stop` と行番号・理由を表示。Merge はできる |
+| `ci-migration-rule.py` | 人の確認なしに反映してよい、追加だけの migration か | `stop` と行番号・理由を表示。Merge はできるが、自動では反映しない |
 | `ci-migration-compat.py` | 反映済みの API が、新しい schema の上でも動くか | job が失敗し、Merge できない |
 
 `automatic` になるのは、反映済みの API に影響せず、かつ**既存の行の内容によって失敗することがない**文だけです。判定できない文はすべて `stop` です。
@@ -307,25 +366,25 @@ MIGRATION=automatic infra/runtime/demo/ci-migration-compat.py <反映済みの c
 
 #### 古い承認待ちの自動キャンセル（#119）
 
-承認待ちの job は、承認・却下・キャンセル・30 日の timeout まで concurrency のスロット（`demo-backend-publish` / `demo-frontend-deploy`）を保持し、後続の run の保護された job はその後ろで `pending` になります。main が進んだ後の古い run は、承認しても各 job の最初のステップ（stale な run の拒否）で AWS 認証の前に失敗します。また、release scope の基準は直近の成功記録で、キャンセルした run は基準を進めないため、古い run の差分は新しい run の判定に含まれます。
+承認待ちの job は、承認・却下・キャンセル・30 日の timeout まで concurrency のスロット（`demo-backend-release` / `demo-frontend-deploy`）を保持し、後続の run の保護された job はその後ろで `pending` になります。main が進んだ後の古い run は、承認しても各 job の最初のステップ（stale な run の拒否）で AWS 認証の前に失敗します。また、比較の基準（API はサービス中の image、Frontend は直近の成功記録）はキャンセルした run では進まないため、古い run の差分は新しい run の判定に含まれます。
 
-そこで CI の `Supersede waiting releases` job（`infra/runtime/demo/ci-supersede-waiting-releases.sh`）が、main への push のたびに、その run の保護された job が並ぶ直前（`release-scope`、`backend`、`frontend`、`docker` の完了後。失敗した場合も実行）に、次の条件をすべて満たす古い run だけをキャンセルします。
+そこで CI の `Supersede waiting releases` job（`infra/runtime/demo/ci-supersede-waiting-releases.sh`）が、main への push のたびに、その run の保護された job が並ぶ直前（`release-scope`、`frontend`、`publish-api` の完了後。失敗した場合も実行）に、次の条件をすべて満たす古い run だけをキャンセルします。
 
 - この job を実行している run の commit が、現在の remote `main` の HEAD である（自身が stale な run は何もしない）
-- 対象は未完了の main の push run で、その commit はこの run の commit の祖先（同じ commit、祖先でない commit、checkout にない commit は対象外）
-- Environment の承認待ち（`pending_deployments`）があり、そのすべてが既知の Environment（`demo-backend` は Publish、`demo-frontend` は Frontend 配信）の承認待ちである。それ以外の Environment があれば対象外
+- 対象は未完了の main の run（push、または `Run workflow`）で、その commit はこの run の commit の祖先（同じ commit、祖先でない commit、checkout にない commit は対象外）
+- Environment の承認待ち（`pending_deployments`）があり、そのすべてが既知の Environment（`demo-backend` は API の release、`demo-frontend` は Frontend 配信）の承認待ちである。それ以外の Environment があれば対象外
 - run の job 一覧が完全で（`total_count` と件数が一致）空でなく、承認待ちの Environment ごとに、その保護された job がちょうど 1 つ、`waiting` でステップ未開始の状態で含まれている。保護された job が見つからない、重複している、別の状態である場合は対象外
-- 保護された job（Publish・Frontend 配信）が実行中でなく、ステップを 1 つも開始していない。完了済みの job はキャンセルの影響を受けません
+- 保護された job（API の release・Frontend 配信）が実行中でなく、ステップを 1 つも開始していない。完了済みの job はキャンセルの影響を受けません
 
-実行中の Publish・配信はキャンセルしません。条件を確認できない run は残します。読み取りに失敗した場合や応答の形が想定と違う場合は、それ以上キャンセルせずに job が失敗します。キャンセルした run と残した run は理由とともに job summary に表示されます。この job は Environment、AWS 認証、release のスロットを使わず、権限は `actions: write` と `contents: read` だけです。
+実行中の release・配信はキャンセルしません。条件を確認できない run は残します。読み取りに失敗した場合や応答の形が想定と違う場合は、それ以上キャンセルせずに job が失敗します。キャンセルした run と残した run は理由とともに job summary に表示されます。この job は Environment、AWS 認証、release のスロットを使わず、権限は `actions: write` と `contents: read` だけです。
 
 判定の時点: この job は run の開始時ではなく、保護された job が並ぶ直前に 1 回だけ判定します。数分前に push された古い run は、新しい run の開始時にはまだテスト中のことが多く、後から承認待ちになるためです。この時点より前にスロットを取った古い run は承認待ちになっているので対象になります。この時点より後に並んだ古い run は新しい run の job の後ろに並ぶため、新しい run を止めません。その run は次の main push の判定で対象になるか、上の手順で確認し、承認を得てキャンセルします。
 
-### release scope と runtime 導入の順序（Phase 6C-5c M1）
+### 以前の release scope と runtime 導入の順序（Phase 6C-5c M1、記録）
 
-`main`へのpushは、変更した範囲だけをリリースします。
+次の 3 つは、使わなくなった`publish-api-image.sh release-scope`と`deploy-runtime.sh`の動作です。どの workflow も実行しません（#235）。
 
-- `build-and-push-api`は`publish-api-image.sh release-scope`で`api_changed`、`api_converge`、`runtime_pending`、`pending_release`を判定します。`apps/api`が変わらないpushでは、imageを公開しません。CI build-only 以降、job が使うのは`api_changed`と`pending_release`だけです。
+- `build-and-push-api` job は`publish-api-image.sh release-scope`で`api_changed`、`api_converge`、`runtime_pending`、`pending_release`を判定します。`apps/api`が変わらないpushでは、imageを公開しませんでした。
 - `pending-migration-image-sha`が`none`でないとき、`release-scope`は release commit の Terraform pin（`ecs_api_image_sha`）、desired、last known good がすべてその SHA の場合だけ`pending_release=complete`とし、それ以外は何も公開・記録せずに job を止めます（進行中の手動 migration release の記録を上書きしません）。`complete`のときは`api_changed`に関係なく`clear-pending`が、同じ判定を読み直し、その image が ECR にあることを確認してから記録を`none`に戻し、読み返して確認します。image pin の PR は Terraform だけを変えるため、`api_changed`は`false`になります（#197）。
 - CI は desired image SHA を記録せず、host へ runtime を導入しません（Phase 6C-5c D3）。以前は`deploy-api`が、runtime を`deploy-runtime.sh install-runtime`で導入してから desired を記録し、失敗時は`restore-desired`で戻していました。
 

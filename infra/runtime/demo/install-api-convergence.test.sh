@@ -31,11 +31,11 @@ fail() {
 }
 
 assert_contains() {
-    printf '%s' "$1" | grep -Fq -- "$2" || fail "$3 (expected to find: $2)"
+    [[ "$1" == *"$2"* ]] || fail "$3 (expected to find: $2)"
 }
 
 assert_absent() {
-    printf '%s' "$1" | grep -Fq -- "$2" && fail "$3 (unexpectedly found: $2)"
+    [[ "$1" == *"$2"* ]] && fail "$3 (unexpectedly found: $2)"
     return 0
 }
 

@@ -45,7 +45,7 @@ Kotlin / Spring Boot와 React / TypeScript로 구축한 EC 사이트 포트폴�
 - **가동 시간**: API는 평일 08:00~22:00 JST에 가동합니다. 야간과 주말에는 API를 정지합니다. Store / Admin은 S3 + CloudFront이므로 항상 표시되지만, API가 정지된 동안에는 데이터를 불러올 수 없습니다.
 - **표시 언어**: UI 기본값은 일본어이며, Store / Admin 모두 일본어와 한국어를 전환할 수 있습니다. 화면 문구는 모두 ja / ko 번역 리소스에서 표시하며, 키 일치와 하드코딩 여부를 테스트로 확인합니다. 금액은 표시 언어가 아니라 통화(JPY)에 따라 형식을 정하므로, 한국어에서도 엔으로 표시합니다(예: 1,200円 / 1,200엔).
 - **도메인**: 3개의 CloudFront distribution에 독자 도메인을 설정했습니다. CloudFront 기본 도메인(`*.cloudfront.net`)도 유효하며, frontend의 API 호출과 runtime end-to-end 확인에는 이쪽을 사용합니다.
-- **릴리스 반영**: DB migration을 포함한 release는 안전 확인을 위해 수동 release 대상이 되므로, Demo 반영이 main보다 늦어질 수 있습니다.
+- **릴리스 반영**: 기존 데이터를 바꿀 수 있는 DB migration은 사람이 확인한 뒤 반영하므로, Demo 반영이 main보다 늦어질 수 있습니다.
 
 ## 주요 기능 및 화면
 
@@ -76,11 +76,11 @@ Admin 화면은 헤더의 계정 표시를 마스킹했습니다. ID 4는 판매
 - **Transaction 경계를 나눈 checkout** — 외부 gateway 호출을 DB transaction 밖에 두고, 예약·결과 기록·확정을 독립된 transaction으로 분리
 - **환불 orchestration과 복구** — 주문 행 잠금 아래에서 "지금 유효한 refund attempt"를 확인하고, 오래된 attempt의 replay가 새 환불을 깨뜨리지 않도록 보호
 - **Idempotency와 동시성 제어** — idempotency key, request fingerprint, `SELECT ... FOR UPDATE`, 조건부 상태 전이에 의한 재고 복원 중복 방지
-- **Migration guard에 의한 fail-closed release** — Flyway migration을 포함한 변경은 자동 release를 멈추고 수동 release를 요구
+- **Migration을 판정하는 fail-closed release** — 추가만 하는 Flyway migration은 자동으로 반영하고, 그 밖의 것과 판정할 수 없는 것은 멈추고 사람의 확인을 요구
 - **ECS on EC2 Spot과 Valkey sidecar** — Spot host 위의 ECS service에서 Spring Boot와 Valkey를 하나의 task로 실행하고, ALB·NAT Gateway 없이 origin을 구성
 - **On-Demand cold standby와 자동 failover / failback** — Spot을 확보할 수 없거나 중단되면 정지 중인 On-Demand host를 자동으로 기동하고, Elastic IP를 옮겨 origin을 전환. 정상 Spot이 돌아오면 Spot으로 복귀
 - **Step Functions와 DynamoDB에 의한 운영 자동화** — 기동·감시·전환·정지를 5개의 state machine으로 구현. DynamoDB lease(token·기한·fencing 조건부 쓰기)로 runtime을 변경할 수 있는 workflow를 항상 하나로 제한
-- **build-only CI와 Terraform release** — CI는 immutable image publish까지만 수행. API release는 Terraform의 image SHA pin으로 진행. plan gate의 mutation test를 8 shard로 나눠 병렬화해 전체 mutant를 실행하는 CI를 260.1분에서 7.9~9.9분으로 단축(약 96~97%, 2026-12-07에 mutant 397개로 실측)
+- **승인 1회의 Backend release** — main에 Merge하면 CI가 image를 저장하고, 승인을 받아 Step Functions가 task를 교체하며, 확인에 실패하면 이전 image로 자동으로 되돌림. plan gate의 mutation test를 8 shard로 나눠 병렬화해 전체 mutant를 실행하는 CI를 260.1분에서 7.9~9.9분으로 단축(약 96~97%, 2026-12-07에 mutant 397개로 실측)
 
 ## 시스템 아키텍처
 
@@ -194,12 +194,12 @@ EventBridge Scheduler와 EventBridge가 5개의 Step Functions workflow를 기�
 
 ![CI/CD와 릴리스](diagrams/cicd.ko.svg)
 
-- **build-only CI** — CI는 API image를 publish할 뿐, desired SHA 기록이나 host 배포는 하지 않습니다. API release는 Terraform의 `ecs_api_image_sha`를 pin하는 PR과 승인된 plan / apply로 진행합니다.
+- **Backend 자동 release** — main에 Merge하면 테스트, image 저장, 반영까지 하나의 run에서 진행됩니다. 사람의 조작은 승인 1회이며, API에 변경이 없으면 승인도 요청하지 않습니다. 반영은 Step Functions의 `api-release`가 합니다. task를 교체하고 origin을 거쳐 확인하며, 실패하면 이전 revision으로 자동으로 되돌립니다. 평일 08:05~21:30에 Spot host가 가동 중일 때만 실행하고, 그 밖의 시각에 승인하면 아무것도 바꾸지 않습니다. 교체하는 동안 API는 약 1~2분 멈출 것으로 예상합니다(추정, 미계측).
 - **Production image 검증** — 실행 이미지에 JAR 이외의 빌드 산출물이 남지 않았는지, RDS CA bundle이 올바른 권한으로 존재하는지, 환경 변수나 레이어 이력에 secret이 없는지 CI가 확인합니다.
-- **Migration guard** — 마지막으로 정상 가동한 release와 이번 commit 사이에 Flyway migration 파일이나 설정의 차이가 있으면 publish job을 fail-closed로 멈춥니다. 대상 SHA는 "보류 중인 migration release"로 Parameter Store에 기록되어 수동 release의 입력이 됩니다. release 진행 중에는 publish job을 멈추고 이 기록을 덮어쓰지 않으며, 그 image가 Terraform에 pin되고 desired와 마지막으로 정상 가동한 SHA가 모두 된 뒤의 첫 publish에서 기록을 해제합니다.
-- **3가지 release state** — "배포할 SHA", "마지막으로 정상 가동한 SHA", "migration 대기 SHA"를 Parameter Store로 관리합니다. 롤백 대상이 없는 release는 publish 시점에 거부합니다.
-- **frontend / backend 순서** — 각 Environment의 마지막 성공 기록(Backend는 Publish job의 성공이며 운영 중인 API 반영을 뜻하지 않습니다)을 기준으로 배포 입력에 차이가 있을 때 승인을 요청합니다. 판정에 실패하면 Publish와 배포를 시작하지 않습니다. Frontend만 바뀌면 Publish를 생략할 수 있고, 둘 다 바뀌면 Publish가 성공해야 Frontend를 배포합니다. 새 endpoint가 필요한 frontend는 해당 `ecs_api_image_sha`를 apply한 뒤에 `demo-frontend`를 승인합니다.
-- **승인 게이트** — API image publish는 `demo-backend`, frontend 배포는 `demo-frontend` GitHub Environment의 승인이 필요합니다.
+- **Migration 판정** — 새 Flyway migration을 문장 단위로 판정합니다. 추가만 하고 기존 행에서도 실패하지 않는 것은 자동으로 반영합니다. 그 밖의 것과 판정할 수 없는 것은 사람이 확인한 뒤 `Run workflow`로 반영합니다. 어느 쪽이든 운영 중인 API가 새 schema에서 동작하는지 CI가 확인하고, 복원할 수 있는 시점이 15분 이내에 있는지 반영 직전에 확인합니다. 이미 적용된 migration 파일을 바꾸는 PR은 실패합니다.
+- **운영 중인 image 기록** — 운영 중인 image의 SHA를 Parameter Store에 둡니다. `api-release`가 확인에 성공한 뒤에 쓰고, CI는 읽기만 합니다. image와 설정은 동시에 바꾸지 않습니다. Terraform으로 바꾼 설정이 아직 반영되지 않은 동안에는 새 image를 거부합니다. 되돌릴 image가 ECR에 없는 release도 거부합니다.
+- **frontend / backend 순서** — 화면은 필요한 API보다 먼저 배포하지 않습니다. API에 반영할 것이 없거나 반영이 성공했을 때만 Store / Admin 배포로 넘어가고, 직전 배포 이후 변경이 있을 때만 승인을 요청합니다. API 반영이 멈추거나 거부되거나 실패하면 배포하지 않습니다.
+- **승인 게이트** — API 반영은 `demo-backend`, frontend 배포는 `demo-frontend` GitHub Environment의 승인이 필요합니다. image 저장에는 승인이 필요 없고, 그 role에는 반영 권한이 없습니다.
 - **운영과 계측에 같은 container 정의** — Spot host 크기를 정하기 위한 계측용 ECS stack은 운영과 같은 Terraform local에서 container 정의를 생성합니다.
 - **CI 고속화** — runtime plan gate는 mutant로 테스트 자체의 검출력을 확인합니다(mutant는 gate 변경과 함께 늘어납니다). mutant마다 fork해 병렬로 실행하고, 다시 8개 shard로 나눠 병렬 job으로 실행합니다. 모든 shard 결과를 집계해 모든 mutant가 각각 한 번씩 kill되었는지 확인합니다. mutant를 줄이지 않고 검증 강도를 그대로 둔 채, 전체 mutation을 실행하는 CI를 260.1분에서 7.9~9.9분으로 단축했습니다(약 96~97%, 2026-12-07에 당시 397개로 실측). gate가 읽지 않는다고 확인된 변경에서는 mutation을 생략하며, 애플리케이션만의 변경은 약 3분입니다(실측). 또한 각 mutant를 먼저 기록된 killer test의 단독 실행으로 판정하고, 그것으로 kill되지 않은 mutant만 suite 전체로 판정하도록 바꿨습니다. mutant별 판정은 기존과 같으며, 비교한 두 run에서도 일치했습니다. 전체 mutation을 실행하는 cold standby 경로(첫 cold standby job 시작부터 마지막 job 종료까지)는 36.4분에서 3.1분, 가장 느린 shard는 1974초에서 166초, cold standby job의 runner 사용량은 189.3분에서 17.8분이 되었습니다(2026-12-15, 같은 650개 mutant로 main push run과 PR run을 1회씩 비교한 실측). mutant를 추가하는 gate 변경에서는 같은 변경에서 기록도 갱신합니다. 기록이 없는 mutant는 suite 전체로 판정되므로, 2026-12-19에는 827개 중 177개가 기록 밖이어서 cold standby 경로가 28.2분으로 돌아가 있었습니다(실측). 827개 모두를 다시 기록한 뒤(#201)에는 cold standby 경로가 PR run에서 4.2분, main push run에서 4.1분, 가장 느린 shard가 3.8분과 3.5분이 되었고, 827개 모두가 기록된 killer의 단독 실행으로 kill되었습니다(2026-12-21 실측). #200에서 mutant는 861개가 되며, 같은 변경에서 기록을 다시 갱신합니다(위 시간은 827개 기준의 실측입니다).
 
@@ -301,6 +301,7 @@ docs              아키텍처 설계, ADR, 구성도
 
 ### 운영 미확인
 
+- Backend 자동 release([#235](https://github.com/nagi4757/ec-portfolio/issues/235)): 이 방식으로 release한 적은 아직 없습니다. 반영, 실패 시 자동 복귀, 교체하는 동안의 정지 시간은 로컬 테스트와 추정뿐입니다
 - runtime workflow 개선(2026-12-08 적용): 장애가 아닌 이벤트로 인한 `FAILED`와 SNS 알림, failback 중 lease 경합, prepare 중인 On-Demand host에 대한 이른 recovery를 수정. ASL replay 테스트(442건)와 mutation test(1,018 mutant)로 확인했으며, 운영에서의 효과는 평상시 운영에서 확인합니다
 - failback에서 Spot end-to-end 확인이 실패했을 때 On-Demand host로 복귀하는 처리와, failback을 시작한 부모 workflow가 비정상 종료했을 때 On-Demand host를 정지하는 처리(ASL replay 테스트만)
 - 2026-12-08 Spot 중단에서 발견된 결함 수정(#115, 2026-12-08 18:08 AWS 적용, 19:39 convergence plan `No changes`. 18:08 중단에서 중복 prepare와 prepare 중 recovery가 운영 환경에서 `SUCCEEDED`로 끝난 것을 확인. 그 밖의 경로는 운영 미확인): EIP holder를 읽는 5곳에서 연결되지 않은 EIP를 "holder 없음"으로 다시 읽음. DynamoDB transaction 취소(`TransactionConflict`)를 2회까지 재시도. 중복 prepare, prepare 중 recovery, 중단 통지 직후의 health 실패를 쓰기 없는 성공으로 종료. ASL replay 테스트(488건)와 mutation test(1,059 mutant)로 확인했습니다. EIP가 연결되지 않은 시간의 단축은 포함하지 않습니다

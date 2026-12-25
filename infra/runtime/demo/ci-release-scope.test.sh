@@ -32,7 +32,7 @@ assert_contains() {
     local needle="$2"
     local description="$3"
 
-    printf '%s' "$haystack" | grep -Fq -- "$needle" ||
+    [[ "$haystack" == *"$needle"* ]] ||
         fail "$description (expected to find: $needle)"
 }
 
@@ -41,7 +41,7 @@ assert_absent() {
     local needle="$2"
     local description="$3"
 
-    printf '%s' "$haystack" | grep -Fq -- "$needle" &&
+    [[ "$haystack" == *"$needle"* ]] &&
         fail "$description (unexpectedly found: $needle)"
     return 0
 }
@@ -375,17 +375,19 @@ read_job_needs() {
 }
 
 scope_job="$(job_block release-scope)"
-publish_job="$(job_block build-and-push-api)"
+publish_job="$(job_block publish-api)"
+release_job="$(job_block deploy-api)"
 frontend_job="$(job_block deploy-frontends)"
 tests_job="$(job_block runtime-tests)"
 [[ -n "$scope_job" && -n "$frontend_job" && -n "$tests_job" ]] || fail "Could not read the jobs from $WORKFLOW_FILE"
 
-[[ "$(printf '%s\n' "$scope_job" | grep '^    if:')" == "    if: github.event_name == 'push' && github.ref == 'refs/heads/main'" ]] ||
-    fail "release-scope must run for every push to main."
-for component in backend frontend; do
-    assert_contains "$scope_job" "run: infra/runtime/demo/ci-release-scope.sh $component" "Check each environment separately."
-    assert_contains "$scope_job" "${component}_required: \${{ steps.$component.outputs.required }}" "Export the scope for $component."
-done
+assert_contains "$scope_job" "    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.release == 'migration'))
+    runs-on:" "release-scope must run for every push to main, and for a reviewed migration, which carries its screens."
+assert_contains "$scope_job" "run: infra/runtime/demo/ci-release-scope.sh frontend" "The frontend release is decided from its deployments."
+assert_contains "$scope_job" "frontend_required: \${{ steps.frontend.outputs.required }}" "Export the scope for the frontend."
+assert_absent "$scope_job" "ci-release-scope.sh backend" "publish-api decides for the API, from the image in service."
 assert_contains "$scope_job" "fetch-depth: 0" "ci-release-scope needs the history back to the deployed commit."
 assert_contains "$scope_job" "RELEASE_SHA: \${{ github.sha }}" "ci-release-scope must decide for the pushed commit."
 assert_contains "$scope_job" "deployments: read" "ci-release-scope must be able to read the deployments."
@@ -394,29 +396,35 @@ for forbidden in "environment:" "id-token" "aws-actions" "secrets." "write"; do
 done
 
 frontend_needs="$(read_job_needs deploy-frontends)"
-for required_need in backend frontend docker build-and-push-api release-scope; do
+for required_need in backend frontend docker publish-api deploy-api release-scope; do
     printf '%s\n' "$frontend_needs" | grep -qx -- "$required_need" ||
         fail "deploy-frontends must keep needing $required_need."
 done
-assert_contains "$(read_job_needs build-and-push-api)" "release-scope" "Publish must wait for the scope."
-[[ "$(printf '%s\n' "$publish_job" | grep '^    if:')" == \
-    "    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.release-scope.outputs.backend_required == 'true'" ]] ||
-    fail "Only a required backend release can request approval."
+[[ "$(read_job_needs publish-api)" == $'backend\ndocker\nruntime-tests' ]] || fail "Nothing is published before the tests passed."
+assert_contains "$publish_job" "    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.release != 'none'))
+    needs:" "Only main, by a push or by a request that names a release, publishes."
+[[ "$(read_job_needs deploy-api)" == "publish-api" ]] || fail "The release must wait for the decision and the image."
+[[ "$(printf '%s\n' "$release_job" | grep '^    if:')" == "    if: needs.publish-api.outputs.release == 'start'" ]] ||
+    fail "Only a release that may start can request approval."
 
 # Read the complete folded GitHub job condition. All prerequisites must be
 # checked explicitly when allowing an intentionally skipped direct dependency.
 expected_frontend_condition="$(cat <<'CONDITION'
     if: >-
-      !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+      !cancelled() && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.release == 'migration')) &&
       needs.release-scope.result == 'success' && needs.release-scope.outputs.frontend_required == 'true' &&
       needs.backend.result == 'success' && needs.frontend.result == 'success' && needs.docker.result == 'success' &&
-      ((needs.release-scope.outputs.backend_required == 'false' && needs.build-and-push-api.result == 'skipped') ||
-       (needs.release-scope.outputs.backend_required == 'true' && needs.build-and-push-api.result == 'success'))
+      needs.publish-api.result == 'success' &&
+      ((needs.publish-api.outputs.release == 'none' && needs.deploy-api.result == 'skipped') ||
+       (needs.publish-api.outputs.release == 'start' && needs.deploy-api.result == 'success'))
 CONDITION
 )"
 actual_frontend_condition="$(printf '%s\n' "$frontend_job" | sed -n '/^    if:/,/^    needs:/{ /^    needs:/!p; }')"
 [[ "$actual_frontend_condition" == "$expected_frontend_condition" ]] ||
-    fail "Frontend deployment must require either a deliberate backend skip or a successful required publication."
+    fail "The frontends must wait for the API: nothing to release, or a release that is in service."
 assert_contains "$frontend_job" "run: infra/runtime/demo/deploy-frontends.sh deploy" "deploy-frontends must still deploy."
 assert_contains "$tests_job" "infra/runtime/demo/ci-release-scope.test.sh" "runtime-tests must run this suite on every pull request."
 

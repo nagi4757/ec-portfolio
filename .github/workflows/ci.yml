@@ -8,11 +8,29 @@ on:
     branches:
       - main
   # A full run, every plan gate mutant included, once a week (Sunday 03:17 JST)
-  # and on request. Neither event publishes or deploys: those jobs run only for
-  # a push to main.
+  # and on request. Only a push to main, or a request that names a release on
+  # main, releases the API.
   schedule:
     - cron: "17 18 * * 6"
   workflow_dispatch:
+    inputs:
+      release:
+        description: "API release (main only). none: run the tests"
+        type: choice
+        default: none
+        options:
+          - none
+          - migration
+          - settings
+          - rollback
+      migrations:
+        description: "migration: the reviewed versions, exactly as the stopped run names them (V19,V20)"
+        type: string
+        default: ""
+      rollback_sha:
+        description: "rollback: the full commit SHA of the earlier image"
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -223,6 +241,7 @@ jobs:
         run: |
           set -euo pipefail
           infra/runtime/demo/ci-release-scope.test.sh
+          infra/runtime/demo/ci-api-release.test.py
           infra/runtime/demo/ci-supersede-waiting-releases.test.sh
 
       - name: Test migration checks
@@ -500,9 +519,8 @@ jobs:
       !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs:
       - release-scope
-      - backend
       - frontend
-      - docker
+      - publish-api
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -552,11 +570,14 @@ jobs:
           "$COLD_STANDBY_TERRAFORM" init -backend=false -input=false -lockfile=readonly
           "$COLD_STANDBY_TERRAFORM" test -filter=tests/payjp.tftest.hcl
 
-  # Each environment has its own last successful main deployment. Decide before
-  # acquiring either protected environment or its concurrency slot.
+  # Compares with the last successful demo-frontend deployment, before the
+  # protected environment or its concurrency slot is acquired. publish-api
+  # decides for the API, from the image in service.
   release-scope:
     name: Release scope
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.release == 'migration'))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -566,7 +587,6 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       RELEASE_SHA: ${{ github.sha }}
     outputs:
-      backend_required: ${{ steps.backend.outputs.required }}
       frontend_required: ${{ steps.frontend.outputs.required }}
     steps:
       - name: Checkout
@@ -575,30 +595,31 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Check backend publication inputs
-        id: backend
-        run: infra/runtime/demo/ci-release-scope.sh backend
-
       - name: Check frontend deployment inputs
         id: frontend
         run: infra/runtime/demo/ci-release-scope.sh frontend
 
   deploy-frontends:
     name: Deploy Store and Admin frontends
-    # A deliberate Publish skip must not suppress a frontend-only release.
-    # Check all prerequisites explicitly because a status function overrides
-    # GitHub's implicit success() condition on skipped dependencies.
+    # The screens never go out before the API they call: a stopped, refused or
+    # failed API release keeps them back. An API with nothing to release does not
+    # (its job is skipped). The release of a reviewed migration by hand carries the
+    # screens its push kept back. A status function overrides GitHub's implicit
+    # success() condition, so every prerequisite is checked here.
     if: >-
-      !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+      !cancelled() && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.release == 'migration')) &&
       needs.release-scope.result == 'success' && needs.release-scope.outputs.frontend_required == 'true' &&
       needs.backend.result == 'success' && needs.frontend.result == 'success' && needs.docker.result == 'success' &&
-      ((needs.release-scope.outputs.backend_required == 'false' && needs.build-and-push-api.result == 'skipped') ||
-       (needs.release-scope.outputs.backend_required == 'true' && needs.build-and-push-api.result == 'success'))
+      needs.publish-api.result == 'success' &&
+      ((needs.publish-api.outputs.release == 'none' && needs.deploy-api.result == 'skipped') ||
+       (needs.publish-api.outputs.release == 'start' && needs.deploy-api.result == 'success'))
     needs:
       - backend
       - frontend
       - docker
-      - build-and-push-api
+      - publish-api
+      - deploy-api
       - release-scope
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -612,8 +633,8 @@ jobs:
     env:
       AWS_REGION: ap-northeast-1
       VITE_API_BASE_URL: https://d1q0vfmnxby7vo.cloudfront.net
-      AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
-      AWS_FRONTEND_DEPLOY_ROLE_ARN: ${{ vars.AWS_FRONTEND_DEPLOY_ROLE_ARN }}
+      # A secret only so that the public log masks it: the log of every step prints this env.
+      AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
       STORE_BUCKET_NAME: ${{ vars.STORE_BUCKET_NAME }}
       ADMIN_BUCKET_NAME: ${{ vars.ADMIN_BUCKET_NAME }}
     steps:
@@ -661,8 +682,6 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$AWS_ACCOUNT_ID" =~ ^[0-9]{12}$ ]]
-          test "$AWS_FRONTEND_DEPLOY_ROLE_ARN" = \
-            "arn:aws:iam::$AWS_ACCOUNT_ID:role/ec-portfolio-demo-github-frontend-deploy"
           test "$STORE_BUCKET_NAME" = "ec-portfolio-demo-store-9351f7fce5bae83f06adb05d90"
           test "$ADMIN_BUCKET_NAME" = "ec-portfolio-demo-admin-5a49cc7398a4e653e084d73148"
           test "$VITE_API_BASE_URL" = "https://d1q0vfmnxby7vo.cloudfront.net"
@@ -677,7 +696,7 @@ jobs:
       - name: Configure short-lived AWS credentials
         uses: aws-actions/configure-aws-credentials@e6de054238d6b7531b4efff3b6587d9aade6a06c # v6.2.3
         with:
-          role-to-assume: ${{ env.AWS_FRONTEND_DEPLOY_ROLE_ARN }}
+          role-to-assume: arn:aws:iam::${{ env.AWS_ACCOUNT_ID }}:role/ec-portfolio-demo-github-frontend-deploy
           role-session-name: gha-frontend-${{ github.run_id }}
           role-duration-seconds: 900
           aws-region: ${{ env.AWS_REGION }}
@@ -691,34 +710,32 @@ jobs:
           ADMIN_DIST_DIR: apps/admin-web/dist
         run: infra/runtime/demo/deploy-frontends.sh deploy
 
-  build-and-push-api:
+  # What of main is released to the API, and its image. No approval: an image in
+  # ECR changes nothing. The role can store images and read which image is in
+  # service; only a run on main can assume it.
+  publish-api:
     name: Publish Demo API image
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.release-scope.outputs.backend_required == 'true'
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.release != 'none'))
     needs:
-      - release-scope
       - backend
       - docker
+      - runtime-tests
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-    environment: demo-backend
-    concurrency:
-      group: demo-backend-publish
-      cancel-in-progress: false
+    timeout-minutes: 45
     permissions:
       contents: read
+      deployments: read
       id-token: write
+    outputs:
+      release: ${{ steps.plan.outputs.release }}
+      image: ${{ steps.plan.outputs.image }}
+      current: ${{ steps.plan.outputs.current }}
+      migration: ${{ steps.plan.outputs.migration }}
     env:
       AWS_REGION: ap-northeast-1
-      AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
-      AWS_BACKEND_DEPLOY_ROLE_ARN: ${{ vars.AWS_BACKEND_DEPLOY_ROLE_ARN }}
-      ECR_REPOSITORY_NAME: ec-portfolio-demo-api
-      BUILD_CONTEXT: apps/api
-      MIGRATION_PATH: apps/api/src/main/resources/db/migration
-      # Read only, by release-scope: od-standby owns the value (Phase 6C-5c D3).
-      DESIRED_IMAGE_SHA_PARAMETER: /ec-portfolio/demo/deploy/desired-image-sha
-      LAST_KNOWN_GOOD_IMAGE_SHA_PARAMETER: /ec-portfolio/demo/deploy/last-known-good-image-sha
-      PENDING_MIGRATION_IMAGE_SHA_PARAMETER: /ec-portfolio/demo/deploy/pending-migration-image-sha
-      IMAGE_TAG: ${{ github.sha }}
+      AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
     steps:
       - name: Checkout reviewed main commit with full history
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -726,7 +743,81 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Reject a stale queued publication
+      - name: Validate publication environment
+        run: |
+          set -euo pipefail
+          [[ "$AWS_ACCOUNT_ID" =~ ^[0-9]{12}$ ]]
+
+      - name: Configure short-lived AWS credentials
+        uses: aws-actions/configure-aws-credentials@e6de054238d6b7531b4efff3b6587d9aade6a06c # v6.2.3
+        with:
+          role-to-assume: arn:aws:iam::${{ env.AWS_ACCOUNT_ID }}:role/ec-portfolio-demo-github-api-publish
+          role-session-name: gha-publish-${{ github.run_id }}
+          role-duration-seconds: 3600
+          aws-region: ${{ env.AWS_REGION }}
+          allowed-account-ids: ${{ env.AWS_ACCOUNT_ID }}
+          mask-aws-account-id: true
+
+      - name: Decide what this run releases
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE: ${{ github.event_name == 'push' && 'push' || inputs.release }}
+          MIGRATIONS: ${{ inputs.migrations }}
+          ROLLBACK_SHA: ${{ inputs.rollback_sha }}
+        run: infra/runtime/demo/ci-api-release-plan.py
+
+      # The pull request was checked against the last release it knew. This is
+      # the image that is in service now, and the one a failed release returns to.
+      # It builds and runs both versions, so it gets no AWS credentials.
+      - name: Check that the older API works on the newer schema
+        if: steps.plan.outputs.compat != ''
+        env:
+          COMPAT: ${{ steps.plan.outputs.compat }}
+          AWS_ACCESS_KEY_ID: ""
+          AWS_SECRET_ACCESS_KEY: ""
+          AWS_SESSION_TOKEN: ""
+        run: |
+          set -euo pipefail
+          read -r older newer verdict <<<"$COMPAT"
+          JAVA_HOME="$JAVA_HOME_21_X64" MIGRATION="$verdict" infra/runtime/demo/ci-migration-compat.py "$older" "$newer"
+
+      - name: Publish the immutable API image
+        if: steps.plan.outputs.publish == 'true'
+        env:
+          ECR_REPOSITORY_NAME: ec-portfolio-demo-api
+          BUILD_CONTEXT: apps/api
+          IMAGE_TAG: ${{ steps.plan.outputs.image }}
+        run: infra/runtime/demo/publish-api-image.sh ensure-image
+
+  # The one approval of an API release. The role can start the release workflow
+  # and read its result, nothing else: the replacement, the checks and the way
+  # back run in AWS and go on when this job is lost.
+  deploy-api:
+    name: Release Demo API
+    if: needs.publish-api.outputs.release == 'start'
+    needs:
+      - publish-api
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    environment: demo-backend
+    concurrency:
+      group: demo-backend-release
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      AWS_REGION: ap-northeast-1
+      AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+    steps:
+      - name: Checkout reviewed main commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      # main can move on while the approval is awaited.
+      - name: Reject a stale queued release
         run: |
           set -euo pipefail
           remote_main_sha="$(git ls-remote origin refs/heads/main | awk '{print $1}')"
@@ -734,59 +825,27 @@ jobs:
           test "$GITHUB_SHA" = "$remote_main_sha"
           test "$GITHUB_SHA" = "$(git rev-parse HEAD)"
 
-      - name: Test API publication contract
-        run: infra/runtime/demo/publish-api-image.test.sh
-
-      - name: Validate publication environment
+      - name: Validate release environment
         run: |
           set -euo pipefail
           [[ "$AWS_ACCOUNT_ID" =~ ^[0-9]{12}$ ]]
-          test "$AWS_BACKEND_DEPLOY_ROLE_ARN" = \
-            "arn:aws:iam::$AWS_ACCOUNT_ID:role/ec-portfolio-demo-github-backend-deploy"
-          test "$ECR_REPOSITORY_NAME" = "ec-portfolio-demo-api"
-          [[ "$IMAGE_TAG" =~ ^[0-9a-f]{40}$ ]]
 
       - name: Configure short-lived AWS credentials
         uses: aws-actions/configure-aws-credentials@e6de054238d6b7531b4efff3b6587d9aade6a06c # v6.2.3
         with:
-          role-to-assume: ${{ env.AWS_BACKEND_DEPLOY_ROLE_ARN }}
-          role-session-name: gha-backend-${{ github.run_id }}
-          role-duration-seconds: 900
+          role-to-assume: arn:aws:iam::${{ env.AWS_ACCOUNT_ID }}:role/ec-portfolio-demo-github-backend-deploy
+          role-session-name: gha-release-${{ github.run_id }}
+          role-duration-seconds: 1800
           aws-region: ${{ env.AWS_REGION }}
           allowed-account-ids: ${{ env.AWS_ACCOUNT_ID }}
           mask-aws-account-id: true
 
-      # Fail-closed: an unreadable or malformed desired, last known good or
-      # pending SHA, a missing commit or a git failure stops the job here, before
-      # anything is published or recorded, and so does a manual migration release
-      # still in progress (its pending marker is never overwritten). A push that
-      # does not change the API build context (an access, infrastructure or
-      # documentation change) skips the three image steps below: no image is
-      # published. CI is build-only (Phase 6C-5c D3): no job records the desired
-      # image SHA or reaches the host. A published image is released only by
-      # pinning ecs_api_image_sha in Terraform.
-      - name: Decide what this push releases
-        id: scope
-        run: infra/runtime/demo/publish-api-image.sh release-scope
-
-      # Runs whether or not the API changed: the push that pins a manual
-      # migration release changes Terraform only. Before the migration guard,
-      # which records a new marker.
-      - name: Clear the marker of a completed manual migration release
-        if: steps.scope.outputs.pending_release == 'complete'
-        run: infra/runtime/demo/publish-api-image.sh clear-pending
-
-      - name: Publish the immutable API image
-        if: steps.scope.outputs.api_changed == 'true'
-        run: infra/runtime/demo/publish-api-image.sh ensure-image
-
-      - name: Block an automatic release that changes Flyway migrations
-        if: steps.scope.outputs.api_changed == 'true'
-        run: infra/runtime/demo/publish-api-image.sh migration-guard
-
-      - name: Require a recoverable rollback image
-        if: steps.scope.outputs.api_changed == 'true'
-        run: infra/runtime/demo/publish-api-image.sh assert-rollback-image
+      - name: Release the image and wait for the result
+        env:
+          IMAGE: ${{ needs.publish-api.outputs.image }}
+          CURRENT: ${{ needs.publish-api.outputs.current }}
+          MIGRATION: ${{ needs.publish-api.outputs.migration }}
+        run: infra/runtime/demo/ci-api-release.py
 
   # The access root owns the Terraform permission set policies. Its policy gate
   # and discovery decide whether an import or a policy change may be applied, so

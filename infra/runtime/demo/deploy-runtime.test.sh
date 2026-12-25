@@ -321,13 +321,12 @@ for required_suite in "infra/runtime/demo/deploy-api.test.sh" \
         "runtime-tests must run $required_suite on every pull request"
 done
 
-# --- the frontend must not ship a release the migration guard blocked ---------
-# A Flyway migration change fails the guard inside build-and-push-api. While
-# deploy-frontends depended only on the build jobs it went out regardless, so the
-# storefront began calling endpoints the running backend did not have. The bdc3828
-# release did exactly that. The job's own needs block is read rather than grepping
-# the whole file, so a mention of build-and-push-api anywhere else cannot satisfy
-# this.
+# --- the frontend must not ship before the API it calls -----------------------
+# While deploy-frontends depended only on the build jobs it went out although the
+# API release was blocked, so the storefront began calling endpoints the running
+# backend did not have. The bdc3828 release did exactly that. The job's own needs
+# block is read rather than grepping the whole file; ci-release-scope.test.sh
+# checks the condition.
 read_job_needs() {
     awk -v job="  ${1}:" '
         $0 == job { inside = 1; next }
@@ -341,8 +340,10 @@ read_job_needs() {
 frontend_deploy_needs="$(read_job_needs deploy-frontends)"
 [[ -n "$frontend_deploy_needs" ]] ||
     fail "Could not read the needs of deploy-frontends in $WORKFLOW_FILE"
-printf '%s\n' "$frontend_deploy_needs" | grep -qx -- "build-and-push-api" ||
-    fail "deploy-frontends must depend on build-and-push-api, where the migration guard runs, so a blocked API release cannot ship its frontend alone."
+for release_job_name in publish-api deploy-api; do
+    grep -qx -- "$release_job_name" <<<"$frontend_deploy_needs" ||
+        fail "deploy-frontends must depend on $release_job_name, so a stopped or failed API release cannot ship its frontend alone."
+done
 
 # --- the checksum gate is verified by running the generated remote payload ---
 # A static grep proves the text is present, not that the gate actually stops a
@@ -1096,48 +1097,30 @@ assert_absent "$output" "Another deployment is already running" "The deploy payl
 [[ "$(cat "$(release_record "$sandbox")")" == "$TEST_RUN_NUMBER $TEST_SHA" ]] ||
     fail "The deploy payload must record its release once the installed copies are verified."
 
-# --- CI is build-only: it publishes the API image and nothing else -----------
-# Phase 6C-5c D3. The desired image SHA belongs to od-standby, which sets it from
-# the live task definition, and the release to the Terraform-pinned
-# ecs_api_image_sha. A job that recorded the desired image or delivered a release
-# to the On-Demand host would break the alignment cold standby requires: live
-# desired == last known good == ecs_api_image_sha.
-publish_job="$(job_block build-and-push-api)"
-frontend_job="$(job_block deploy-frontends)"
-[[ -n "$publish_job" && -n "$frontend_job" ]] || fail "Could not read the release jobs from $WORKFLOW_FILE"
-[[ -z "$(job_block deploy-api)" ]] || fail "CI is build-only: the deploy-api job must not come back."
+# --- CI starts the release and never reaches the service itself --------------
+# The image in service belongs to the Step Functions workflow api-release, which
+# replaces the task, checks it and goes back by itself. A job that wrote the
+# desired image, updated ECS or ran a command on a host would be a second owner,
+# as in the first automatic deployment (removed in 86de1d7).
+publish_job="$(job_block publish-api)"
+release_job="$(job_block deploy-api)"
+[[ -n "$publish_job" && -n "$release_job" ]] || fail "Could not read the release jobs from $WORKFLOW_FILE"
 
-assert_contains "$publish_job" "run: infra/runtime/demo/publish-api-image.sh release-scope" \
-    "build-and-push-api must decide the release scope."
-# release-scope compares the API build context with the desired image and stops
-# when the parameter name is missing, so the job must still pass it (read only).
-assert_contains "$publish_job" "      DESIRED_IMAGE_SHA_PARAMETER: /ec-portfolio/demo/deploy/desired-image-sha" \
-    "build-and-push-api must give release-scope the desired image SHA parameter."
-scope_line="$(printf '%s\n' "$publish_job" | grep -n "publish-api-image.sh release-scope" | cut -d: -f1)"
-for gated_mode in ensure-image migration-guard assert-rollback-image; do
-    mode_line="$(printf '%s\n' "$publish_job" | grep -n "run: infra/runtime/demo/publish-api-image.sh $gated_mode\$" | cut -d: -f1)"
-    [[ "$mode_line" =~ ^[0-9]+$ ]] || fail "build-and-push-api must still run $gated_mode."
-    ((scope_line < mode_line)) || fail "The scope must be decided before $gated_mode."
-    [[ "$(printf '%s\n' "$publish_job" | sed -n "$((mode_line - 1))p")" == "        if: steps.scope.outputs.api_changed == 'true'" ]] ||
-        fail "$gated_mode must run only when the API build context changed."
-done
-# #197: the pending marker of a completed manual migration release is cleared
-# whether or not the API changed (the push that pins the release changes
-# Terraform only), after the scope and before the guard that records a new one.
-clear_line="$(printf '%s\n' "$publish_job" | grep -n "run: infra/runtime/demo/publish-api-image.sh clear-pending\$" | cut -d: -f1)"
-[[ "$clear_line" =~ ^[0-9]+$ ]] || fail "build-and-push-api must clear the marker of a completed manual migration release."
-[[ "$(printf '%s\n' "$publish_job" | sed -n "$((clear_line - 1))p")" == "        if: steps.scope.outputs.pending_release == 'complete'" ]] ||
-    fail "clear-pending must run only for a completed manual migration release."
-for gated_mode in ensure-image migration-guard; do
-    mode_line="$(printf '%s\n' "$publish_job" | grep -n "run: infra/runtime/demo/publish-api-image.sh $gated_mode\$" | cut -d: -f1)"
-    ((scope_line < clear_line && clear_line < mode_line)) || fail "clear-pending must run after the scope and before $gated_mode."
-done
+line_of() { awk -v text="$2" 'index($0, text) { print NR; exit }' <<<"$1"; }
+plan_line="$(line_of "$publish_job" "run: infra/runtime/demo/ci-api-release-plan.py")"
+compat_line="$(line_of "$publish_job" "infra/runtime/demo/ci-migration-compat.py")"
+image_line="$(line_of "$publish_job" "run: infra/runtime/demo/publish-api-image.sh ensure-image")"
+[[ -n "$plan_line" && -n "$compat_line" && -n "$image_line" ]] || fail "publish-api must decide, check the older API and publish."
+((plan_line < compat_line && compat_line < image_line)) || fail "The image is published only after the older API was seen to work on the newer schema."
+assert_contains "$publish_job" "        if: steps.plan.outputs.compat != ''
+        env:
+          COMPAT: \${{ steps.plan.outputs.compat }}
+          AWS_ACCESS_KEY_ID: \"\"
+          AWS_SECRET_ACCESS_KEY: \"\"
+          AWS_SESSION_TOKEN: \"\"" "The check builds and runs both versions, so it must not hold the publish role."
+assert_contains "$publish_job" "        if: steps.plan.outputs.publish == 'true'" "Only a new release needs an image."
+assert_contains "$release_job" "        run: infra/runtime/demo/ci-api-release.py" "deploy-api must start the release workflow."
 
-# Every workflow, not only ci.yml. The publication modes are the only
-# publish-api-image.sh modes a job may run: record-desired, read-desired and
-# restore-desired are what deploy-api ran, and publish-api-image.test.sh shows
-# that the five allowed modes never write the desired image SHA. Nothing may
-# reach the host or write a parameter by itself either.
 all_workflow_contents=""
 for workflow in "$(dirname -- "$WORKFLOW_FILE")"/*.yml "$(dirname -- "$WORKFLOW_FILE")"/*.yaml; do
     [[ -e "$workflow" ]] || continue
@@ -1145,30 +1128,29 @@ for workflow in "$(dirname -- "$WORKFLOW_FILE")"/*.yml "$(dirname -- "$WORKFLOW_
     workflow_contents="$(cat "$workflow")"
     all_workflow_contents+="$workflow_contents"$'\n'
     while IFS= read -r publish_mode; do
-        [[ -n "$publish_mode" ]] || continue
-        case "$publish_mode" in
-            release-scope | clear-pending | ensure-image | migration-guard | assert-rollback-image) ;;
-            *) fail "CI is build-only: $workflow_name must not run publish-api-image.sh $publish_mode." ;;
-        esac
+        [[ -z "$publish_mode" || "$publish_mode" == "ensure-image" ]] ||
+            fail "$workflow_name must not run publish-api-image.sh $publish_mode: it keeps no release state any more."
     done < <(grep -oE 'publish-api-image\.sh [a-z-]+' <<<"$workflow_contents" | sed 's/^publish-api-image\.sh //')
-    for forbidden in "deploy-runtime.sh" "put-parameter" "send-command" "EC2_INSTANCE_ID"; do
-        assert_absent "$workflow_contents" "$forbidden" "CI is build-only: $workflow_name must not reference"
+    for forbidden in "deploy-runtime.sh" "put-parameter" "send-command" "EC2_INSTANCE_ID" "aws ecs"; do
+        assert_absent "$workflow_contents" "$forbidden" "CI must not reach the service: $workflow_name must not reference"
     done
 done
 
-# The backend deploy role keeps its Phase 5F grants (PutParameter on the desired
-# image SHA, SendCommand to the On-Demand host) until a follow-up removes them.
-# Only a job in the demo-backend environment can assume it, so that environment
-# stays on the publish job alone, behind its approval.
-assert_count "$all_workflow_contents" "environment: demo-backend" 1 \
-    "Only build-and-push-api may use the demo-backend environment."
-assert_contains "$publish_job" "    environment: demo-backend" "build-and-push-api must stay behind the demo-backend approval."
+# One approval, on the one job that changes the service. Each job can assume its
+# own role only: images are stored without an approval, and cannot be released.
+assert_count "$all_workflow_contents" "environment: demo-backend" 1 "Only deploy-api may use the demo-backend environment."
+assert_contains "$release_job" "    environment: demo-backend" "deploy-api must stay behind the demo-backend approval."
+assert_contains "$release_job" "      group: demo-backend-release
+      cancel-in-progress: false" "A running release is never cancelled by a newer one."
+assert_contains "$publish_job" ":role/ec-portfolio-demo-github-api-publish" "publish-api must use the role that stores images."
+assert_absent "$publish_job" "github-backend-deploy" "publish-api must not hold the role that releases."
+assert_contains "$release_job" ":role/ec-portfolio-demo-github-backend-deploy" "deploy-api must use the role that releases."
+assert_absent "$release_job" "github-api-publish" "deploy-api must not hold the role that stores images."
 
-# Frontend reads the publication result, never the privileged step outputs
-# (SSM deployment state). ci-release-scope.test.sh checks the exact condition.
-for api_scope_reference in "needs.build-and-push-api.outputs" "api_changed" "api_converge" "runtime_pending"; do
-    assert_absent "$frontend_job" "$api_scope_reference" "deploy-frontends must not read the host release state."
-done
+# The logs of this public repository print the env and the inputs of every step.
+# Only a secret is masked there, so the account number never comes from a variable.
+assert_absent "$all_workflow_contents" "vars.AWS_" "The account number must come from secrets.AWS_ACCOUNT_ID, not from"
+assert_count "$all_workflow_contents" "AWS_ACCOUNT_ID: \${{ secrets.AWS_ACCOUNT_ID }}" 3 "Each job that signs in to AWS reads the account number from the secret."
 
 # The runtime install has to outlast its own delivery timeout.
 runtime_install_delivery_timeout="$(read_constant "$DEPLOY_SCRIPT" "RUNTIME_INSTALL_DELIVERY_TIMEOUT_SECONDS")"
