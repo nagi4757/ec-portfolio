@@ -397,7 +397,7 @@ done
 
 frontend_needs="$(read_job_needs deploy-frontends)"
 for required_need in backend frontend docker publish-api deploy-api release-scope; do
-    printf '%s\n' "$frontend_needs" | grep -qx -- "$required_need" ||
+    grep -qx -- "$required_need" <<<"$frontend_needs" ||
         fail "deploy-frontends must keep needing $required_need."
 done
 [[ "$(read_job_needs publish-api)" == $'backend\ndocker\nruntime-tests' ]] || fail "Nothing is published before the tests passed."
@@ -427,5 +427,27 @@ actual_frontend_condition="$(printf '%s\n' "$frontend_job" | sed -n '/^    if:/,
     fail "The frontends must wait for the API: nothing to release, or a release that is in service."
 assert_contains "$frontend_job" "run: infra/runtime/demo/deploy-frontends.sh deploy" "deploy-frontends must still deploy."
 assert_contains "$tests_job" "infra/runtime/demo/ci-release-scope.test.sh" "runtime-tests must run this suite on every pull request."
+
+# No test pipes into `grep -q` (#242). It ends at its first match, the writer
+# can then die of SIGPIPE, and pipefail reports the text as not found: a check
+# fails by chance, or a secret in the output goes unnoticed. Match in the shell,
+# or give grep a here-string.
+piped_quiet_greps() {
+    awk '!/^[[:space:]]*#/ && (open_pipe $0) ~ /(^|[^|])[|]&?[[:space:]]*grep( -[A-Za-z]+)* (-[A-Za-z]*q|--quiet)/ { print FILENAME ":" FNR }
+        { open_pipe = /(^|[^|])[|]&?[[:space:]]*\\?$/ ? "|" : "" }' "$1"
+}
+quiet_grep="grep -F -iq"
+for piped in "printf x | $quiet_grep x" "printf x |"$'\n'"    $quiet_grep x"; do
+    [[ -n "$(piped_quiet_greps <(printf '%s\n' "$piped"))" ]] || fail "The check must find: $piped"
+done
+for harmless in "$quiet_grep x file || $quiet_grep y file" "# printf x | $quiet_grep x" "printf x | grep -c x"; do
+    [[ -z "$(piped_quiet_greps <(printf '%s\n' "$harmless"))" ]] || fail "The check must accept: $harmless"
+done
+test_files="$(find "$SCRIPT_DIRECTORY/../.." -name '*.test.sh')"
+[[ "$test_files" == *"/cold-standby-policy.test.sh"* ]] || fail "The tests to check could not be listed."
+while IFS= read -r test_file; do
+    found="$(piped_quiet_greps "$test_file")"
+    [[ -z "$found" ]] || fail "A test must not pipe into grep -q: $found"
+done <<<"$test_files"
 
 printf '[ci-release-scope-test] PASS\n'

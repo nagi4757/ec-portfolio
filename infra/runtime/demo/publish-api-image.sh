@@ -228,13 +228,15 @@ verify_built_image() {
     [[ "$inspected" == "$EXPECTED_IMAGE_PORTS" ]] ||
         fail "Image must expose exactly 8080/tcp."
 
-    if docker image inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$image_reference" |
-        grep -Eq "$SECRET_CONFIGURATION_PATTERN"; then
+    inspected="$(docker image inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$image_reference")" ||
+        fail "Unable to read the image environment."
+    if grep -Eq "$SECRET_CONFIGURATION_PATTERN" <<<"$inspected"; then
         fail "Image environment must not carry runtime secret configuration."
     fi
 
-    if docker history --no-trunc --format '{{.CreatedBy}}' "$image_reference" |
-        grep -Eq "$SECRET_CONFIGURATION_PATTERN"; then
+    inspected="$(docker history --no-trunc --format '{{.CreatedBy}}' "$image_reference")" ||
+        fail "Unable to read the image build history."
+    if grep -Eq "$SECRET_CONFIGURATION_PATTERN" <<<"$inspected"; then
         fail "Image history must not carry runtime secret configuration."
     fi
 

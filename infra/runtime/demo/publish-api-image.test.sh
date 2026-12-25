@@ -204,7 +204,11 @@ case "${1-}" in
             *Config.User*) printf '%s\n' "${MOCK_IMAGE_USER:-$default_user}" ;;
             *Entrypoint*) printf '%s\n' "${MOCK_IMAGE_ENTRYPOINT:-$default_entrypoint}" ;;
             *ExposedPorts*) printf '%s\n' "${MOCK_IMAGE_PORTS:-$default_ports}" ;;
-            *Config.Env*) printf '%s\n' "${MOCK_IMAGE_ENV:-$default_env}" ;;
+            *Config.Env*)
+                printf '%s\n' "${MOCK_IMAGE_ENV:-$default_env}"
+                [[ -z "${MOCK_LONG_IMAGE-}" ]] || printf 'FILLER_%s=x\n' {1..20000}
+                exit "${MOCK_IMAGE_ENV_STATUS:-0}"
+                ;;
             *)
                 printf 'unexpected inspect format: %s\n' "${4-}" >&2
                 exit 64
@@ -213,6 +217,8 @@ case "${1-}" in
         ;;
     history)
         printf '%s\n' "${MOCK_IMAGE_HISTORY:-$default_history}"
+        [[ -z "${MOCK_LONG_IMAGE-}" ]] || printf 'RUN step %s\n' {1..20000}
+        exit "${MOCK_IMAGE_HISTORY_STATUS:-0}"
         ;;
     run)
         exit "${MOCK_IMAGE_RUN_STATUS:-0}"
@@ -384,6 +390,13 @@ verify_violation "A secret in the image environment" "environment must not carry
     MOCK_IMAGE_ENV="APP_AUTH_JWT_SECRET=leaked"
 verify_violation "A secret in the image history" "history must not carry runtime secret" \
     MOCK_IMAGE_HISTORY="RUN DB_PASSWORD=leaked ./build"
+# Long outputs, the secret first: a reader that stops at the match must not hide it.
+verify_violation "A secret at the start of a long image environment" "environment must not carry runtime secret" \
+    MOCK_IMAGE_ENV="APP_AUTH_JWT_SECRET=leaked" MOCK_LONG_IMAGE=true
+verify_violation "A secret at the start of a long image history" "history must not carry runtime secret" \
+    MOCK_IMAGE_HISTORY="RUN DB_PASSWORD=leaked ./build" MOCK_LONG_IMAGE=true
+verify_violation "An unreadable image environment" "Unable to read the image environment" MOCK_IMAGE_ENV_STATUS=1
+verify_violation "An unreadable image history" "Unable to read the image build history" MOCK_IMAGE_HISTORY_STATUS=1
 verify_violation "Unexpected image contents" "contents do not match" MOCK_IMAGE_RUN_STATUS=1
 
 # --- ensure-image: a concurrent push that loses the immutable race is reused -

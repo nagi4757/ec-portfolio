@@ -90,7 +90,7 @@ run_refresh() {
     run_output="$(env PATH="$work_directory/bin:$PATH" AWS_CALL_LOG="$work_directory/aws.log" \
         MOCK_ANSWER="$(answer)" "$@" bash "$TEST_COPY" 2>&1)" || run_status=$?
     for value in "$MOCK_ACCESS_KEY" "$MOCK_SECRET_KEY" "$MOCK_SESSION_TOKEN"; do
-        printf '%s\n%s' "$run_output" "$(cat "$work_directory/aws.log")" | grep -Fq -- "$value" &&
+        [[ "$run_output"$'\n'"$(cat "$work_directory/aws.log")" == *"$value"* ]] &&
             fail "A credential was printed or passed as an argument."
     done
     [[ -z "$(find "$work_directory/run" -name '.credentials.*' 2>/dev/null)" ]] ||

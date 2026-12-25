@@ -200,7 +200,7 @@ CRAFT
 traversal_archive="$work_directory/traversal.tar.gz"
 craft_archive_with_entry "$traversal_archive" "../escaped.txt" \
     "$fixture_parent/letsencrypt"
-tar -tzf "$traversal_archive" 2>/dev/null | grep -qE '(^|/)\.\.(/|$)' ||
+grep -qE '(^|/)\.\.(/|$)' <<<"$(tar -tzf "$traversal_archive" 2>/dev/null)" ||
     fail "The traversal fixture does not actually contain a parent traversal entry."
 if verify_archive_ok "$traversal_archive"; then
     fail "An archive containing a parent traversal entry must be rejected."
@@ -209,7 +209,7 @@ fi
 absolute_archive="$work_directory/absolute.tar.gz"
 craft_archive_with_entry "$absolute_archive" "/escaped.txt" \
     "$fixture_parent/letsencrypt"
-tar -tzf "$absolute_archive" 2>/dev/null | grep -qE '^/' ||
+grep -qE '^/' <<<"$(tar -tzf "$absolute_archive" 2>/dev/null)" ||
     fail "The absolute-path fixture does not actually contain an absolute entry."
 if verify_archive_ok "$absolute_archive"; then
     fail "An archive containing an absolute path entry must be rejected."
@@ -232,7 +232,7 @@ fi
 nested_traversal_archive="$work_directory/nested-traversal.tar.gz"
 craft_archive_with_entry "$nested_traversal_archive" "letsencrypt/../escaped.txt" \
     "$fixture_parent/letsencrypt"
-tar -tzf "$nested_traversal_archive" 2>/dev/null | grep -qE '(^|/)\.\.(/|$)' ||
+grep -qE '(^|/)\.\.(/|$)' <<<"$(tar -tzf "$nested_traversal_archive" 2>/dev/null)" ||
     fail "The nested traversal fixture does not contain a traversal entry."
 if verify_archive_ok "$nested_traversal_archive"; then
     fail "An archive with a traversal entry under letsencrypt/ must be rejected."
@@ -668,8 +668,8 @@ verify_staged_tree_safety_ok "$sweep_root" ||
 script_body="$(cat "$SYNC_SCRIPT")"
 assert_contains "$script_body" 'unpack_archive "$archive_file" "$staging_directory"' \
     "Extraction must target the staging directory."
-printf '%s' "$script_body" | grep -Fq 'unpack_archive "$archive_file" "$LETSENCRYPT_DIRECTORY"' &&
-    fail "Extraction must never target /etc/letsencrypt directly."
+assert_absent "$script_body" 'unpack_archive "$archive_file" "$LETSENCRYPT_DIRECTORY"' \
+    "Extraction must never target /etc/letsencrypt directly."
 assert_contains "$script_body" '[[ ! -e "$LETSENCRYPT_DIRECTORY" ]] ||' \
     "Install must refuse when /etc/letsencrypt already exists."
 
