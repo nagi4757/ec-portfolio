@@ -131,6 +131,10 @@ case "${1-} ${2-}" in
                 APP_PAYMENT_PAYJP_MODE "${MOCK_PAYJP_MODE-test}" APP_PAYMENT_PAYJP_DEMOTESTENABLED "${MOCK_PAYJP_DEMO-true}" \
                 APP_PAYMENT_PAYJP_PUBLICKEY "${MOCK_PAYJP_PUBLIC_KEY-}" APP_PAYMENT_PAYJP_NEWCHECKOUTSENABLED "${MOCK_PAYJP_NEW_CHECKOUTS-}"
         fi
+        # NAME=value pairs, separated by spaces.
+        for pair in ${MOCK_AUTH_SETTINGS-}; do
+            printf '%s\t%s\n' "${pair%%=*}" "${pair#*=}"
+        done
         ;;
     *)
         printf 'unexpected aws invocation: %s\n' "$*" >&2
@@ -220,6 +224,7 @@ printf '%s\n' "deploy-api $*" >>"$MOCK_CALL_LOG"
     printf 'CART_STORE=%s\n' "${CART_STORE-unset}"
     printf 'RECEIPT_STORAGE=%s\n' "${RECEIPT_STORAGE-unset}"
     printf 'RECEIPT_BUCKET=%s\n' "${RECEIPT_BUCKET-unset}"
+    printf 'APP_AUTH_SETTINGS=%s\n' "${APP_AUTH_SETTINGS-unset}"
 } >"$DEPLOY_ENV_LOG"
 exit "${MOCK_DEPLOY_STATUS:-0}"
 MOCK
@@ -801,6 +806,31 @@ assert_contains "$output" "The service has no cart or receipt settings" "A revis
 assert_contains "$(cat "$work_directory/deploy-env.log")" "CART_STORE=
 " "A revision without storage settings passes none."
 
+# --- Cognito and the legacy sign-in (cognito_settings.tf) ----------------------
+# Every value is a MOCK with the shape of a Demo user pool's settings.
+readonly COGNITO_VALUES="APP_AUTH_COGNITO_ISSUER=https://cognito-idp.ap-northeast-1.amazonaws.com/ap-northeast-1_MOCK0000 \
+APP_AUTH_COGNITO_MANAGED_LOGIN_URL=https://ec-portfolio-demo.auth.ap-northeast-1.amazoncognito.com \
+APP_AUTH_COGNITO_STORE_CLIENT_ID=mockstoreclient0000000000a APP_AUTH_COGNITO_ADMIN_CLIENT_ID=mockadminclient0000000000a"
+readonly COGNITO_ON="APP_AUTH_COGNITO_ENABLED=true $COGNITO_VALUES"
+output="$(run_wrapper 2>&1)" || fail "A revision without Cognito settings must deploy."
+assert_contains "$output" "The service has no Cognito settings" "A revision without Cognito settings must be reported."
+# The last line of the log: $(cat) takes its line break away.
+assert_contains "$(cat "$work_directory/deploy-env.log")"$'\n' "APP_AUTH_SETTINGS=
+" "A revision without Cognito settings passes none."
+for settings in "APP_AUTH_COGNITO_ENABLED=false $COGNITO_VALUES" "$COGNITO_ON" "$COGNITO_ON APP_AUTH_LEGACY_ADMIN_ENABLED=false"; do
+    output="$(run_wrapper MOCK_AUTH_SETTINGS="$settings" 2>&1)" || fail "Cognito settings must deploy: $output"
+    assert_contains "$output" "Cognito sign-in for the API: $(cut -d' ' -f1 <<<"$settings" | cut -d= -f2)." "The Cognito switch must be reported."
+    assert_contains "$(cat "$work_directory/deploy-env.log")" "APP_AUTH_SETTINGS=$settings" "Every auth setting of the revision must reach the deployment."
+done
+# What deploy-api.sh does not know stops the run at the digest, before the container is looked at.
+for settings in "$COGNITO_ON APP_AUTH_NEW_SETTING=x" "APP_AUTH_COGNITO_ENABLED=true" "APP_AUTH_LEGACY_ADMIN_ENABLED=false"; do
+    output="$(run_wrapper MOCK_AUTH_SETTINGS="$settings" 2>&1)" && fail "These auth settings must stop the run: $settings"
+    assert_contains "$output" "Unable to compute the digest of the runtime settings." "Refused auth settings must name the step."
+    calls="$(cat "$work_directory/calls.log")"
+    assert_absent "$calls" "docker " "Refused auth settings must not touch the container."
+    assert_absent "$calls" "put-parameter" "Refused auth settings must not record a release."
+done
+
 # --- the settings digest at the same image (#196) ---------------------------
 # The standby redeploys when its settings differ, not only when its image does.
 # The container's label is MOCK_CONTAINER_CONFIG_DIGEST; run_wrapper labels it
@@ -892,9 +922,9 @@ assert_contains "$output" "with other settings; redeploying" "Turning PAY.JP off
 assert_contains "$(cat "$work_directory/deploy-env.log")" "PAYMENT_PROVIDER=
 " "PAY.JP off must reach the deployment."
 
-# Each storage switch is a settings change as well, and an unchanged one is none.
-for change in "CART_STORE=dynamodb" "RECEIPT_STORAGE=s3"; do
-    changed_digest="$(config_digest_of "$change")"
+# Each storage switch and the Cognito stage are settings changes as well, and an unchanged one is none.
+for change in "CART_STORE=dynamodb" "RECEIPT_STORAGE=s3" "AUTH_SETTINGS=$COGNITO_ON"; do
+    changed_digest="$(config_digest_of "${change/#AUTH_SETTINGS=/APP_AUTH_SETTINGS=}")"
     [[ "$changed_digest" != "$DEFAULT_CONFIG_DIGEST" ]] || fail "$change must change the digest."
     output="$(run_converged "MOCK_$change" 2>&1)" || fail "$change must redeploy."
     assert_contains "$output" "with other settings; redeploying" "$change must be a settings change."

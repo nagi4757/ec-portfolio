@@ -239,6 +239,7 @@ jobs:
           set -euo pipefail
           infra/runtime/demo/deploy-api.test.sh
           infra/runtime/demo/deploy-api-payjp.test.sh
+          infra/runtime/demo/deploy-api-auth.test.sh
           infra/runtime/demo/deploy-api-from-ssm.test.sh
           infra/runtime/demo/install-api-convergence.test.sh
           infra/runtime/demo/refresh-api-credentials.test.sh
