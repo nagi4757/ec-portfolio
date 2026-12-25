@@ -90,6 +90,7 @@
     "aws_autoscaling_schedule.ecs_spot_measurement_backstop[0]"
   ],
   "DRIFT_ALLOWLIST": {
+    "aws_cloudfront_distribution.api": ["etag"],
     "aws_autoscaling_group.ecs_spot_measurement[0]": ["enabled_metrics", "suspended_processes", "termination_policies"],
     "aws_autoscaling_schedule.ecs_spot_measurement_backstop[0]": ["start_time"],
     "aws_autoscaling_schedule.ecs_spot_backstop": ["start_time"],

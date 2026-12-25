@@ -3584,6 +3584,12 @@ Without the option, every mode judges exactly as before, and its output is uncha
 
 Tests (`scripts/cold-standby-plan-test.py`, 265 tests, 255 on main): in each of the 15 modes other than `spot-mixed`, a plan refreshed in a posture with no drift is judged as before, and the same plan with the drift of an apply in the other posture is judged exactly the same with the matching posture, refused without one (`PG4 unexpected drift` where the plan otherwise passes) and refused with the other one; the Cognito daytime plan after an apply at rest (the case of #161); each refused value, field, shape and binding; the command line. Mutants: each of the 6 `POSTURE` checks, and 12 for the direction, the values, the field, the binding, the order in the gate, the output and the command line: 18/18 killed.
 
+## Plan gate: the distribution's ETag
+
+CloudFront gives a distribution a new ETag also when a policy it uses changes. The PAY.JP steps `off → parameters` and back update the origin request policy, so the next plan finds `etag` of `aws_cloudfront_distribution.api` moved and nothing else, first seen in the convergence plan of 2026-12-25 18:04 JST. Every mode and `payjp-plan-gate.py` accept that one field (`DRIFT_ALLOWLIST`), bound to the refreshed state and to a no-op planned change; any other field of the distribution is refused. The next apply stores the new value.
+
+Tests: `DistributionEtagTests` in `scripts/cold-standby-plan-test.py`, and the drift tables of `scripts/payjp-plan-gate.test.py`.
+
 ## Plan gate: the database's patch version (#213)
 
 RDS raises the database's patch version by itself (`auto_minor_version_upgrade = true`), or an operator does ahead of it. `engine_version = "10.11"` then stays as it is in the state and AWS provider 6.62 refreshes only the computed `engine_version_actual`, which no mode accepted: every later plan would have been refused with `PG4 unexpected drift fields`, also one that has nothing to do with the database ([#213](https://github.com/nagi4757/ec-portfolio/issues/213)).
@@ -3821,7 +3827,8 @@ value serves.
   the functions of `scripts/cold-standby-plan-gate.py` itself: the next
   occurrence in the `start_time` of the Spot and the measurement backstop, the
   origin address's association, the standby's state and public address, the
-  database's `status` and `latest_restorable_time`, and the desired image
+  database's `status` and `latest_restorable_time`, the distribution's `etag`,
+  and the desired image
   parameter written again with the same SHA. The database's engine version is
   refused here (#213), and so is every other address of that allow-list.
   `day-open` writes the desired image parameter again, so most plans
