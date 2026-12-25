@@ -33,7 +33,8 @@ RELEASE_FILE = "api_release.tf"
 RELEASE_RESOURCES = {RELEASE_FILE: ("aws_iam_role.runtime_api_release", "aws_iam_role_policy.runtime_api_release", "aws_sfn_state_machine.api_release",
                                     "aws_iam_role.github_api_publish", "aws_iam_role_policy.github_api_publish", "aws_iam_role_policy.github_backend_release")}
 BASE_LOCALS = {"locals.tf": {"name_prefix", "aws_region", "ecs_spot_name"},
-               "ecs_application.tf": {"ecs_api_family", "ecs_api_template_family", "ecs_api_template_image_tag"}}
+               "ecs_application.tf": {"ecs_api_family", "ecs_api_template_family", "ecs_api_template_image_tag"},
+               "api_storage.tf": {"api_task_role_name", "api_task_role_arn"}}
 REF = re.compile(r'(?:data\.[A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_][A-Za-z0-9_]*|aws_[A-Za-z0-9_]+\.[A-Za-z_][A-Za-z0-9_]*|local\.[A-Za-z_][A-Za-z0-9_]*|each\.(?:value|key)|path\.module)(?:\[(?:"[^"\n]+"|[0-9]+)\]|\.[A-Za-z_][A-Za-z0-9_]*)*')
 
 
@@ -303,7 +304,7 @@ def render(context, locals_list, resources, terraform=TF_DEFAULT):
     if set(base) != set().union(*BASE_LOCALS.values()):
         raise ValueError("missing actual base locals")
     context = complete_context(context)
-    fragments = ["locals {\n context = jsondecode(" + json.dumps(json.dumps(context)) + ")\n" + "\n".join(k + " = " + v for k, v in base.items()) + "\n}"]
+    fragments = ["locals {\n context = jsondecode(" + json.dumps(json.dumps(context)) + ")\n" + "\n".join(k + " = " + replace_external(v) for k, v in base.items()) + "\n}"]
     for values in locals_list:
         fragments.append("locals {\n" + "\n".join(k + " = " + replace_external(v) for k, v in values.items()) + "\n}")
     outputs, expressions = [], {}

@@ -107,8 +107,8 @@ resource "aws_iam_role_policy" "runtime_api_release" {
         }
       },
       {
-        Sid    = "PassTaskExecutionRole", Effect = "Allow"
-        Action = ["iam:PassRole"], Resource = aws_iam_role.ecs_task_execution.arn
+        Sid    = "PassTaskRoles", Effect = "Allow"
+        Action = ["iam:PassRole"], Resource = [aws_iam_role.ecs_task_execution.arn, local.api_task_role_arn]
         Condition = {
           StringEquals = { "iam:PassedToService" = "ecs-tasks.amazonaws.com" }
         }

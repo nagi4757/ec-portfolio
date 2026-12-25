@@ -45,9 +45,13 @@ All must hold before step 1 of section 5. Any one missing is a stop.
   open them.
 - #193 is resolved: a drain can finish even with flows left at
   `requires_payment_method` and attempts never sent.
-- #196 is fixed: the On-Demand standby replaces its API container when the
-  runtime settings differ, not only when the image does, so a failover serves
-  the current stage and drain setting.
+- The API release workflow owns the image and the revision of the service
+  (`api_release.tf`, adopted and used once). An apply of this document changes the
+  task template only; a **settings release** brings it to the service.
+- #196 and #217 are fixed: the On-Demand standby takes the payment settings from
+  the revision the API service runs, replaces its API container when they differ,
+  and stops when it cannot read them, instead of taking that for the mock. The
+  fixed scripts are installed in step 4 of section 5, never later than step 6.
 - #195 is fixed: the store's PAY.JP switch reaches a Demo build through a
   reviewed change that starts the store release, and the API refuses a
   checkout whose payment method does not match the provider before it
@@ -71,8 +75,8 @@ All must hold before step 1 of section 5. Any one missing is a stop.
 | API code | A Demo test-mode switch (below) | Mock stays the default; live mode and `prod` refused |
 | Store build | Two `VITE_*` values for PAY.JP test mode | The build guard against secret and live keys |
 | SSM | 2 SecureString parameters | Existing parameters |
-| ECS task definition (Spot) | 2 `secrets`, a few `environment` values | Container names, users, host networking |
-| On-Demand standby (host deploy path) | Host role: 2 ARNs; runtime parameters for the non-secret values; the two deploy scripts pass the new variables | The desired / last-known-good image parameters and their owners |
+| ECS task template | 2 `secrets`, a few `environment` values; the service gets them with a settings release | Container names, users, host networking, the image |
+| On-Demand standby (host deploy path) | Host role: 2 ARNs; the two deploy scripts take the other values from the revision the service runs | The desired / last-known-good image parameters and their owners |
 | Execution role | 2 parameter ARNs added to the existing read policy | No `ssm:*`, no `kms:Decrypt` (`alias/aws/ssm`) |
 | CloudFront (API) | 1 header added to the origin request policy | Behaviors, cache policy, origin-verify header, geo restriction |
 | Origin (nginx) | None | `X-Origin-Verify` check, proxy settings |
@@ -139,9 +143,13 @@ All must hold before step 1 of section 5. Any one missing is a stop.
   `sensitive = true` and `ephemeral = true`, as `auth_jwt_secret` is. A
   write-only argument is never stored in the state, and an ephemeral variable
   is never written to a plan file; the plan shows the argument as write-only.
-- A new value is delivered by raising `value_wo_version`; the value itself is
-  supplied at apply time only, from a local file outside the repository, never
-  on the command line, in a log, or in a workflow.
+- A new value is delivered by raising `value_wo_version` by 1, in a plan that
+  changes nothing else; the value itself is supplied at apply time only, from a
+  local file outside the repository, never on the command line, in a log, or in
+  a workflow. A running API keeps the value it started with, and the On-Demand
+  standby keeps it across a stop and start. The steps, and what to restart at
+  stage `parameters` and at stage `on`, are in "A new secret key or webhook
+  token" of `infra/terraform/demo/README.md`.
 - Before the apply, check the reviewed plan for the two resources: `value_wo`
   only, no `value`, and no `insecure_value`. After it, check that the state
   holds no value for either (the check reports a count, never the value).
@@ -158,23 +166,33 @@ All must hold before step 1 of section 5. Any one missing is a stop.
   key, as the existing ones do.
 - The task role gets nothing: the application never calls SSM; ECS injects the
   values at container start.
+- The measurement task (`ecs_measurement.tf`) derives its containers from the
+  production ones, but never gets these settings and secrets: it stays on the
+  mock provider, its execution role reads neither secret, and no step changes
+  it.
 - The On-Demand standby host does not run the ECS task. It runs the API
   through the host deploy path: `deploy-api-from-ssm.sh` reads the desired
-  image SHA (`/ec-portfolio/demo/deploy/desired-image-sha`) and the runtime
-  parameters (`/ec-portfolio/demo/runtime/*`, `runtime_parameters.tf`), and
+  image SHA (`/ec-portfolio/demo/deploy/desired-image-sha`), the runtime
+  parameters (`runtime_parameters.tf`) and the settings of the revision the API
+  service runs (`ecs:DescribeServices`, `ecs:DescribeTaskDefinition`), and
   `deploy-api.sh` reads the application secrets with the host role
   (`ReadDemoApplicationSecrets`) and writes them to the container's env file
   (`write_runtime_environment`, a fixed list of variables). This path is live:
   it serves the origin after every failover. So the host role needs the same
-  two ARNs, the non-secret settings need runtime parameters, and both scripts
-  need to pass the new variables. `aws_ecs_task_definition.api` alone does not
-  reach the standby.
+  two ARNs, from the same stage as the execution role.
+- The other settings have one source, the revision in service. They are never a
+  parameter of their own: a parameter changes with the apply, the service only
+  with the release after it, and a failover in between would move the customers
+  to another payment provider (section 5, "Between an apply and its release").
 - The Access stack's apply role allows `ssm:PutParameter` on named parameters
   only. Creating the two parameters needs those ARNs in the Access policy
   first, as its own change and apply.
-- The webhook token comes from the PAY.JP dashboard (test mode) and is entered
-  only as the ephemeral Terraform variable above. It is never printed,
-  committed or pasted into a report.
+- The webhook token is one per PAY.JP account, shown in the account settings of
+  the dashboard; it does not depend on a webhook URL. It is stored in that
+  local file before step 3 of section 5 and entered only as the ephemeral
+  Terraform variable above. It is never printed, committed or pasted into a
+  report. PAY.JP does not say whether test and live mode share it, so it is
+  kept like a key.
 
 ### The store's public key
 
@@ -245,34 +263,80 @@ Each numbered step is approved and checked on its own.
 
 1. Merge the PRs (preconditions), and the code changes of section 1, with the
    switches off. The Demo behaves exactly as today.
-2. Access: allow the five parameter names, each by its exact ARN: the two
-   SecureStrings of step 3 (`payjp/secret-key`, `payjp/webhook-token`) and the
-   standby's three runtime parameters of step 5 (`runtime/payment-provider`,
-   `runtime/payjp-public-key`, `runtime/payjp-new-checkouts-enabled`).
+2. Access: allow the two SecureStrings (`payjp/secret-key`,
+   `payjp/webhook-token`), each by its exact ARN.
    - Apply role: `ssm:PutParameter`, `ssm:GetParameter`,
-     `ssm:AddTagsToResource` and `ssm:ListTagsForResource` on all five.
-     `ssm:DeleteParameter` only on `runtime/payjp-public-key` and
-     `runtime/payjp-new-checkouts-enabled` (section 9, going back a stage).
+     `ssm:AddTagsToResource` and `ssm:ListTagsForResource`. No
+     `ssm:DeleteParameter`.
    - Plan role: `ssm:ListTagsForResource`, which every refresh makes once a
      parameter exists. Its other reads of these names are granted already.
 
    Review, apply, convergence `No changes`.
-3. Demo, plan A: the two parameters, the execution role ARNs, and the origin
-   request policy header. Expected: 2 to add, 2 to change (the role policy and
-   the origin request policy), 0 to destroy. Stop on anything else.
-4. PAY.JP dashboard (test mode): set the webhook URL
-   `https://<API custom domain>/api/webhooks/payjp` and copy its token into the
-   parameter (step 3's variable).
-5. Demo, plan B: the task definition's `secrets` and `environment` with the
-   switch on, the host role's two ARNs and the standby's runtime parameters.
-   Expected: a new task definition revision and the service update the
-   existing deploy flow already performs, 1 in-place host role policy, and the
-   runtime parameter adds. Stop on anything else. Before this plan is applied,
-   the reviewed deploy scripts are installed on the standby (section 9), so a
-   failover after the apply serves the same setting.
-6. Store build with the two public `VITE_*` values, through the existing
-   frontend workflow and its `demo-frontend` approval.
-7. Real-webhook E2E (section 8).
+3. Demo, plan A (`off` -> `parameters`): the two secrets, their ARNs in the
+   policies of the execution role and of the host role, and the origin request
+   policy header. Both values must be in the local file first, the webhook token
+   included (section 2). Expected: 2 to add, 3 to change (two role policies and
+   the origin request policy), 0 to destroy. Stop on anything else. The template
+   does not change, so there is nothing to release.
+4. Standby scripts: install the reviewed `deploy-api-from-ssm.sh` and
+   `deploy-api.sh` on the On-Demand standby (section 9). They need the host
+   role's two ECS reads, which come with the plan of `api_storage.tf`: installed
+   before it, they stop every convergence of the standby, and it can take no
+   failover. They have to be there before step 6: the scripts they replace know
+   nothing of PAY.JP and would serve the mock after a failover. Then check one
+   convergence: it logs the revision it took the settings from and `The Demo uses
+   the mock payment provider.`, and succeeds.
+5. PAY.JP dashboard: set the webhook URL
+   `https://<API custom domain>/api/webhooks/payjp`, for test mode. The token
+   is stored already and does not change here. The API still runs the mock, so
+   a test event sent from the dashboard is answered with 404; a 403 is a stop
+   (geo restriction, section 3).
+6. PAY.JP on, in two approvals on the same weekday, 08:05 to 21:30:
+   1. Demo, plan B (`parameters` -> `on`): the template's `secrets` and
+      `environment`. Expected: 1 to add, 0 to change, 1 to destroy (the template
+      is replaced). Stop on anything else, a change of the service included.
+      Nothing a customer sees changes yet.
+   2. A settings release: the approval of `demo-backend` for the same image. The
+      workflow registers a revision from the template, puts it on the service and
+      checks it. The API is away for one to two minutes. `RELEASED` is the only
+      result to go on with; after `ROLLED_BACK` the Demo is on the mock again, on
+      both hosts.
+
+   The settings go live with this release, not with the store's change: a change
+   of the store releases no API (step 7), and `api-release` refuses new code
+   while settings wait.
+7. Store build with the two public `VITE_*` values, through the existing
+   frontend workflow and its `demo-frontend` approval. Only after `RELEASED`: a
+   store on PAY.JP before the API is refused at every checkout (#195). The change
+   touches nothing the API image is built from, so there is no API release and no
+   interruption.
+8. Real-webhook E2E (section 8).
+
+### Between an apply and its release
+
+The template can be ahead of the service: after an apply that is not released yet,
+and after a release that was taken back. Both hosts keep the payment provider the
+service has, because the standby reads the revision in service and never the
+template:
+
+| Moment | Spot | On-Demand standby after a failover |
+| --- | --- | --- |
+| Applied, not released | the revision before | the same revision |
+| The release runs | the new revision, being checked | cannot start: both workflows hold the same lock. A release that loses its Spot host sets the revision before on the service, then gives the lock up |
+| `RELEASED` | the new revision | the new revision |
+| `ROLLED_BACK` | the revision before | the same revision |
+| The service or its revision cannot be read | - | the convergence stops; no host serves another provider |
+
+- **New code cannot take unreleased settings along.** One release changes the
+  image or the settings, never both. While the template is ahead, a release of
+  another image, a rollback to an earlier one included, ends `SETTINGS_PENDING`
+  and changes nothing. The settings release comes first, then the same job again.
+- **After `ROLLED_BACK` new code waits too**, until the same settings are released
+  after all or the opposite plan puts the template back.
+- While the standby serves, a release answers `NOT_NOW` and changes nothing. The
+  setting waits for the next morning on Spot.
+- The step after an unreleased one is refused: `payjp-plan-gate.py` reads the
+  revision in service and wants it equal to the template before or after its step.
 
 ## 6. Falling back to the mock
 
@@ -286,9 +350,10 @@ happen. But orders already open on PAY.JP freeze: a customer who paid during
 So the fallback is in two steps (#170):
 
 1. **Drain.** Set `APP_PAYMENT_PAYJP_NEWCHECKOUTSENABLED=false` in the task
-   definition's `environment` and in the standby's runtime parameter (a
-   reviewed plan: a new revision and the parameter, nothing else). The
-   standby takes the setting only with a new API container (step 2, #196).
+   template (a reviewed plan: 1 / 0 / 1), then a settings release. New checkouts
+   stop with the release, not with the apply. The standby takes the setting at its
+   next convergence, from the revision the service runs: it compares the settings
+   digest of its API container and replaces the container when it differs (#196).
    - A checkout with a new key gets 503 `NEW_PAYMENTS_SUSPENDED` before
      anything is reserved; the store says payments are paused. A checkout whose
      key is stored continues its own order.
@@ -311,20 +376,18 @@ So the fallback is in two steps (#170):
      `describe-tasks`.
    - **On every host that can serve.** Two paths deliver the setting:
      - Spot hosts run the ECS task. A Spot instance started later gets the
-       service's current revision, so it is drained too. The revision and its
-       image are set only by Terraform (`aws_ecs_task_definition.api`,
-       `ecs_api_image_sha`), so a rollback through the same configuration
-       keeps the setting. Nothing may register or pin an older revision while
-       draining.
+       service's current revision, so it is drained too. Only `api-release` sets
+       the revision, from the template, so a later release keeps the setting. Its
+       own rollback goes one revision back: a release that starts from the drained
+       revision returns to it.
      - The On-Demand standby runs the host deploy path, not the task. Its API
-       container keeps the environment it was created with: a restart, or a
-       boot with the same image, does not read the runtime parameters again,
-       because `deploy-api-from-ssm.sh` compares the image only (#196, to be
-       fixed before activation). The standby counts as drained when its API
-       container was created after the runtime parameter was changed
-       (container creation time against the parameter's `LastModifiedDate`).
-       A stopped standby whose container is older serves the old setting
-       whenever it starts.
+       container carries the digest of the settings it was created with
+       (label `ec-portfolio.config-digest`, #196). `deploy-api-from-ssm.sh`
+       reads the revision in service at every convergence, boot included, and
+       replaces a container whose digest differs, so a stopped standby takes
+       the drained setting when it starts, before od-readiness accepts it.
+       A release needs the standby not to be serving, so after `RELEASED` it
+       counts as drained: its next convergence comes before its next customer.
    - **Then the counts.** The latest drain line of every serving task is
      `PAY.JP drain: no open payment or refund attempt is left`, logged at least
      one reconcile interval (60 s) after the last task of an older revision
@@ -341,9 +404,11 @@ So the fallback is in two steps (#170):
      It cancels the flow at PAY.JP and records what the flow then says: 200
      `CANCELLED` with the stock returned, or `PAID` if the customer paid first
      (kept as paid; refund it as usual if needed). Nothing is decided by hand.
-3. **Switch.** Only then set the provider back to `mock` and remove the PAY.JP
-   settings in a reviewed plan. Remove the dashboard webhook URL first, so
-   PAY.JP stops delivering to a path that will answer 404.
+3. **Switch.** Only then take the PAY.JP settings out of the template in a
+   reviewed plan (`on` -> `parameters`, 1 / 0 / 1), and release it: both hosts are
+   on the mock from that release on. The secrets and their grants stay, because
+   the service runs PAY.JP until then. Remove the dashboard webhook URL right
+   before the release, so PAY.JP stops delivering to a path that will answer 404.
 
 **Refunds after the switch.** Under the mock, a paid PAY.JP order can no
 longer be refunded. The drain counts do not include these orders: they are
@@ -359,8 +424,8 @@ without returning any money (`RefundRouting`; integration test
 gateway`).
 
 So a later refund of such an order needs PAY.JP switched back on, as a
-reviewed plan: provider `payjp` with its settings, new checkouts kept off
-(`APP_PAYMENT_PAYJP_NEWCHECKOUTSENABLED=false`), the jobs on. Refund through the
+reviewed plan and a settings release: provider `payjp` with its settings, new
+checkouts kept off (`APP_PAYMENT_PAYJP_NEWCHECKOUTSENABLED=false`), the jobs on. Refund through the
 admin page, then drain and switch again as above. Before the switch, settle
 the refunds already asked for. The list of paid PAY.JP orders that are still
 refundable comes from a read-only query:
@@ -373,10 +438,13 @@ If the mock starts while PAY.JP attempts are still open, the API logs
 `... PAY.JP payment and ... refund attempts are open while the provider is the
 mock` (ERROR) and changes nothing; switch back to `payjp` and drain again.
 
-**Undoing a drain:** set the switch back to `true` (a new revision). No data
-changes in either direction.
+**Undoing a drain:** set the switch back to `true` (the same plan the other way,
+and its release). No data changes in either direction.
 
-In an emergency (PAY.JP unreachable), step 1 alone stops new payments. Never
+In an emergency (PAY.JP unreachable), step 1 alone stops new payments, once its
+release is `RELEASED`. While the standby serves, no release runs and the store is not
+deployed either: the drain waits until the Spot serves again, and until then only
+stopping the Demo stops new payments. Never
 skip to step 3 while attempts are open. Elapsed time never fails a payment or
 returns stock; frozen orders are resolved by switching back and reconciling.
 
@@ -464,7 +532,8 @@ section 6. Remove the dashboard webhook URL when the trial ends.
 The code for this is #179 (`payjp.tf`). Its default is `off`, so merging it
 changes nothing on AWS. `payjp_demo_stage` moves
 `off` -> `parameters` -> `on`,
-and each step is its own approved saved plan and apply
+and each step is its own approved saved plan and apply, with a settings release
+after every one that changes the template
 (`infra/terraform/demo/README.md`, "PAY.JP test mode"). Until a step is
 applied, the Demo runs stage `off` with the mock provider.
 
@@ -473,38 +542,34 @@ Demo root (`infra/terraform/demo`):
 | File | Change | From stage |
 | --- | --- | --- |
 | `payjp.tf` | `aws_ssm_parameter.payjp_secret_key`, `aws_ssm_parameter.payjp_webhook_token` (SecureString, `alias/aws/ssm`, values write-only) | `parameters` |
-| `payjp.tf` | `aws_ssm_parameter.runtime_payment_provider`, `runtime_payjp_public_key`, `runtime_payjp_new_checkouts_enabled`: the standby's settings | `on` |
 | `variables.tf` | `payjp_demo_stage` (default `off`), `payjp_public_key`, `payjp_new_checkouts_enabled`, the two secrets (`sensitive`, `ephemeral`, used only by `value_wo`) and their versions | none in the plan |
 | `ecs_application.tf` | `ecs_task_execution_runtime_secrets`: the 2 secret ARNs | `parameters` |
 | `cloudfront.tf` | `aws_cloudfront_origin_request_policy.api`: `X-Payjp-Webhook-Token` | `parameters` |
-| `ecs_application.tf` | `ecs_api_environment` +5 (provider, mode, the Demo switch, public key, new-checkout switch) and `ecs_api_secrets` +2: a new task definition revision and the service update | `on` |
-| `iam.tf` | host role: `ec2_runtime_deployment` the 2 secret ARNs, `ec2_deployment_state` the 3 runtime parameter ARNs | `on` |
+| `iam.tf` | host role, `ec2_runtime_deployment`: the 2 secret ARNs | `parameters` |
+| `ecs_application.tf` | `ecs_api_environment` +5 (provider, mode, the Demo switch, public key, new-checkout switch) and `ecs_api_secrets` +2: a new revision of the template | `on` |
+| `ecs_application.tf` | the template waits for the grants of both roles (`depends_on`) | none in the plan |
 
 Every saved plan of a step must pass `scripts/payjp-plan-gate.py`, which
 judges the step from the prior state and `payjp_demo_stage` and refuses
 `off` -> `on` and `on` -> `off` in one plan:
 
-| Step | add / change / destroy |
-| --- | --- |
-| `off` -> `parameters` | 2 / 2 / 0 |
-| `parameters` -> `on` | 4 / 3 / 1 |
-| drain (`payjp_new_checkouts_enabled=false`) and back | 1 / 2 / 1 |
-| `on` -> `parameters` | 1 / 3 / 4 |
-| `parameters` -> `off` | 0 / 2 / 2 |
+| Step | add / change / destroy | Settings release after it |
+| --- | --- | --- |
+| `off` -> `parameters` | 2 / 3 / 0 | no |
+| `parameters` -> `on` | 1 / 0 / 1 | yes |
+| drain (`payjp_new_checkouts_enabled=false`) and back | 1 / 0 / 1 | yes |
+| a new secret key or webhook token at `parameters` or `on` (both: 0 / 2 / 0) | 0 / 1 / 0 | no: a release of an unchanged template restarts nothing |
+| `on` -> `parameters` | 1 / 0 / 1 | yes |
+| `parameters` -> `off` | 0 / 3 / 2 | no |
 
-Going back a stage deletes parameters, and the Apply role may delete only the
-standby's public key and new-checkout switch (#216):
-
-- `on` -> `parameters` ends the fallback to the mock and is within that grant
-  once the provider parameter stays at stage `parameters` as an explicit
-  `mock` (#217). Until then this step also deletes `runtime/payment-provider`
-  and would stop with AccessDenied, so #217 comes before stage `on`.
-- `parameters` -> `off` deletes the two secrets, which the Apply role may not
-  do. It is an administrator's separate operation, approved on its own.
+The Apply role may delete no PAY.JP parameter (#216). Only `parameters` -> `off`
+deletes any, the two secrets. It is an administrator's separate operation,
+approved on its own, and possible only once the service runs a revision without
+PAY.JP; the plan gate checks that.
 
 Outside the Demo root:
 
-- Access (#216): the Apply role's grants for the five parameter names go into
+- Access (#216): the Apply role's grants for the two parameter names go into
   a new version of its existing customer managed policy
   `ECPortfolioTerraformApplyPhase5F2a`, written by an administrator. The Apply
   inline policy has no room left, and a new policy would take the last of the
@@ -512,14 +577,16 @@ Outside the Demo root:
   the same names, in the Access root. Not part of #179.
 - Workflows: the store build step sets `VITE_PAYJP_DEMO_TEST_ENABLED` and
   `VITE_PAYJP_PUBLIC_KEY` as literals in `ci.yml` (`'false'` and `''`), changed
-  in a reviewed PR only after stage `on`. A change of `ci.yml` starts the store
-  release, and the backend release as well (a Publish wait with no API change)
-  (#195).
-- Runtime scripts: `deploy-api-from-ssm.sh` reads and validates the three
-  runtime parameters; `deploy-api.sh` reads the two secrets with the host role
-  and adds the variables to the env file. No CI job delivers these scripts to
-  the standby; installing them on the host is its own reviewed operation,
-  before stage `on` is applied.
+  in a reviewed PR only after stage `on` is released. A change of `ci.yml` starts the store
+  release (#195), and no API release: nothing in the image changes.
+- Runtime scripts: `deploy-api-from-ssm.sh` reads and validates the settings of
+  the revision in service; `deploy-api.sh` reads the two secrets with the host role
+  and adds the variables to the env file. A service or revision that cannot be
+  read, a provider that is neither `mock` nor `payjp`, or PAY.JP outside the test
+  mode stops the run: the API container and the last known good image stay as they
+  are, and od-readiness refuses the standby (#217). No CI job delivers these
+  scripts to the standby; installing them on the host is its own reviewed
+  operation, before stage `on` (section 5, step 4).
 
 ## 10. Cost
 
@@ -544,9 +611,10 @@ most 20 per 10 seconds, and only while the API runs (weekday daytime).
   may refuse deliveries. Recovery then relies on reconciliation alone, which
   works but is slower (first check 2 to 3 minutes after the payment starts,
   then 3, 6, 12 ... minutes apart).
-- The webhook token is a static shared secret with no signature or documented
-  rotation. If it leaks, a forged delivery can only prompt a lookup, because
-  every event is confirmed with `GET /v2/events/{id}`; it costs lookup budget.
+- The webhook token is a static shared secret with no signature, and PAY.JP
+  documents no way to reissue it. If it leaks, a forged delivery can only
+  prompt a lookup, because every event is confirmed with
+  `GET /v2/events/{id}`; it costs lookup budget.
 - During the nightly and weekend stop, PAY.JP's three retries (about 9 minutes)
   are lost. Reconciliation finds those payments after the next start.
 - A Valkey outage refuses every limited call (customers see "check later").
@@ -558,5 +626,7 @@ most 20 per 10 seconds, and only while the API runs (weekday daytime).
   regardless. Decided on 2026-12-13: no ElastiCache or other shared store for
   the budget; this risk is accepted, and PAY.JP's own 429 stays the outer
   limit.
+- While the On-Demand standby serves, no setting can change: `api-release`
+  answers `NOT_NOW`. A drain waits until the Spot serves again (section 6).
 - After a drain and the switch to the mock, paid PAY.JP orders can be
   refunded only after PAY.JP is switched back on (section 6).

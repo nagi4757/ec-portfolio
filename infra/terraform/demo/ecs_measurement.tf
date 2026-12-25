@@ -9,8 +9,9 @@
 # database, parameters, image, runtime bundle and origin TLS archive).
 #
 # Nothing in a production file changes. The task definition is derived from the
-# production one's container definitions, read from that resource, so the
-# measurement runs exactly the production API and Valkey.
+# container list the production one encodes, so the measurement runs the
+# production image, settings and Valkey, always with the mock payment provider,
+# with the carts in Valkey and without receipts.
 #
 # The names are fixed by the Access IaC (Phase 6C-5c measurement stack
 # permissions in infra/terraform/access/README.md). A different name fails
@@ -83,8 +84,16 @@ locals {
     })
   ]
 
-  # Only two things change: every container logs to the measurement log group
-  # under a measure- prefix, and the API adds GC logging.
+  # Only three things change: every container logs to the measurement log group
+  # under a measure- prefix, the API adds GC logging, and it never gets the
+  # settings of two features, so none of their steps changes this task definition
+  # or its service:
+  # - PAY.JP, settings and secrets of stage on (payjp.tf): the execution role
+  #   cannot read the two secrets, and a second API with PAY.JP would run the
+  #   reconciliation jobs on the production database.
+  # - carts and receipts (api_storage.tf): this task has no task role, so with the
+  #   carts in DynamoDB every cart call would fail. Without the settings the API
+  #   uses its defaults, valkey and none.
   measurement_derived_containers = [
     for container in local.measurement_production_containers : merge(container, {
       environment = [
@@ -92,6 +101,7 @@ locals {
           name  = variable.name
           value = "${variable.value} ${local.measurement_gc_log_option}"
         } : variable
+        if !contains(concat(keys(local.ecs_api_payjp_environment), keys(local.ecs_api_storage_environment)), variable.name)
       ]
 
       logConfiguration = merge(container.logConfiguration, {
@@ -100,6 +110,11 @@ locals {
           awslogs-stream-prefix = "measure-${container.name}"
         })
       })
+      }, {
+      # Only for a container that has the key: Valkey has no secrets.
+      for key, secrets in container : key => [
+        for secret in secrets : secret if !contains(keys(local.ecs_api_payjp_secrets), secret.name)
+      ] if key == "secrets"
     })
   ]
 

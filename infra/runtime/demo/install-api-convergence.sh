@@ -4,6 +4,7 @@ set -euo pipefail
 
 readonly RUNTIME_DIRECTORY="/opt/ec-portfolio/runtime/demo"
 readonly SYSTEMD_DIRECTORY="/etc/systemd/system"
+readonly TMPFILES_DIRECTORY="/etc/tmpfiles.d"
 readonly WRAPPER_FILE="deploy-api-from-ssm.sh"
 readonly DEPLOY_FILE="deploy-api.sh"
 readonly ORIGIN_CONVERGE_FILE="converge-origin-runtime.sh"
@@ -11,6 +12,12 @@ readonly INSTALLER_FILE="install-api-convergence.sh"
 readonly UNIT_FILE="ec-portfolio-api-converge.service"
 # Only the unit file: configure-acme.sh installs the script it runs and enables it.
 readonly TLS_REFRESH_UNIT_FILE="ec-portfolio-origin-tls-refresh.service"
+# The credentials of the API's own role (#230): the script, its unit and timer, and
+# the directory the API container mounts.
+readonly CREDENTIALS_FILE="refresh-api-credentials.sh"
+readonly CREDENTIALS_UNIT_FILE="ec-portfolio-api-credentials.service"
+readonly CREDENTIALS_TIMER_FILE="ec-portfolio-api-credentials.timer"
+readonly CREDENTIALS_TMPFILES_FILE="ec-portfolio-api-credentials.conf"
 readonly SYSTEMCTL_TIMEOUT_SECONDS="30s"
 readonly TIMEOUT_KILL_AFTER_SECONDS="5s"
 
@@ -59,7 +66,8 @@ resolve_bundle_paths() {
     fi
 
     for bundled_file in "$WRAPPER_FILE" "$DEPLOY_FILE" "$ORIGIN_CONVERGE_FILE" "$INSTALLER_FILE" \
-        "$UNIT_FILE" "$TLS_REFRESH_UNIT_FILE"; do
+        "$UNIT_FILE" "$TLS_REFRESH_UNIT_FILE" "$CREDENTIALS_FILE" "$CREDENTIALS_UNIT_FILE" \
+        "$CREDENTIALS_TIMER_FILE" "$CREDENTIALS_TMPFILES_FILE"; do
         [[ -f "$script_directory/$bundled_file" ]] ||
             fail "The bundled artifact is missing: $bundled_file"
     done
@@ -77,6 +85,17 @@ install_convergence_service() {
         "$script_directory/$ORIGIN_CONVERGE_FILE" "$RUNTIME_DIRECTORY/$ORIGIN_CONVERGE_FILE"
     install -o root -g root -m 0755 \
         "$script_directory/$INSTALLER_FILE" "$RUNTIME_DIRECTORY/$INSTALLER_FILE"
+    # Before the boot unit that wants it. The directory first: from the next
+    # deployment on the API container mounts it at every start.
+    install -d -o root -g root -m 0755 "$TMPFILES_DIRECTORY"
+    install -o root -g root -m 0644 \
+        "$script_directory/$CREDENTIALS_TMPFILES_FILE" "$TMPFILES_DIRECTORY/$CREDENTIALS_TMPFILES_FILE"
+    install -o root -g root -m 0755 \
+        "$script_directory/$CREDENTIALS_FILE" "$RUNTIME_DIRECTORY/$CREDENTIALS_FILE"
+    install -o root -g root -m 0644 \
+        "$script_directory/$CREDENTIALS_UNIT_FILE" "$SYSTEMD_DIRECTORY/$CREDENTIALS_UNIT_FILE"
+    install -o root -g root -m 0644 \
+        "$script_directory/$CREDENTIALS_TIMER_FILE" "$SYSTEMD_DIRECTORY/$CREDENTIALS_TIMER_FILE"
     install -o root -g root -m 0644 \
         "$script_directory/$UNIT_FILE" "$SYSTEMD_DIRECTORY/$UNIT_FILE"
     install -o root -g root -m 0644 \
@@ -86,6 +105,9 @@ install_convergence_service() {
     run_systemctl enable "$UNIT_FILE" || fail "The convergence service could not be enabled."
     run_systemctl is-enabled --quiet "$UNIT_FILE" ||
         fail "The convergence service is not enabled."
+    run_systemctl enable "$CREDENTIALS_TIMER_FILE" || fail "The credentials timer could not be enabled."
+    run_systemctl is-enabled --quiet "$CREDENTIALS_TIMER_FILE" ||
+        fail "The credentials timer is not enabled."
 }
 
 main() {

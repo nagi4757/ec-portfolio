@@ -75,11 +75,11 @@ resource "aws_iam_role_policy" "ec2_runtime_deployment" {
         Sid    = "ReadDemoApplicationSecrets"
         Effect = "Allow"
         Action = "ssm:GetParameter"
-        # The PAY.JP secrets only while PAY.JP test mode is on (payjp.tf).
+        # The PAY.JP secrets while payjp_demo_stage is not off (payjp.tf).
         Resource = concat([
           aws_ssm_parameter.db_master_password.arn,
           aws_ssm_parameter.auth_jwt_secret.arn,
-        ], local.payjp_host_secret_arns)
+        ], local.payjp_secret_arns)
       },
     ]
   })
@@ -99,8 +99,7 @@ resource "aws_iam_role_policy" "ec2_deployment_state" {
         # deploy-api-from-ssm.sh reads the last known good image on the already
         # converged path to decide whether the rollback reference still has to
         # be reconciled, so it needs read access alongside the write below.
-        # The PAY.JP runtime parameters exist only while PAY.JP test mode is on (payjp.tf).
-        Resource = concat([
+        Resource = [
           aws_ssm_parameter.runtime_db_host.arn,
           aws_ssm_parameter.runtime_db_port.arn,
           aws_ssm_parameter.runtime_db_name.arn,
@@ -108,7 +107,22 @@ resource "aws_iam_role_policy" "ec2_deployment_state" {
           aws_ssm_parameter.runtime_cors_allowed_origins.arn,
           aws_ssm_parameter.deploy_desired_image_sha.arn,
           aws_ssm_parameter.deploy_last_known_good_image_sha.arn,
-        ], local.payjp_runtime_parameter_arns)
+        ]
+      },
+      # The payment, cart and receipt settings of the API are the ones of the
+      # revision the service runs, so a failover changes none of them.
+      # DescribeTaskDefinition takes no resource; a revision holds no secret.
+      {
+        Sid      = "ReadApiServiceRevision"
+        Effect   = "Allow"
+        Action   = "ecs:DescribeServices"
+        Resource = local.ecs_api_service_arn
+      },
+      {
+        Sid      = "ReadApiSettings"
+        Effect   = "Allow"
+        Action   = "ecs:DescribeTaskDefinition"
+        Resource = "*"
       },
       {
         Sid      = "RecordLastKnownGoodImage"

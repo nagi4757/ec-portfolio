@@ -99,7 +99,7 @@ git -C "$CLONE" add -A && git -C "$CLONE" commit -q -m "without the rotation che
 readonly INCOMPLETE_SHA="$(git -C "$CLONE" rev-parse HEAD)"
 printf '#!/usr/bin/env bash\necho rotation\n' >"$CLONE/infra/runtime/demo/origin-token-rotation-check.sh"
 # The boot set is delivered as it is in the repository, so its size is the real one.
-readonly BOOT_FILES="install-api-convergence.sh deploy-api-from-ssm.sh deploy-api.sh converge-origin-runtime.sh ec-portfolio-api-converge.service ec-portfolio-origin-tls-refresh.service"
+readonly BOOT_FILES="install-api-convergence.sh deploy-api-from-ssm.sh deploy-api.sh converge-origin-runtime.sh ec-portfolio-api-converge.service ec-portfolio-origin-tls-refresh.service refresh-api-credentials.sh ec-portfolio-api-credentials.service ec-portfolio-api-credentials.timer ec-portfolio-api-credentials.conf"
 for name in $BOOT_FILES; do
     cp "$SCRIPT_DIRECTORY/$name" "$CLONE/infra/runtime/demo/$name"
 done

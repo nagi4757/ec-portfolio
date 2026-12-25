@@ -15,6 +15,16 @@ readonly JWT_SECRET_PARAMETER="/ec-portfolio/demo/app/auth-jwt-secret"
 readonly PAYJP_SECRET_KEY_PARAMETER="/ec-portfolio/demo/payjp/secret-key"
 readonly PAYJP_WEBHOOK_TOKEN_PARAMETER="/ec-portfolio/demo/payjp/webhook-token"
 readonly PAYJP_MIN_WEBHOOK_TOKEN_LENGTH=16
+# The table and the Region of api_storage.tf, for the carts (#230) and the
+# receipts (#229). Whether they are used is the caller's CART_STORE and
+# RECEIPT_STORAGE.
+readonly CART_TABLE="ec-portfolio-demo-cart"
+readonly STORAGE_REGION="ap-northeast-1"
+# Where refresh-api-credentials.sh writes the credentials of the API's role. The
+# directory is mounted, never the file: a mounted file keeps showing the one that
+# was replaced. 10001 is the API container's group.
+readonly API_CREDENTIALS_DIRECTORY="/run/ec-portfolio/api-credentials"
+readonly API_GROUP_ID=10001
 readonly READINESS_URL="http://127.0.0.1:8080/actuator/health/readiness"
 readonly READINESS_ATTEMPTS=36
 readonly READINESS_INTERVAL_SECONDS=5
@@ -32,8 +42,18 @@ readonly READINESS_CURL_MAX_TIME_SECONDS=3
 # configured budget too.
 readonly API_STOP_GRACE_SECONDS=30
 
+# The label holding the SHA-256 of the container's non-secret settings
+# (public_runtime_environment). deploy-api-from-ssm.sh compares it with the
+# digest of the settings it is about to deploy, so a settings change at the
+# same image SHA is deployed instead of being taken for converged (#196).
+readonly CONFIG_DIGEST_LABEL="ec-portfolio.config-digest"
+# Prints that digest for the settings in the environment and exits: no AWS or
+# Docker call, no secret read, no root needed.
+readonly PRINT_CONFIG_DIGEST_OPTION="--print-config-digest"
+
 runtime_directory=""
 runtime_environment_file=""
+config_digest=""
 db_password_value=""
 jwt_secret_value=""
 payjp_secret_key_value=""
@@ -150,24 +170,47 @@ validate_payment_inputs() {
         fail "PAYJP_NEW_CHECKOUTS_ENABLED must be true or false."
 }
 
-validate_inputs() {
+# Where the API keeps the carts and the receipts: all three, or none of them for the
+# settings of a revision from before api_storage.tf. One alone is a lost setting, and
+# must not turn into an empty cart for every member.
+validate_storage_inputs() {
+    [[ -n "${CART_STORE-}${RECEIPT_STORAGE-}${RECEIPT_BUCKET-}" ]] || return 0
+    [[ "${CART_STORE-}" =~ ^(valkey|dynamodb)$ ]] ||
+        fail "CART_STORE must be valkey or dynamodb."
+    [[ "${RECEIPT_STORAGE-}" =~ ^(none|s3)$ ]] ||
+        fail "RECEIPT_STORAGE must be none or s3."
+    [[ "${RECEIPT_BUCKET-}" =~ ^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$ ]] ||
+        fail "RECEIPT_BUCKET must be a bucket name."
+}
+
+# The non-secret settings, shared by a deployment and the digest-only mode, so
+# the digest is always taken over settings a deployment would accept.
+validate_configuration_inputs() {
     local variable_name
     local db_port_number
-    local image_pattern
 
-    (( $# == 0 )) || fail "Secrets and deployment values must be provided through the documented environment variables."
-    (( EUID == 0 )) || fail "Run as root with sudo --preserve-env for the required non-secret inputs."
-
-    for variable_name in IMAGE_REF DB_HOST DB_PORT DB_NAME DB_USERNAME APP_CORS_ALLOWED_ORIGINS; do
+    for variable_name in DB_HOST DB_PORT DB_NAME DB_USERNAME APP_CORS_ALLOWED_ORIGINS; do
         require_environment "$variable_name"
         validate_env_file_value "$variable_name" "${!variable_name}"
     done
 
     validate_payment_inputs
+    validate_storage_inputs
 
     [[ "$DB_PORT" =~ ^[0-9]{1,5}$ ]] || fail "DB_PORT must be a numeric TCP port."
     db_port_number=$((10#$DB_PORT))
     (( db_port_number >= 1 && db_port_number <= 65535 )) || fail "DB_PORT must be between 1 and 65535."
+}
+
+validate_inputs() {
+    local image_pattern
+
+    (( $# == 0 )) || fail "Secrets and deployment values must be provided through the documented environment variables."
+    (( EUID == 0 )) || fail "Run as root with sudo --preserve-env for the required non-secret inputs."
+
+    require_environment IMAGE_REF
+    validate_env_file_value IMAGE_REF "$IMAGE_REF"
+    validate_configuration_inputs
 
     image_pattern='^([0-9]{12}[.]dkr[.]ecr[.]([a-z0-9-]+)[.]amazonaws[.]com)/ec-portfolio-demo-api:([0-9a-f]{40})$'
     [[ "$IMAGE_REF" != *:latest ]] || fail "IMAGE_REF must never use the latest tag."
@@ -183,7 +226,7 @@ validate_prerequisites() {
     local command_name
     local network_contract
 
-    for command_name in aws curl docker grep mktemp rm; do
+    for command_name in aws curl docker grep install mktemp rm sha256sum; do
         require_command "$command_name"
     done
 
@@ -348,17 +391,79 @@ load_payjp_secrets() {
         fail "The PAY.JP webhook token parameter does not hold a usable webhook token."
 }
 
-# The env file lines of PAY.JP test mode, or nothing for the mock provider.
-payjp_runtime_environment() {
+# The non-secret env file lines of PAY.JP test mode, or nothing for the mock
+# provider.
+payjp_public_runtime_environment() {
     [[ "${PAYMENT_PROVIDER-}" == "payjp" ]] || return 0
     printf '%s\n' \
         'APP_PAYMENT_PROVIDER=payjp' \
         'APP_PAYMENT_PAYJP_MODE=test' \
         'APP_PAYMENT_PAYJP_DEMOTESTENABLED=true' \
         "APP_PAYMENT_PAYJP_PUBLICKEY=$PAYJP_PUBLIC_KEY" \
-        "APP_PAYMENT_PAYJP_NEWCHECKOUTSENABLED=$PAYJP_NEW_CHECKOUTS_ENABLED" \
+        "APP_PAYMENT_PAYJP_NEWCHECKOUTSENABLED=$PAYJP_NEW_CHECKOUTS_ENABLED"
+}
+
+# The two PAY.JP secrets as env file lines, or nothing for the mock provider.
+payjp_secret_runtime_environment() {
+    [[ "${PAYMENT_PROVIDER-}" == "payjp" ]] || return 0
+    printf '%s\n' \
         "APP_PAYMENT_PAYJP_SECRETKEY=$payjp_secret_key_value" \
         "APP_PAYMENT_PAYJP_WEBHOOKTOKEN=$payjp_webhook_token_value"
+}
+
+# The env file lines of the carts and the receipts, all of them while both are
+# off as well, as in the Spot task (api_storage.tf), or none when the service has
+# none. The credentials themselves are in the mounted file only.
+storage_runtime_environment() {
+    [[ -n "${CART_STORE-}" ]] || return 0
+    printf '%s\n' \
+        'APP_AWS_CREDENTIALS=file' \
+        "APP_CART_STORE=$CART_STORE" \
+        "APP_CART_DYNAMODB_TABLE=$CART_TABLE" \
+        "APP_CART_DYNAMODB_REGION=$STORAGE_REGION" \
+        "APP_RECEIPT_STORAGE=$RECEIPT_STORAGE" \
+        "APP_RECEIPT_S3_BUCKET=$RECEIPT_BUCKET" \
+        "APP_RECEIPT_S3_REGION=$STORAGE_REGION"
+}
+
+# Every env file line that holds no secret. Their digest labels the container
+# (CONFIG_DIGEST_LABEL), so a setting added here is one whose change redeploys
+# the standby at the same image. A new setting that is not a secret belongs
+# here, not in secret_runtime_environment.
+public_runtime_environment() {
+    printf '%s\n' \
+        'SPRING_PROFILES_ACTIVE=demo' \
+        "DB_HOST=$DB_HOST" \
+        "DB_PORT=$DB_PORT" \
+        "DB_NAME=$DB_NAME" \
+        "DB_USERNAME=$DB_USERNAME" \
+        'REDIS_HOST=valkey' \
+        'REDIS_PORT=6379' \
+        "APP_CORS_ALLOWED_ORIGINS=$APP_CORS_ALLOWED_ORIGINS" \
+        'APP_OPENAPI_ENABLED=false'
+    storage_runtime_environment
+    payjp_public_runtime_environment
+}
+
+# The env file lines that hold a secret. They are never part of the digest, so
+# the label carries nothing derived from a secret, and a rotated secret alone
+# does not redeploy the standby.
+secret_runtime_environment() {
+    printf '%s\n' \
+        "DB_PASSWORD=$db_password_value" \
+        "APP_AUTH_JWT_SECRET=$jwt_secret_value"
+    payjp_secret_runtime_environment
+}
+
+# The SHA-256 of the non-secret settings, as 64 lowercase hex characters.
+compute_config_digest() {
+    local digest
+
+    digest="$(public_runtime_environment | sha256sum)" ||
+        fail "Unable to compute the configuration digest."
+    digest="${digest%% *}"
+    [[ "$digest" =~ ^[0-9a-f]{64}$ ]] || fail "The configuration digest is malformed."
+    printf '%s' "$digest"
 }
 
 write_runtime_environment() {
@@ -366,19 +471,20 @@ write_runtime_environment() {
     runtime_directory="$(mktemp -d /run/ec-portfolio-demo-deploy.XXXXXX)"
     runtime_environment_file="$runtime_directory/api-runtime.env"
 
-    printf '%s\n' \
-        'SPRING_PROFILES_ACTIVE=demo' \
-        "DB_HOST=$DB_HOST" \
-        "DB_PORT=$DB_PORT" \
-        "DB_NAME=$DB_NAME" \
-        "DB_USERNAME=$DB_USERNAME" \
-        "DB_PASSWORD=$db_password_value" \
-        'REDIS_HOST=valkey' \
-        'REDIS_PORT=6379' \
-        "APP_AUTH_JWT_SECRET=$jwt_secret_value" \
-        "APP_CORS_ALLOWED_ORIGINS=$APP_CORS_ALLOWED_ORIGINS" \
-        'APP_OPENAPI_ENABLED=false' >"$runtime_environment_file"
-    payjp_runtime_environment >>"$runtime_environment_file"
+    {
+        public_runtime_environment
+        secret_runtime_environment
+    } >"$runtime_environment_file"
+    config_digest="$(compute_config_digest)"
+}
+
+# Docker refuses to mount a directory that does not exist. At boot tmpfiles.d
+# creates it (ec-portfolio-api-credentials.conf); this covers a host where that
+# has not run since the installation. An empty directory is fine: the API reads
+# the file when it calls AWS, not when it starts.
+ensure_credentials_directory() {
+    install -d -o root -g "$API_GROUP_ID" -m 0750 "$API_CREDENTIALS_DIRECTORY" ||
+        fail "Unable to create $API_CREDENTIALS_DIRECTORY."
 }
 
 readiness_response_is_up() {
@@ -434,8 +540,10 @@ run_api_candidate() {
         --restart no \
         --security-opt no-new-privileges:true \
         --env-file "$runtime_environment_file" \
+        --mount "type=bind,src=$API_CREDENTIALS_DIRECTORY,dst=$API_CREDENTIALS_DIRECTORY,readonly" \
         --label ec-portfolio.runtime=demo \
         --label ec-portfolio.role=api-candidate \
+        --label "$CONFIG_DIGEST_LABEL=$config_digest" \
         "$IMAGE_REF" >/dev/null
 
     if ! wait_for_candidate_readiness; then
@@ -462,8 +570,10 @@ replace_api_container() {
         --restart unless-stopped \
         --security-opt no-new-privileges:true \
         --env-file "$runtime_environment_file" \
+        --mount "type=bind,src=$API_CREDENTIALS_DIRECTORY,dst=$API_CREDENTIALS_DIRECTORY,readonly" \
         --label ec-portfolio.runtime=demo \
         --label ec-portfolio.role=api \
+        --label "$CONFIG_DIGEST_LABEL=$config_digest" \
         "$IMAGE_REF" >/dev/null
 
     if ! wait_for_host_readiness; then
@@ -477,13 +587,29 @@ replace_api_container() {
     replacement_started="false"
 }
 
+# The digest-only mode. The traps are cleared first: there is nothing to clean up,
+# and cleanup() would otherwise call Docker on the way out.
+print_config_digest() {
+    trap - EXIT TERM INT
+    require_command sha256sum
+    validate_configuration_inputs
+    compute_config_digest
+    printf '\n'
+}
+
 main() {
+    if (( $# == 1 )) && [[ "$1" == "$PRINT_CONFIG_DIGEST_OPTION" ]]; then
+        print_config_digest
+        return 0
+    fi
+
     validate_inputs "$@"
     validate_prerequisites
     login_and_pull_api_image
     ensure_valkey
     load_secrets
     write_runtime_environment
+    ensure_credentials_directory
     run_api_candidate
     replace_api_container
     log "Demo API deployment completed successfully."

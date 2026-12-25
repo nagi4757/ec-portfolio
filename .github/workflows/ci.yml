@@ -235,6 +235,7 @@ jobs:
           infra/runtime/demo/deploy-api-payjp.test.sh
           infra/runtime/demo/deploy-api-from-ssm.test.sh
           infra/runtime/demo/install-api-convergence.test.sh
+          infra/runtime/demo/refresh-api-credentials.test.sh
           infra/runtime/demo/converge-origin-runtime.test.sh
 
       # Scope decisions are tested offline on every pull request.
