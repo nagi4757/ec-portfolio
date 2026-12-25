@@ -2949,6 +2949,10 @@
         {
           "Condition": "{% $signalTarget=$holder and $signalField in ['interruptionAt','terminatingAt'] and $mode.state.S in ['spot-active','degraded'] %}",
           "Next": "FencePrepare"
+        },
+        {
+          "Condition": "{% $signalField='terminatingAt' and $holder='' and $mode.state.S='spot-active' and $instances[InstanceId='${od_instance_id}'][0].State.Name='stopped' and ($not($exists($tickDay.starts.N)) or $number($tickDay.starts.N)<3) and ($mode.scope.S='rehearsal' or ($number($fromMillis($millis(),'[F1]','+0900'))<=5 and $fromMillis($millis(),'[H01]:[m01]','+0900')>='07:00' and $fromMillis($millis(),'[H01]:[m01]','+0900')<'21:40')) %}",
+          "Next": "FencePrepare"
         }
       ],
       "Default": "Release"

@@ -61,7 +61,7 @@ export function fixture(options={}){
   if(op==='getSchedule'){
    const tag=args.Name.split('-').slice(-2).join('-'),table={'rds-start':['DISABLED','cron(50 9 ? * MON-FRI *)','ENABLED','cron(50 9 ? * MON-FRI *)'],'ec2-start':['DISABLED','cron(0 10 ? * MON-FRI *)','ENABLED','cron(0 10 ? * MON-FRI *)'],'ec2-stop':['ENABLED','cron(15 0-6,22-23 * * ? *)','ENABLED','cron(0 17 ? * MON-FRI *)'],'rds-stop':['ENABLED','cron(30 22 ? * MON-FRI *)','ENABLED','cron(10 17 ? * MON-FRI *)']};const row=table[tag],prod=o.mode?.scope?.S==='production';return {State:o.badLegacy?'ENABLED':row[prod?0:2],ScheduleExpression:o.badLegacy?'rate(1 minute)':row[prod?1:3],ScheduleExpressionTimezone:'Asia/Tokyo',FlexibleTimeWindow:{Mode:'OFF'}}
   }
-  if(op==='describeAutoScalingGroups')return {AutoScalingGroups:[{AutoScalingGroupName:vars.asg_name,MinSize:0,MaxSize:2,CapacityRebalance:o.capacityRebalance??false,DesiredCapacity:o.desired,Instances:o.spots.map(id=>({InstanceId:id,LifecycleState:o.spotNeverReady?'Pending':'InService',HealthStatus:'Healthy'}))}]};
+  if(op==='describeAutoScalingGroups')return {AutoScalingGroups:[{AutoScalingGroupName:vars.asg_name,MinSize:0,MaxSize:2,CapacityRebalance:o.capacityRebalance??false,DesiredCapacity:o.desired,Instances:o.spots.map(id=>({InstanceId:id,LifecycleState:o.spotNeverReady?'Pending':(o.spotLifecycle??'InService'),HealthStatus:'Healthy'}))}]};
   if(op==='describeInstances')return {Reservations:[{Instances:(args.InstanceIds??o.spots).map(instance)}]};
   if(op==='describeAddresses')return {Addresses:[{AllocationId:vars.eip_allocation_id,PublicIp:'198.51.100.1',...(o.holder?{InstanceId:o.holder,NetworkInterfaceId:eniOf(o.holder)}:o.staleEni?{NetworkInterfaceId:o.staleEni}:{})}]};
   if(op==='describeNetworkInterfaceAttribute')return {AssociatePublicIpAddress:o.odPublic};
@@ -199,6 +199,7 @@ export async function main(){
  await leaseHandoffTests(test);
  await rdsStartTests(test);
  await interruptionTests(test);
+ await unannouncedEndTests(test);
  await eipRetryAdoptTests(test);
  await launchCooldownTests(test);
  await launchNoticeTests(test);
@@ -843,6 +844,53 @@ export const REFRESH_REFUSALS={
  RecordHealthFailure:{at:'RefreshSpotSmoke',classify:'ClassifyRefreshConflict',reasons:['None','ConditionalCheckFailed','None','None'],conflict:['None','TransactionConflict','None','None'],other:['None','ConditionalCheckFailed','None']}};
 const noWrites=(m,from=0)=>assert.deepEqual(m.writes.slice(from),[]);
 const ended=(r,m,state)=>assert.equal(r.status==='PASS'&&m.trace.at(-1)===state,true,m.trace.slice(-5).join(','));
+
+// #252, 2026-12-25 14:44:41: the Spot host was ended without a warning. Its terminate hook is delivered about two minutes
+// later, when the host is terminated, no task runs and no instance holds the address any more, still in spot-active.
+export const terminateHook=(m,id=raceSpot)=>({trigger:'event',scheduledTime:new Date(m.now).toISOString(),event:{id:'MOCK-terminate-'+id,source:'aws.autoscaling','detail-type':'EC2 Instance-terminate Lifecycle Action',detail:{AutoScalingGroupName:vars.asg_name,EC2InstanceId:id}}});
+export const endedSpot=(extra={},hooks={},at='2026-10-21T05:44:41.000Z')=>raceFixture([notReady(),readyResult()],hooks,{now:Date.parse(at),holder:'',spotLifecycle:'Terminating:Wait',spotState:'terminated',spotLaunchAt:Date.parse(at)-3600000,service:{desired:1,running:0},...extra});
+export const hookRun=(m,doc=readDoc('origin-guard'),id=raceSpot)=>replay(doc,m,terminateHook(m,id),1500,'guard-hook');
+async function unannouncedEndTests(test){
+ const dayKey='day#2026-10-21',NEXT_SPOT='i-0000000000000000b';
+ const mode=m=>m.store.get('mode').state.S,inMode=state=>{const x=endedSpot();x.store.get('mode').state.S=state;return x};
+ const standby=(m,input,label)=>replay(readDoc('od-standby'),m,input,3000,label);
+ const recordedOnly=(r,m,id=raceSpot)=>{assert.equal(r.status,'PASS',m.trace.slice(-5).join(','));assert.ok(m.trace.includes('SignalDispatch')&&!m.trace.includes('FencePrepare'),m.trace.slice(-5).join(','));
+  assert.ok(m.store.get('instance#'+id).terminatingAt);assert.ok(!m.writes.some(x=>!x.operation.startsWith('ddb:')),'no request, no start and no address change');assert.ok(!m.store.has('lock#runtime'))};
+ const failedOver=(r,m)=>{assert.equal(r.status,'PASS',m.trace.slice(-5).join(','));assert.deepEqual([mode(m),m.o.holder,m.store.get(dayKey).starts.N,m.store.has('lock#runtime')],['od-active',OD,'1',false]);assert.equal(m.writes.filter(x=>x.operation==='startInstances').length,1)};
+ const promotes={ReadOdPromotion:async x=>{assert.equal((await guardPromote(x)).status,'PASS')}};
+
+ await test('#252 replay of 12-25 14:44:41: the terminate hook asks for one prepare at once, and that prepare fails over (before: only the record, and the 15:00 tick asked)',async()=>{
+  const old=readDoc('origin-guard');assert.equal(old.States.SignalDispatch.Choices.length,2);old.States.SignalDispatch.Choices.pop();const before=endedSpot();recordedOnly(await hookRun(before,old),before);
+  const m=endedSpot({},promotes),r=await hookRun(m);assert.equal(r.status,'PASS',m.trace.slice(-5).join(','));assert.equal(preparesSent(m),1);assert.ok(m.store.get('instance#'+raceSpot).terminatingAt);
+  assert.deepEqual([mode(m),m.o.odState,m.store.has('lock#runtime')],['spot-active','stopped',false],'the guard itself only asks');assert.ok(m.now-Date.parse('2026-10-21T05:44:41.000Z')<60000,'no wait before the request');
+  const input=JSON.parse(m.writes.find(x=>x.operation==='startExecution').args.Input);assert.deepEqual([input.action,input.reason],['prepare','guard-signal']);
+  const child=await standby(m,input,'prepare');if(m.hookError)throw m.hookError;failedOver(child,m);
+  const from=m.writes.length,trace=m.trace.length;await guardRun(m,{trigger:'scheduler',scheduledTime:new Date(m.now).toISOString()},'tick');assert.equal(preparesSent(m,from),0,'the next tick asks for nothing: '+m.trace.slice(trace).slice(-4).join(','));assert.equal(m.store.get(dayKey).starts.N,'1')});
+
+ await test('#252 a warning already started the switch: the hook of the ended host during its boot wait only records, and the host starts once',async()=>{let hook;
+  const m=raceFixture([notReady(),readyResult()],{PollBoot:async x=>{Object.assign(x.o,{holder:'',spotLifecycle:'Terminating:Wait',spotState:'terminated'});assert.equal(x.store.get('mode').state.S,'failover-prep');const from=x.trace.length;hook=await hookRun(x);hook.trace=x.trace.slice(from)},...promotes},{holder:raceSpot});
+  const r=await standby(m,guardSignal(m,'EC2 Spot Instance Interruption Warning'),'event');if(m.hookError)throw m.hookError;
+  assert.equal(hook.status,'PASS');assert.ok(hook.trace.includes('SignalDispatch')&&!hook.trace.includes('FencePrepare'),hook.trace.slice(-5).join(','));assert.equal(preparesSent(m),0);failedOver(r,m)});
+ await test('#252 the switch starts between the hook run\'s reads and its request: the prepare it asks for ends as the peer\'s, with no write and no second start',async()=>{
+  const m=endedSpot();withHook(m,async(s,x)=>{if(s==='Bootstrap'&&!x.moved){x.moved=true;preparing(x,x.now)}});const r=await hookRun(m);assert.equal(r.status,'PASS');assert.equal(preparesSent(m),1);
+  const input=JSON.parse(m.writes.find(x=>x.operation==='startExecution').args.Input),from=m.writes.length,child=await standby(m,input,'prepare');assert.equal(child.status,'PASS');assert.equal(m.trace.at(-1),'PrepareOwnedByPeer');assert.deepEqual(m.writes.slice(from),[]);assert.equal(m.store.get(dayKey).starts.N,'1')});
+ for(const state of ['failover-prep','od-active','failback','degraded','off'])await test('#252 the hook with the address unheld in '+state+' only records',async()=>{const m=inMode(state);recordedOnly(await hookRun(m),m);assert.equal(mode(m),state)});
+
+ await test('#252 day-close: its scale-in ends the host with the address unheld, and the hook ends at Done with no lease and no write',async()=>{const m=inMode('day-close');foreignLease(m,3600000);const r=await hookRun(m);assert.equal(r.status,'PASS');assert.equal(m.trace.at(-1),'Done');assert.ok(!m.trace.includes('BootstrapGate'));assert.deepEqual(m.writes,[])});
+ for(const[label,at]of [['at 21:40, before day-close','2026-10-21T12:40:00.000Z'],['at 22:00, before day-close moves the mode','2026-10-21T13:00:01.000Z'],['at 06:59','2026-10-20T21:59:59.000Z'],['on a Saturday','2026-10-24T05:44:41.000Z']])
+  await test('#252 '+label+' the hook only records',async()=>{const m=endedSpot({},{},at);recordedOnly(await hookRun(m),m)});
+ await test('#252 at 21:39 the hook still asks',async()=>{const m=endedSpot({},{},'2026-10-21T12:39:00.000Z');assert.equal((await hookRun(m)).status,'PASS');assert.equal(preparesSent(m),1)});
+
+ await test('#252 a replaced host: the hook of the old host, with the new one holding the address, only records',async()=>{const m=raceFixture([readyResult()],{},{holder:NEXT_SPOT,spots:[raceSpot,NEXT_SPOT],desired:1});recordedOnly(await hookRun(m),m);assert.equal(m.o.holder,NEXT_SPOT)});
+ await test('#252 the hook of the host that still holds the address asks as before',async()=>{for(const state of ['spot-active','degraded']){const m=raceFixture([readyResult()],{},{});m.store.get('mode').state.S=state;assert.equal((await hookRun(m)).status,'PASS');assert.equal(preparesSent(m),1,state)}});
+
+ await test('#252 the three starts of the day are spent: the hook only records, and no prepare is refused with an alert',async()=>{for(const[starts,asked]of [['0',1],['2',1],['3',0],['4',0]]){const m=endedSpot({day:{pk:{S:dayKey},starts:{N:starts}}}),r=await hookRun(m);assert.equal(r.status,'PASS');assert.equal(preparesSent(m),asked,starts);if(!asked)recordedOnly(r,m)}});
+ await test('#252 the On-Demand host is not stopped yet: the hook only records',async()=>{for(const odState of ['stopping','pending','running']){const m=endedSpot({odState});recordedOnly(await hookRun(m),m)}});
+ await test('#252 a warning or a rebalance recommendation with the address unheld only records',async()=>{for(const type of ['EC2 Spot Instance Interruption Warning','EC2 Instance Rebalance Recommendation']){const m=endedSpot(),r=await guardRun(m,guardSignal(m,type));assert.equal(r.status,'PASS');assert.equal(preparesSent(m),0,type)}});
+ await test('#252 static: the branch comes after the one it adds to, and has the limits od-standby sets for a prepare',()=>{const d=readDoc('origin-guard').States.SignalDispatch,gate=readDoc('od-standby').States.PrepareGate.Choices.find(x=>x.Next==='PreparePath').Condition.replaceAll('$day.','$tickDay.');
+  assert.equal(d.Choices[0].Condition,"{% $signalTarget=$holder and $signalField in ['interruptionAt','terminatingAt'] and $mode.state.S in ['spot-active','degraded'] %}");assert.deepEqual([d.Choices.map(x=>x.Next),d.Default],[['FencePrepare','FencePrepare'],'Release']);
+  const c=d.Choices[1].Condition,limits=c.slice(c.indexOf('$instances['),-3);assert.ok(limits.startsWith('$instances[')&&limits.includes("'21:40'")&&gate.includes(limits),limits)});
+}
 
 async function interruptionTests(test){
  // 1. The EIP holder readers.
