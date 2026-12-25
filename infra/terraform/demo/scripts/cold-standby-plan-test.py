@@ -1172,6 +1172,10 @@ def bind_refreshed_only(plan, address):
             r["values"] = copy.deepcopy(values)
 
 
+# The modes that are judged on today's source: the change being applied now, and what came before it is in the state.
+LATEST = (("release-workflow",), ("origin-bundle",), ("origin-bundle-rollback",))
+
+
 class EntryTests(unittest.TestCase):
     """The command-line entry points the saved-plan -> review -> apply flow calls.
 
@@ -1205,12 +1209,12 @@ class EntryTests(unittest.TestCase):
     def call(self, *argv, demo=None):
         """Every mode before the cutover is judged against the source it was planned from, where the new schedules
         and rules are DISABLED; p3c, p3c1 to p3c9, cognito and the backend release modes against today's without the change of
-        spot-alerts and release-workflow, spot-alerts against today's without that of release-workflow, and release-workflow
-        against today's. adopted: every mode against today's. demo= runs the gate on another source tree instead."""
+        spot-alerts and release-workflow, spot-alerts against today's without that of release-workflow, and release-workflow,
+        origin-bundle and origin-bundle-rollback against today's. adopted: every mode against today's. demo= runs the gate on another source tree instead."""
         stdout, stderr = io.StringIO(), io.StringIO()
         source_export = G.exporter.export
-        merged_export = source_export if argv[:1] == ("release-workflow",) or self.adopted else (lambda *a, **k: before_release_workflow(source_export(*a, **k)))
-        live_export = merged_export if argv[:1] in (("spot-alerts",), ("release-workflow",)) or self.adopted else (lambda *a, **k: before_spot_alerts(merged_export(*a, **k)))
+        merged_export = source_export if argv[:1] in LATEST or self.adopted else (lambda *a, **k: before_release_workflow(source_export(*a, **k)))
+        live_export = merged_export if argv[:1] in (("spot-alerts",), *LATEST) or self.adopted else (lambda *a, **k: before_spot_alerts(merged_export(*a, **k)))
         with contextlib.ExitStack() as stack:
             stack.enter_context(mock.patch.object(G.subprocess, "run", side_effect=self.fake_run))
             stack.enter_context(mock.patch.object(sys, "stdout", stdout))
@@ -1218,7 +1222,7 @@ class EntryTests(unittest.TestCase):
             stack.enter_context(mock.patch.object(G.exporter, "export", side_effect=live_export))
             if demo is not None:
                 stack.enter_context(mock.patch.object(G.exporter, "DEMO", demo))
-            elif argv[:1] not in (("p3c",), ("p3c1",), ("p3c2",), ("p3c3",), ("p3c4",), ("p3c5",), ("p3c6",), ("p3c7",), ("p3c9",), ("p3c8",), ("spot-alerts",), ("cognito",), ("release-workflow",), *((mode,) for mode in G.API_ARGUMENTS)):
+            elif argv[:1] not in (("p3c",), ("p3c1",), ("p3c2",), ("p3c3",), ("p3c4",), ("p3c5",), ("p3c6",), ("p3c7",), ("p3c9",), ("p3c8",), ("spot-alerts",), ("cognito",), ("release-workflow",), ("origin-bundle",), ("origin-bundle-rollback",), *((mode,) for mode in G.API_ARGUMENTS)):
                 planned_from = p3a7_reviewed if argv[:1] == ("p3a7",) else (lambda rendered: rendered)
                 stack.enter_context(mock.patch.object(G.exporter, "export", side_effect=lambda *a, **k: planned_from(inert(live_export(*a, **k)))))
             code = G.main(["cold-standby-plan-gate.py", *argv])
@@ -2830,6 +2834,8 @@ def suite():
                                unittest.defaultTestLoader.loadTestsFromTestCase(P3c9Tests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(P3c8Tests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(SpotAlertsTests),
+                               unittest.defaultTestLoader.loadTestsFromTestCase(OriginBundleTests),
+                               unittest.defaultTestLoader.loadTestsFromTestCase(OriginBundleRollbackTests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(CutoverDriftTests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(DatabasePatchTests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(RolePoliciesTests),
@@ -5972,7 +5978,8 @@ BUNDLE_KEY = "runtime/spot-runtime.tar.gz"
 BUNDLE_BUCKET = "ec-portfolio-demo-runtime-artifacts-MOCK"
 BUNDLE_VERSION_ID = "MOCKversionIdBefore177"
 BUNDLE_OLD = hashlib.sha256(b"spot runtime bundle before #177").hexdigest()
-BUNDLE_NEW = hashlib.sha256(b"spot runtime bundle with #177").hexdigest()
+# The archive the real spot-bundle plan of 2026-12-22 was approved and applied with: origin-bundle and its rollback name it.
+BUNDLE_NEW = "156f3dace3c9858756025257352d091bd5264d4974fc6e02a930086ce3bcd47e"
 
 
 MEASURE_TEMPLATE = "aws_launch_template.ecs_spot_measurement[0]"
@@ -7848,6 +7855,515 @@ class SpotAlertsTests(CutoverCase):
             self.assertIn("REJECT P3C8 exact updates", err)
 
 
+# The two creates of #187 as provider 6.62.0 planned them (offline, no AWS): their known values, the unknown ones, and what
+# Terraform 1.16.0 recorded as the source of the parameter's value.
+ORIGIN_REAL = json.loads((HERE / "fixtures/terraform116-provider662-origin-bundle.json").read_text())
+ORIGIN_PARAMETER, ORIGIN_POLICY = "aws_ssm_parameter.runtime_origin_bundle", "aws_iam_role_policy.ec2_origin_runtime_bundle"
+ORIGIN_SIBLING, ORIGIN_BUCKET = "aws_ssm_parameter.runtime_db_host", "aws_s3_bucket.runtime_artifacts"
+ORIGIN_NEW = hashlib.sha256(b"spot runtime bundle with #187").hexdigest()
+
+
+def bundle_updated(plan, first, digest):
+    """The bundle object, the two templates and the two groups update to `digest` from the state of the plan, each in the
+    shape it has in `first`, spot_bundle_plan()."""
+    for address in (BUNDLE, TEMPLATE, GROUP, MEASURE_TEMPLATE, MEASURE_GROUP):
+        change = resource(plan, address)["change"]
+        planned = {key: copy.deepcopy(value) for key, value in change["before"].items() if key in after(first, address)}
+        if address == BUNDLE:
+            planned["source_hash"] = digest
+        elif address == GROUP:
+            del planned["mixed_instances_policy"][0]["launch_template"][0]["launch_template_specification"][0]["version"]
+        elif address == MEASURE_GROUP:
+            del planned["launch_template"][0]["version"]
+        change.update(actions=["update"], after=planned, after_unknown=copy.deepcopy(resource(first, address)["change"]["after_unknown"]))
+
+
+def origin_bundle_plan():
+    """#187 on the state release-workflow left: the runtime bundle and its four followers update as in spot_bundle_plan, from the
+    versions that apply left, and the parameter and the role policy are created as the provider planned them; everything
+    else no-op. Made at rest, as the state of the last apply recorded."""
+    plan = spot_alerts_plan()
+    for address in SpotAlertsTests.CHANGED:
+        bind_refreshed(plan, address, after(plan, address))
+        noop(plan, address)
+    adopted(plan)
+    payjp_put(plan, ORIGIN_SIBLING, {**ssm_values("/ec-portfolio/demo/runtime/db-host", "MOCK-db-host", 1), "tags": {"Name": "ec-portfolio-demo-runtime-db-host"},
+                                     "tags_all": {"Name": "ec-portfolio-demo-runtime-db-host", "Project": "ec-portfolio"}})
+    payjp_put(plan, ORIGIN_BUCKET, {"id": BUNDLE_BUCKET, "bucket": BUNDLE_BUCKET, "arn": "arn:aws:s3:::" + BUNDLE_BUCKET})
+    payjp_put(plan, HOST_ROLE, {"id": PAYJP_ROLE_NAMES[HOST_ROLE], "name": PAYJP_ROLE_NAMES[HOST_ROLE]})
+    first = spot_bundle_plan()
+    bundle_updated(plan, first, ORIGIN_NEW)
+    for address, real in ORIGIN_REAL.items():
+        kind, name = address.split(".")
+        entry = {"address": address, "mode": "managed", "type": kind, "name": name}
+        plan["resource_changes"].append({**entry, "change": {"actions": ["create"], "before": None, **copy.deepcopy({key: real[key] for key in ("after", "after_unknown")})}})
+        plan["configuration"]["root_module"]["resources"].append({**entry, "expressions": {"value": copy.deepcopy(real["value"])} if "value" in real else {}})
+    for name, value in (("ecs_spot_launch_template_version", 7), ("spot_runtime_bundle_version_id", BUNDLE_VERSION_AFTER)):
+        plan["output_changes"][name] = {**copy.deepcopy(first["output_changes"][name]), "before": value}
+    plan["output_changes"]["spot_runtime_bundle_sha256"] = {**first["output_changes"]["spot_runtime_bundle_sha256"], "before": BUNDLE_NEW, "after": ORIGIN_NEW}
+    plan["prior_state"]["values"]["outputs"]["spot_runtime_bundle_sha256"]["value"] = ORIGIN_NEW
+    origin_bundle_sync(plan)
+    return plan
+
+
+def origin_bundle_sync(plan):
+    p3a3_sync(plan)
+    plan["planned_values"]["outputs"].update({"ecs_spot_launch_template_version": {"sensitive": False}, "spot_runtime_bundle_version_id": {"sensitive": False},
+                                              "spot_runtime_bundle_sha256": {"sensitive": False, "type": "string", "value": ORIGIN_NEW}})
+
+
+class OriginBundleTests(CutoverCase):
+    """validate_origin_bundle on the exact 2 / 5 / 0 plan over the state release-workflow left (#187)."""
+    UPDATED = (BUNDLE, TEMPLATE, GROUP, MEASURE_TEMPLATE, MEASURE_GROUP)
+
+    def validate(self, plan, read_back=P3C1_READ_BACK, ignores=None, measurement=None):
+        return G.validate_origin_bundle(plan, SOURCE_ADOPTED, GRANTS, read_back, ignores, measurement)
+
+    def reject(self, mutate, prefix, sync=True, **options):
+        plan = origin_bundle_plan()
+        mutate(plan)
+        if sync:
+            origin_bundle_sync(plan)
+        self.judge(lambda: self.validate(plan, **options), prefix)
+
+    def passes(self, plan, **options):
+        """A positive case: a refusal fails the test, so a mutant that refuses the exact plan is killed too."""
+        try:
+            return self.validate(plan, **options)
+        except G.Rejected as error:
+            self.fail("the exact plan was refused: %s" % error)
+
+    def test_exact_plan_passes_with_and_without_allowed_drift(self):
+        plan = origin_bundle_plan()
+        result = self.passes(plan)
+        result.pop("scope")
+        self.assertEqual(result, {"result": "PASS", "mode": "origin-bundle", "creates": 2, "changes": 5, "destroys": 0, "bundle_sha256_before": BUNDLE_NEW,
+                                  "bundle_sha256_after": ORIGIN_NEW, "template_version_before": 7, "measurement_template_version_before": 2,
+                                  "desired_image_sha": P3C1_SHA, "desired_version": 31})
+        by_action = lambda action: {r["address"] for r in plan["resource_changes"] if r["change"]["actions"] == [action]}
+        self.assertEqual((by_action("create"), by_action("update")), ({ORIGIN_PARAMETER, ORIGIN_POLICY}, set(self.UPDATED)))
+        plan["resource_drift"] = [backstop_drift(plan), desired_drift(plan)]
+        self.passes(plan)
+
+    def test_the_contract_is_written_out(self):
+        self.assertEqual((G.ORIGIN_BUNDLE_PARAMETER, G.ORIGIN_BUNDLE_POLICY, G.ORIGIN_BUNDLE_SIBLING, G.ORIGIN_BUNDLE_BUCKET, G.ORIGIN_BUNDLE_ROLE),
+                         (ORIGIN_PARAMETER, ORIGIN_POLICY, ORIGIN_SIBLING, ORIGIN_BUCKET, HOST_ROLE))
+        self.assertEqual(G.ORIGIN_BUNDLE_CREATES, {ORIGIN_PARAMETER, ORIGIN_POLICY})
+        self.assertEqual((G.P3C6_TEMPLATE_VERSION, G.P3C6_MEASURE_VERSION), (7, 2))
+        self.assertEqual(G.ORIGIN_BUNDLE_PREVIOUS, BUNDLE_NEW)
+
+    def test_the_replaced_bundle_is_the_one_a_rollback_returns_to(self):
+        """Another bundle applied in between: the rollback could not return to what the hosts ran, so this plan stops first."""
+        other = hashlib.sha256(b"another bundle").hexdigest()
+
+        def replaced(plan):
+            for address, target in ((TEMPLATE, PRODUCTION_TARGET), (MEASURE_TEMPLATE, MEASURE_TARGET)):
+                self.refreshed(plan, address, lambda v: v.update(user_data=bundle_loader(version=BUNDLE_VERSION_AFTER, digest=other, target=target)))
+            self.refreshed(plan, BUNDLE, lambda v: v.update(source_hash=other))
+            plan["output_changes"]["spot_runtime_bundle_sha256"].update(before=other)
+        self.reject(replaced, "ORIGINBUNDLE replaced bundle")
+
+    def test_only_these_creates_and_updates(self):
+        for address in (ORIGIN_PARAMETER, ORIGIN_POLICY):
+            self.reject(lambda p: p["resource_changes"].remove(resource(p, address)), "ORIGINBUNDLE exact creates")
+        extra = {"address": "aws_ssm_parameter.other", "mode": "managed", "type": "aws_ssm_parameter", "name": "other",
+                 "change": {"actions": ["create"], "before": None, "after": {}, "after_unknown": {}}}
+        self.reject(lambda p: p["resource_changes"].append(extra), "ORIGINBUNDLE exact creates")
+        for address in self.UPDATED:
+            self.reject(lambda p: noop(p, address), "ORIGINBUNDLE exact updates")
+        for action in (["update"], ["delete"], ["delete", "create"]):
+            self.reject(lambda p: resource(p, GUARD)["change"].update(actions=action), "ORIGINBUNDLE exact updates")
+        self.reject(lambda p: p["resource_changes"].remove(resource(p, ORIGIN_SIBLING)), "ORIGINBUNDLE all prior resources represented")
+
+        def created_and_present(plan):
+            """A create of what the state already holds."""
+            plan["prior_state"]["values"]["root_module"]["resources"].append(
+                {"address": ORIGIN_PARAMETER, "mode": "managed", "type": "aws_ssm_parameter", "values": copy.deepcopy(after(plan, ORIGIN_PARAMETER))})
+        self.reject(created_and_present, "ORIGINBUNDLE all prior resources represented")
+
+    def test_every_other_resource_is_left_as_it_is(self):
+        self.reject(lambda p: resource(p, ORIGIN_SIBLING)["change"]["after"].update(value="other"), "ORIGINBUNDLE existing changed " + ORIGIN_SIBLING)
+        self.reject(lambda p: resource(p, ORIGIN_SIBLING)["change"].update(before={}, after={}), "ORIGINBUNDLE existing changed " + ORIGIN_SIBLING)
+        self.reject(lambda p: resource(p, ORIGIN_SIBLING)["change"].update(after_unknown={"value": True}), "ORIGINBUNDLE existing unknown/moved")
+        self.reject(lambda p: resource(p, ORIGIN_SIBLING).update(previous_address="aws_ssm_parameter.old"), "ORIGINBUNDLE existing unknown/moved")
+        self.reject(lambda p: resource(p, ORIGIN_SIBLING)["change"].update(importing={"id": "x"}), "ORIGINBUNDLE existing unknown/moved")
+
+    def test_the_state_before_is_required(self):
+        self.reject(lambda p: bind_definition(p, GUARD, RENDERED_LIVE["resources"][GUARD]["definition"]), "ORIGINBUNDLE machine definition " + GUARD)
+        rule = "aws_cloudwatch_event_rule.runtime_orchestration_failed"
+        self.reject(lambda p: bind_refreshed(p, rule, {**after(p, rule), "state": "DISABLED"}), "ORIGINBUNDLE schedule/rule not ENABLED")
+        self.reject(lambda p: None, "ORIGINBUNDLE group desired owner", ignores=["[desired_capacity]", "[min_size]"])
+        self.reject(lambda p: None, "ORIGINBUNDLE measurement switch vs state", measurement=False)
+
+    def refreshed(self, plan, address, edit):
+        """The refreshed state differs, and the update still starts from it."""
+        change = resource(plan, address)["change"]
+        edit(change["before"])
+        prior_entry(plan, address)["values"] = copy.deepcopy(change["before"])
+
+    def test_the_bundle_changes_from_the_versions_of_the_last_apply(self):
+        spec = lambda values: values["mixed_instances_policy"][0]["launch_template"][0]["launch_template_specification"][0]
+        self.reject(lambda p: self.refreshed(p, TEMPLATE, lambda v: v.update(latest_version=6)), "BUNDLE template")
+        self.reject(lambda p: self.refreshed(p, GROUP, lambda v: spec(v).update(version="6")), "BUNDLE group")
+        self.reject(lambda p: self.refreshed(p, MEASURE_TEMPLATE, lambda v: v.update(latest_version=1)), "BUNDLE measurement template")
+        self.reject(lambda p: self.refreshed(p, MEASURE_TEMPLATE, lambda v: v.update(default_version=2)), "BUNDLE measurement template")
+        self.reject(lambda p: self.refreshed(p, MEASURE_GROUP, lambda v: v["launch_template"][0].update(version="1")), "BUNDLE measurement group")
+        self.reject(lambda p: p["output_changes"]["ecs_spot_launch_template_version"].update(before=6), "BUNDLE template version output")
+
+    def test_a_create_is_only_a_create(self):
+        for address in (ORIGIN_PARAMETER, ORIGIN_POLICY):
+            for edit in (lambda r: r["change"].update(before={}), lambda r: r["change"].update(importing={"id": "x"}), lambda r: r.update(previous_address="aws_ssm_parameter.old")):
+                self.reject(lambda p: edit(resource(p, address)), "ORIGINBUNDLE create " + address)
+            self.reject(lambda p: resource(p, address)["change"]["after_unknown"].update(other=True), "ORIGINBUNDLE unknown " + address)
+            self.reject(lambda p: resource(p, address)["change"]["after_unknown"].pop("id"), "ORIGINBUNDLE unknown " + address)
+
+    def test_the_parameter_is_the_reviewed_one(self):
+        values = lambda p: resource(p, ORIGIN_PARAMETER)["change"]["after"]
+        for field, value in (("name", "/ec-portfolio/demo/runtime/other"), ("type", "SecureString"), ("tier", "Advanced"), ("allowed_pattern", ""), ("description", "other"),
+                             ("overwrite", True), ("value_wo", "x"), ("region", "us-east-1"), ("tags", {"Name": "other"}), ("tags_all", {"Name": "ec-portfolio-demo-runtime-origin-bundle"}),
+                             ("tags_all", {"Name": "ec-portfolio-demo-runtime-db-host", "Project": "ec-portfolio"}), ("added", 1)):
+            with self.subTest(field, value=value):
+                self.reject(lambda p: values(p).update({field: value}), "ORIGINBUNDLE parameter values")
+        self.reject(lambda p: values(p).pop("overwrite"), "ORIGINBUNDLE parameter values")
+        expressions = lambda p: configuration(p, ORIGIN_PARAMETER)["expressions"]
+        references = ORIGIN_REAL[ORIGIN_PARAMETER]["value"]["references"]
+        for other in ({"constant_value": "x"}, {"references": references[:4]}, {"references": references[2:4] + references[:2] + references[4:]},
+                      {"references": ["aws_s3_bucket.origin_tls.bucket", "aws_s3_bucket.origin_tls"] + references[2:]}, {"references": references + ["var.other"]}):
+            self.reject(lambda p: expressions(p).update(value=other), "ORIGINBUNDLE parameter value source")
+        for field, value in (("arn", "arn:aws:ssm:ap-northeast-1:000000000000:parameter/other"), ("arn", None), ("tags_all", None)):
+            self.reject(lambda p: payjp_put(p, ORIGIN_SIBLING, {**prior_entry(p, ORIGIN_SIBLING)["values"], field: value}), "ORIGINBUNDLE sibling parameter")
+
+    def test_the_policy_reads_these_two_and_nothing_else(self):
+        values = lambda p: resource(p, ORIGIN_POLICY)["change"]["after"]
+
+        def document(edit):
+            def apply(plan):
+                content = json.loads(values(plan)["policy"])
+                edit(content["Statement"])
+                values(plan)["policy"] = json.dumps(content)
+            return apply
+
+        # Another order of the keys and other spacing are the same document.
+        plan = origin_bundle_plan()
+        document(lambda s: s.__setitem__(0, dict(reversed(s[0].items()))))(plan)
+        origin_bundle_sync(plan)
+        self.passes(plan)
+        parameter = "arn:aws:ssm:ap-northeast-1:%s:parameter/ec-portfolio/demo/runtime/%s"
+        for case, edit in {"another action": lambda s: s[0].update(Action="ssm:GetParameters"), "every parameter": lambda s: s[0].update(Resource="*"),
+                           "the neighbours": lambda s: s[0].update(Resource=parameter % ("000000000000", "*")),
+                           "another account": lambda s: s[0].update(Resource=parameter % ("111111111111", "origin-bundle")),
+                           "any version": lambda s: s[1].update(Action=["s3:GetObject", "s3:GetObjectVersion"]),
+                           "the whole bucket": lambda s: s[1].update(Resource="arn:aws:s3:::" + BUNDLE_BUCKET + "/*"),
+                           "another bucket": lambda s: s[1].update(Resource="arn:aws:s3:::other/" + BUNDLE_KEY),
+                           "one more": lambda s: s.append({"Sid": "Other", "Effect": "Allow", "Action": "s3:*", "Resource": "*"}), "one less": lambda s: s.pop()}.items():
+            with self.subTest(case):
+                self.reject(document(edit), "ORIGINBUNDLE policy document")
+        self.reject(lambda p: values(p).update(role="ec-portfolio-demo-ecs-spot"), "ORIGINBUNDLE policy role")
+        self.reject(lambda p: values(p).update(name="other"), "ORIGINBUNDLE policy role")
+        self.reject(lambda p: values(p).update(added=1), "ORIGINBUNDLE policy role")
+        self.reject(lambda p: payjp_put(p, HOST_ROLE, {}), "ORIGINBUNDLE policy role")
+        self.reject(lambda p: payjp_put(p, ORIGIN_BUCKET, {"bucket": "other", "arn": "arn:aws:s3:::" + BUNDLE_BUCKET}), "ORIGINBUNDLE bucket")
+        self.reject(lambda p: payjp_put(p, ORIGIN_BUCKET, {"bucket": BUNDLE_BUCKET, "arn": "arn:aws:s3:::other"}), "ORIGINBUNDLE bucket")
+
+    def test_planned_values_outputs_and_drift(self):
+        def planned_missing(plan):
+            plan["planned_values"]["root_module"]["resources"] = [r for r in plan["planned_values"]["root_module"]["resources"] if r["address"] != ORIGIN_POLICY]
+        self.reject(planned_missing, "ORIGINBUNDLE planned resource coverage", sync=False)
+        self.reject(lambda p: p["output_changes"].update(aws_region={"actions": ["update"], "before": "ap-northeast-1", "after": "us-east-1", "after_unknown": False}), "BUNDLE output changed")
+        self.reject(lambda p: p["resource_drift"].append(other_drift(p, API_PENDING)), "PG4 unexpected drift")
+        self.reject(lambda p: p["resource_drift"].append(desired_drift(p)), "P3C1 desired read-back", read_back=P3C1_SHA + "@30")
+
+    def test_the_role_copy_the_apply_leaves(self):
+        """The next plan after the apply: the role's copy gained the policy, with the document it has now. A mode that takes
+        a PAY.JP step takes that too, for this role alone."""
+        name = ORIGIN_REAL[ORIGIN_POLICY]["after"]["name"]
+
+        def left(stage="parameters", *roles):
+            """The state of a stage with the policy, and the copy from before it."""
+            plan = payjp_left(payjp_state(spot_alerts_plan(), stage), stage, HOST_ROLE, *roles)
+            before = plan["resource_drift"][0]["change"]["before"]
+            before["inline_policy"] = [item for item in before["inline_policy"] if item["name"] != name]
+            return plan
+
+        validate = lambda plan: G.validate_spot_alerts(plan, SOURCE_LIVE, GRANTS, P3C1_READ_BACK)
+        for stage in PAYJP_STAGE_PARAMETERS:
+            result = outcome(lambda: validate(left(stage)))
+            self.assertIsInstance(result, dict, result)
+            self.assertEqual(result["role_policy_copies"], {"payjp_stage": stage, "roles": [HOST_ROLE]})
+        # Beside the other role: no single apply moved both this way.
+        self.judge(lambda: validate(left("parameters", EXECUTION_ROLE)), "PG4 role policies previous value")
+
+        def edited(edit):
+            plan = left()
+            edit(plan["resource_drift"][0]["change"]["before"]["inline_policy"])
+            return plan
+        for case, edit in {"one policy less": lambda policies: policies.pop(), "another document": lambda policies: policies[0].update(policy="{}"),
+                           "the policy with another document": lambda policies: policies.append({"name": name, "policy": "{}"})}.items():
+            with self.subTest(case):
+                self.judge(lambda: validate(edited(edit)), "PG4 role policies previous value")
+
+    def test_entry_point_and_mode_separation(self):
+        self.assertIn("cold-standby-plan-gate.sh origin-bundle <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>", G.USAGE)
+        entry = EntryTests("test_p3a3_mode_runs_its_own_validation")
+        entry.setUp()
+        with tempfile.TemporaryDirectory() as temporary:
+            plan = origin_bundle_plan()
+            plan["resource_drift"] = [desired_drift(plan)]
+            entry.show_plan = plan
+            saved, path = entry.files(temporary, plan)
+            code, out, err = entry.call("origin-bundle", str(saved), str(path), ACCOUNT_SHA, P3C1_READ_BACK)
+            self.assertEqual(code, 0, err)
+            self.assertEqual({k: json.loads(out)[k] for k in ("mode", "creates", "changes", "destroys")}, {"mode": "origin-bundle", "creates": 2, "changes": 5, "destroys": 0})
+            self.assertEqual(entry.call("origin-bundle", str(saved), str(path), ACCOUNT_SHA)[0], 2)
+            code, out, err = entry.call("origin-bundle", "--runtime-posture", "rest", str(saved), str(path), ACCOUNT_SHA, P3C1_READ_BACK)
+            self.assertEqual((code, json.loads(out or "{}").get("runtime_posture")), (0, "rest"), err)
+            for other, refusal in (("spot-alerts", "REJECT SPOTALERTS exact updates"), ("spot-bundle", "REJECT BUNDLE ")):
+                code, out, err = entry.call(other, str(saved), str(path), ACCOUNT_SHA, P3C1_READ_BACK)
+                self.assertEqual(code, 1, other)
+                self.assertIn(refusal, err)
+
+
+ORIGIN_VERSION_AFTER = "MOCKversionIdAfter187"
+ORIGIN_VALUE = " ".join((BUNDLE_BUCKET, ORIGIN_VERSION_AFTER, ORIGIN_NEW))
+
+
+def origin_bundled():
+    """The state the origin-bundle apply left (#187): the object at the new digest and version, the templates at versions 8 and 3
+    with loaders that pin it, the groups naming those versions, the parameter naming it, and the role policy; all no-op."""
+    plan = origin_bundle_plan()
+    bundle = {**after(plan, BUNDLE), "version_id": ORIGIN_VERSION_AFTER}
+    template = {**resource(plan, TEMPLATE)["change"]["before"], "latest_version": 8, "user_data": bundle_loader(version=ORIGIN_VERSION_AFTER, digest=ORIGIN_NEW)}
+    group = copy.deepcopy(resource(plan, GROUP)["change"]["before"])
+    group["mixed_instances_policy"][0]["launch_template"][0]["launch_template_specification"][0]["version"] = "8"
+    measure = {**resource(plan, MEASURE_TEMPLATE)["change"]["before"], "latest_version": 3,
+               "user_data": bundle_loader(version=ORIGIN_VERSION_AFTER, digest=ORIGIN_NEW, target=MEASURE_TARGET)}
+    measure_group = {**resource(plan, MEASURE_GROUP)["change"]["before"], "launch_template": [{"id": "lt-MOCKmeasure", "name": MEASURE_NAME, "version": "3"}]}
+    for address, values in ((BUNDLE, bundle), (TEMPLATE, template), (GROUP, group), (MEASURE_TEMPLATE, measure), (MEASURE_GROUP, measure_group)):
+        bind_refreshed(plan, address, values)
+        noop(plan, address)
+    name, policy = PAYJP_ROLE_NAMES[HOST_ROLE], after(plan, ORIGIN_POLICY)
+    payjp_put(plan, ORIGIN_PARAMETER, {**ssm_values(G.ORIGIN_BUNDLE_NAME, ORIGIN_VALUE, 1), **after(plan, ORIGIN_PARAMETER)})
+    payjp_put(plan, ORIGIN_POLICY, {**policy, "id": name + ":" + policy["name"], "name_prefix": ""})
+    for name, value in (("ecs_spot_launch_template_version", 8), ("spot_runtime_bundle_version_id", ORIGIN_VERSION_AFTER), ("spot_runtime_bundle_sha256", ORIGIN_NEW)):
+        plan["output_changes"][name] = {"actions": ["no-op"], "before": value, "after": value, "after_unknown": False, "before_sensitive": False, "after_sensitive": False}
+        plan["prior_state"]["values"]["outputs"][name]["value"] = value
+    p3a3_sync(plan)
+    return plan
+
+
+def origin_rollback_plan():
+    """The way back from #187 on that state: the bundle returns to the archive approved before it, its followers and the
+    parameter update, the parameter as provider 6.62.0 planned it (offline, no AWS): only its value and version unknown."""
+    plan, first = origin_bundled(), spot_bundle_plan()
+    bundle_updated(plan, first, BUNDLE_NEW)
+    change = resource(plan, ORIGIN_PARAMETER)["change"]
+    change.update(actions=["update"], after={key: copy.deepcopy(value) for key, value in change["before"].items() if key not in ("value", "version")},
+                  after_unknown={"tags": {}, "tags_all": {}, "value": True, "version": True})
+    for name, value in (("ecs_spot_launch_template_version", 8), ("spot_runtime_bundle_version_id", ORIGIN_VERSION_AFTER)):
+        plan["output_changes"][name] = {**copy.deepcopy(first["output_changes"][name]), "before": value}
+    plan["output_changes"]["spot_runtime_bundle_sha256"] = {**first["output_changes"]["spot_runtime_bundle_sha256"], "before": ORIGIN_NEW, "after": BUNDLE_NEW}
+    plan["prior_state"]["values"]["outputs"]["spot_runtime_bundle_sha256"]["value"] = BUNDLE_NEW
+    origin_rollback_sync(plan)
+    return plan
+
+
+def origin_rollback_sync(plan):
+    p3a3_sync(plan)
+    plan["planned_values"]["outputs"].update({"ecs_spot_launch_template_version": {"sensitive": False}, "spot_runtime_bundle_version_id": {"sensitive": False},
+                                              "spot_runtime_bundle_sha256": {"sensitive": False, "type": "string", "value": BUNDLE_NEW}})
+
+
+class OriginBundleRollbackTests(CutoverCase):
+    """validate_origin_bundle_rollback on the exact 0 / 6 / 0 plan over the state origin-bundle left (#187)."""
+    UPDATED = (*OriginBundleTests.UPDATED, ORIGIN_PARAMETER)
+    # templates/ecs-spot-user-data.sh.tftpl of a5d5b04, the commit the approved bundle was applied from.
+    LOADER = "cc17e99c591c00fc59893c3e328813aa6626ea6547547ab653a63731e28c2f1e"
+
+    def validate(self, plan, read_back=P3C1_READ_BACK, ignores=None, measurement=None, loader=LOADER):
+        return G.validate_origin_bundle_rollback(plan, SOURCE_ADOPTED, GRANTS, read_back, ignores, measurement, loader)
+
+    def reject(self, mutate, prefix, sync=True, **options):
+        plan = origin_rollback_plan()
+        mutate(plan)
+        if sync:
+            origin_rollback_sync(plan)
+        self.judge(lambda: self.validate(plan, **options), prefix)
+
+    passes = OriginBundleTests.passes
+    refreshed = OriginBundleTests.refreshed
+
+    def test_exact_plan_passes_with_and_without_allowed_drift(self):
+        plan = origin_rollback_plan()
+        result = self.passes(plan)
+        result.pop("scope")
+        self.assertEqual(result, {"result": "PASS", "mode": "origin-bundle-rollback", "creates": 0, "changes": 6, "destroys": 0, "bundle_sha256_before": ORIGIN_NEW,
+                                  "bundle_sha256_after": BUNDLE_NEW, "template_version_before": 8, "measurement_template_version_before": 3,
+                                  "desired_image_sha": P3C1_SHA, "desired_version": 31})
+        self.assertEqual({r["address"] for r in plan["resource_changes"] if r["change"]["actions"] != ["no-op"]}, set(self.UPDATED))
+        plan["resource_drift"] = [backstop_drift(plan), desired_drift(plan)]
+        self.passes(plan)
+
+    def test_the_contract_is_written_out(self):
+        self.assertEqual((G.ORIGIN_BUNDLE_PREVIOUS, G.ORIGIN_BUNDLE_LOADER_PREVIOUS), (BUNDLE_NEW, self.LOADER))
+        self.assertEqual((G.ORIGIN_BUNDLE_TEMPLATE_VERSION, G.ORIGIN_BUNDLE_MEASURE_VERSION), (8, 3))
+
+    def test_the_bundle_is_the_one_approved_before(self):
+        def returns_to(digest):
+            def apply(plan):
+                resource(plan, BUNDLE)["change"]["after"]["source_hash"] = digest
+                plan["output_changes"]["spot_runtime_bundle_sha256"]["after"] = digest
+            return apply
+        for digest in (BUNDLE_OLD, hashlib.sha256(b"a bundle nobody approved").hexdigest()):
+            self.reject(returns_to(digest), "ORIGINROLLBACK bundle is not the approved one")
+        self.reject(returns_to(ORIGIN_NEW), "BUNDLE object changed fields")
+        self.reject(returns_to(BUNDLE_NEW.upper()), "BUNDLE object digest")
+
+    def test_the_loader_is_the_one_of_that_bundle(self):
+        """No plan shows the rendered loader (its version id is unknown), so the reviewed source's template is read. The template
+        approved with that bundle is this source's without the one file name #187 added, or this source's own after a rollback."""
+        self.reject(lambda p: None, "ORIGINROLLBACK loader is not the approved one", loader="0" * 64)
+        template = (HERE.parent / G.ORIGIN_BUNDLE_LOADER).read_text()
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / G.ORIGIN_BUNDLE_LOADER
+            path.parent.mkdir()
+            for name in (G.BUNDLE_MEASURE_FILE, "compute_spot.tf"):
+                (Path(temporary) / name).write_text((HERE.parent / name).read_text())
+            with mock.patch.object(G.exporter, "DEMO", Path(temporary)):
+                path.write_text(template.replace(" origin-smoke-check.sh ", " "))
+                self.assertEqual(self.validate(origin_rollback_plan(), loader=None)["result"], "PASS")
+                path.write_text(path.read_text() + "#\n")
+                self.reject(lambda p: None, "ORIGINROLLBACK loader is not the approved one", loader=None)
+
+    def test_only_these_updates(self):
+        for address in self.UPDATED:
+            self.reject(lambda p: noop(p, address), "ORIGINROLLBACK exact updates")
+        for address in (GUARD, ORIGIN_POLICY, ORIGIN_SIBLING):
+            for action in (["update"], ["delete"], ["delete", "create"], ["create"]):
+                self.reject(lambda p: resource(p, address)["change"].update(actions=action), "ORIGINROLLBACK exact updates")
+        for action in (["delete"], ["delete", "create"]):
+            self.reject(lambda p: resource(p, ORIGIN_PARAMETER)["change"].update(actions=action), "BUNDLE update in place " + ORIGIN_PARAMETER)
+        self.reject(lambda p: p["resource_changes"].remove(resource(p, ORIGIN_SIBLING)), "ORIGINROLLBACK all prior resources represented")
+
+    def test_every_other_resource_is_left_as_it_is(self):
+        for edit, prefix in ((lambda r: r["change"]["after"].update(value="other"), "ORIGINROLLBACK existing changed " + ORIGIN_SIBLING),
+                             (lambda r: r["change"].update(before={}, after={}), "ORIGINROLLBACK existing changed " + ORIGIN_SIBLING),
+                             (lambda r: r["change"].update(after_unknown={"value": True}), "ORIGINROLLBACK existing unknown/moved"),
+                             (lambda r: r.update(previous_address="aws_ssm_parameter.old"), "ORIGINROLLBACK existing unknown/moved"),
+                             (lambda r: r["change"].update(importing={"id": "x"}), "ORIGINROLLBACK existing unknown/moved")):
+            self.reject(lambda p: edit(resource(p, ORIGIN_SIBLING)), prefix)
+
+    def test_the_state_before_is_required(self):
+        self.reject(lambda p: bind_definition(p, GUARD, RENDERED_LIVE["resources"][GUARD]["definition"]), "ORIGINROLLBACK machine definition " + GUARD)
+        rule = "aws_cloudwatch_event_rule.runtime_orchestration_failed"
+        self.reject(lambda p: bind_refreshed(p, rule, {**after(p, rule), "state": "DISABLED"}), "ORIGINROLLBACK schedule/rule not ENABLED")
+        self.reject(lambda p: None, "ORIGINROLLBACK group desired owner", ignores=["[desired_capacity]", "[min_size]"])
+        self.reject(lambda p: None, "ORIGINROLLBACK measurement switch vs state", measurement=False)
+
+    def test_the_bundle_goes_back_from_the_versions_origin_bundle_left(self):
+        """An apply of #187 that stopped halfway leaves other versions: it is completed first."""
+        spec = lambda values: values["mixed_instances_policy"][0]["launch_template"][0]["launch_template_specification"][0]
+        self.reject(lambda p: self.refreshed(p, TEMPLATE, lambda v: v.update(latest_version=7)), "BUNDLE template")
+        self.reject(lambda p: self.refreshed(p, TEMPLATE, lambda v: v.update(user_data=bundle_loader(version=BUNDLE_VERSION_AFTER, digest=BUNDLE_NEW))), "BUNDLE loader pin")
+        self.reject(lambda p: self.refreshed(p, GROUP, lambda v: spec(v).update(version="7")), "BUNDLE group")
+        self.reject(lambda p: self.refreshed(p, MEASURE_TEMPLATE, lambda v: v.update(latest_version=2)), "BUNDLE measurement template")
+        self.reject(lambda p: self.refreshed(p, MEASURE_GROUP, lambda v: v["launch_template"][0].update(version="2")), "BUNDLE measurement group")
+        self.reject(lambda p: p["output_changes"]["ecs_spot_launch_template_version"].update(before=7), "BUNDLE template version output")
+
+    def test_the_parameter_follows_the_bundle_and_nothing_else_of_it_changes(self):
+        change = lambda p: resource(p, ORIGIN_PARAMETER)["change"]
+        for field, value in (("name", "/ec-portfolio/demo/runtime/other"), ("type", "SecureString"), ("tier", "Advanced"), ("allowed_pattern", ""), ("description", "other"), ("tags", {})):
+            with self.subTest(field):
+                self.reject(lambda p: change(p)["after"].update({field: value}), "ORIGINROLLBACK parameter changed fields")
+        self.reject(lambda p: change(p)["after_unknown"].update(tier=True), "BUNDLE unknown " + ORIGIN_PARAMETER)
+        self.reject(lambda p: change(p)["after_unknown"].pop("value"), "BUNDLE unknown " + ORIGIN_PARAMETER)
+        self.reject(lambda p: change(p)["before"].update(value="other"), "BUNDLE not bound to refreshed state " + ORIGIN_PARAMETER)
+        stored = (BUNDLE_BUCKET, ORIGIN_VERSION_AFTER, ORIGIN_NEW)
+        for parts in (("other", *stored[1:]), (stored[0], BUNDLE_VERSION_AFTER, stored[2]), (*stored[:2], BUNDLE_NEW), stored[::-1]):
+            self.reject(lambda p: self.refreshed(p, ORIGIN_PARAMETER, lambda v: v.update(value=" ".join(parts))), "ORIGINROLLBACK parameter value")
+
+        def another(plan):
+            for values in (change(plan)["before"], change(plan)["after"]):
+                values["name"] = "/ec-portfolio/demo/runtime/other"
+            prior_entry(plan, ORIGIN_PARAMETER)["values"] = copy.deepcopy(change(plan)["before"])
+        self.reject(another, "ORIGINROLLBACK parameter value")
+        references = ORIGIN_REAL[ORIGIN_PARAMETER]["value"]["references"]
+        for other in ({"constant_value": "x"}, {"references": references[:4]}, {"references": references + ["var.other"]}):
+            self.reject(lambda p: configuration(p, ORIGIN_PARAMETER)["expressions"].update(value=other), "ORIGINROLLBACK parameter value source")
+
+    def test_planned_values_outputs_and_drift(self):
+        def planned_missing(plan):
+            plan["planned_values"]["root_module"]["resources"] = [r for r in plan["planned_values"]["root_module"]["resources"] if r["address"] != ORIGIN_POLICY]
+        self.reject(planned_missing, "ORIGINROLLBACK planned resource coverage", sync=False)
+        self.reject(lambda p: p["output_changes"].update(aws_region={"actions": ["update"], "before": "ap-northeast-1", "after": "us-east-1", "after_unknown": False}), "BUNDLE output changed")
+        for address in (API_PENDING, ORIGIN_PARAMETER):
+            self.reject(lambda p: p["resource_drift"].append(other_drift(p, address)), "PG4 unexpected drift")
+        self.reject(lambda p: p["resource_drift"].append(desired_drift(p)), "P3C1 desired read-back", read_back=P3C1_SHA + "@30")
+
+    def test_the_role_copy_origin_bundle_left(self):
+        """The first plan after #187 can be the way back: the role's copy still lacks the policy."""
+        plan = payjp_left(payjp_state(origin_rollback_plan(), "parameters"), "parameters", HOST_ROLE)
+        before = plan["resource_drift"][0]["change"]["before"]
+        before["inline_policy"] = [item for item in before["inline_policy"] if item["name"] != ORIGIN_REAL[ORIGIN_POLICY]["after"]["name"]]
+        self.assertEqual(self.passes(plan)["role_policy_copies"], {"payjp_stage": "parameters", "roles": [HOST_ROLE]})
+
+    def test_the_group_may_have_moved_with_the_runtime(self):
+        """The plan updates the group, so its own capacity drift is taken out by the posture the plan names, and only that."""
+        mode = "origin-bundle-rollback"
+
+        def judged(plan, posture):
+            view = G.runtime_posture(G.api_posture_view(plan, mode, posture), posture)
+            return self.validate(view)
+
+        def drifted(posture, edit=lambda item, plan: None):
+            start, end = G.RUNTIME_POSTURES[posture]
+            plan = origin_rollback_plan()
+            for address in (POSTURE_SERVICE, POSTURE_GROUP):
+                field = G.RUNTIME_OWNED[address]
+                for values in (prior_entry(plan, address)["values"], resource(plan, address)["change"]["before"], resource(plan, address)["change"]["after"]):
+                    values[field] = end
+                values = copy.deepcopy(prior_entry(plan, address)["values"])
+                plan["resource_drift"].append({"address": address, "mode": "managed", "type": address.split(".")[0], "name": address.split(".")[1], "change": {
+                    "actions": ["update"], "before": {**values, field: start}, "after": values, "after_unknown": {}}})
+            edit(plan["resource_drift"][-1], plan)
+            origin_rollback_sync(plan)
+            return plan
+
+        for posture, other in (("day", "rest"), ("rest", "day")):
+            with self.subTest(posture):
+                result = outcome(lambda: judged(drifted(posture), posture))
+                self.assertIsInstance(result, dict, result)
+                self.judge(lambda: judged(drifted(posture), None), "PG4 unexpected drift")
+                self.judge(lambda: judged(drifted(posture), other), "POSTURE release group drift")
+        for edit, prefix in ((lambda d, p: d["change"]["before"].update(max_size=3), "POSTURE release group drift"),
+                             (lambda d, p: d["change"]["after"].update(max_size=3), "POSTURE release group binding"),
+                             (lambda d, p: p["resource_drift"].append(copy.deepcopy(d)), "POSTURE release group duplicate")):
+            self.judge(lambda: judged(drifted("day", edit), "day"), prefix)
+        # Every other mode that updates the group still refuses it.
+        self.judge(lambda: G.runtime_posture(G.api_posture_view(drifted("day"), "origin-bundle", "day"), "day"), "POSTURE drift refreshed no-op binding")
+
+    def test_entry_point_and_mode_separation(self):
+        self.assertIn("cold-standby-plan-gate.sh origin-bundle-rollback <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>", G.USAGE)
+        entry = EntryTests("test_p3a3_mode_runs_its_own_validation")
+        entry.setUp()
+        with tempfile.TemporaryDirectory() as temporary:
+            plan = origin_rollback_plan()
+            plan["resource_drift"] = [desired_drift(plan)]
+            entry.show_plan = plan
+            saved, path = entry.files(temporary, plan)
+            with mock.patch.object(G, "ORIGIN_BUNDLE_LOADER_PREVIOUS", G.sha(HERE.parent / G.ORIGIN_BUNDLE_LOADER)):
+                code, out, err = entry.call("origin-bundle-rollback", str(saved), str(path), ACCOUNT_SHA, P3C1_READ_BACK)
+                self.assertEqual(code, 0, err)
+                self.assertEqual({k: json.loads(out)[k] for k in ("mode", "creates", "changes", "destroys")}, {"mode": "origin-bundle-rollback", "creates": 0, "changes": 6, "destroys": 0})
+                self.assertEqual(entry.call("origin-bundle-rollback", str(saved), str(path), ACCOUNT_SHA)[0], 2)
+                code, out, err = entry.call("origin-bundle-rollback", "--runtime-posture", "rest", str(saved), str(path), ACCOUNT_SHA, P3C1_READ_BACK)
+                self.assertEqual((code, json.loads(out or "{}").get("runtime_posture")), (0, "rest"), err)
+            for other, refusal in (("origin-bundle", "REJECT ORIGINBUNDLE exact creates"), ("spot-bundle", "REJECT BUNDLE "), ("spot-alerts", "REJECT SPOTALERTS exact updates")):
+                code, out, err = entry.call(other, str(saved), str(path), ACCOUNT_SHA, P3C1_READ_BACK)
+                self.assertEqual(code, 1, other)
+                self.assertIn(refusal, err)
+        self.judge(lambda: self.validate(origin_bundle_plan()), "ORIGINROLLBACK exact updates")
+
+
 def bind_refreshed_keep(plan, address):
     """The refreshed state takes the plan's before value, as if AWS had refreshed it so; the plan itself is kept."""
     for r in plan["prior_state"]["values"]["root_module"]["resources"]:
@@ -9454,7 +9970,10 @@ SCOPE_MUTATIONS = [
      'api_parameter_drift(drift, drift["change"]["after"], *values, "RELEASED " + address)'),
     ("role copies: cognito does not read them", 'rules, copies = role_policy_copies(rest, prior_managed)\n    drift_check(rest, rules)\n    desired =', 'rules, copies = {}, {}\n    drift_check(rest, rules)\n    desired ='),
     ("role copies: read without a moved role", '    if not roles:\n        return {}, {}\n', ''),
-    ("role copies: any policy name", 'check({address: values.get("name") for address, values in separate.items()} == reviewed[role],', 'check(set(separate) == set(reviewed[role]),'),
+    ("role copies: any policy name", 'check({address: values.get("name") for address, values in separate.items()} == expected,', 'check(set(separate) == set(expected),'),
+    ("role copies: a policy to create expected already", ' if changes.get(address, {}).get("change", {}).get("actions") != ["create"]}\n', '}\n'),
+    ("role copies: the origin bundle apply not known", '    if set(roles) == {ORIGIN_BUNDLE_ROLE}:\n        steps.append({ORIGIN_BUNDLE_POLICY: None})\n', ''),
+    ("role copies: the origin bundle apply beside another role", 'if set(roles) == {ORIGIN_BUNDLE_ROLE}:', 'if ORIGIN_BUNDLE_ROLE in roles:'),
     ("role copies: the policies of the release roles not listed", 'reviewed = {**PAYJP_ROLES, **RELEASE_ROLES}', 'reviewed = PAYJP_ROLES'),
     ("role copies: a release role compared with nothing", '[{RELEASE_ROLE_CREATED[role]: None}]} for role in released}', '[{address: None} for address in RELEASE_ROLES[role]]} for role in released}'),
     ("role copies: a policy the plan changes", 'check(change.get("actions") == ["no-op"] and change.get("before") == change.get("after") == values and not change.get("after_unknown"),\n                  "ROLECOPY',
@@ -9562,7 +10081,7 @@ SCOPE_MUTATIONS = [
     ("p3c5: the previous keeps the dispatch edge", '    states["Dispatch"]["Default"] = "WaitStable"\n    states["ReadHolderRecord"]', '    states["ReadHolderRecord"]'),
     ("p3c5: the previous keeps the variable", '    del states["Init"]["Assign"]["stableSkip"]\n', ''),
     ("p3c6: the mode has no entry", 'elif mode == "p3c6":', 'elif mode == "never":'),
-    ("p3c6: no read-back taken", '"spot-bundle", "p3c6", "p3c7", "p3c9", "p3c8", "spot-alerts", "release-workflow", "cognito")', '"spot-bundle", "p3c7", "p3c9", "p3c8", "spot-alerts", "release-workflow", "cognito")'),
+    ("p3c6: no read-back taken", '"spot-bundle", "p3c6", "p3c7", "p3c9", "p3c8", "spot-alerts", "release-workflow", "origin-bundle", "cognito")', '"spot-bundle", "p3c7", "p3c9", "p3c8", "spot-alerts", "release-workflow", "origin-bundle", "cognito")'),
     ("p3c6: od_standby judged as an unchanged machine", 'grants, "P3C6", updating={P3C6_STANDBY})', 'grants, "P3C6")'),
     ("p3c6: more than od_standby changes", 'check(changed == {P3C6_STANDBY}, "P3C6 exact updates")', 'check(P3C6_STANDBY in changed, "P3C6 exact updates")'),
     ("p3c6: a prior resource left out", 'check(set(managed) == set(prior_managed), "P3C6 all prior resources represented")', 'check(set(managed) <= set(prior_managed), "P3C6 all prior resources represented")'),
@@ -9610,7 +10129,7 @@ SCOPE_MUTATIONS = [
     ("p3c6: the measurement group not read", '\n              and prior_managed[BUNDLE_MEASURE_GROUP].get("values", {}).get("launch_template")\n              == [{"id": measure.get("id"), "name": BUNDLE_MEASURE_NAME, "version": str(P3C6_MEASURE_VERSION)}]', ''),
     ("p3c6: the measurement loader not read", '        bundle_loader(measure["user_data"], bundle)\n', ''),
     ("p3c7: the mode has no entry", 'elif mode == "p3c7":', 'elif mode == "never":'),
-    ("p3c7: no read-back taken", '"p3c6", "p3c7", "p3c9", "p3c8", "spot-alerts", "release-workflow", "cognito")', '"p3c6", "p3c9", "p3c8", "spot-alerts", "release-workflow", "cognito")'),
+    ("p3c7: no read-back taken", '"p3c6", "p3c7", "p3c9", "p3c8", "spot-alerts", "release-workflow", "origin-bundle", "cognito")', '"p3c6", "p3c9", "p3c8", "spot-alerts", "release-workflow", "origin-bundle", "cognito")'),
     ("p3c7: origin_guard judged as an unchanged machine", 'grants, "P3C7", updating={P3C7_GUARD})', 'grants, "P3C7")'),
     ("p3c7: more than origin_guard changes", 'check(changed == {P3C7_GUARD}, "P3C7 exact updates")', 'check(P3C7_GUARD in changed, "P3C7 exact updates")'),
     ("p3c7: a prior resource left out", 'check(set(managed) == set(prior_managed), "P3C7 all prior resources represented")', 'check(set(managed) <= set(prior_managed), "P3C7 all prior resources represented")'),
@@ -9655,7 +10174,7 @@ SCOPE_MUTATIONS = [
     ("p3c7: a lower count accepted", 'P3C7_HEALTH = "($exists($holderRecord.healthFailures.N) and $number($holderRecord.healthFailures.N)>=2)"',
      'P3C7_HEALTH = "($exists($holderRecord.healthFailures.N) and $number($holderRecord.healthFailures.N)>=1)"'),
     ("p3c9: the mode has no entry", 'elif mode == "p3c9":', 'elif mode == "never":'),
-    ("p3c9: no read-back taken", '"p3c7", "p3c9", "p3c8", "spot-alerts", "release-workflow", "cognito")', '"p3c7", "p3c8", "spot-alerts", "release-workflow", "cognito")'),
+    ("p3c9: no read-back taken", '"p3c7", "p3c9", "p3c8", "spot-alerts", "release-workflow", "origin-bundle", "cognito")', '"p3c7", "p3c8", "spot-alerts", "release-workflow", "origin-bundle", "cognito")'),
     ("p3c9: od_standby judged as an unchanged machine", 'grants, "P3C9", updating={P3C9_STANDBY})', 'grants, "P3C9")'),
     ("p3c9: more than od_standby changes", 'check(changed == {P3C9_STANDBY}, "P3C9 exact updates")', 'check(P3C9_STANDBY in changed, "P3C9 exact updates")'),
     ("p3c9: a prior resource left out", 'check(set(managed) == set(prior_managed), "P3C9 all prior resources represented")', 'check(set(managed) <= set(prior_managed), "P3C9 all prior resources represented")'),
@@ -9695,7 +10214,7 @@ SCOPE_MUTATIONS = [
     ("p3c9: the previous keeps the branch", '    states["PathChoice"]["Choices"] = [choice for choice in states["PathChoice"]["Choices"] if choice.get("Next") != "ReadPlannedHolder"]\n', ''),
     ("p3c9: the previous keeps the states", '    for name in P3C9_ADDED:\n        del states[name]\n', ''),
     ("p3c8: the mode has no entry", 'elif mode == "p3c8":', 'elif mode == "never":'),
-    ("p3c8: no read-back taken", '"p3c7", "p3c9", "p3c8", "spot-alerts", "release-workflow", "cognito")', '"p3c7", "p3c9", "spot-alerts", "release-workflow", "cognito")'),
+    ("p3c8: no read-back taken", '"p3c7", "p3c9", "p3c8", "spot-alerts", "release-workflow", "origin-bundle", "cognito")', '"p3c7", "p3c9", "spot-alerts", "release-workflow", "origin-bundle", "cognito")'),
     ("p3c8: the two machines judged as unchanged ones", 'grants, "P3C8", updating=machines)', 'grants, "P3C8")'),
     ("p3c8: more than the two machines change", 'check(changed == machines, "P3C8 exact updates")', 'check(machines <= changed, "P3C8 exact updates")'),
     ("p3c8: one of the two machines alone", 'check(changed == machines, "P3C8 exact updates")', 'check(changed <= machines, "P3C8 exact updates")'),
@@ -9751,8 +10270,68 @@ SCOPE_MUTATIONS = [
     ("p3c8: the previous keeps the requested stop", '    states["PathChoice"]["Choices"].remove(p3c7_branches(states, "PathChoice", "ReadStopMode")[0])\n', ''),
     ("p3c8: the previous keeps the holder", '    states["PlannedHolderChoice"] = json.loads(json.dumps(P3C9_HOLDER))\n', ''),
     ("p3c8: the previous keeps the states", '    for name in P3C8_ADDED[address]:\n        del states[name]\n', ''),
+    ("origin-bundle: the mode has no entry", 'elif mode == "origin-bundle":', 'elif mode == "never":'),
+    ("origin-bundle: no read-back taken", '"release-workflow", "origin-bundle", "cognito")\n    posture', '"release-workflow", "cognito")\n    posture'),
+    ("origin-bundle: more creates", 'check(created == ORIGIN_BUNDLE_CREATES,', 'check(created >= ORIGIN_BUNDLE_CREATES,'),
+    ("origin-bundle: fewer creates", 'check(created == ORIGIN_BUNDLE_CREATES,', 'check(created <= ORIGIN_BUNDLE_CREATES,'),
+    ("origin-bundle: more updates", 'check(changed == {BUNDLE_OBJECT, BUNDLE_TEMPLATE, BUNDLE_GROUP} | measured, "ORIGINBUNDLE', 'check(changed >= {BUNDLE_OBJECT, BUNDLE_TEMPLATE, BUNDLE_GROUP} | measured, "ORIGINBUNDLE'),
+    ("origin-bundle: fewer updates", 'check(changed == {BUNDLE_OBJECT, BUNDLE_TEMPLATE, BUNDLE_GROUP} | measured, "ORIGINBUNDLE', 'check(changed <= {BUNDLE_OBJECT, BUNDLE_TEMPLATE, BUNDLE_GROUP} | measured, "ORIGINBUNDLE'),
+    ("origin-bundle: a prior resource left out", 'check(set(managed) - created == set(prior_managed), "ORIGINBUNDLE', 'check(set(managed) - created <= set(prior_managed), "ORIGINBUNDLE'),
+    ("origin-bundle: a create of an existing one", 'check(set(managed) - created == set(prior_managed), "ORIGINBUNDLE', 'check(set(managed) == set(prior_managed) | created, "ORIGINBUNDLE'),
+    ("origin-bundle: an existing value other than the state", 'check(change.get("before") == change.get("after") == resource.get("values"), "ORIGINBUNDLE', 'check(change.get("before") == change.get("after"), "ORIGINBUNDLE'),
+    ("origin-bundle: an existing resource turned unknown", 'check(not change.get("after_unknown") and not managed[address].get("previous_address") and not change.get("importing"), "ORIGINBUNDLE', 'check(not managed[address].get("previous_address") and not change.get("importing"), "ORIGINBUNDLE'),
+    ("origin-bundle: an existing resource moved", ' and not managed[address].get("previous_address") and not change.get("importing"), "ORIGINBUNDLE existing', ' and not change.get("importing"), "ORIGINBUNDLE existing'),
+    ("origin-bundle: an existing resource imported", ' and not change.get("importing"), "ORIGINBUNDLE existing', ', "ORIGINBUNDLE existing'),
+    ("origin-bundle: the state P3-c left not read", '    p3c_state(prior_managed, rendered, ignores, "ORIGINBUNDLE")\n', ''),
+    ("origin-bundle: the template from another version", 'bundle_template(managed, prior, old, P3C6_TEMPLATE_VERSION), P3C6_TEMPLATE_VERSION)', 'bundle_template(managed, prior, old, prior[BUNDLE_TEMPLATE]["values"]["latest_version"]), P3C6_TEMPLATE_VERSION)'),
+    ("origin-bundle: the group from another version", 'bundle_template(managed, prior, old, P3C6_TEMPLATE_VERSION), P3C6_TEMPLATE_VERSION)', 'bundle_template(managed, prior, old, P3C6_TEMPLATE_VERSION), spotmix_leaf(prior[BUNDLE_GROUP]["values"], SPOTMIX_SPEC + "version"))'),
+    ("origin-bundle: the measurement not judged", '    if measured:\n        bundle_measurement(managed, prior, prior_managed[BUNDLE_TEMPLATE]["values"], old, P3C6_MEASURE_VERSION)\n', ''),
+    ("origin-bundle: the measurement group from another version", '"name": BUNDLE_MEASURE_NAME, "version": str(version)}]', '"name": BUNDLE_MEASURE_NAME, "version": old[0].get("version")}]'),
+    ("origin-bundle: the outputs not read", '    bundle_outputs(plan, old, new, P3C6_TEMPLATE_VERSION)\n', ''),
+    ("origin-bundle: the planned values not read", '    planned_check(plan, managed, "ORIGINBUNDLE")\n', ''),
+    ("origin-bundle: the desired drift not taken out", '    settled = p3c1_desired(plan, prior_managed, read_back)\n    rules, copies = role_policy_copies(settled, prior_managed)\n    drift_check(settled, rules)\n    desired = prior_managed[P3C1_DESIRED]["values"]\n    return {"result": "PASS", "mode": "origin-bundle", ', '    settled = plan\n    rules, copies = role_policy_copies(settled, prior_managed)\n    drift_check(settled, rules)\n    desired = prior_managed[P3C1_DESIRED]["values"]\n    return {"result": "PASS", "mode": "origin-bundle", '),
+    ("origin-bundle: the drift check skipped", '    rules, copies = role_policy_copies(settled, prior_managed)\n    drift_check(settled, rules)\n    desired = prior_managed[P3C1_DESIRED]["values"]\n    return {"result": "PASS", "mode": "origin-bundle", ', '    rules, copies = role_policy_copies(settled, prior_managed)\n    desired = prior_managed[P3C1_DESIRED]["values"]\n    return {"result": "PASS", "mode": "origin-bundle", '),
+    ("origin-bundle: the role copies refused", '    rules, copies = role_policy_copies(settled, prior_managed)\n    drift_check(settled, rules)\n    desired = prior_managed[P3C1_DESIRED]["values"]\n    return {"result": "PASS", "mode": "origin-bundle", ', '    rules, copies = {}, {}\n    drift_check(settled, rules)\n    desired = prior_managed[P3C1_DESIRED]["values"]\n    return {"result": "PASS", "mode": "origin-bundle", '),
+    ("origin-bundle: a create of something there", 'check(change.get("before") is None and not change.get("importing") and not managed[address].get("previous_address"), "ORIGINBUNDLE create', 'check(not change.get("importing") and not managed[address].get("previous_address"), "ORIGINBUNDLE create'),
+    ("origin-bundle: a create that imports", 'is None and not change.get("importing") and not managed[address].get("previous_address"), "ORIGINBUNDLE create', 'is None and not managed[address].get("previous_address"), "ORIGINBUNDLE create'),
+    ("origin-bundle: a create that moves", ' and not managed[address].get("previous_address"), "ORIGINBUNDLE create', ', "ORIGINBUNDLE create'),
+    ("origin-bundle: more unknown leaves", 'check(unknown_leaves(change.get("after_unknown")) == unknown and', 'check(unknown_leaves(change.get("after_unknown")) >= unknown and'),
+    ("origin-bundle: fewer unknown leaves", 'check(unknown_leaves(change.get("after_unknown")) == unknown and', 'check(unknown_leaves(change.get("after_unknown")) <= unknown and'),
+    ("origin-bundle: the region not the sibling's", '{**ORIGIN_BUNDLE_PLANNED, "region": sibling.get("region"),', '{**ORIGIN_BUNDLE_PLANNED, "region": after.get("region"),'),
+    ("origin-bundle: the tags of the root not read", '"tags_all": {**sibling["tags_all"], **ORIGIN_BUNDLE_PLANNED["tags"]}}', '"tags_all": after.get("tags_all")}'),
+    ("origin-bundle: the sibling of another name", 'isinstance(sibling.get("arn"), str) and sibling["arn"].endswith(":parameter" + ORIGIN_BUNDLE_SIBLING_NAME) and', 'isinstance(sibling.get("arn"), str) and'),
+    ("origin-bundle: the bucket's name not compared", 'check(bucket.get("bucket") == bundle["bucket"] and isinstance(bucket.get("arn"), str)', 'check(isinstance(bucket.get("arn"), str)'),
+    ("origin-bundle: the bucket's ARN not compared", ' and bucket["arn"].endswith(":::" + bundle["bucket"]), "ORIGINBUNDLE bucket")', ', "ORIGINBUNDLE bucket")'),
+    ("origin-bundle: more in the policy", 'and set(after) == {"name", "role", "policy"}\n', '\n'),
+    ("origin-bundle: the policy's name not compared", '(after["name"], after["role"]) == (PAYJP_ROLES[ORIGIN_BUNDLE_ROLE][ORIGIN_BUNDLE_POLICY], role["name"])', 'after["role"] == role["name"]'),
+    ("origin-bundle: the policy on another role", '(after["name"], after["role"]) == (PAYJP_ROLES[ORIGIN_BUNDLE_ROLE][ORIGIN_BUNDLE_POLICY], role["name"])', 'after["name"] == PAYJP_ROLES[ORIGIN_BUNDLE_ROLE][ORIGIN_BUNDLE_POLICY]'),
     ("spot-alerts: the mode has no entry", 'elif mode == "spot-alerts":', 'elif mode == "never":'),
-    ("spot-alerts: no read-back taken", '"p3c8", "spot-alerts", "release-workflow", "cognito")\n    posture', '"p3c8", "release-workflow", "cognito")\n    posture'),
+    ("origin-bundle-rollback: the mode has no entry", 'elif mode == "origin-bundle-rollback":', 'elif mode == "never":'),
+    ("origin-bundle-rollback: no read-back taken", 'read_back_modes = ("origin-bundle-rollback", "p3c1"', 'read_back_modes = ("p3c1"'),
+    ("origin-bundle-rollback: more updates", 'check(changed == {BUNDLE_OBJECT, BUNDLE_TEMPLATE, BUNDLE_GROUP, ORIGIN_BUNDLE_PARAMETER} | measured,', 'check(changed >= {BUNDLE_OBJECT, BUNDLE_TEMPLATE, BUNDLE_GROUP, ORIGIN_BUNDLE_PARAMETER} | measured,'),
+    ("origin-bundle-rollback: fewer updates", 'check(changed == {BUNDLE_OBJECT, BUNDLE_TEMPLATE, BUNDLE_GROUP, ORIGIN_BUNDLE_PARAMETER} | measured,', 'check(changed <= {BUNDLE_OBJECT, BUNDLE_TEMPLATE, BUNDLE_GROUP, ORIGIN_BUNDLE_PARAMETER} | measured,'),
+    ("origin-bundle-rollback: a prior resource left out", 'check(set(managed) == set(prior_managed), "ORIGINROLLBACK', 'check(set(managed) <= set(prior_managed), "ORIGINROLLBACK'),
+    ("origin-bundle-rollback: an existing value other than the state", 'check(change.get("before") == change.get("after") == resource.get("values"), "ORIGINROLLBACK', 'check(change.get("before") == change.get("after"), "ORIGINROLLBACK'),
+    ("origin-bundle-rollback: an existing resource turned unknown", 'check(not change.get("after_unknown") and not managed[address].get("previous_address") and not change.get("importing"), "ORIGINROLLBACK', 'check(not managed[address].get("previous_address") and not change.get("importing"), "ORIGINROLLBACK'),
+    ("origin-bundle-rollback: an existing resource moved", ' and not managed[address].get("previous_address") and not change.get("importing"), "ORIGINROLLBACK existing', ' and not change.get("importing"), "ORIGINROLLBACK existing'),
+    ("origin-bundle-rollback: an existing resource imported", ' and not change.get("importing"), "ORIGINROLLBACK existing', ', "ORIGINROLLBACK existing'),
+    ("origin-bundle-rollback: the state P3-c left not read", '    p3c_state(prior_managed, rendered, ignores, "ORIGINROLLBACK")\n', ''),
+    ("origin-bundle-rollback: any bundle but the replaced one", 'check(new["source_hash"] == ORIGIN_BUNDLE_PREVIOUS,', 'check(new["source_hash"] != old["source_hash"],'),
+    ("origin-bundle-rollback: the loader taken as given", '(sha(exporter.DEMO / ORIGIN_BUNDLE_LOADER) if loader is None else loader)', '(ORIGIN_BUNDLE_LOADER_PREVIOUS if loader is None else loader)'),
+    ("origin-bundle-rollback: the template from another version", 'bundle_template(managed, prior, old, ORIGIN_BUNDLE_TEMPLATE_VERSION), ORIGIN_BUNDLE_TEMPLATE_VERSION)', 'bundle_template(managed, prior, old, prior[BUNDLE_TEMPLATE]["values"]["latest_version"]), ORIGIN_BUNDLE_TEMPLATE_VERSION)'),
+    ("origin-bundle-rollback: the group from another version", 'bundle_template(managed, prior, old, ORIGIN_BUNDLE_TEMPLATE_VERSION), ORIGIN_BUNDLE_TEMPLATE_VERSION)', 'bundle_template(managed, prior, old, ORIGIN_BUNDLE_TEMPLATE_VERSION), spotmix_leaf(prior[BUNDLE_GROUP]["values"], SPOTMIX_SPEC + "version"))'),
+    ("origin-bundle-rollback: the measurement not judged", '    if measured:\n        bundle_measurement(managed, prior, prior_managed[BUNDLE_TEMPLATE]["values"], old, ORIGIN_BUNDLE_MEASURE_VERSION)\n', ''),
+    ("origin-bundle-rollback: the parameter not judged", '    origin_bundle_rollback_parameter(plan, managed, prior, old)\n', ''),
+    ("origin-bundle-rollback: the parameter of another name", 'check(before.get("name") == ORIGIN_BUNDLE_NAME and before.get("value") ==', 'check(before.get("value") =='),
+    ("origin-bundle-rollback: the parameter's value not compared", 'before.get("name") == ORIGIN_BUNDLE_NAME and before.get("value") == " ".join((bundle["bucket"], bundle["version_id"], bundle["source_hash"])),', 'before.get("name") == ORIGIN_BUNDLE_NAME,'),
+    ("origin-bundle-rollback: the planned values not read", '    planned_check(plan, managed, "ORIGINROLLBACK")\n', ''),
+    ("origin-bundle-rollback: the outputs not read", '    bundle_outputs(plan, old, new, ORIGIN_BUNDLE_TEMPLATE_VERSION)\n', ''),
+    ("origin-bundle-rollback: the desired drift not taken out", '    settled = p3c1_desired(plan, prior_managed, read_back)\n    rules, copies = role_policy_copies(settled, prior_managed)\n    drift_check(settled, rules)\n    desired = prior_managed[P3C1_DESIRED]["values"]\n    return {"result": "PASS", "mode": "origin-bundle-rollback", ', '    settled = plan\n    rules, copies = role_policy_copies(settled, prior_managed)\n    drift_check(settled, rules)\n    desired = prior_managed[P3C1_DESIRED]["values"]\n    return {"result": "PASS", "mode": "origin-bundle-rollback", '),
+    ("origin-bundle-rollback: the drift check skipped", '    rules, copies = role_policy_copies(settled, prior_managed)\n    drift_check(settled, rules)\n    desired = prior_managed[P3C1_DESIRED]["values"]\n    return {"result": "PASS", "mode": "origin-bundle-rollback", ', '    rules, copies = role_policy_copies(settled, prior_managed)\n    desired = prior_managed[P3C1_DESIRED]["values"]\n    return {"result": "PASS", "mode": "origin-bundle-rollback", '),
+    ("origin-bundle-rollback: the role copies refused", '    rules, copies = role_policy_copies(settled, prior_managed)\n    drift_check(settled, rules)\n    desired = prior_managed[P3C1_DESIRED]["values"]\n    return {"result": "PASS", "mode": "origin-bundle-rollback", ', '    rules, copies = {}, {}\n    drift_check(settled, rules)\n    desired = prior_managed[P3C1_DESIRED]["values"]\n    return {"result": "PASS", "mode": "origin-bundle-rollback", '),
+    ("origin-bundle-rollback: the group's posture not bound to its update", '        return api_release_posture(plan, posture, BUNDLE_GROUP)\n', '        return plan\n'),
+    ("origin-bundle-rollback: the service's posture in place of the group's", 'return api_release_posture(plan, posture, BUNDLE_GROUP)', 'return api_release_posture(plan, posture)'),
+    ("spot-alerts: no read-back taken", '"p3c8", "spot-alerts", "release-workflow", "origin-bundle", "cognito")\n    posture', '"p3c8", "release-workflow", "origin-bundle", "cognito")\n    posture'),
     ("spot-alerts: the two machines judged as unchanged ones", 'grants, "SPOTALERTS", updating=machines)', 'grants, "SPOTALERTS")'),
     ("spot-alerts: more than the four resources change", 'check(changed == machines | set(SPOT_ALERTS_BEFORE), "SPOTALERTS exact updates")', 'check(machines | set(SPOT_ALERTS_BEFORE) <= changed, "SPOTALERTS exact updates")'),
     ("spot-alerts: fewer than the four resources change", 'check(changed == machines | set(SPOT_ALERTS_BEFORE), "SPOTALERTS exact updates")', 'check(changed <= machines | set(SPOT_ALERTS_BEFORE), "SPOTALERTS exact updates")'),
@@ -10045,7 +10624,7 @@ SCOPE_MUTATIONS = [
     ("spot-mixed: the group already on a policy", '\n          and before.get("mixed_instances_policy") in SPOTMIX_EMPTY and after.get("launch_template") == template, "SPOTMIX group template reference"',
      '\n          and after.get("launch_template") == template, "SPOTMIX group template reference"'),
     ("spot-bundle: the mode has no entry", 'elif mode == "spot-bundle":', 'elif mode == "never":'),
-    ("spot-bundle: no read-back taken", '"p3c5", "spot-mixed", "spot-bundle", "p3c6", "p3c7", "p3c9", "p3c8", "spot-alerts", "release-workflow", "cognito")', '"p3c5", "spot-mixed", "p3c6", "p3c7", "p3c9", "p3c8", "spot-alerts", "release-workflow", "cognito")'),
+    ("spot-bundle: no read-back taken", '"p3c5", "spot-mixed", "spot-bundle", "p3c6", "p3c7", "p3c9", "p3c8", "spot-alerts", "release-workflow", "origin-bundle", "cognito")', '"p3c5", "spot-mixed", "p3c6", "p3c7", "p3c9", "p3c8", "spot-alerts", "release-workflow", "origin-bundle", "cognito")'),
     ("spot-bundle: the drift check skipped", '    settled = p3c1_desired(plan, prior_managed, read_back)\n    drift_check(settled)\n    desired = prior_managed[P3C1_DESIRED]["values"]\n    return {"result": "PASS", "mode": "spot-bundle"',
      '    settled = p3c1_desired(plan, prior_managed, read_back)\n    desired = prior_managed[P3C1_DESIRED]["values"]\n    return {"result": "PASS", "mode": "spot-bundle"'),
     ("spot-bundle: the mode accepts the mirrors", '    drift_check(settled)\n    desired = prior_managed[P3C1_DESIRED]["values"]\n    return {"result": "PASS", "mode": "spot-bundle"',
@@ -10056,12 +10635,12 @@ SCOPE_MUTATIONS = [
     ("spot-bundle: the outputs not read", '    bundle_outputs(plan, old, new)\n', ''),
     ("spot-bundle: more than the exact updates change", 'check(changed == {BUNDLE_OBJECT, BUNDLE_TEMPLATE, BUNDLE_GROUP} | measured, "BUNDLE exact updates")', 'check(changed >= {BUNDLE_OBJECT, BUNDLE_TEMPLATE, BUNDLE_GROUP} | measured, "BUNDLE exact updates")'),
     ("spot-bundle: the measurement updates not expected", 'check(changed == {BUNDLE_OBJECT, BUNDLE_TEMPLATE, BUNDLE_GROUP} | measured, "BUNDLE exact updates")', 'check(changed == {BUNDLE_OBJECT, BUNDLE_TEMPLATE, BUNDLE_GROUP}, "BUNDLE exact updates")'),
-    ("spot-bundle: the switch of the source not read", 'BUNDLE_MEASURED if (bundle_measurement_switch() if measurement is None else measurement) else frozenset()', 'BUNDLE_MEASURED if (True if measurement is None else measurement) else frozenset()'),
+    ("spot-bundle: the switch of the source not read", 'BUNDLE_MEASURED if (bundle_measurement_switch() if measurement is None else measurement) else frozenset()\n    check(BUNDLE_MEASURED & set(prior_managed) == measured, "BUNDLE ', 'BUNDLE_MEASURED if (True if measurement is None else measurement) else frozenset()\n    check(BUNDLE_MEASURED & set(prior_managed) == measured, "BUNDLE '),
     ("spot-bundle: the switch read as on", '    return values == ["true"]\n', '    return True\n'),
     ("spot-bundle: the switch any one value", 'check(values in (["true"], ["false"]), "BUNDLE measurement switch")', 'check(len(values) == 1, "BUNDLE measurement switch")'),
-    ("spot-bundle: the measurement not judged", '    if measured:\n        bundle_measurement(', '    if False:\n        bundle_measurement('),
-    ("spot-bundle: any measurement template version", 'check(before.get("latest_version") == before.get("default_version") == BUNDLE_MEASURE_VERSION and ', 'check(before.get("latest_version") == before.get("default_version") and '),
-    ("spot-bundle: any measurement default version", 'before.get("latest_version") == before.get("default_version") == BUNDLE_MEASURE_VERSION', 'before.get("latest_version") == BUNDLE_MEASURE_VERSION'),
+    ("spot-bundle: the measurement not judged", '    if measured:\n        bundle_measurement(managed, prior, prior_managed[BUNDLE_TEMPLATE]["values"], old)', '    if False:\n        bundle_measurement(managed, prior, prior_managed[BUNDLE_TEMPLATE]["values"], old)'),
+    ("spot-bundle: any measurement template version", '(before.get("latest_version"), before.get("default_version")) == (version, BUNDLE_MEASURE_VERSION)', 'before.get("default_version") == BUNDLE_MEASURE_VERSION'),
+    ("spot-bundle: any measurement default version", '(before.get("latest_version"), before.get("default_version")) == (version, BUNDLE_MEASURE_VERSION)', 'before.get("latest_version") == version'),
     ("spot-bundle: another measurement template", ' and before.get("name") == BUNDLE_MEASURE_NAME\n', '\n'),
     ("spot-bundle: the measurement template without Spot", '          and before.get("instance_market_options") == SPOTMIX_MARKET and isinstance(before.get("iam_instance_profile"), list)', '          and isinstance(before.get("iam_instance_profile"), list)'),
     ("spot-bundle: the measurement template on another profile", '\n          and [entry.get("name") if isinstance(entry, dict) else None for entry in before["iam_instance_profile"]] == [BUNDLE_MEASURE_NAME]\n', '\n'),
@@ -10101,7 +10680,7 @@ SCOPE_MUTATIONS = [
     ("spot-bundle: the loader not read", '    bundle_loader(before["user_data"], bundle)\n', ''),
     ("spot-bundle: the template changes more", 'check(p3a2_changed_keys(before, after) == {"latest_version", "user_data"}, "BUNDLE template changed fields")',
      'check(p3a2_changed_keys(before, after) >= {"latest_version", "user_data"}, "BUNDLE template changed fields")'),
-    ("spot-bundle: any template version before", 'check(before.get("latest_version") == BUNDLE_TEMPLATE_VERSION and ', 'check('),
+    ("spot-bundle: any template version before", 'check(before.get("latest_version") == version and ', 'check('),
     ("spot-bundle: another template", ' and before.get("name") == SPOTMIX_NAME and ', ' and '),
     ("spot-bundle: the template requests Spot", ' and before.get("instance_market_options") in SPOTMIX_EMPTY\n', '\n'),
     ("spot-bundle: no template id", 'and isinstance(before.get("id"), str) and before["id"] != "" and ', 'and isinstance(before.get("id"), str) and '),
@@ -10112,12 +10691,12 @@ SCOPE_MUTATIONS = [
     ("spot-bundle: another distribution", 'check(isinstance(distribution, dict) and {key: distribution.get(key) for key in SPOTMIX_DISTRIBUTION} == SPOTMIX_DISTRIBUTION\n          and ', 'check('),
     ("spot-bundle: other types", '\n          and isinstance(overrides, list) and [entry.get("instance_type") if isinstance(entry, dict) else None for entry in overrides] == SPOTMIX_TYPES, "BUNDLE group policy")',
      ', "BUNDLE group policy")'),
-    ("spot-bundle: the group on another template", 'old == {"launch_template_id": template, "launch_template_name": SPOTMIX_NAME, "version": str(BUNDLE_TEMPLATE_VERSION)}',
-     'old.get("version") == str(BUNDLE_TEMPLATE_VERSION)'),
+    ("spot-bundle: the group on another template", 'old == {"launch_template_id": template, "launch_template_name": SPOTMIX_NAME, "version": str(version)}',
+     'old.get("version") == str(version)'),
     ("spot-bundle: the next version known", 'and new.get("version") is None and set(new) <= BUNDLE_SPEC, "BUNDLE group next version")', 'and set(new) <= BUNDLE_SPEC, "BUNDLE group next version")'),
     ("spot-bundle: the specification with more", ' and set(new) <= BUNDLE_SPEC, "BUNDLE group next version")', ', "BUNDLE group next version")'),
     ("spot-bundle: the policy beyond the version not compared", 'check(bundle_policy(before) == bundle_policy(after), "BUNDLE group policy beyond the version")', 'check(True, "BUNDLE group policy beyond the version")'),
-    ("spot-bundle: the template version output not read", ' and template.get("before") == BUNDLE_TEMPLATE_VERSION\n', '\n'),
+    ("spot-bundle: the template version output not read", ' and template.get("before") == version_before\n', '\n'),
     ("spot-bundle: the version output before not read", ' and version.get("before") == old["version_id"]\n', '\n'),
     ("spot-bundle: the digest output not read", 'and (digest.get("before"), digest.get("after")) == (old["source_hash"], new["source_hash"])\n', '\n'),
     ("spot-bundle: the digest output unknown", '\n          and digest.get("after_unknown") is False, "BUNDLE digest output")', ', "BUNDLE digest output")'),
@@ -10162,7 +10741,7 @@ SCOPE_MUTATIONS = [
     ("api: the state P3-c left not read", '    p3c_state(prior_managed, rendered, ignores, label)\n    return managed, prior_managed\n', '    return managed, prior_managed\n'),
     ("api: the release desired drift not taken out", '    settled = p3c1_desired(plan, prior_managed, read_back[0])\n', '    settled = plan\n    p3c1_desired(plan, prior_managed, read_back[0])\n'),
     ("api: the release marker drift not taken out", 'drift, settled = api_take_drift(settled, API_PENDING, "API release pending")', 'drift, _ = api_take_drift(settled, API_PENDING, "API release pending")'),
-    ("api: the release drift check skipped", '    drift_check(settled, rules)\n', ''),
+    ("api: the release drift check skipped", '    drift_check(settled, rules)\n    return {"result": "PASS", "mode": "api-release"', '    return {"result": "PASS", "mode": "api-release"'),
     ("api: the release tail not checked", '    cutover_tail(plan, managed, "API release")\n', ''),
     ("api: the rollback tail not checked", '    cutover_tail(plan, managed, "API rollback")\n', ''),
     ("api: the rollback desired drift may change its SHA", 'api_parameter_drift(drift, desired, rollback_sha, rollback_sha, "API rollback desired")',
@@ -10244,12 +10823,17 @@ def payjp_documents(stage):
             "aws_iam_role_policy.ec2_origin_verification": ("origin-verification-read", document(
                 allow("ReadOriginVerificationToken", "ssm:GetParameter", named("origin/verify-token")[0]))),
             "aws_iam_role_policy.ec2_acme_dns_route53": ("acme-dns-route53", document(allow("PollDnsChange", "route53:GetChange", "MOCK-change"))),
+            ORIGIN_POLICY: (ORIGIN_REAL[ORIGIN_POLICY]["after"]["name"], json.loads(ORIGIN_REAL[ORIGIN_POLICY]["after"]["policy"])),
         }}
 
 
-def payjp_copy(role, stage):
-    """The role's inline_policy at a stage, as AWS lists it."""
-    return [{"name": name, "policy": json.dumps(document)} for name, document in payjp_documents(stage)[role].values()]
+def payjp_copy(role, stage, creates=()):
+    """The role's inline_policy at a stage, as AWS lists it: without the policies a plan is about to create."""
+    return [{"name": name, "policy": json.dumps(document)} for address, (name, document) in payjp_documents(stage)[role].items() if address not in creates]
+
+
+def payjp_creates(plan):
+    return {item["address"] for item in plan.get("resource_changes", []) if item["change"]["actions"] == ["create"]}
 
 
 def payjp_put(plan, address, values):
@@ -10269,6 +10853,7 @@ def payjp_put(plan, address, values):
 def payjp_state(plan, stage):
     """The plan on the state of a PAY.JP stage: its secrets, the template's provider, and the two roles with their policies and
     their copies."""
+    creates = payjp_creates(plan)
     if stage == "on":
         payjp_put(plan, "aws_ecs_task_definition.api_template", {"container_definitions": json.dumps([
             {"name": "valkey", "environment": []}, {"name": "api", "environment": [{"name": "APP_PAYMENT_PROVIDER", "value": "payjp"}]}])})
@@ -10277,8 +10862,9 @@ def payjp_state(plan, stage):
     for role, policies in payjp_documents(stage).items():
         name = PAYJP_ROLE_NAMES[role]
         for address, (policy, document) in policies.items():
-            payjp_put(plan, address, {"id": name + ":" + policy, "name": policy, "role": name, "policy": json.dumps(document)})
-        payjp_put(plan, role, {"id": name, "name": name, "tags": {"Name": name}, "inline_policy": payjp_copy(role, stage)})
+            if address not in creates:
+                payjp_put(plan, address, {"id": name + ":" + policy, "name": policy, "role": name, "policy": json.dumps(document)})
+        payjp_put(plan, role, {"id": name, "name": name, "tags": {"Name": name}, "inline_policy": payjp_copy(role, stage, creates)})
     return plan
 
 
@@ -10287,7 +10873,7 @@ def payjp_left(plan, previous, *roles):
     for role in roles:
         values = copy.deepcopy(prior_entry(plan, role)["values"])
         plan["resource_drift"] = plan["resource_drift"] + [{"address": role, "mode": "managed", "type": "aws_iam_role", "name": role.split(".")[1], "change": {
-            "actions": ["update"], "before": {**copy.deepcopy(values), "inline_policy": payjp_copy(role, previous)}, "after": values, "after_unknown": {}}}]
+            "actions": ["update"], "before": {**copy.deepcopy(values), "inline_policy": payjp_copy(role, previous, payjp_creates(plan))}, "after": values, "after_unknown": {}}}]
     return plan
 
 
@@ -10300,15 +10886,17 @@ def payjp_only(stage, previous=None, *roles):
 
 
 class RolePolicyCopyTests(CutoverCase):
-    """role_policy_copies: the drift a PAY.JP step leaves in two roles, in the first plan of another change. Three modes
+    """role_policy_copies: the drift a PAY.JP step leaves in two roles, in the first plan of another change. Five modes
     take it, for those two roles alone, and only between exactly the reviewed policies and the ones of the stage before."""
     MODES = {"api-release": (api_release_plan, lambda plan: api_judge("api-release", plan)),
              "spot-alerts": (spot_alerts_plan, lambda plan: G.validate_spot_alerts(plan, SOURCE_LIVE, GRANTS, P3C1_READ_BACK)),
+             "origin-bundle": (origin_bundle_plan, lambda plan: G.validate_origin_bundle(plan, SOURCE_ADOPTED, GRANTS, P3C1_READ_BACK)),
+             "origin-bundle-rollback": (origin_rollback_plan, lambda plan: G.validate_origin_bundle_rollback(plan, SOURCE_ADOPTED, GRANTS, P3C1_READ_BACK, loader=G.ORIGIN_BUNDLE_LOADER_PREVIOUS)),
              "cognito": (cognito_plan, lambda plan: G.validate_cognito(plan, RENDERED_LIVE, GRANTS, P3C1_READ_BACK, COGNITO_INPUTS))}
 
     @staticmethod
     def rule(plan):
-        """The rule and the drift check behind it, as each of the three modes runs them."""
+        """The rule and the drift check behind it, as each of the five modes runs them."""
         rules, copies = G.role_policy_copies(plan, {item["address"]: item for item in plan["prior_state"]["values"]["root_module"]["resources"]})
         G.drift_check(plan, rules)
         return copies
@@ -10322,7 +10910,7 @@ class RolePolicyCopyTests(CutoverCase):
     def refused(self, plan, prefix):
         self.judge(lambda: self.rule(plan), prefix)
 
-    def test_each_step_in_the_three_modes(self):
+    def test_each_step_in_every_such_mode(self):
         for mode, (factory, validate) in self.MODES.items():
             for previous, stage, roles in PAYJP_STEPS:
                 with self.subTest(mode=mode, step=(previous, stage)):
@@ -10333,7 +10921,8 @@ class RolePolicyCopyTests(CutoverCase):
 
     def test_beside_the_drift_each_mode_takes_already(self):
         desired = lambda plan: api_parameter_drift(plan, DESIRED, API_OLD, 30)
-        for mode, others in {"api-release": (desired,), "cognito": (desired_drift, backstop_drift), "spot-alerts": (desired_drift, backstop_drift)}.items():
+        for mode, others in {"api-release": (desired,), "cognito": (desired_drift, backstop_drift), "spot-alerts": (desired_drift, backstop_drift),
+                             "origin-bundle": (desired_drift, backstop_drift), "origin-bundle-rollback": (desired_drift, backstop_drift)}.items():
             factory, validate = self.MODES[mode]
             with self.subTest(mode=mode):
                 plan = payjp_left(payjp_state(factory(), "parameters"), "off", HOST_ROLE, EXECUTION_ROLE)
@@ -10940,6 +11529,14 @@ def released_drift(plan, before=2, **recorded):
         "actions": ["update"], "before": {**values, "task_definition": family + ":" + str(before), **recorded}, "after": values, "after_unknown": {}}}
 
 
+def released_before(plan):
+    """The plan when a release came between the last apply and it: the service runs revision 5, and that is its drift."""
+    values = {**prior_entry(plan, API_SERVICE)["values"], "task_definition": API_ARN + "task-definition/ec-portfolio-demo-api:5"}
+    bind_refreshed(plan, API_SERVICE, values)
+    plan["resource_drift"] = plan["resource_drift"] + [released_drift(plan)]
+    return plan
+
+
 class ReleaseWorkflowTests(CutoverCase):
     """validate_release_workflow on the exact plan of the adoption: 7 creates, 2 updates, 1 forget."""
 
@@ -11306,6 +11903,37 @@ class AdoptedStateTests(CutoverCase):
         self.assertIs(G.released_service(plan), plan)
         self.judge(lambda: G.validate_cognito(G.released_service(plan), SOURCE_LIVE, GRANTS, P3C1_READ_BACK, COGNITO_INPUTS), "PG4 unexpected drift")
 
+    def test_both_ways_of_the_origin_bundle_after_a_release(self):
+        for mode, (factory, validate) in {mode: RolePolicyCopyTests.MODES[mode] for mode in ("origin-bundle", "origin-bundle-rollback")}.items():
+            with self.subTest(mode=mode):
+                plan = released_before(factory())
+                self.judge(lambda: validate(plan), "PG4 unexpected drift")
+                result = outcome(lambda: validate(G.released_service(plan)))
+                self.assertIsInstance(result, dict, result)
+                self.assertEqual((result["result"], result["mode"]), ("PASS", mode))
+                # The adoption is behind it: what it forgot, and what it created, stay as they are.
+                self.assertNotIn(API_TD, {r["address"] for r in plan["resource_changes"]})
+                changed = {r["address"] for r in plan["resource_changes"] if r["change"]["actions"] != ["no-op"]}
+                self.assertFalse(changed & (set(RELEASE_SHAPE) | {API_SERVICE}))
+
+    def test_the_origin_bundle_right_after_the_adoption(self):
+        """The real order: the release-workflow apply, the first release or not yet, then #187. The state still has the three role
+        copies of before the adoption."""
+        every = sorted(G.RELEASE_ROLES)
+        for mode, (factory, validate) in {mode: RolePolicyCopyTests.MODES[mode] for mode in ("origin-bundle", "origin-bundle-rollback")}.items():
+            for released in (False, True):
+                with self.subTest(mode=mode, released=released):
+                    plan = RolePolicyCopyTests.release_left(factory(), *every)
+                    if released:
+                        plan = released_before(plan)
+                    result = outcome(lambda: validate(G.released_service(plan)))
+                    self.assertIsInstance(result, dict, result)
+                    self.assertEqual((result["result"], result["mode"], result["role_policy_copies"]), ("PASS", mode, {"release_roles": every}))
+                    # A copy that lacked another policy too was not left by that apply.
+                    drift = next(item for item in plan["resource_drift"] if item["address"] == "aws_iam_role.github_backend_deploy")["change"]
+                    drift["before"]["inline_policy"] = drift["before"]["inline_policy"][1:]
+                    self.judge(lambda: validate(G.released_service(plan)), "PG4 role policies previous value")
+
     def test_the_entry_point_takes_it_in_every_mode(self):
         entry = EntryTests("test_p3a3_mode_runs_its_own_validation")
         entry.setUp()
@@ -11468,7 +12096,7 @@ def mutation_runs(source):
         if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name) or call.func.id != "check" or len(call.args) != 2:
             continue
         code = message_code(call.args[1])
-        if code in selected or code in prefixes or (code or "").startswith(("P3A2 ", "P3A3 ", "P3A6 ", "P3C0 ", "P3A7 ", "P3A8 ", "P3C ", "P3R ", "P3C1 ", "P3C2 ", "P3C3 ", "P3C4 ", "P3C5 ", "P3C6 ", "P3C7 ", "P3C9 ", "P3C8 ", "SPOTALERTS ", "RELEASE ", "RELEASED ", "SPOTMIX ", "BUNDLE ", "COGNITO ", "API ", "POSTURE ", "ROLECOPY ", "PJ ", "<label> ", "PG4 removed inline")):
+        if code in selected or code in prefixes or (code or "").startswith(("P3A2 ", "P3A3 ", "P3A6 ", "P3C0 ", "P3A7 ", "P3A8 ", "P3C ", "P3R ", "P3C1 ", "P3C2 ", "P3C3 ", "P3C4 ", "P3C5 ", "P3C6 ", "P3C7 ", "P3C9 ", "P3C8 ", "SPOTALERTS ", "RELEASE ", "RELEASED ", "ORIGINBUNDLE ", "ORIGINROLLBACK ", "SPOTMIX ", "BUNDLE ", "COGNITO ", "API ", "POSTURE ", "ROLECOPY ", "PJ ", "<label> ", "PG4 removed inline")):
             chosen.append((call, code))
     lines = source.splitlines(keepends=True)
     runs = []

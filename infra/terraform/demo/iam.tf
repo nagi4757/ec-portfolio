@@ -148,6 +148,32 @@ resource "aws_iam_role_policy" "ec2_origin_tls_backup" {
   })
 }
 
+# Read-only: which runtime bundle is approved, and that one object by version
+# (#187). As for the Spot role (iam_ecs_spot.tf), s3:GetObject and s3:ListBucket
+# are absent: the host always names the version the parameter gives it.
+resource "aws_iam_role_policy" "ec2_origin_runtime_bundle" {
+  name = "origin-runtime-bundle-read"
+  role = aws_iam_role.ec2.id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Sid      = "ReadApprovedRuntimeBundle"
+        Effect   = "Allow"
+        Action   = "ssm:GetParameter"
+        Resource = local.runtime_origin_bundle_arn
+      },
+      {
+        Sid      = "ReadPinnedRuntimeBundleVersion"
+        Effect   = "Allow"
+        Action   = "s3:GetObjectVersion"
+        Resource = "${aws_s3_bucket.runtime_artifacts.arn}/${local.spot_runtime_object_key}"
+      },
+    ]
+  })
+}
+
 resource "aws_iam_role_policy" "ec2_origin_verification" {
   name = "origin-verification-read"
   role = aws_iam_role.ec2.id

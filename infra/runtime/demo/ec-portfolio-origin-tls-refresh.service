@@ -22,6 +22,10 @@ UMask=0077
 # Written by configure-acme.sh. No leading '-': a missing file must fail the
 # unit, which leaves the existing state untouched.
 EnvironmentFile=/etc/ec-portfolio/origin-tls.env
+# Undoes an origin configuration change that a crash left unfinished, before Nginx
+# starts (#187). '-': neither a failure nor a host without the script may stop
+# the refresh.
+ExecStartPre=-/opt/ec-portfolio/runtime/demo/converge-origin-runtime.sh recover
 ExecStart=/usr/local/sbin/ec-portfolio-refresh-origin-tls
 # The download is bounded at 125 seconds and each Nginx step at 35; the rest
 # is local. This also bounds how long Nginx and the convergence can be held

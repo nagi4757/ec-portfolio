@@ -6,8 +6,11 @@ readonly RUNTIME_DIRECTORY="/opt/ec-portfolio/runtime/demo"
 readonly SYSTEMD_DIRECTORY="/etc/systemd/system"
 readonly WRAPPER_FILE="deploy-api-from-ssm.sh"
 readonly DEPLOY_FILE="deploy-api.sh"
+readonly ORIGIN_CONVERGE_FILE="converge-origin-runtime.sh"
 readonly INSTALLER_FILE="install-api-convergence.sh"
 readonly UNIT_FILE="ec-portfolio-api-converge.service"
+# Only the unit file: configure-acme.sh installs the script it runs and enables it.
+readonly TLS_REFRESH_UNIT_FILE="ec-portfolio-origin-tls-refresh.service"
 readonly SYSTEMCTL_TIMEOUT_SECONDS="30s"
 readonly TIMEOUT_KILL_AFTER_SECONDS="5s"
 
@@ -55,7 +58,8 @@ resolve_bundle_paths() {
         fail "Cannot resolve the runtime bundle directory."
     fi
 
-    for bundled_file in "$WRAPPER_FILE" "$DEPLOY_FILE" "$INSTALLER_FILE" "$UNIT_FILE"; do
+    for bundled_file in "$WRAPPER_FILE" "$DEPLOY_FILE" "$ORIGIN_CONVERGE_FILE" "$INSTALLER_FILE" \
+        "$UNIT_FILE" "$TLS_REFRESH_UNIT_FILE"; do
         [[ -f "$script_directory/$bundled_file" ]] ||
             fail "The bundled artifact is missing: $bundled_file"
     done
@@ -67,10 +71,16 @@ install_convergence_service() {
         "$script_directory/$WRAPPER_FILE" "$RUNTIME_DIRECTORY/$WRAPPER_FILE"
     install -o root -g root -m 0755 \
         "$script_directory/$DEPLOY_FILE" "$RUNTIME_DIRECTORY/$DEPLOY_FILE"
+    # Before the units that run it: a unit whose second command is missing fails,
+    # and od-readiness then refuses the host.
+    install -o root -g root -m 0755 \
+        "$script_directory/$ORIGIN_CONVERGE_FILE" "$RUNTIME_DIRECTORY/$ORIGIN_CONVERGE_FILE"
     install -o root -g root -m 0755 \
         "$script_directory/$INSTALLER_FILE" "$RUNTIME_DIRECTORY/$INSTALLER_FILE"
     install -o root -g root -m 0644 \
         "$script_directory/$UNIT_FILE" "$SYSTEMD_DIRECTORY/$UNIT_FILE"
+    install -o root -g root -m 0644 \
+        "$script_directory/$TLS_REFRESH_UNIT_FILE" "$SYSTEMD_DIRECTORY/$TLS_REFRESH_UNIT_FILE"
 
     run_systemctl daemon-reload || fail "systemd daemon-reload failed or timed out."
     run_systemctl enable "$UNIT_FILE" || fail "The convergence service could not be enabled."

@@ -6,11 +6,15 @@ readonly SCRIPT_DIRECTORY="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 readonly INSTALLER_SOURCE="$SCRIPT_DIRECTORY/install-api-convergence.sh"
 readonly WRAPPER_SOURCE="$SCRIPT_DIRECTORY/deploy-api-from-ssm.sh"
 readonly DEPLOY_SOURCE="$SCRIPT_DIRECTORY/deploy-api.sh"
+readonly ORIGIN_CONVERGE_SOURCE="$SCRIPT_DIRECTORY/converge-origin-runtime.sh"
 readonly UNIT_SOURCE="$SCRIPT_DIRECTORY/ec-portfolio-api-converge.service"
+readonly TLS_REFRESH_UNIT_SOURCE="$SCRIPT_DIRECTORY/ec-portfolio-origin-tls-refresh.service"
 readonly INSTALLER_FILE="install-api-convergence.sh"
 readonly WRAPPER_FILE="deploy-api-from-ssm.sh"
 readonly DEPLOY_FILE="deploy-api.sh"
+readonly ORIGIN_CONVERGE_FILE="converge-origin-runtime.sh"
 readonly UNIT_FILE="ec-portfolio-api-converge.service"
+readonly TLS_REFRESH_UNIT_FILE="ec-portfolio-origin-tls-refresh.service"
 
 work_directory=""
 
@@ -94,7 +98,9 @@ prepare_test_bundle() {
     mkdir -p "$bundle"
     cp "$WRAPPER_SOURCE" "$bundle/$WRAPPER_FILE"
     cp "$DEPLOY_SOURCE" "$bundle/$DEPLOY_FILE"
+    cp "$ORIGIN_CONVERGE_SOURCE" "$bundle/$ORIGIN_CONVERGE_FILE"
     cp "$UNIT_SOURCE" "$bundle/$UNIT_FILE"
+    cp "$TLS_REFRESH_UNIT_SOURCE" "$bundle/$TLS_REFRESH_UNIT_FILE"
     sed \
         -e "s|readonly RUNTIME_DIRECTORY=\"/opt/ec-portfolio/runtime/demo\"|readonly RUNTIME_DIRECTORY=\"$sandbox/opt/ec-portfolio/runtime/demo\"|" \
         -e "s|readonly SYSTEMD_DIRECTORY=\"/etc/systemd/system\"|readonly SYSTEMD_DIRECTORY=\"$sandbox/etc/systemd/system\"|" \
@@ -191,6 +197,9 @@ UMask=0077
 Environment=CONVERGED_READINESS_ATTEMPTS=36
 Environment=CONVERGED_READINESS_INTERVAL_SECONDS=5
 ExecStart=/opt/ec-portfolio/runtime/demo/deploy-api-from-ssm.sh
+# Runs only after the API converged. It exits 0 even when it keeps the previous
+# origin configuration: a failed unit would make od-readiness refuse the host (#187).
+ExecStart=/opt/ec-portfolio/runtime/demo/converge-origin-runtime.sh
 TimeoutStartSec=20min
 TimeoutStartFailureMode=terminate
 TimeoutStopSec=2min
@@ -235,19 +244,23 @@ assert_contains "$output" "Amazon Linux 2023 is required" \
     fail "An invalid platform must not invoke systemctl."
 
 # --- a missing bundle artifact fails before installation --------------------
-sandbox="$work_directory/missing-artifact"
-prepare_test_bundle "$sandbox"
-install_command_mocks "$sandbox"
-write_os_release "$sandbox" amzn 2023
-rm "$sandbox/bundle/$UNIT_FILE"
-: >"$sandbox/systemctl-calls.log"
-output="$(run_installer "$sandbox" 2>&1)" &&
-    fail "A missing bundle artifact must be rejected."
-assert_contains "$output" "The bundled artifact is missing: $UNIT_FILE" \
-    "The missing artifact must be reported."
-[[ ! -e "$sandbox/opt" ]] || fail "A missing artifact must not install runtime files."
-[[ ! -s "$sandbox/systemctl-calls.log" ]] ||
-    fail "A missing artifact must not invoke systemctl."
+# The origin convergence script matters most: a boot unit without it fails, and
+# od-readiness then refuses the host.
+for missing_file in "$WRAPPER_FILE" "$DEPLOY_FILE" "$ORIGIN_CONVERGE_FILE" "$UNIT_FILE" "$TLS_REFRESH_UNIT_FILE"; do
+    sandbox="$work_directory/missing-$missing_file"
+    prepare_test_bundle "$sandbox"
+    install_command_mocks "$sandbox"
+    write_os_release "$sandbox" amzn 2023
+    rm "$sandbox/bundle/$missing_file"
+    : >"$sandbox/systemctl-calls.log"
+    output="$(run_installer "$sandbox" 2>&1)" &&
+        fail "A missing bundle artifact must be rejected."
+    assert_contains "$output" "The bundled artifact is missing: $missing_file" \
+        "The missing artifact must be reported."
+    [[ ! -e "$sandbox/opt" ]] || fail "A missing artifact must not install runtime files."
+    [[ ! -s "$sandbox/systemctl-calls.log" ]] ||
+        fail "A missing artifact must not invoke systemctl."
+done
 
 # --- two successful runs are idempotent and preserve call order -------------
 sandbox="$work_directory/idempotent"
@@ -261,16 +274,25 @@ run_installer "$sandbox" >/dev/null
 
 runtime_directory="$sandbox/opt/ec-portfolio/runtime/demo"
 systemd_directory="$sandbox/etc/systemd/system"
-for executable_file in "$WRAPPER_FILE" "$DEPLOY_FILE" "$INSTALLER_FILE"; do
+for executable_file in "$WRAPPER_FILE" "$DEPLOY_FILE" "$ORIGIN_CONVERGE_FILE" "$INSTALLER_FILE"; do
     [[ -x "$runtime_directory/$executable_file" ]] ||
         fail "$executable_file must be installed and executable."
     cmp -s "$runtime_directory/$executable_file" "$sandbox/bundle/$executable_file" ||
         fail "$executable_file must be byte identical to the bundle source."
     assert_file_mode "$runtime_directory/$executable_file" 755
 done
-cmp -s "$systemd_directory/$UNIT_FILE" "$sandbox/bundle/$UNIT_FILE" ||
-    fail "The installed unit must be byte identical to the bundle source."
-assert_file_mode "$systemd_directory/$UNIT_FILE" 644
+for unit_file in "$UNIT_FILE" "$TLS_REFRESH_UNIT_FILE"; do
+    cmp -s "$systemd_directory/$unit_file" "$sandbox/bundle/$unit_file" ||
+        fail "The installed $unit_file must be byte identical to the bundle source."
+    assert_file_mode "$systemd_directory/$unit_file" 644
+done
+
+# An install that stops halfway must not leave the new boot unit without the
+# script it runs.
+script_line="$(grep -n 'RUNTIME_DIRECTORY/$ORIGIN_CONVERGE_FILE' "$INSTALLER_SOURCE" | cut -d: -f1)"
+unit_line="$(grep -n 'SYSTEMD_DIRECTORY/$UNIT_FILE' "$INSTALLER_SOURCE" | cut -d: -f1)"
+[[ -n "$script_line" && -n "$unit_line" && "$script_line" -lt "$unit_line" ]] ||
+    fail "The origin convergence script must be installed before the unit that runs it."
 
 expected_calls=$'daemon-reload\nenable ec-portfolio-api-converge.service\nis-enabled --quiet ec-portfolio-api-converge.service\ndaemon-reload\nenable ec-portfolio-api-converge.service\nis-enabled --quiet ec-portfolio-api-converge.service'
 actual_calls="$(cat "$sandbox/systemctl-calls.log")"

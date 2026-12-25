@@ -105,7 +105,7 @@ pull_request skip "every independent infrastructure and documentation path" writ
     infra/terraform/demo/scripts/ssm/ssm_test.py infra/README.md apps.md docs-old/a.md
 # gate: what the exporter, the gate and its suite read, and the workflow.
 for gate_path in api_release.tf runtime_orchestration.tf runtime_iam.tf runtime_documents.tf scheduler.tf alerts.tf \
-    compute_spot.tf locals.tf ecs_application.tf state-machines/day-open.asl.json \
+    compute_spot.tf locals.tf ecs_application.tf templates/ecs-spot-user-data.sh.tftpl state-machines/day-open.asl.json \
     ssm-documents/spot-smoke.yaml scripts/cold-standby-plan-gate.py scripts/cold-standby-plan-addresses.json \
     scripts/cold-standby-plan-gate.shards.py scripts/fixtures/terraform116-measurement-drift.json \
     scripts/cognito.test.py state-machines/notes.md; do

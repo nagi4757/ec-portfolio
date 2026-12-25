@@ -79,6 +79,12 @@ override_resource {
   target = aws_sfn_state_machine.api_release
   values = { arn = "arn:aws:states:ap-northeast-1:000000000000:stateMachine:ec-portfolio-demo-api-release" }
 }
+
+override_resource {
+  target = aws_ssm_parameter.runtime_origin_bundle
+  values = { arn = "arn:aws:ssm:ap-northeast-1:000000000000:parameter/ec-portfolio/demo/runtime/origin-bundle" }
+}
+
 override_resource {
   target = aws_sfn_state_machine.runtime["day_open"]
   values = { arn = "arn:aws:states:ap-northeast-1:000000000000:stateMachine:ec-portfolio-demo-day-open" }

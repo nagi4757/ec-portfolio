@@ -91,6 +91,9 @@ restore_nginx_configuration() {
 
 cleanup() {
     local exit_code=$?
+    # A further signal must not cut the restore short, so signals are ignored
+    # before the EXIT trap is cleared. Only SIGKILL can interrupt from here on.
+    trap '' HUP INT TERM
     trap - EXIT
 
     if (( exit_code != 0 )) && [[ "$configuration_installed" == "true" && "$configuration_committed" != "true" ]]; then
@@ -105,6 +108,12 @@ cleanup() {
     exit "$exit_code"
 }
 
+# Bash runs the EXIT trap after an untrapped SIGTERM too, but cleanup() would see
+# status 0 there and leave the unvalidated configuration in place. Exiting with
+# 128+signal makes it restore the previous one.
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 trap cleanup EXIT
 
 require_environment() {
@@ -503,10 +512,14 @@ main() {
     validate_inputs "$@"
     resolve_bundle_paths
     resolve_token_retention
-    log "Installing the Nginx package when necessary."
-    run_with_timeout "$DNF_TIMEOUT_SECONDS" dnf install -y nginx ||
-        fail "Nginx package installation failed or timed out."
-    require_command nginx
+    # A host that already has Nginx needs no package repository: the On-Demand
+    # standby runs this at boot, where one that answers slowly delays a failover.
+    if ! command -v nginx >/dev/null 2>&1; then
+        log "Installing the Nginx package."
+        run_with_timeout "$DNF_TIMEOUT_SECONDS" dnf install -y nginx ||
+            fail "Nginx package installation failed or timed out."
+        require_command nginx
+    fi
 
     if systemctl is-active --quiet nginx; then
         nginx_was_active="true"

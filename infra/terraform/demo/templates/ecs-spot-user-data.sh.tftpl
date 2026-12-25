@@ -77,7 +77,7 @@ readonly TIMEOUT_KILL_AFTER_SECONDS="5s"
 # These two lists, spot_bundle_manifest_artifacts in runtime_artifacts.tf and
 # REQUIRED_BUNDLE_ARTIFACTS in bootstrap-spot-host.sh name the same files;
 # spot-runtime-bundle.test.sh fails when they disagree.
-readonly BUNDLE_EXECUTABLES="bootstrap-spot-host.sh sync-origin-tls.sh renew-origin-cert.sh configure-origin.sh origin-smoke-check-ecs.sh imds-guard.sh promote-origin-eip.sh"
+readonly BUNDLE_EXECUTABLES="bootstrap-spot-host.sh sync-origin-tls.sh renew-origin-cert.sh configure-origin.sh origin-smoke-check.sh origin-smoke-check-ecs.sh imds-guard.sh promote-origin-eip.sh"
 readonly BUNDLE_DATA_FILES="ec-portfolio-certbot-renew.service ec-portfolio-certbot-renew.timer ec-portfolio-imds-guard.service ec-portfolio-spot-post-bootstrap.service ec-portfolio-spot-eip-promotion.service bundle.sha256"
 
 instance_id=""

@@ -92,6 +92,11 @@ classify() {
                 printf 'gate'
                 return 0
                 ;;
+            # The Spot loader: origin-bundle-rollback compares it with the approved one.
+            templates/ecs-spot-user-data.sh.tftpl)
+                printf 'gate'
+                return 0
+                ;;
             # The Cognito source contract the gate's cognito mode imports. It
             # reads cognito.tf, wherever it names it, and every .tf file of the
             # root; those reads decide only whether the real source passes,
