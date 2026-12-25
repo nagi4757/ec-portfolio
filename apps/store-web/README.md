@@ -27,6 +27,10 @@ VITE_API_BASE_URL=https://api.example.invalid
 - Restart the dev server after changing env files. For production, set the value before building (for example in this app's ignored `.env.production.local`) and rebuild; changing the server environment cannot update an existing bundle.
 - The dev proxy is not included in `dist`. An empty production base requires a separately provided same-origin `/api` reverse proxy. Otherwise configure an explicit API origin.
 
+## Product pictures
+
+`public/assets/products/` holds the pictures of the Demo's products. A product stores the address of its picture (`imageUrl`), such as `<Store origin>/assets/products/<name>-<hash>.webp`; there is no upload. `/assets/*` is cached as immutable for a year, so a changed picture gets a new name. Sources and licenses: [docs/demo-product-images.md](../../docs/demo-product-images.md).
+
 ## Cognito sign-in (feature flag, off by default)
 
 `VITE_AUTH_COGNITO_ENABLED=true` turns on Amazon Cognito sign-in (ADR-002, step P2). With the flag off, or with a malformed value, the legacy screens stay as they are.

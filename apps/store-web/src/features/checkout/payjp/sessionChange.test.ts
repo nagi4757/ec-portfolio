@@ -529,8 +529,13 @@ describe('signing in again after the full-page return from 3-D Secure (#169)', (
 
     it('comes back to the same order and asks for its status, without another checkout', async () => {
         expect(await signInAgain(ALICE)).toBe(`/checkout/payment/${ALICE_ORDER}/return`)
-        // The managed login is told nothing about the order.
-        expect(harness.navigations.at(-1)).not.toMatch(/checkout|501/)
+        // The managed login is told nothing about the order. Its random values can hold 501 by chance.
+        const login = new URL(harness.navigations.at(-1) ?? '')
+        for (const [name, shape] of [['nonce', /^[0-9a-f]{64}$/], ['state', /^[0-9a-f]{32}$/], ['code_challenge', /^[\w-]{43}$/]] as const) {
+            expect(login.searchParams.get(name)).toMatch(shape)
+            login.searchParams.delete(name)
+        }
+        expect(login.href).not.toMatch(/checkout|501/)
 
         expect(await firstLook()).toEqual([{ kind: 'processing' }])
         expect(apiCalls).toEqual([{ path: STATUS, token: 'cognito-1' }])
