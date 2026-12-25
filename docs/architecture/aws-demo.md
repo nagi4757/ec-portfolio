@@ -34,7 +34,7 @@ The target architecture for a real production service is a separate document, [P
 | A holder whose refresh failed twice read by `origin-guard` as leaving, not as recovered (#204, P3-c7) | Applied on 2026-12-22 at 20:11 JST (0 added, 1 changed, 0 destroyed; state serial 79). The convergence plan at 20:12 reported `No changes`. A real guard-health prepare has not been confirmed in production |
 | A refresh and an operator's prepare on a healthy Spot host (#208, P3-c9) | Applied on 2026-12-23 at 08:40 JST (0 added, 1 changed, 0 destroyed; state serial 80). The convergence plan at 08:42 reported `No changes`. In the refresh at 10:32 the two changed states succeeded with the check that accepts `spot-active` only. A refresh refused by that check and an operator's prepare have not been confirmed in production |
 | Failure counts, a duplicate prepare, a database upgrade and the stops of the On-Demand host (#205, #214, #213, #220, #222, P3-c8) | Applied on 2026-12-23 at 13:40 JST (0 added, 2 changed, 0 destroyed; state serial 81). The convergence plan at 13:42 reported `No changes`. The changed paths have not been confirmed in production |
-| Carts in DynamoDB and order receipts in S3 (#230, #229) | The table, the bucket, the API's own role and the settings of both hosts are in use since the receipts were switched on. The carts are still in Valkey ([Demo Terraform README](../../infra/terraform/demo/README.md#carts-and-receipts-on-aws-230-229)) |
+| Carts in DynamoDB and order receipts in S3 (#230, #229) | The table, the bucket, the API's own role and the settings of both hosts are in use, with both features on ([Demo Terraform README](../../infra/terraform/demo/README.md#carts-and-receipts-on-aws-230-229)) |
 | Amazon Cognito authentication | In progress: the IAM permissions Terraform needs were applied on 2026-12-10. No Cognito resource exists; the API still uses its own JWT. The Demo definition is kept outside the root (`infra/terraform/demo/deferred/`) until right before the user pool is created |
 
 ## Architecture
@@ -244,8 +244,8 @@ Sources: [Stopping an RDS DB instance temporarily](https://docs.aws.amazon.com/A
 ### Valkey data policy
 
 - Valkey is reachable only from the API on the same host and is never published.
-- The cart is ephemeral data; orders in RDS are the business record. The cart is cleared after the order transaction completes, so order correctness never depends on Valkey.
-- Persistence is off. A host replacement or the night stop loses the carts; the Demo accepts this today. The replacement is DynamoDB, not a managed cache or EBS persistence: about $0.01 a month at the assumed traffic against $14.60 for the smallest ElastiCache node or $7.37 for the serverless minimum, no charge during the night stop, and no change to the VPC. The table exists; the switch is a plan and a release of its own ([ADR-005](../adr/ADR-005-dynamodb-cart.md))
+- The carts are in DynamoDB. Orders in RDS are the business record; the cart is cleared after the order transaction completes, so order correctness never depends on the cart.
+- Valkey still runs beside the API as the store to go back to, without persistence. DynamoDB replaced it for the carts rather than a managed cache or EBS persistence: about $0.01 a month at the assumed traffic against $14.60 for the smallest ElastiCache node or $7.37 for the serverless minimum, no charge during the night stop, and no change to the VPC ([ADR-005](../adr/ADR-005-dynamodb-cart.md))
 
 ### S3 static hosting
 

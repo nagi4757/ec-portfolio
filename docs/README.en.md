@@ -56,7 +56,7 @@ Implemented on the main branch:
 | Auth | Sign-up / login (JWT) | Admin login, route guard on `ROLE_ADMIN` |
 | Products | List, detail, keyword search, price range filter, sorting, pagination | CRUD, stock and visibility |
 | Categories | Filter | CRUD |
-| Cart | Held in Valkey. Add / change quantity / remove / clear | — |
+| Cart | Kept in DynamoDB, also through a host replacement and the night stop. Add / change quantity / remove / clear | — |
 | Checkout | Creates an order from the cart and charges it. The server computes the amount from the cart | — |
 | Orders | List / detail, receipt PDF (Japanese, Korean), cancel an unpaid legacy order | List / detail, status changes along a server-side transition table |
 | Refunds | Request a refund, resume an unsettled refund (reconcile) | Process refunds, including customer-initiated ones, and reconcile |
@@ -95,6 +95,7 @@ Solid lines are the normal request path, dashed orange lines the failover path a
 | Elastic IP / Route 53 | `demo`, `admin` and `api.yoonec.dev` are Route 53 aliases to the distributions; `origin-demo.yoonec.dev` points to the fixed Elastic IP. Switching the origin only moves the Elastic IP; DNS and CloudFront stay unchanged |
 | ECS on EC2 Spot | An Auto Scaling group of Spot hosts (t3a.medium, 0–2) runs an ECS service (DAEMON). One task runs the Spring Boot API and Valkey (host network, Valkey on 127.0.0.1 only); Nginx on the host terminates TLS and checks `X-Origin-Verify` |
 | On-Demand EC2 | The cold standby (t3a.medium). Normally stopped; a workflow starts it only when Spot cannot serve, and it runs the same API with Docker |
+| DynamoDB | The members' carts: one item per product, on demand, expired by TTL, read and written only by the API's own IAM role |
 | RDS | MariaDB 10.11 (db.t4g.micro, Single-AZ) in private subnets, encrypted, no public access. The API connects with `sslMode=verify-full`. Stopped at night and on weekends |
 | ECR / Parameter Store | API images tagged with the full Git SHA, immutable. Parameter Store holds the runtime settings, SecureString secrets such as the DB password and JWT secret, and the release state |
 
@@ -312,10 +313,6 @@ Deployment and operations: [infra/runtime/demo/README.md](../infra/runtime/demo/
 - Amazon Cognito authentication: the authentication design moved from Auth0 to Amazon Cognito and work has started. The IAM permissions Terraform needs to create and read a Cognito user pool and the Terraform definition of the Demo Cognito resources (the user pool, the Store and Admin app clients and the rest) are merged to main. The IAM permissions were applied to AWS on 2026-12-10; the resource definition is not applied and no user pool exists yet. The definition stays out of the Demo root (`infra/terraform/demo/deferred/`) until right before the user pool is created. The design is in [ADR-002](adr/ADR-002-cognito-authentication.md). The API's validation of Cognito access tokens, the identity table (`user_identities`), the member registration and email address refresh endpoints, and the Store and Admin Cognito sign-in (authorization code with PKCE, tokens kept in memory only, guidance for sign-up, the login ID and password reset, and an account page) are implemented behind a feature flag that is off by default and merged to main on 2026-12-16. They are not deployed to the Demo yet (the deploy applies Flyway V14 / V15), and the flag is off there. The API currently uses its own JWT
 - Payment in PAY.JP test mode: the Demo moved from the mock to the test mode of the PAY.JP API v2 (`payjp_demo_stage` is `on`). Nothing is really charged. It is a two-step checkout based on a status lookup of the Payment Flow, with full refunds and the recovery of unknown outcomes, webhooks with automatic reconciliation, and a stop for new checkouts. A developer machine ran the E2E against the real API in test mode. Payment, cancellation, refund and webhooks are checked on the Demo after this switch ([ADR-004](adr/ADR-004-payjp-v2-payment-provider.md), [docs/payjp-demo-activation.md](payjp-demo-activation.md), [docs/payjp-local-test-mode.md](payjp-local-test-mode.md))
 
-### Planned
-
-- Move the carts to Amazon DynamoDB ([#230](https://github.com/nagi4757/ec-portfolio/issues/230)). The Valkey sidecar does not persist, so a host replacement or the night stop loses the carts (an accepted Demo limitation). The API and the Store are implemented and tested locally, with Valkey still the default. The table and the IAM role exist on AWS; only the switch is left ([ADR-005](adr/ADR-005-dynamodb-cart.md))
-
 ### Known issues
 
 - If the Spot host's one Elastic IP self-promotion after launch fails, `origin-guard` does not promote that Spot even when it is healthy and ready, and the address stays associated with no host until an On-Demand start (prepare). On a day whose three starts are used, the API is absent until a manual promotion or `day-close` at 22:00 (found by replay, not seen in production). The fix (P3-c4) was applied to AWS on 2026-12-16 (not yet seen in production; [#141](https://github.com/nagi4757/ec-portfolio/issues/141)).
@@ -340,7 +337,7 @@ Other open work is tracked in [GitHub Issues](https://github.com/nagi4757/ec-por
 - [ADR-002](adr/ADR-002-cognito-authentication.md) — the move to Amazon Cognito sign-in: the internal ID kept, three conditions for administrator access, token validation and storage, sign-up and account recovery, transition and rollback
 - [ADR-003](adr/ADR-003-cognito-account-management.md) — how email and password changes are done: the options compared and the recommendation (proposed, #145)
 - [ADR-004](adr/ADR-004-payjp-v2-payment-provider.md) — the PAY.JP API v2 idempotency and status lookup contracts as checked, and the payment design with the Payment Flow (used by the Demo in test mode)
-- [ADR-005](adr/ADR-005-dynamodb-cart.md) — the carts in DynamoDB: the stores compared, writes that count once although an answer is lost, expiry, and what happens in an outage (the API and the Store are tested locally; nothing is applied in AWS)
+- [ADR-005](adr/ADR-005-dynamodb-cart.md) — the carts in DynamoDB: the stores compared, writes that count once although an answer is lost, expiry, and what happens in an outage (used by the Demo)
 - [Phase 5F-3c boot smoke](phase5f3c-boot-smoke.md) — the record of the boot-time convergence verified on the real host
 - [Cognito rollout](cognito-rollout.md) — the merge order of the Cognito PRs and what was done, the settings delivery, and the Demo E2E steps after the User Pool is created (the PRs were merged on 2026-12-16; the AWS changes, the Demo deploy and the Demo E2E are not done; includes the conditions before any flag is turned on)
 - [Access Terraform](../infra/terraform/access/README.md) — Terraform Plan / Apply permissions and guardrails

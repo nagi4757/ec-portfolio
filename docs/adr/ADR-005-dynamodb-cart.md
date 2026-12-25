@@ -2,7 +2,7 @@
 
 <!-- markdownlint-disable MD013 MD060 -->
 
-- Status: Accepted. The API and the Store are implemented and tested locally, off by default (`APP_CART_STORE=valkey`). The table and the role exist in AWS; the Demo keeps its carts in Valkey until `cart_store` is switched.
+- Status: Accepted. The Demo keeps its carts in DynamoDB (`cart_store` in `api_storage.tf`). The default of the API stays `APP_CART_STORE=valkey`.
 - Date: 2026-12-23
 - Related: [#230](https://github.com/nagi4757/ec-portfolio/issues/230), [#229](https://github.com/nagi4757/ec-portfolio/issues/229) (shares the AWS credentials), [ADR-001](ADR-001-cost-optimized-demo-aws.md)
 
