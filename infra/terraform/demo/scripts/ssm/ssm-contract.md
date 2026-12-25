@@ -108,8 +108,8 @@ Missing evidence must not be replaced with a weaker remote-only health check.
 No extra host policy or log-reading AWS permission was introduced to hide
 those uncertainties. TLS restore remains a separately reviewed operation.
 
-Offline command: `python3 -B scripts/ssm/ssm_test.py`. Result: 31 tests PASS, 37/37
-behavioural guard mutations and 21/21 boot race mutations killed, with unmodified
+Offline command: `python3 -B scripts/ssm/ssm_test.py`. Result: 33 tests PASS, 37/37
+behavioural guard mutations and 28/28 boot race and image mutations killed, with unmodified
 controls passing. Transport,
 AWS CLI, Docker, systemd, socket and TLS interactions are mocked. The only real
 child processes are `/bin/sh -n` and a generated environment-boundary test whose

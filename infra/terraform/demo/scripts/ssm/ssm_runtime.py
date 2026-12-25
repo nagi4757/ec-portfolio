@@ -191,6 +191,15 @@ def require_convergence(host):
     raise CheckFailure("convergence-not-successful-this-boot")
 
 
+def runs_image(kind, reference, expected):
+    # Amazon ECS resolves the tag to a digest with the first task of a deployment
+    # and starts every later one (a replaced host, the next morning) as
+    # <repository>:<tag>@sha256:<digest>. The tag still has to be the expected
+    # one. docker run on the On-Demand host never adds a digest.
+    digest = r"(?:@sha256:[0-9a-f]{64})?" if kind == "spot" else ""
+    return isinstance(reference, str) and re.fullmatch(re.escape(expected) + digest, reference) is not None
+
+
 def container_for(host, kind, p):
     if kind == "od":
         require_convergence(host)
@@ -220,7 +229,7 @@ def container_for(host, kind, p):
             ipv6 = host.command(["ss", "-H", "-ltn6", "sport = :" + str(port)]).splitlines()
             require(len(ipv4) == 1 and len(ipv4[0].split()) >= 4 and ipv4[0].split()[3] == "127.0.0.1:" + str(port) and not ipv6, "ecs-non-loopback-listener")
     require(container.get("State", {}).get("Running") is True, "api-not-running")
-    require(container.get("Config", {}).get("Image") == p["image"], "running-image-mismatch")
+    require(runs_image(kind, container.get("Config", {}).get("Image"), p["image"]), "running-image-mismatch")
     return identifier
 
 
