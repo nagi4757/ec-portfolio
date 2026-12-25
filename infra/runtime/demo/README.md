@@ -110,7 +110,7 @@ PAY.JP を使う時だけ、次の 3 つも渡します。`deploy-api-from-ssm.s
 | `PAYJP_PUBLIC_KEY` | `pk_test_` の public key。`payjp` の時だけ必須 |
 | `PAYJP_NEW_CHECKOUTS_ENABLED` | `true` または `false`（drain）。`payjp` の時だけ必須 |
 
-- **決済、カート、領収書の設定は、service の revision だけから取ります。** Terraform の apply は task template だけを変え、`api-release`が service に反映します。parameter に置くと、apply の後、反映の前に failover した時に、Spot と standby の決済方法が違ってしまいます。revision から取れば、反映前も、反映が rollback された後も、2 つの host は同じ設定です。
+- **決済、カート、領収書、Cognito の設定は、service の revision だけから取ります。** Terraform の apply は task template だけを変え、`api-release`が service に反映します。parameter に置くと、apply の後、反映の前に failover した時に、Spot と standby の決済方法が違ってしまいます。revision から取れば、反映前も、反映が rollback された後も、2 つの host は同じ設定です。
 - service（`ecs:DescribeServices`）または revision（`ecs:DescribeTaskDefinition`）を読めない時は、理由を問わず deploy しません。mock とみなすと、権限を失っただけで決済方法が変わるためです（#217）。
 - revision に provider がない、または `mock` の時は mock provider のまま deploy します（log: `The Demo uses the mock payment provider.`）。`mock` と `payjp` 以外の値では deploy しません。
 - 値が `payjp` の時は、test mode、public key、switch が必須で、形式（`pk_test_`、`true|false`）が違えば deploy しません。live key は受け付けません。
@@ -125,6 +125,15 @@ PAY.JP を使う時だけ、次の 3 つも渡します。`deploy-api-from-ssm.s
 - 3 つとも揃っているか、3 つともないか（`api_storage.tf`より前の revision。カートは Valkey、領収書なし）のどちらかです。一部だけの時と、revision を読めない時は deploy しません。`valkey`とみなすと、全員のカートが空に見える standby を作り、成功と報告してしまうためです。
 - **この script は、`api_storage.tf`を適用し、収束 plan が`No changes`になった後にだけ導入します。**
 - 値は設定 digest に含まれます。片方の機能を切り替えると、standby は次の起動で API container を作り直します。
+
+### Cognito と legacy sign-in（#131、#221）
+
+`deploy-api-from-ssm.sh`は、service の revision にある`APP_AUTH_`で始まる設定をすべて、空白区切りの`NAME=value`として`APP_AUTH_SETTINGS`で渡します。Spot の task と同じ値です。どれも secret ではありません（issuer と client ID は token に入る値で、client は PKCE の public client です）。
+
+- revision に 1 つもなければ、Cognito なしで deploy します（log: `The service has no Cognito settings`）。API は自前の sign-in だけを使います。
+- revision を読めない時は deploy しません。権限を失った standby が、Cognito なし、legacy `ADMIN` の sign-in ありで起動することはありません（#221）。
+- `deploy-api.sh`は変更の前に、名前が既知の 7 つのどれかであること、値の形式、Cognito の 5 項目が揃っていること、legacy の flag が`APP_AUTH_COGNITO_ENABLED=true`の時だけであることを確かめます。知らない名前があれば、黙って落とさずに止まります。
+- 値は設定 digest に含まれます。段階を変えると、standby は次の起動で API container を作り直します。
 
 API は DynamoDB と S3 を、専用 role `ec-portfolio-demo-api-task`の credential で呼びます。IMDS guard のため container は host の role を使えないので、host の root が代わりに取得します。
 
