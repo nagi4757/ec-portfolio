@@ -34,7 +34,6 @@ import org.springframework.test.web.servlet.MockMvc
 import org.springframework.test.web.servlet.get
 import org.springframework.test.web.servlet.post
 import org.testcontainers.containers.GenericContainer
-import org.testcontainers.containers.MariaDBContainer
 import org.testcontainers.junit.jupiter.Container
 import org.testcontainers.junit.jupiter.Testcontainers
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials
@@ -332,7 +331,7 @@ class ReceiptIntegrationTest @Autowired constructor(
         @Container
         @ServiceConnection
         @JvmField
-        val mariaDb = MariaDBContainer<Nothing>("mariadb:10.11")
+        val mariaDb = DemoMariaDb()
 
         @Container
         @ServiceConnection(name = "redis")

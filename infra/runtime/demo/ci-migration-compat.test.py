@@ -73,6 +73,29 @@ class Conclusions(unittest.TestCase):
                 self.refused("Correct the rule", Fake(after, before=before), "none")
                 self.check(Fake(after, before=before), "stop")
 
+    def test_only_the_character_set_changed(self):
+        def text(characters, collation, kind="varchar(9)"):
+            return ("users", "name", kind, "NO", None, None, characters, collation, None)
+
+        def state(column, table="latin1_swedish_ci"):
+            return schema(*MORE, column={("users", "id", "int"), column}, table={("users", "InnoDB", table, "BASE TABLE")})
+
+        latin1, utf8mb4 = text("latin1", "latin1_swedish_ci"), text("utf8mb4", "utf8mb4_general_ci")
+        rows = {"users": [("1",), ("3",)]}
+        self.check(Fake(state(utf8mb4, "utf8mb4_general_ci"), before=state(latin1)))
+        # The rows are compared all the same.
+        self.refused("Correct the rule", Fake(state(utf8mb4, "utf8mb4_general_ci"), rows, before=state(latin1)))
+        for name, before, after in (
+            ("a column that compared bytes", state(text("ascii", "ascii_bin")), state(utf8mb4)),
+            ("a column that compares bytes now", state(latin1), state(text("utf8mb4", "utf8mb4_bin"))),
+            ("a character set that holds less", state(utf8mb4), state(latin1)),
+            ("utf8mb3", state(latin1), state(text("utf8mb3", "utf8mb3_general_ci"))),
+            ("the type as well", state(latin1), state(text("utf8mb4", "utf8mb4_general_ci", "varchar(8)"))),
+            ("a table that compares bytes now", state(latin1), state(latin1, "utf8mb4_bin")),
+        ):
+            with self.subTest(name):
+                self.refused("Correct the rule", Fake(after, before=before))
+
     def test_rows_changed(self):
         rows = {"orders": [("1", "PAID"), ("2", "DONE")]}
         self.refused("Correct the rule", Fake(schema(*MORE, "orders memo text"), rows))

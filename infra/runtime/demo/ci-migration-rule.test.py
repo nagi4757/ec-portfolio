@@ -36,6 +36,7 @@ AUTOMATIC = {
     "a FOREIGN KEY on a nullable column of the same file": """ALTER TABLE orders ADD COLUMN coupon_id BIGINT NULL,
         ADD CONSTRAINT fk FOREIGN KEY (coupon_id) REFERENCES coupons (id) ON DELETE SET NULL ON UPDATE RESTRICT""",
     "indexes that are not unique": "CREATE INDEX i ON orders (status, id);\nALTER TABLE orders ADD INDEX j (status), ADD KEY `k` (`id`);",
+    "an existing table to utf8mb4": "alter table users  convert to character set UTF8MB4;\nALTER TABLE `categories` CONVERT TO CHARACTER SET utf8mb4",
     "comments of every kind": "# one\n-- DROP TABLE a;\n--\n/* DROP\nTABLE b; */ CREATE TABLE c (id INT);",
 }
 
@@ -64,6 +65,20 @@ STOPS = {
     "CHANGE": ("ALTER TABLE users CHANGE a b INT;", 1, "forms"),
     "RENAME": ("ALTER TABLE users RENAME TO people;", 1, "forms"),
     "an option of the table": ("ALTER TABLE users ENGINE=MyISAM;", 1, "forms"),
+    "another character set": ("ALTER TABLE users CONVERT TO CHARACTER SET latin1;", 1, "forms"),
+    "utf8, which holds less": ("ALTER TABLE users CONVERT TO CHARACTER SET utf8;", 1, "forms"),
+    "utf8mb3": ("ALTER TABLE users CONVERT TO CHARACTER SET utf8mb3;", 1, "forms"),
+    "the default of the server": ("ALTER TABLE users CONVERT TO CHARACTER SET DEFAULT;", 1, "forms"),
+    "utf8mb4 with a collation": ("ALTER TABLE users CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_bin;", 1, "forms"),
+    "the default of the table only": ("ALTER TABLE users DEFAULT CHARACTER SET utf8mb4;", 1, "forms"),
+    "an option without CONVERT": ("ALTER TABLE users CHARACTER SET = utf8mb4;", 1, "forms"),
+    "one column to utf8mb4": ("ALTER TABLE users MODIFY name VARCHAR(255) CHARACTER SET utf8mb4 NOT NULL;", 1, "forms"),
+    "utf8mb4 after another clause": ("ALTER TABLE users ADD COLUMN a INT NULL,\nCONVERT TO CHARACTER SET utf8mb4;", 2, "forms"),
+    "utf8mb4 before another clause": ("ALTER TABLE users CONVERT TO CHARACTER SET utf8mb4,\nADD COLUMN a INT NULL;", 1, "forms"),
+    "utf8mb4 for a table that may be missing": ("ALTER TABLE IF EXISTS users CONVERT TO CHARACTER SET utf8mb4;", 1, "forms"),
+    "utf8mb4 for the whole database": ("ALTER DATABASE ec CHARACTER SET utf8mb4;", 1, "statements"),
+    "utf8mb4 for a column of the same file that is ascii": (
+        "ALTER TABLE users ADD COLUMN a VARCHAR(9) CHARACTER SET ascii NULL;\nALTER TABLE users CONVERT TO CHARACTER SET utf8mb4;", 2, "its own"),
     "a column without the word COLUMN": ("ALTER TABLE users ADD a INT;", 1, "forms"),
     "NOT NULL without a default": ("ALTER TABLE orders ADD COLUMN a INT NOT NULL;", 1, "without a default"),
     "NOT NULL with the default NULL": ("ALTER TABLE orders ADD COLUMN a INT NOT NULL DEFAULT NULL;", 1, "without a default"),
@@ -120,11 +135,38 @@ class Verdicts(unittest.TestCase):
                 sql = STOPS[name][0]
                 self.assertTrue(rule.judge("CREATE INDEX i ON orders (id);\n" + sql + "\n;CREATE TABLE last (id INT);"))
 
+    def test_to_utf8mb4_only_without_characters_of_a_column(self):
+        convert = "ALTER TABLE t CONVERT TO CHARACTER SET utf8mb4;"
+        for name, earlier in {
+            "the default of the table": "CREATE TABLE IF NOT EXISTS t (a VARCHAR(9), b DECIMAL(9, 2)) ENGINE=InnoDB DEFAULT CHARSET=latin1 COLLATE latin1_bin;",
+            "a column of another table": "CREATE TABLE u (a VARCHAR(9) COLLATE utf8mb4_bin);\nALTER TABLE u ADD COLUMN t VARCHAR(9) CHARSET ascii NULL;",
+            "a comment and a string": "-- COLLATE\nCREATE TABLE t (a VARCHAR(9) DEFAULT 'CHARSET');",
+        }.items():
+            with self.subTest(name):
+                self.assertEqual(rule.judge(convert, [earlier]), [])
+        for name, earlier in {
+            "a character set in CREATE TABLE": "create table if not exists `T` (a VARCHAR(9) CHARACTER SET ascii, b INT);",
+            "a collation in CREATE TABLE": "CREATE TABLE t (a INT, b VARCHAR(9) COLLATE utf8mb4_bin) DEFAULT CHARSET=utf8mb4;",
+            "a column that was added later": "CREATE TABLE t (a INT);\nALTER TABLE t\n  ADD COLUMN b VARCHAR(9) CHARSET ascii NULL;",
+        }.items():
+            with self.subTest(name):
+                self.assertIn("its own character set", rule.judge("\n" + convert, ["CREATE TABLE a (b INT);", earlier])[0][1])
+                self.assertEqual(rule.judge("\n" + convert, [earlier])[0][0], 2)
+        self.assertIn("cannot be read", rule.judge(convert, ["CREATE TABLE t (a INT) /*!50100 COLLATE x */;"])[0][1])
+
     def test_the_migrations_of_the_repository(self):
         folder = ROOT / rule.MIGRATIONS
-        automatic = {path.name.split("__")[0] for path in folder.glob("V*.sql") if not rule.judge(path.read_text(encoding="utf-8"))}
-        known = {"V%d" % number for number in range(1, 19)}
-        self.assertEqual(automatic & known, {"V2", "V5", "V8", "V9", "V14", "V16", "V17", "V18"})
+        automatic, earlier = set(), []
+        for number in range(1, 20):
+            text = next(folder.glob("V%d__*.sql" % number)).read_text(encoding="utf-8")
+            if not rule.judge(text, earlier):
+                automatic.add("V%d" % number)
+            earlier.append(text)
+        self.assertEqual(automatic, {"V2", "V5", "V8", "V9", "V14", "V16", "V17", "V18", "V19"})
+        # The tables whose identifiers compare byte for byte.
+        for table in ("payment_attempts", "refund_attempts", "user_identities", "payjp_webhook_events"):
+            with self.subTest(table):
+                self.assertIn("its own", rule.judge("ALTER TABLE %s CONVERT TO CHARACTER SET utf8mb4;" % table, earlier)[0][1])
 
 
 class Script(unittest.TestCase):
@@ -180,7 +222,7 @@ class Script(unittest.TestCase):
         self.write(rule.MIGRATIONS + "/V4__c.sql", "CREATE TABLE c (id INT);\n")
         self.commit()
         self.assertIn("V4__c.sql: automatic", self.verdict("automatic"))
-        self.assertIn("| `V4__c.sql` | automatic | only adds |", self.summary.read_text())
+        self.assertIn("| `V4__c.sql` | automatic | nothing to stop for |", self.summary.read_text())
 
     def test_one_stop_among_automatic_ones(self):
         self.write(rule.MIGRATIONS + "/V4__c.sql", "CREATE TABLE c (id INT);\n")
@@ -191,6 +233,20 @@ class Script(unittest.TestCase):
         code, said, _ = self.run_script(GITHUB_ACTIONS="true")
         self.assertEqual(code, 0)
         self.assertIn("::warning file=%s/V5__d.sql,line=2," % rule.MIGRATIONS, said)
+
+    def test_to_utf8mb4_reads_the_released_and_the_new_migrations(self):
+        convert = "ALTER TABLE %s CONVERT TO CHARACTER SET utf8mb4;\n"
+        self.write(rule.MIGRATIONS + "/V5__d.sql", convert % "b")
+        self.commit()
+        self.verdict("automatic")
+        self.write(rule.MIGRATIONS + "/V4__c.sql", "ALTER TABLE b ADD COLUMN code CHAR(9) COLLATE ascii_bin NULL;\n")
+        self.old = self.commit()
+        self.write(rule.MIGRATIONS + "/V6__e.sql", convert % "b")
+        self.write(rule.MIGRATIONS + "/V7__f.sql", "ALTER TABLE a ADD COLUMN code CHAR(9) COLLATE ascii_bin NULL;\n")
+        self.write(rule.MIGRATIONS + "/V8__g.sql", convert % "a")
+        self.commit()
+        said = self.verdict("stop", "V6,V8")
+        self.assertIn("V6__e.sql:1: stop: a table with a column that names its own", said)
 
     def test_a_file_that_is_not_a_versioned_migration(self):
         for name in ("R__view.sql", "V4_1__c.sql", "afterMigrate.sql", "V4__c.sql.conf", "more/V4__c.sql"):

@@ -10,7 +10,8 @@ built from their commits:
 The database holds at least two rows in every table a migration changes, because a rule can fit an empty or one-row table only.
 
 Exit 1 when the released API does not work, when a row changed under MIGRATION=automatic, or when the schema lost or changed
-something under it. Needs Docker, Java 21 (JAVA_HOME) and the network for Gradle. Everything it starts is on this computer.
+something under it. A text column that went to utf8mb4 and still compares without case is not such a change: it holds what it held.
+Needs Docker, Java 21 (JAVA_HOME) and the network for Gradle. Everything it starts is on this computer.
 """
 import contextlib
 import json
@@ -56,6 +57,10 @@ SCHEMA = {
 }
 
 
+# Where a column and a table name their character set and collation; the collation is the last of them.
+CHARACTERS = {"column": slice(6, 8), "table": slice(2, 3)}
+
+
 class Failed(Exception):
     pass
 
@@ -77,9 +82,25 @@ def tail(path, lines=60):
     return "\n".join([line for line in text if not re.match(r"\s+(at |\.\.\. )", line)][-lines:])
 
 
+def to_utf8mb4(kind, row, after):
+    """Whether only the character set of this column or table changed, to utf8mb4, and both collations ignore case."""
+    if kind not in CHARACTERS:
+        return False
+    place = CHARACTERS[kind]
+
+    def collation(any_row):
+        return (any_row[place] or ("",))[-1] or ""
+
+    def others(any_row):
+        return any_row[:place.start] + any_row[place.stop:]
+
+    return collation(row).endswith("_ci") and any(
+        others(new) == others(row) and re.fullmatch(r"utf8mb4_\w+_ci", collation(new)) for new in after[kind])
+
+
 def lost(before, after):
     """What of the schema is no longer there as it was: (kind, table, name) of each."""
-    return sorted({(kind, row[0], row[1]) for kind in SCHEMA for row in before[kind] - after[kind]})
+    return sorted({(kind, row[0], row[1]) for kind in SCHEMA for row in before[kind] - after[kind] if not to_utf8mb4(kind, row, after)})
 
 
 def changed_tables(before, after):
@@ -97,8 +118,10 @@ class Services:
 
     def start(self):
         settings = {**os.environ, "MARIADB_ROOT_PASSWORD": self.password, "MARIADB_PASSWORD": self.password}
+        # The default of the Demo's RDS, not of the image: a table that names no character set differs between the two (#247).
         self.database = self.container(3306, "-e", "MARIADB_ROOT_PASSWORD", "-e", "MARIADB_PASSWORD", "-e", "MARIADB_USER=ec_user",
-                                       "-e", "MARIADB_DATABASE=ec", "mariadb:10.11", env=settings)
+                                       "-e", "MARIADB_DATABASE=ec", "mariadb:10.11", "--character-set-server=latin1", "--collation-server=latin1_swedish_ci",
+                                       env=settings)
         self.redis = self.container(6379, "redis:7")
         # The image starts a server without TCP first, to create the user; only the final one answers on the port.
         self.wait("MariaDB", lambda: self.sql("SELECT 1", "-h127.0.0.1"))
