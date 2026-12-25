@@ -63,7 +63,7 @@ assert_contains() {
     local needle="$2"
     local description="$3"
 
-    printf '%s' "$haystack" | grep -Fq -- "$needle" ||
+    [[ "$haystack" == *"$needle"* ]] ||
         fail "$description (expected to find: $needle)"
 }
 
@@ -72,7 +72,7 @@ assert_absent() {
     local needle="$2"
     local description="$3"
 
-    printf '%s' "$haystack" | grep -Fq -- "$needle" &&
+    [[ "$haystack" == *"$needle"* ]] &&
         fail "$description (unexpectedly found: $needle)"
     return 0
 }

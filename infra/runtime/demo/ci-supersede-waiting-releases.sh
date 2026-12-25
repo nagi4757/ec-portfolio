@@ -5,7 +5,7 @@ set -euo pipefail
 # Cancel older main CI runs that only hold a protected release slot (#119).
 #
 # A job waiting for Environment approval keeps its concurrency slot
-# (demo-backend-publish, demo-frontend-deploy) until it is approved, rejected,
+# (demo-backend-release, demo-frontend-deploy) until it is approved, rejected,
 # cancelled or times out after 30 days, and the protected jobs of newer runs
 # queue behind it. Such an older run can no longer release anything:
 #   - once main has moved, the first step of each protected job rejects the run
@@ -16,16 +16,16 @@ set -euo pipefail
 # A run is cancelled only when all of the following hold:
 #   - this run's commit is the current remote main head (a run that is itself
 #     stale changes nothing);
-#   - the other run is an unfinished push run on main for a strict ancestor of
-#     this run's commit;
+#   - the other run is an unfinished run on main, by a push or by hand, for a
+#     strict ancestor of this run's commit;
 #   - it has a pending Environment approval, every one of them for a known
-#     Environment (demo-backend: Publish, demo-frontend: the frontend
+#     Environment (demo-backend: the API release, demo-frontend: the frontend
 #     deployment);
 #   - its job list is complete and not empty, and for each pending approval it
 #     holds exactly one of that Environment's protected job, waiting with no
 #     step started;
 #   - none of its protected jobs is running or has started a step. A running
-#     Publish or frontend deployment is never cancelled. A completed one is
+#     release or frontend deployment is never cancelled. A completed one is
 #     not affected by the cancellation.
 # A read that fails stops the script before anything more is cancelled. A run
 # that cannot be shown to meet every condition is kept and reported.
@@ -41,7 +41,7 @@ set -euo pipefail
 
 readonly RUN_SCAN_LIMIT=30
 readonly WORKFLOW_FILE_NAME=ci.yml
-readonly PUBLISH_JOB="Publish Demo API image"
+readonly RELEASE_JOB="Release Demo API"
 readonly DEPLOY_JOB="Deploy Store and Admin frontends"
 
 log() {
@@ -73,7 +73,7 @@ keep() {
 # Environment's approval. Nothing for an Environment this script does not know.
 environment_job() {
     case "$1" in
-        demo-backend) printf '%s\n' "$PUBLISH_JOB" ;;
+        demo-backend) printf '%s\n' "$RELEASE_JOB" ;;
         demo-frontend) printf '%s\n' "$DEPLOY_JOB" ;;
     esac
 }
@@ -85,12 +85,12 @@ environment_job() {
 # be shown, sets keep_reason and returns 1. Exits on a failed or malformed read.
 protected_jobs_idle() {
     local run_id="$1" environments="$2" listing total listed status steps name
-    local environment job publish="" deploy="" record
+    local environment job release="" deploy="" record
 
     listing="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/jobs?per_page=100" \
         --jq 'if (.jobs | type) != "array" or (.total_count | type) != "number" then error("invalid jobs") else
                 "\(.total_count) \(.jobs | length)",
-                (.jobs[] | select(.name == "'"$PUBLISH_JOB"'" or .name == "'"$DEPLOY_JOB"'")
+                (.jobs[] | select(.name == "'"$RELEASE_JOB"'" or .name == "'"$DEPLOY_JOB"'")
                  | "\(.status) \(.steps // [] | length) \(.name)")
               end')" ||
         fail "Unable to read the jobs of run $run_id."
@@ -105,7 +105,7 @@ protected_jobs_idle() {
         [[ "$steps" =~ ^[0-9]+$ ]] || fail "Unexpected job record in run $run_id: $status $steps $name"
         record="$status $steps"
         case "$name" in
-            "$PUBLISH_JOB") [[ -z "$publish" ]] && publish="$record" || publish="duplicate" ;;
+            "$RELEASE_JOB") [[ -z "$release" ]] && release="$record" || release="duplicate" ;;
             "$DEPLOY_JOB") [[ -z "$deploy" ]] && deploy="$record" || deploy="duplicate" ;;
         esac
         case "$status" in
@@ -124,7 +124,7 @@ protected_jobs_idle() {
             return 1
         fi
         record="$deploy"
-        [[ "$job" != "$PUBLISH_JOB" ]] || record="$publish"
+        [[ "$job" != "$RELEASE_JOB" ]] || record="$release"
         if [[ "$record" != "waiting 0" ]]; then
             keep_reason="no single waiting $job for the pending $environment approval"
             return 1
@@ -151,8 +151,9 @@ main() {
         return 0
     fi
 
-    listing="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$WORKFLOW_FILE_NAME/runs?branch=main&event=push&per_page=$RUN_SCAN_LIMIT" \
+    listing="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$WORKFLOW_FILE_NAME/runs?branch=main&per_page=$RUN_SCAN_LIMIT" \
         --jq '.workflow_runs | if type != "array" then error("invalid runs") else .[] end
+              | select(.event as $event | ["push", "workflow_dispatch"] | index($event) != null)
               | select(.status != "completed") | "\(.id) \(.head_sha) \(.status)"')" ||
         fail "Unable to list the main CI runs."
 

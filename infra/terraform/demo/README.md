@@ -405,6 +405,8 @@ The `demo-frontend` GitHub Environment is created with a custom deployment branc
 - `STORE_BUCKET_NAME`
 - `ADMIN_BUCKET_NAME`
 
+Since #235 the workflow no longer reads the first two. The log of a public repository prints the environment of every step, and only a secret is masked there, so the account number is the repository secret `AWS_ACCOUNT_ID` and the workflow builds the role ARNs from it.
+
 Referencing an unprotected environment is not an acceptable substitute for that gate. The OIDC provider and role are applied and converged, so the deploy job's AWS trust path is already in place. Terraform apply and GitHub Environment configuration are complete; the first frontend object deployment remains a separate explicit approval.
 
 Sources: [GitHub OIDC for AWS](https://docs.github.com/en/actions/how-tos/secure-your-work/security-harden-deployments/oidc-in-aws), [IAM OIDC providers](https://docs.aws.amazon.com/IAM/latest/UserGuide/id_roles_providers_create_oidc.html), [S3 `PutObject`](https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutObject.html), [CloudFront versioned files](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/Invalidation.html)
@@ -441,7 +443,7 @@ Three non-secret `String` parameters carry the deployment state. Terraform creat
 
 Each parameter also carries an `allowed_pattern`, so Parameter Store itself rejects a malformed value: `^[0-9a-f]{40}$` for the two convergence parameters and `^([0-9a-f]{40}|none)$` for the pending marker. The seed is the image SHA the Demo host is verified to be running today; the tag exists in ECR and the running `ec-portfolio-demo-api` container uses it. Both convergence parameters therefore start consistent with reality, so no later stage can converge the host onto an unverified image. None of these values is a secret, so `String` is correct and no KMS permission is introduced.
 
-Since Phase 6C-5c D3 the CI workflow is build-only: no job writes `desired-image-sha` or sends a command to the host, and GitHub Actions writes only `pending-migration-image-sha` (through the migration gate). The API release is the Terraform-pinned `ecs_api_image_sha`, and `od-standby` sets `desired-image-sha` from the live task definition. The role's `RecordDeploymentState` grant on `desired-image-sha` and its `runtime-deploy-command` policy stay until a follow-up removes them.
+Since Phase 6C-5c D3 the CI workflow is build-only: no job writes `desired-image-sha` or sends a command to the host, and GitHub Actions writes only `pending-migration-image-sha` (through the migration gate). Until #235 the API release was the Terraform-pinned `ecs_api_image_sha`. Now the [`api-release` workflow](#backend-release-the-api-release-workflow) releases the image and writes `desired-image-sha`; `od-standby` still sets it from the live task definition. The role's `RecordDeploymentState` grant on `desired-image-sha` and its `runtime-deploy-command` policy stay until a follow-up removes them.
 
 ### Publication workflow
 
@@ -471,7 +473,7 @@ Flyway runs at application start, so a new image applies its migrations to the p
 
 An unreadable, malformed, or unknown `last-known-good-image-sha` also fails closed. A warning that still deploys is explicitly not an acceptable substitute. The guard never overwrites a marker: it reads `pending-migration-image-sha` again right before recording and stops if it is not `none`.
 
-Since Phase 6C-5c D3 nothing runs `record-desired`, so the marker is cleared by the Publish job itself (#197). `release-scope` reads the marker with the two convergence parameters. When it is not `none`, the release is complete only if the release commit's Terraform pin (`ecs_api_image_sha`), `desired-image-sha` (od-standby) and `last-known-good-image-sha` (the On-Demand host) all name it; otherwise the job stops before anything is published or recorded. For a complete release `clear-pending` runs whether or not the API changed (the push that pins the release changes Terraform only), before `ensure-image` and the guard: it decides again from fresh reads, requires the image in ECR, writes `none` and reads it back. It needs no permission beyond the role's existing `GetParameter` and `PutParameter` on the marker.
+The marker belongs to the release by pin: since #235 no workflow reads or writes it. This is how it worked. Since Phase 6C-5c D3 nothing ran `record-desired`, so the marker was cleared by the Publish job itself (#197). `release-scope` reads the marker with the two convergence parameters. When it is not `none`, the release is complete only if the release commit's Terraform pin (`ecs_api_image_sha`), `desired-image-sha` (od-standby) and `last-known-good-image-sha` (the On-Demand host) all name it; otherwise the job stops before anything is published or recorded. For a complete release `clear-pending` runs whether or not the API changed (the push that pins the release changes Terraform only), before `ensure-image` and the guard: it decides again from fresh reads, requires the image in ECR, writes `none` and reads it back. It needs no permission beyond the role's existing `GetParameter` and `PutParameter` on the marker.
 
 ### Planned resources and gates
 
@@ -491,6 +493,8 @@ Before the deploy job can run, the `demo-backend` GitHub Environment must exist 
 
 - `AWS_ACCOUNT_ID`
 - `AWS_BACKEND_DEPLOY_ROLE_ARN`
+
+Since #235 the workflow reads neither: see the repository secret `AWS_ACCOUNT_ID` in the frontend section above.
 
 Terraform apply, GitHub Environment creation, the first API image publication, and commit/push each remain a separate explicit approval. As of this document, none of them has been performed.
 
@@ -723,7 +727,7 @@ The DAEMON service is what the bootstrap's post phase relies on: every host that
 | Container | Image | User | Listens on | Notes |
 | --- | --- | --- | --- | --- |
 | `valkey` | `valkey/valkey@sha256:16625369f78a3844287f298799bebb7f4e59d0f7f40e789779d60e890f3d4399` (the `8.1.9-alpine` linux/amd64 manifest) | `999:1000` | `127.0.0.1:6379` only | `--bind 127.0.0.1 --protected-mode yes --save '' --appendonly no`; health check `valkey-cli -h 127.0.0.1 -p 6379 ping` |
-| `api` | the image in service, set by the [`api-release` workflow](#backend-release-the-api-release-workflow-code-only); Terraform keeps the rest of the container | `10001:10001` | `127.0.0.1:8080` only | starts after `valkey` is `HEALTHY`; `SERVER_ADDRESS=127.0.0.1`, `JAVA_TOOL_OPTIONS=-Djava.net.preferIPv4Stack=true`, `REDIS_HOST=127.0.0.1` |
+| `api` | the image in service, set by the [`api-release` workflow](#backend-release-the-api-release-workflow); Terraform keeps the rest of the container | `10001:10001` | `127.0.0.1:8080` only | starts after `valkey` is `HEALTHY`; `SERVER_ADDRESS=127.0.0.1`, `JAVA_TOOL_OPTIONS=-Djava.net.preferIPv4Stack=true`, `REDIS_HOST=127.0.0.1` |
 
 - Both containers are essential, unprivileged, run with `no-new-privileges`, and log to the log group with the `awslogs` driver through the execution role (`ECS_ENABLE_AWSLOGS_EXECUTIONROLE_OVERRIDE=true`, Phase 6C-4b).
 - The Valkey user comes from the image itself: its `/etc/passwd` reads `valkey:x:999:1000` (linux/amd64 manifest `sha256:16625369f78a3844287f298799bebb7f4e59d0f7f40e789779d60e890f3d4399`). The task definition pins that digest rather than the tag, because a tag is only resolved when the first task starts, which with the group at desired 0 is long after the apply. Neither user is 0, so the IMDS guard rejects both.
@@ -3065,9 +3069,9 @@ healthy.
 - The procedure takes at least 80 minutes. When the Spot leaves in that time, the running On-Demand host is adopted only after them.
 - `stuckFailoverTests` in `runtime-asl.test.mjs` replays the procedure, each unmet condition and the ends without an operator.
 
-## Backend release: the `api-release` workflow (code only)
+## Backend release: the `api-release` workflow
 
-**Not applied.** `api_release.tf` takes the API image out of Terraform. After its apply, one approval in GitHub releases an image: no pull request that pins it, no plan and no apply. Terraform keeps everything else about the task. Until the apply, the workflow does not exist, and since this change the source has no image pin either: the apply follows the merge directly, and no API release is made in between.
+`api_release.tf` takes the API image out of Terraform. One approval in GitHub releases an image: no pull request that pins it, no plan and no apply. Terraform keeps everything else about the task. The apply came right before the CI jobs that use the workflow; its result and the first release are recorded with the next document change.
 
 | Before | After |
 | --- | --- |
@@ -3161,7 +3165,7 @@ A release goes back by itself, or by a release of the previous image. The adopti
 
 ## Backend release: the API image pin
 
-**Not applied.** The API release is a pull request that changes only `local.ecs_api_image_sha` in `ecs_application.tf` to an image the Publish job has already pushed, then a saved plan, gate, apply and convergence plan, each with its own approval. A release whose migrations differ from the running image's is a manual migration release (the [Flyway migration gate](#flyway-migration-gate)): the Publish of its commit records the SHA as `pending-migration-image-sha`, and the Publish of a later `main` commit clears it once the release is complete (#197, a change of its own). Four gate modes check the plans of that sequence; the other modes are unchanged and refuse these plans.
+**Used once, for the release of #193**, and replaced by the workflow above. The API release was a pull request that changed only `local.ecs_api_image_sha` in `ecs_application.tf` to an image the Publish job has already pushed, then a saved plan, gate, apply and convergence plan, each with its own approval. A release whose migrations differ from the running image's is a manual migration release (the [Flyway migration gate](#flyway-migration-gate)): the Publish of its commit records the SHA as `pending-migration-image-sha`, and the Publish of a later `main` commit clears it once the release is complete (#197, a change of its own). Four gate modes check the plans of that sequence; the other modes are unchanged and refuse these plans.
 
 ### Plan delta
 
