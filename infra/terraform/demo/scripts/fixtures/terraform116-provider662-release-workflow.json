@@ -1,0 +1,210 @@
+{
+ "aws_ecs_task_definition.api": {
+  "action_reason": "delete_because_no_resource_config",
+  "actions": [
+   "forget"
+  ],
+  "after": null,
+  "after_unknown": {}
+ },
+ "aws_ecs_task_definition.api_template": {
+  "action_reason": null,
+  "actions": [
+   "create"
+  ],
+  "after": {
+   "container_definitions": "REVISION",
+   "cpu": "REVISION",
+   "ephemeral_storage": "REVISION",
+   "execution_role_arn": "REVISION",
+   "family": "REVISION",
+   "ipc_mode": "REVISION",
+   "memory": "REVISION",
+   "network_mode": "REVISION",
+   "pid_mode": "REVISION",
+   "placement_constraints": "REVISION",
+   "proxy_configuration": "REVISION",
+   "region": "REVISION",
+   "requires_compatibilities": "REVISION",
+   "runtime_platform": "REVISION",
+   "skip_destroy": "REVISION",
+   "tags": "REVISION",
+   "tags_all": "REVISION",
+   "task_role_arn": "REVISION",
+   "track_latest": "REVISION",
+   "volume": "REVISION"
+  },
+  "after_unknown": {
+   "arn": true,
+   "arn_without_revision": true,
+   "enable_fault_injection": true,
+   "ephemeral_storage": [],
+   "id": true,
+   "placement_constraints": [],
+   "proxy_configuration": [],
+   "requires_compatibilities": [
+    false
+   ],
+   "revision": true,
+   "runtime_platform": [],
+   "tags": {},
+   "tags_all": {},
+   "volume": []
+  }
+ },
+ "aws_iam_role.github_api_publish": {
+  "action_reason": null,
+  "actions": [
+   "create"
+  ],
+  "after": {
+   "assume_role_policy": "RENDERED",
+   "description": "Publish API images from main; no release",
+   "force_detach_policies": false,
+   "max_session_duration": 3600,
+   "name": "ec-portfolio-demo-github-api-publish",
+   "path": "/",
+   "permissions_boundary": null,
+   "tags": {
+    "Name": "ec-portfolio-demo-github-api-publish"
+   },
+   "tags_all": {
+    "Environment": "demo",
+    "Name": "ec-portfolio-demo-github-api-publish",
+    "Owner": "MOCK",
+    "Project": "ec-portfolio"
+   }
+  },
+  "after_unknown": {
+   "arn": true,
+   "create_date": true,
+   "id": true,
+   "inline_policy": true,
+   "managed_policy_arns": true,
+   "name_prefix": true,
+   "tags": {},
+   "tags_all": {},
+   "unique_id": true
+  }
+ },
+ "aws_iam_role.runtime_api_release": {
+  "action_reason": null,
+  "actions": [
+   "create"
+  ],
+  "after": {
+   "assume_role_policy": "RENDERED",
+   "description": "Demo api-release: register an API revision and set it on the service",
+   "force_detach_policies": false,
+   "max_session_duration": 3600,
+   "name": "ec-portfolio-demo-runtime-api-release",
+   "path": "/",
+   "permissions_boundary": null,
+   "tags": {
+    "Name": "ec-portfolio-demo-runtime-api-release"
+   },
+   "tags_all": {
+    "Environment": "demo",
+    "Name": "ec-portfolio-demo-runtime-api-release",
+    "Owner": "MOCK",
+    "Project": "ec-portfolio"
+   }
+  },
+  "after_unknown": {
+   "arn": true,
+   "create_date": true,
+   "id": true,
+   "inline_policy": true,
+   "managed_policy_arns": true,
+   "name_prefix": true,
+   "tags": {},
+   "tags_all": {},
+   "unique_id": true
+  }
+ },
+ "aws_iam_role_policy.github_api_publish": {
+  "action_reason": null,
+  "actions": [
+   "create"
+  ],
+  "after": {
+   "name": "api-image-publish",
+   "policy": "RENDERED"
+  },
+  "after_unknown": {
+   "id": true,
+   "name_prefix": true,
+   "role": true
+  }
+ },
+ "aws_iam_role_policy.github_backend_release": {
+  "action_reason": null,
+  "actions": [
+   "create"
+  ],
+  "after": {
+   "name": "api-release",
+   "policy": "RENDERED",
+   "role": "ec-portfolio-demo-github-backend-deploy"
+  },
+  "after_unknown": {
+   "id": true,
+   "name_prefix": true
+  }
+ },
+ "aws_iam_role_policy.runtime_api_release": {
+  "action_reason": null,
+  "actions": [
+   "create"
+  ],
+  "after": {
+   "name": "api-release",
+   "policy": "RENDERED"
+  },
+  "after_unknown": {
+   "id": true,
+   "name_prefix": true,
+   "role": true
+  }
+ },
+ "aws_sfn_state_machine.api_release": {
+  "action_reason": null,
+  "actions": [
+   "create"
+  ],
+  "after": {
+   "definition": "RENDERED",
+   "name": "ec-portfolio-demo-api-release",
+   "publish": false,
+   "region": "ap-northeast-1",
+   "tags": {
+    "Name": "ec-portfolio-demo-api-release"
+   },
+   "tags_all": {
+    "Environment": "demo",
+    "Name": "ec-portfolio-demo-api-release",
+    "Owner": "MOCK",
+    "Project": "ec-portfolio"
+   },
+   "timeouts": null,
+   "type": "STANDARD"
+  },
+  "after_unknown": {
+   "arn": true,
+   "creation_date": true,
+   "description": true,
+   "encryption_configuration": true,
+   "id": true,
+   "logging_configuration": true,
+   "name_prefix": true,
+   "revision_id": true,
+   "role_arn": true,
+   "state_machine_version_arn": true,
+   "status": true,
+   "tags": {},
+   "tags_all": {},
+   "tracing_configuration": true,
+   "version_description": true
+  }
+ }
+}

@@ -20,15 +20,15 @@ locals {
   ecs_api_log_group_name       = "/ec-portfolio/demo/ecs/api"
   ecs_task_execution_role_name = "${local.name_prefix}-ecs-task-execution"
   ecs_api_family               = "${local.name_prefix}-api"
+  ecs_api_template_family      = "${local.ecs_api_family}-template"
   ecs_api_service_name         = "${local.name_prefix}-api"
 
-  # The On-Demand host's last-known-good release, pinned here rather than read
-  # from the CI-owned /ec-portfolio/demo/deploy/* parameters. Flyway migrates the
-  # shared RDS at API startup, so a Spot task must run exactly the release the
-  # On-Demand host runs; a data source would let a CI publish change what a new
-  # Spot host starts without any plan showing it. A full Git SHA in an
-  # IMMUTABLE repository, never a moving tag. Changing it is an explicit PR.
-  ecs_api_image_sha = "05d5f4de42e5ea273fc986874e5c486d42c48ddb"
+  # The template's image: a tag no image has, so a task started from the template
+  # itself fails at once instead of running some old release. api-release sets
+  # the approved image (api_release.tf) and refuses a template without this tag.
+  # The image that runs is therefore not in Terraform: the service's revision and
+  # /ec-portfolio/demo/deploy/desired-image-sha name it.
+  ecs_api_template_image_tag = "set-by-api-release"
 
   # The image the standalone host runs (deploy-api.sh VALKEY_IMAGE,
   # valkey/valkey:8.1.9-alpine), pinned to the linux/amd64 manifest that was
@@ -268,7 +268,7 @@ locals {
     },
     {
       name                  = "api"
-      image                 = "${aws_ecr_repository.demo_api.repository_url}:${local.ecs_api_image_sha}"
+      image                 = "${aws_ecr_repository.demo_api.repository_url}:${local.ecs_api_template_image_tag}"
       essential             = true
       user                  = local.ecs_api_user
       privileged            = false
@@ -319,8 +319,10 @@ locals {
   ]
 }
 
-resource "aws_ecs_task_definition" "api" {
-  family                   = local.ecs_api_family
+# The template of the API task: every setting, no image. It has a family of its
+# own, so no revision of the family the service runs comes from here.
+resource "aws_ecs_task_definition" "api_template" {
+  family                   = local.ecs_api_template_family
   network_mode             = "host"
   requires_compatibilities = ["EC2"]
   execution_role_arn       = aws_iam_role.ecs_task_execution.arn
@@ -328,7 +330,17 @@ resource "aws_ecs_task_definition" "api" {
   container_definitions = jsonencode(local.ecs_api_container_definitions)
 
   tags = {
-    Name = local.ecs_api_family
+    Name = local.ecs_api_template_family
+  }
+}
+
+# The revision the service ran when Terraform gave up the image. It leaves the
+# state and stays in ECS: destroying it would deregister the revision that runs.
+removed {
+  from = aws_ecs_task_definition.api
+
+  lifecycle {
+    destroy = false
   }
 }
 
@@ -342,10 +354,14 @@ resource "aws_ecs_task_definition" "api" {
 #
 # The role policies are dependencies so the role can do its job before any
 # task could be placed.
+#
+# api-release owns the revision: Terraform ignores it, so no apply restarts the
+# API and none takes a release back. The template below is only what a service
+# created anew would name, and its task would not start before a release.
 resource "aws_ecs_service" "api" {
   name                          = local.ecs_api_service_name
   cluster                       = aws_ecs_cluster.demo.id
-  task_definition               = aws_ecs_task_definition.api.arn
+  task_definition               = aws_ecs_task_definition.api_template.arn
   scheduling_strategy           = "DAEMON"
   launch_type                   = "EC2"
   enable_execute_command        = false
@@ -353,6 +369,10 @@ resource "aws_ecs_service" "api" {
 
   tags = {
     Name = local.ecs_api_service_name
+  }
+
+  lifecycle {
+    ignore_changes = [task_definition]
   }
 
   depends_on = [

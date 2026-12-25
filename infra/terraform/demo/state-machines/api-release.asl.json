@@ -1,0 +1,3130 @@
+{
+  "Comment": "Release one API image to the serving Spot host, check it and put the previous one back when it is not healthy. Started by the approved CI job only.",
+  "QueryLanguage": "JSONata",
+  "TimeoutSeconds": ${timeout_seconds},
+  "StartAt": "ReadMode",
+  "States": {
+    "ReadMode": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:getItem",
+      "Arguments": {
+        "TableName": "${table_name}",
+        "Key": {
+          "pk": {
+            "S": "mode"
+          }
+        },
+        "ConsistentRead": true
+      },
+      "Assign": {
+        "request": "{% $states.input %}",
+        "mode": "{% $exists($states.result.Item) ? $states.result.Item : {} %}"
+      },
+      "Next": "ReadMaintenance",
+      "TimeoutSeconds": 60,
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "Failed"
+        }
+      ]
+    },
+    "ReadMaintenance": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:getItem",
+      "Arguments": {
+        "TableName": "${table_name}",
+        "Key": {
+          "pk": {
+            "S": "maintenance"
+          }
+        },
+        "ConsistentRead": true
+      },
+      "Assign": {
+        "maintenance": "{% $exists($states.result.Item.pk.S) %}"
+      },
+      "Next": "ArmGate",
+      "TimeoutSeconds": 60,
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "Failed"
+        }
+      ]
+    },
+    "ArmGate": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Condition": "{% $exists($mode.pk.S) and $mode.enabled.BOOL = true and $mode.scope.S in ['production','rehearsal'] and $type($mode.approvalRef.S) = 'string' and $length($trim($mode.approvalRef.S)) > 0 and $maintenance = false and (($mode.scope.S = 'production' and $request.trigger in ['scheduler','event','manual'] and $not($exists($mode.armedUntil))) or ($mode.scope.S = 'rehearsal' and $request.trigger = 'manual' and $type($mode.armedUntil.S) = 'string' and $contains($mode.armedUntil.S, /^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$/) and $toMillis($mode.armedUntil.S) > $millis() and $toMillis($mode.armedUntil.S) - $millis() <= ${rehearsal_arming_max_ms})) %}",
+          "Next": "Init"
+        }
+      ],
+      "Default": "NotArmed"
+    },
+    "Init": {
+      "Type": "Pass",
+      "Assign": {
+        "token": "{% $uuid() %}",
+        "runKey": "{% $request.trigger='event' and $type($request.event.id)='string' ? $request.event.id : $request.scheduledTime %}",
+        "startedAt": "{% $millis() %}",
+        "writeUntil": "{% $toMillis($states.context.Execution.StartTime) + ${write_window_ms} %}",
+        "redrive": "{% $exists($states.context.Execution.RedriveCount) ? $states.context.Execution.RedriveCount : 0 %}",
+        "polls": 0,
+        "attempts": 0,
+        "rdsWaitUntil": 0,
+        "odBootAt": 0,
+        "outcome": "ok",
+        "failure": "Runtime.Failed",
+        "target": "",
+        "holder": "",
+        "liveSha": "",
+        "tdArn": "",
+        "commandId": "",
+        "event": "{% $exists($request.event) ? $request.event : {} %}",
+        "nowJst": "{% $fromMillis($millis(), '[Y0001]-[M01]-[D01]T[H01]:[m01]:[s01]', '+0900') %}",
+        "dayKey": "{% 'day#' & $fromMillis($millis(), '[Y0001]-[M01]-[D01]', '+0900') %}",
+        "result": "",
+        "reason": "",
+        "previousSha": "",
+        "previousTd": "",
+        "deadline": 0,
+        "restorableAt": ""
+      },
+      "Next": "ValidateInput"
+    },
+    "ValidateInput": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Condition": "{% $request.trigger in ['scheduler','event','manual'] and $type($request.scheduledTime) = 'string' and $length($request.scheduledTime) > 0 and $length($request.scheduledTime) < 512 and $redrive = 0 and $millis() < $writeUntil and ($request.trigger = 'manual' or ($contains($request.scheduledTime, /^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?Z$/) and $toMillis($states.context.Execution.StartTime) - $toMillis($request.scheduledTime) >= -60000 and $toMillis($states.context.Execution.StartTime) - $toMillis($request.scheduledTime) <= 1200000)) and ($request.trigger!='event' or ($type($request.event.id)='string' and $length($request.event.id)>0 and $length($request.event.id)<=128)) and $request.trigger='manual' and $count($keys($request))=5 and $type($request.imageSha)='string' and $contains($request.imageSha, /^[0-9a-f]{40}$/) and $type($request.expectedCurrentSha)='string' and $contains($request.expectedCurrentSha, /^[0-9a-f]{40}$/) and $type($request.migration)='boolean' %}",
+          "Next": "Begin"
+        }
+      ],
+      "Default": "BadInput"
+    },
+    "NotArmed": {
+      "Type": "Succeed",
+      "Comment": "Not armed, or under maintenance; no write occurred.",
+      "Output": {
+        "result": "NOT_NOW",
+        "reason": "not-armed"
+      }
+    },
+    "BadInput": {
+      "Type": "Fail",
+      "Error": "BadInput",
+      "Cause": "Invalid, redriven or stale input; no write occurred."
+    },
+    "Failed": {
+      "Type": "Fail",
+      "Error": "Runtime.Failed",
+      "Cause": "A task, invariant, lease, readiness or timeout failed. Inspect execution history; independent backstops remain required."
+    },
+    "Done": {
+      "Type": "Succeed",
+      "Output": {
+        "result": "{% $result %}",
+        "reason": "{% $reason %}",
+        "previousSha": "{% $previousSha %}",
+        "restorableAt": "{% $restorableAt %}",
+        "imageSha": "{% $request.imageSha %}"
+      }
+    },
+    "Failure": {
+      "Type": "Pass",
+      "Assign": {
+        "outcome": "failed",
+        "result": "",
+        "reason": "failed"
+      },
+      "Next": "Release"
+    },
+    "Release": {
+      "Type": "Task",
+      "Comment": "Atomic arming/mode/maintenance and lease fence; TTL is never authorization.",
+      "Resource": "arn:aws:states:::aws-sdk:dynamodb:transactWriteItems",
+      "Arguments": {
+        "TransactItems": [
+          {
+            "ConditionCheck": {
+              "TableName": "${table_name}",
+              "Key": {
+                "pk": {
+                  "S": "maintenance"
+                }
+              },
+              "ConditionExpression": "attribute_not_exists(pk)"
+            }
+          },
+          {
+            "ConditionCheck": {
+              "TableName": "${table_name}",
+              "Key": {
+                "pk": {
+                  "S": "mode"
+                }
+              },
+              "ConditionExpression": "attribute_exists(enabled) AND enabled = :yes AND #scope = :scope AND approvalRef = :approval AND (#scope = :production OR (#scope = :rehearsal AND armedUntil = :armedUntil AND armedUntil > :nowUtc)) AND #state IN (:s0, :s1, :s2, :s3, :s4, :s5, :s6) AND :currentRedrive = :zero AND :writeUntil > :nowMs",
+              "ExpressionAttributeNames": {
+                "#scope": "scope",
+                "#state": "state"
+              },
+              "ExpressionAttributeValues": {
+                ":yes": {
+                  "Bool": true
+                },
+                ":scope": {
+                  "S": "{% $mode.scope.S %}"
+                },
+                ":approval": {
+                  "S": "{% $mode.approvalRef.S %}"
+                },
+                ":production": {
+                  "S": "production"
+                },
+                ":rehearsal": {
+                  "S": "rehearsal"
+                },
+                ":armedUntil": {
+                  "S": "{% $exists($mode.armedUntil.S) ? $mode.armedUntil.S : '' %}"
+                },
+                ":nowUtc": {
+                  "S": "{% $fromMillis($millis()) %}"
+                },
+                ":currentRedrive": {
+                  "N": "{% $string($exists($states.context.Execution.RedriveCount) ? $states.context.Execution.RedriveCount : 0) %}"
+                },
+                ":zero": {
+                  "N": "0"
+                },
+                ":writeUntil": {
+                  "N": "{% $string($writeUntil) %}"
+                },
+                ":nowMs": {
+                  "N": "{% $string($millis()) %}"
+                },
+                ":s0": {
+                  "S": "off"
+                },
+                ":s1": {
+                  "S": "spot-active"
+                },
+                ":s2": {
+                  "S": "failover-prep"
+                },
+                ":s3": {
+                  "S": "od-active"
+                },
+                ":s4": {
+                  "S": "failback"
+                },
+                ":s5": {
+                  "S": "day-close"
+                },
+                ":s6": {
+                  "S": "degraded"
+                }
+              }
+            }
+          },
+          {
+            "Delete": {
+              "TableName": "${table_name}",
+              "Key": {
+                "pk": {
+                  "S": "lock#runtime"
+                }
+              },
+              "ConditionExpression": "#owner = :owner AND lockToken = :token AND expiresAt > :minExpiry AND writeUntil = :writeUntil AND writeUntil > :now AND redriveCount = :zero AND :currentRedrive = :zero",
+              "ExpressionAttributeNames": {
+                "#owner": "owner"
+              },
+              "ExpressionAttributeValues": {
+                ":owner": {
+                  "S": "{% $states.context.Execution.Id %}"
+                },
+                ":token": {
+                  "S": "{% $token %}"
+                },
+                ":minExpiry": {
+                  "N": "{% $string($millis() + ${write_margin_ms}) %}"
+                },
+                ":writeUntil": {
+                  "N": "{% $string($writeUntil) %}"
+                },
+                ":now": {
+                  "N": "{% $string($millis()) %}"
+                },
+                ":zero": {
+                  "N": "0"
+                },
+                ":currentRedrive": {
+                  "N": "{% $string($exists($states.context.Execution.RedriveCount) ? $states.context.Execution.RedriveCount : 0) %}"
+                }
+              }
+            }
+          }
+        ]
+      },
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "Failed"
+        }
+      ],
+      "Next": "EndChoice",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "DynamoDb.TransactionCanceledException"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 2,
+          "BackoffRate": 2,
+          "JitterStrategy": "FULL"
+        }
+      ],
+      "TimeoutSeconds": 60
+    },
+    "EndChoice": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Condition": "{% $result='ROLLED_BACK' %}",
+          "Next": "RolledBackEnd"
+        },
+        {
+          "Condition": "{% $result='ROLLBACK_FAILED' %}",
+          "Next": "RollbackFailedEnd"
+        },
+        {
+          "Condition": "{% $outcome='ok' and $result!='' %}",
+          "Next": "Done"
+        }
+      ],
+      "Default": "Failed"
+    },
+    "Begin": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Condition": "{% $mode.scope.S='production' and $mode.state.S='spot-active' and $number($fromMillis($millis(),'[F1]','+0900'))<=5 and $fromMillis($millis(),'[H01]:[m01]','+0900')>='08:05' and $fromMillis($millis(),'[H01]:[m01]','+0900')<'21:30' %}",
+          "Next": "BootstrapGate"
+        }
+      ],
+      "Default": "NotServing"
+    },
+    "NotServing": {
+      "Type": "Pass",
+      "Assign": {
+        "outcome": "ok",
+        "result": "NOT_NOW",
+        "reason": "not-serving"
+      },
+      "Next": "Done"
+    },
+    "BootstrapGate": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Condition": "{% ($exists($states.context.Execution.RedriveCount) ? $states.context.Execution.RedriveCount : 0) = 0 and $redrive = 0 and $millis() < $writeUntil %}",
+          "Next": "Bootstrap"
+        }
+      ],
+      "Default": "Failed"
+    },
+    "Bootstrap": {
+      "Type": "Task",
+      "Comment": "Atomic arming/mode/maintenance and lease fence; TTL is never authorization.",
+      "Resource": "arn:aws:states:::aws-sdk:dynamodb:transactWriteItems",
+      "Arguments": {
+        "TransactItems": [
+          {
+            "ConditionCheck": {
+              "TableName": "${table_name}",
+              "Key": {
+                "pk": {
+                  "S": "maintenance"
+                }
+              },
+              "ConditionExpression": "attribute_not_exists(pk)"
+            }
+          },
+          {
+            "ConditionCheck": {
+              "TableName": "${table_name}",
+              "Key": {
+                "pk": {
+                  "S": "mode"
+                }
+              },
+              "ConditionExpression": "attribute_exists(enabled) AND enabled = :yes AND #scope = :scope AND approvalRef = :approval AND (#scope = :production OR (#scope = :rehearsal AND armedUntil = :armedUntil AND armedUntil > :nowUtc)) AND #state IN (:s0) AND :currentRedrive = :zero AND :writeUntil > :nowMs",
+              "ExpressionAttributeNames": {
+                "#scope": "scope",
+                "#state": "state"
+              },
+              "ExpressionAttributeValues": {
+                ":yes": {
+                  "Bool": true
+                },
+                ":scope": {
+                  "S": "{% $mode.scope.S %}"
+                },
+                ":approval": {
+                  "S": "{% $mode.approvalRef.S %}"
+                },
+                ":production": {
+                  "S": "production"
+                },
+                ":rehearsal": {
+                  "S": "rehearsal"
+                },
+                ":armedUntil": {
+                  "S": "{% $exists($mode.armedUntil.S) ? $mode.armedUntil.S : '' %}"
+                },
+                ":nowUtc": {
+                  "S": "{% $fromMillis($millis()) %}"
+                },
+                ":currentRedrive": {
+                  "N": "{% $string($exists($states.context.Execution.RedriveCount) ? $states.context.Execution.RedriveCount : 0) %}"
+                },
+                ":zero": {
+                  "N": "0"
+                },
+                ":writeUntil": {
+                  "N": "{% $string($writeUntil) %}"
+                },
+                ":nowMs": {
+                  "N": "{% $string($millis()) %}"
+                },
+                ":s0": {
+                  "S": "spot-active"
+                }
+              }
+            }
+          },
+          {
+            "Put": {
+              "TableName": "${table_name}",
+              "Item": {
+                "pk": {
+                  "S": "{% 'run#api-release#' & $runKey %}"
+                },
+                "owner": {
+                  "S": "{% $states.context.Execution.Id %}"
+                },
+                "startedAt": {
+                  "N": "{% $string($startedAt) %}"
+                },
+                "writeUntil": {
+                  "N": "{% $string($writeUntil) %}"
+                },
+                "redriveCount": {
+                  "N": "0"
+                },
+                "ttl": {
+                  "N": "{% $string($floor($millis()/1000)+3024000) %}"
+                }
+              },
+              "ConditionExpression": "attribute_not_exists(pk)"
+            }
+          },
+          {
+            "Put": {
+              "TableName": "${table_name}",
+              "Item": {
+                "pk": {
+                  "S": "lock#runtime"
+                },
+                "owner": {
+                  "S": "{% $states.context.Execution.Id %}"
+                },
+                "lockToken": {
+                  "S": "{% $token %}"
+                },
+                "expiresAt": {
+                  "N": "{% $string($millis()+${lease_ms}) %}"
+                },
+                "writeUntil": {
+                  "N": "{% $string($writeUntil) %}"
+                },
+                "redriveCount": {
+                  "N": "0"
+                },
+                "ttl": {
+                  "N": "{% $string($floor(($millis()+${lease_ms})/1000)+604800) %}"
+                }
+              },
+              "ConditionExpression": "attribute_not_exists(pk) OR expiresAt < :now",
+              "ExpressionAttributeValues": {
+                ":now": {
+                  "N": "{% $string($millis()) %}"
+                }
+              }
+            }
+          }
+        ]
+      },
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "DynamoDb.TransactionCanceledException"
+          ],
+          "Next": "BootstrapBusy"
+        },
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "Failed"
+        }
+      ],
+      "Next": "ReleaseSnapshot",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "DynamoDb.TransactionCanceledException"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 2,
+          "BackoffRate": 2,
+          "JitterStrategy": "FULL"
+        }
+      ],
+      "TimeoutSeconds": 60
+    },
+    "BootstrapBusy": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Condition": "{% $millis() < $startedAt + 120000 %}",
+          "Next": "WaitLease"
+        }
+      ],
+      "Default": "LeaseBusy"
+    },
+    "WaitLease": {
+      "Type": "Wait",
+      "Seconds": 20,
+      "Next": "BootstrapGate"
+    },
+    "LeaseBusy": {
+      "Type": "Pass",
+      "Assign": {
+        "outcome": "ok",
+        "result": "NOT_NOW",
+        "reason": "lease-busy"
+      },
+      "Next": "Done"
+    },
+    "ReleaseSnapshot": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:autoscaling:describeAutoScalingGroups",
+      "Arguments": {
+        "AutoScalingGroupNames": [
+          "${asg_name}"
+        ]
+      },
+      "Next": "ReadInstances",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "States.TaskFailed"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 2,
+          "BackoffRate": 2
+        }
+      ],
+      "Assign": {
+        "group": "{% $states.result.AutoScalingGroups[0] %}"
+      },
+      "TimeoutSeconds": 60,
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "Failure"
+        }
+      ]
+    },
+    "ReadInstances": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:ec2:describeInstances",
+      "Arguments": {
+        "InstanceIds": "{% $append(['${od_instance_id}'], $exists($group.Instances) ? $group.Instances.InstanceId : []) %}"
+      },
+      "Next": "ReadAddress",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "States.TaskFailed"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 2,
+          "BackoffRate": 2
+        }
+      ],
+      "Assign": {
+        "instances": "{% $append([], $states.result.Reservations.Instances) %}"
+      },
+      "TimeoutSeconds": 60,
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "Failure"
+        }
+      ]
+    },
+    "ReadAddress": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:ec2:describeAddresses",
+      "Arguments": {
+        "AllocationIds": [
+          "${eip_allocation_id}"
+        ]
+      },
+      "Next": "ReadAssociationInstance",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "States.TaskFailed"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 2,
+          "BackoffRate": 2
+        }
+      ],
+      "Assign": {
+        "addresses": "{% $states.result.Addresses %}",
+        "holder": "{% $exists($states.result.Addresses[0].InstanceId) ? $states.result.Addresses[0].InstanceId : '' %}"
+      },
+      "TimeoutSeconds": 60,
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "Failure"
+        }
+      ]
+    },
+    "ReadAssociationInstance": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:ec2:describeInstances",
+      "Arguments": {
+        "InstanceIds": "{% $distinct($append($append(['${od_instance_id}'], $exists($group.Instances) ? $group.Instances.InstanceId : []), $holder!='' ? [$holder] : [])) %}"
+      },
+      "Next": "ReadAssociationRecord",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "States.TaskFailed"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 2,
+          "BackoffRate": 2
+        }
+      ],
+      "Assign": {
+        "instances": "{% $append([], $states.result.Reservations.Instances) %}"
+      },
+      "TimeoutSeconds": 60,
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "Failure"
+        }
+      ]
+    },
+    "ReadAssociationRecord": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:getItem",
+      "Arguments": {
+        "TableName": "${table_name}",
+        "Key": {
+          "pk": {
+            "S": "{% 'instance#' & $holder %}"
+          }
+        },
+        "ConsistentRead": true
+      },
+      "Next": "ReadOdAttribute",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "States.TaskFailed"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 2,
+          "BackoffRate": 2
+        }
+      ],
+      "Assign": {
+        "holderRecord": "{% $exists($states.result.Item) ? $states.result.Item : {} %}"
+      },
+      "TimeoutSeconds": 60,
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "Failure"
+        }
+      ]
+    },
+    "ReadOdAttribute": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:ec2:describeNetworkInterfaceAttribute",
+      "Arguments": {
+        "NetworkInterfaceId": "${od_eni_id}",
+        "Attribute": "associatePublicIpAddress"
+      },
+      "Next": "ReadRds",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "States.TaskFailed"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 2,
+          "BackoffRate": 2
+        }
+      ],
+      "Assign": {
+        "odPublic": "{% $states.result.AssociatePublicIpAddress %}"
+      },
+      "TimeoutSeconds": 60,
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "Failure"
+        }
+      ]
+    },
+    "ReadRds": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:rds:describeDBInstances",
+      "Arguments": {
+        "DbInstanceIdentifier": "${db_instance_identifier}"
+      },
+      "Next": "ReadService",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "States.TaskFailed"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 2,
+          "BackoffRate": 2
+        }
+      ],
+      "Assign": {
+        "db": "{% $states.result.DbInstances[0] %}"
+      },
+      "TimeoutSeconds": 60,
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "Failure"
+        }
+      ]
+    },
+    "ReadService": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:ecs:describeServices",
+      "Arguments": {
+        "Cluster": "${ecs_cluster_arn}",
+        "Services": [
+          "${ecs_service_name}"
+        ]
+      },
+      "Next": "ReadTaskDefinition",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "States.TaskFailed"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 2,
+          "BackoffRate": 2
+        }
+      ],
+      "Assign": {
+        "service": "{% $states.result.Services[0] %}",
+        "tdArn": "{% $states.result.Services[0].TaskDefinition %}"
+      },
+      "TimeoutSeconds": 60,
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "Failure"
+        }
+      ]
+    },
+    "ReadTaskDefinition": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:ecs:describeTaskDefinition",
+      "Arguments": {
+        "TaskDefinition": "{% $tdArn %}"
+      },
+      "Next": "SnapshotGate",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "States.TaskFailed"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 2,
+          "BackoffRate": 2
+        }
+      ],
+      "Assign": {
+        "liveSha": "{% ($images := $states.result.TaskDefinition.ContainerDefinitions[Name='api'].Image; $count($images)=1 and $substringBefore($images[0], ':') = '${expected_image_repository}' ? $substringAfter($images[0], ':') : '') %}",
+        "live": "{% $states.result.TaskDefinition %}"
+      },
+      "TimeoutSeconds": 60,
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "Failure"
+        }
+      ]
+    },
+    "SnapshotGate": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Condition": "{% $group.AutoScalingGroupName = '${asg_name}' and $group.MinSize = 0 and $group.MaxSize = 2 and $group.CapacityRebalance = false and $count($group.Instances) <= 2 and $count($addresses) = 1 and $addresses[0].AllocationId = '${eip_allocation_id}' and ($holder = '' or $holder = '${od_instance_id}' or $holder in $group.Instances.InstanceId or ($holderRecord.asg.S='${asg_name}' and $instances[InstanceId=$holder][0].IamInstanceProfile.Arn='${spot_instance_profile_arn}' and $instances[InstanceId=$holder][0].InstanceLifecycle='spot' and $instances[InstanceId=$holder][0].State.Name in ['terminated','shutting-down','stopped'])) and $count($instances[InstanceId='${od_instance_id}' and IamInstanceProfile.Arn='${od_instance_profile_arn}'])=1 and $db.DbInstanceIdentifier = '${db_instance_identifier}' and $service.ServiceName = '${ecs_service_name}' and $contains($liveSha, /^[a-f0-9]{40}$/) %}",
+          "Next": "ServingGate"
+        }
+      ],
+      "Default": "Failure"
+    },
+    "ServingGate": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Condition": "{% $count($group.Instances)=1 and $holder in $group.Instances[LifecycleState='InService' and HealthStatus='Healthy'].InstanceId and $instances[InstanceId=$holder][0].State.Name='running' and $instances[InstanceId=$holder][0].IamInstanceProfile.Arn='${spot_instance_profile_arn}' and $not($exists($holderRecord.interruptionAt)) and $not($exists($holderRecord.terminatingAt)) and $instances[InstanceId='${od_instance_id}'][0].State.Name='stopped' and $db.DbInstanceStatus='available' and $service.DesiredCount=1 and $service.RunningCount=1 and $service.PendingCount=0 and $count($service.Deployments)=1 %}",
+          "Next": "ReadTemplate"
+        }
+      ],
+      "Default": "NotServingNow"
+    },
+    "NotServingNow": {
+      "Type": "Pass",
+      "Assign": {
+        "outcome": "ok",
+        "result": "NOT_NOW",
+        "reason": "not-serving"
+      },
+      "Next": "Release"
+    },
+    "ReadTemplate": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:ecs:describeTaskDefinition",
+      "Arguments": {
+        "TaskDefinition": "${template_family}"
+      },
+      "Next": "TemplateGate",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "States.TaskFailed"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 2,
+          "BackoffRate": 2
+        }
+      ],
+      "Assign": {
+        "template": "{% $states.result.TaskDefinition %}"
+      },
+      "TimeoutSeconds": 60,
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "Failure"
+        }
+      ]
+    },
+    "TemplateGate": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Condition": "{% $template.Family='${template_family}' and $template.Status='ACTIVE' and $template.ContainerDefinitions[Name='api'][0].Image='${expected_image_repository}:${template_image_tag}' %}",
+          "Next": "BuildRelease"
+        }
+      ],
+      "Default": "Failure"
+    },
+    "BuildRelease": {
+      "Type": "Pass",
+      "Assign": {
+        "target": "{% $holder %}",
+        "previousSha": "{% $liveSha %}",
+        "previousTd": "{% $tdArn %}",
+        "sameSettings": "{% ($t:=$template; $string($merge([$sift($t, function($v,$k){$not($k in [\"TaskDefinitionArn\",\"Family\",\"Revision\",\"Status\",\"RequiresAttributes\",\"Compatibilities\",\"RegisteredAt\",\"DeregisteredAt\",\"RegisteredBy\",\"DeleteRequestedAt\"])}), {'ContainerDefinitions':[$t.ContainerDefinitions.$merge([$, {'Image':Name='api' ? '' : Image,'Environment':[Environment^(Name)],'Secrets':[Secrets^(Name)]}])]}])))=($t:=$live; $string($merge([$sift($t, function($v,$k){$not($k in [\"TaskDefinitionArn\",\"Family\",\"Revision\",\"Status\",\"RequiresAttributes\",\"Compatibilities\",\"RegisteredAt\",\"DeregisteredAt\",\"RegisteredBy\",\"DeleteRequestedAt\"])}), {'ContainerDefinitions':[$t.ContainerDefinitions.$merge([$, {'Image':Name='api' ? '' : Image,'Environment':[Environment^(Name)],'Secrets':[Secrets^(Name)]}])]}]))) %}",
+        "release": "{% ($t:=$template; $image:='${expected_image_repository}:' & $request.imageSha; $merge([$sift($t, function($v,$k){$not($k in [\"TaskDefinitionArn\",\"Family\",\"Revision\",\"Status\",\"RequiresAttributes\",\"Compatibilities\",\"RegisteredAt\",\"DeregisteredAt\",\"RegisteredBy\",\"DeleteRequestedAt\"])}), {'Family':'${service_family}','ContainerDefinitions':[$t.ContainerDefinitions.($.Name='api' ? $merge([$, {'Image':$image}]) : $)]}])) %}"
+      },
+      "Next": "ReleaseChoice"
+    },
+    "ReleaseChoice": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Condition": "{% $sameSettings and $request.imageSha=$liveSha %}",
+          "Next": "AlreadyLive"
+        },
+        {
+          "Condition": "{% $liveSha!=$request.expectedCurrentSha %}",
+          "Next": "BaseChanged"
+        },
+        {
+          "Condition": "{% $sameSettings or $request.imageSha=$liveSha %}",
+          "Next": "ReadImages"
+        }
+      ],
+      "Default": "SettingsPending"
+    },
+    "BaseChanged": {
+      "Type": "Pass",
+      "Assign": {
+        "outcome": "ok",
+        "result": "BASE_CHANGED",
+        "reason": "base-changed"
+      },
+      "Next": "Release"
+    },
+    "SettingsPending": {
+      "Type": "Pass",
+      "Assign": {
+        "outcome": "ok",
+        "result": "SETTINGS_PENDING",
+        "reason": "settings-not-released"
+      },
+      "Next": "Release"
+    },
+    "ReadImages": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:ecr:describeImages",
+      "Arguments": {
+        "RepositoryName": "${image_repository_name}",
+        "ImageIds": "{% [$distinct([$request.imageSha, $liveSha]).{'ImageTag':$}] %}"
+      },
+      "Next": "BackupGate",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Ecr.ImageNotFoundException"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 0
+        },
+        {
+          "ErrorEquals": [
+            "States.TaskFailed"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 2,
+          "BackoffRate": 2
+        }
+      ],
+      "TimeoutSeconds": 60,
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "Ecr.ImageNotFoundException"
+          ],
+          "Next": "NoImage"
+        },
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "Failure"
+        }
+      ]
+    },
+    "NoImage": {
+      "Type": "Pass",
+      "Assign": {
+        "outcome": "ok",
+        "result": "NO_IMAGE",
+        "reason": "image-missing"
+      },
+      "Next": "Release"
+    },
+    "BackupGate": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Condition": "{% $request.migration=false %}",
+          "Next": "FenceRegister"
+        },
+        {
+          "Condition": "{% $db.BackupRetentionPeriod>=1 and $millis()-$toMillis($db.LatestRestorableTime)<=900000 %}",
+          "Next": "RecordBackup"
+        }
+      ],
+      "Default": "NoBackup"
+    },
+    "RecordBackup": {
+      "Type": "Pass",
+      "Assign": {
+        "restorableAt": "{% $db.LatestRestorableTime %}"
+      },
+      "Next": "FenceRegister"
+    },
+    "NoBackup": {
+      "Type": "Pass",
+      "Assign": {
+        "outcome": "ok",
+        "result": "NO_BACKUP",
+        "reason": "no-recent-restore-point"
+      },
+      "Next": "Release"
+    },
+    "FenceRegister": {
+      "Type": "Task",
+      "Comment": "Atomic arming/mode/maintenance and lease fence; TTL is never authorization.",
+      "Resource": "arn:aws:states:::aws-sdk:dynamodb:transactWriteItems",
+      "Arguments": {
+        "TransactItems": [
+          {
+            "ConditionCheck": {
+              "TableName": "${table_name}",
+              "Key": {
+                "pk": {
+                  "S": "maintenance"
+                }
+              },
+              "ConditionExpression": "attribute_not_exists(pk)"
+            }
+          },
+          {
+            "ConditionCheck": {
+              "TableName": "${table_name}",
+              "Key": {
+                "pk": {
+                  "S": "mode"
+                }
+              },
+              "ConditionExpression": "attribute_exists(enabled) AND enabled = :yes AND #scope = :scope AND approvalRef = :approval AND (#scope = :production OR (#scope = :rehearsal AND armedUntil = :armedUntil AND armedUntil > :nowUtc)) AND #state IN (:s0) AND :currentRedrive = :zero AND :writeUntil > :nowMs",
+              "ExpressionAttributeNames": {
+                "#scope": "scope",
+                "#state": "state"
+              },
+              "ExpressionAttributeValues": {
+                ":yes": {
+                  "Bool": true
+                },
+                ":scope": {
+                  "S": "{% $mode.scope.S %}"
+                },
+                ":approval": {
+                  "S": "{% $mode.approvalRef.S %}"
+                },
+                ":production": {
+                  "S": "production"
+                },
+                ":rehearsal": {
+                  "S": "rehearsal"
+                },
+                ":armedUntil": {
+                  "S": "{% $exists($mode.armedUntil.S) ? $mode.armedUntil.S : '' %}"
+                },
+                ":nowUtc": {
+                  "S": "{% $fromMillis($millis()) %}"
+                },
+                ":currentRedrive": {
+                  "N": "{% $string($exists($states.context.Execution.RedriveCount) ? $states.context.Execution.RedriveCount : 0) %}"
+                },
+                ":zero": {
+                  "N": "0"
+                },
+                ":writeUntil": {
+                  "N": "{% $string($writeUntil) %}"
+                },
+                ":nowMs": {
+                  "N": "{% $string($millis()) %}"
+                },
+                ":s0": {
+                  "S": "spot-active"
+                }
+              }
+            }
+          },
+          {
+            "Update": {
+              "TableName": "${table_name}",
+              "Key": {
+                "pk": {
+                  "S": "lock#runtime"
+                }
+              },
+              "UpdateExpression": "SET lastWrite = :label, lastWriteAt = :now",
+              "ConditionExpression": "#owner = :owner AND lockToken = :token AND expiresAt > :minExpiry AND writeUntil = :writeUntil AND writeUntil > :now AND redriveCount = :zero AND :currentRedrive = :zero",
+              "ExpressionAttributeNames": {
+                "#owner": "owner"
+              },
+              "ExpressionAttributeValues": {
+                ":owner": {
+                  "S": "{% $states.context.Execution.Id %}"
+                },
+                ":token": {
+                  "S": "{% $token %}"
+                },
+                ":minExpiry": {
+                  "N": "{% $string($millis() + ${write_margin_ms}) %}"
+                },
+                ":writeUntil": {
+                  "N": "{% $string($writeUntil) %}"
+                },
+                ":now": {
+                  "N": "{% $string($millis()) %}"
+                },
+                ":zero": {
+                  "N": "0"
+                },
+                ":label": {
+                  "S": "FenceRegister"
+                },
+                ":currentRedrive": {
+                  "N": "{% $string($exists($states.context.Execution.RedriveCount) ? $states.context.Execution.RedriveCount : 0) %}"
+                }
+              }
+            }
+          }
+        ]
+      },
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "Failure"
+        }
+      ],
+      "Next": "Register",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "DynamoDb.TransactionCanceledException"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 2,
+          "BackoffRate": 2,
+          "JitterStrategy": "FULL"
+        }
+      ],
+      "TimeoutSeconds": 60
+    },
+    "Register": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:ecs:registerTaskDefinition",
+      "Arguments": "{% ($assert(($exists($states.context.Execution.RedriveCount) ? $states.context.Execution.RedriveCount : 0)=0 and $millis()<$writeUntil,'Redriven or expired write Task'); $release) %}",
+      "Next": "FenceDeploy",
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "Failure"
+        }
+      ],
+      "Assign": {
+        "tdArn": "{% $states.result.TaskDefinition.TaskDefinitionArn %}",
+        "liveSha": "{% $request.imageSha %}"
+      },
+      "TimeoutSeconds": 60
+    },
+    "FenceDeploy": {
+      "Type": "Task",
+      "Comment": "Atomic arming/mode/maintenance and lease fence; TTL is never authorization.",
+      "Resource": "arn:aws:states:::aws-sdk:dynamodb:transactWriteItems",
+      "Arguments": {
+        "TransactItems": [
+          {
+            "ConditionCheck": {
+              "TableName": "${table_name}",
+              "Key": {
+                "pk": {
+                  "S": "maintenance"
+                }
+              },
+              "ConditionExpression": "attribute_not_exists(pk)"
+            }
+          },
+          {
+            "ConditionCheck": {
+              "TableName": "${table_name}",
+              "Key": {
+                "pk": {
+                  "S": "mode"
+                }
+              },
+              "ConditionExpression": "attribute_exists(enabled) AND enabled = :yes AND #scope = :scope AND approvalRef = :approval AND (#scope = :production OR (#scope = :rehearsal AND armedUntil = :armedUntil AND armedUntil > :nowUtc)) AND #state IN (:s0) AND :currentRedrive = :zero AND :writeUntil > :nowMs",
+              "ExpressionAttributeNames": {
+                "#scope": "scope",
+                "#state": "state"
+              },
+              "ExpressionAttributeValues": {
+                ":yes": {
+                  "Bool": true
+                },
+                ":scope": {
+                  "S": "{% $mode.scope.S %}"
+                },
+                ":approval": {
+                  "S": "{% $mode.approvalRef.S %}"
+                },
+                ":production": {
+                  "S": "production"
+                },
+                ":rehearsal": {
+                  "S": "rehearsal"
+                },
+                ":armedUntil": {
+                  "S": "{% $exists($mode.armedUntil.S) ? $mode.armedUntil.S : '' %}"
+                },
+                ":nowUtc": {
+                  "S": "{% $fromMillis($millis()) %}"
+                },
+                ":currentRedrive": {
+                  "N": "{% $string($exists($states.context.Execution.RedriveCount) ? $states.context.Execution.RedriveCount : 0) %}"
+                },
+                ":zero": {
+                  "N": "0"
+                },
+                ":writeUntil": {
+                  "N": "{% $string($writeUntil) %}"
+                },
+                ":nowMs": {
+                  "N": "{% $string($millis()) %}"
+                },
+                ":s0": {
+                  "S": "spot-active"
+                }
+              }
+            }
+          },
+          {
+            "Update": {
+              "TableName": "${table_name}",
+              "Key": {
+                "pk": {
+                  "S": "lock#runtime"
+                }
+              },
+              "UpdateExpression": "SET lastWrite = :label, lastWriteAt = :now",
+              "ConditionExpression": "#owner = :owner AND lockToken = :token AND expiresAt > :minExpiry AND writeUntil = :writeUntil AND writeUntil > :now AND redriveCount = :zero AND :currentRedrive = :zero",
+              "ExpressionAttributeNames": {
+                "#owner": "owner"
+              },
+              "ExpressionAttributeValues": {
+                ":owner": {
+                  "S": "{% $states.context.Execution.Id %}"
+                },
+                ":token": {
+                  "S": "{% $token %}"
+                },
+                ":minExpiry": {
+                  "N": "{% $string($millis() + ${write_margin_ms}) %}"
+                },
+                ":writeUntil": {
+                  "N": "{% $string($writeUntil) %}"
+                },
+                ":now": {
+                  "N": "{% $string($millis()) %}"
+                },
+                ":zero": {
+                  "N": "0"
+                },
+                ":label": {
+                  "S": "FenceDeploy"
+                },
+                ":currentRedrive": {
+                  "N": "{% $string($exists($states.context.Execution.RedriveCount) ? $states.context.Execution.RedriveCount : 0) %}"
+                }
+              }
+            }
+          }
+        ]
+      },
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "Failure"
+        }
+      ],
+      "Next": "Deploy",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "DynamoDb.TransactionCanceledException"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 2,
+          "BackoffRate": 2,
+          "JitterStrategy": "FULL"
+        }
+      ],
+      "TimeoutSeconds": 60
+    },
+    "Deploy": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:ecs:updateService",
+      "Arguments": {
+        "Cluster": "{% ($assert(($exists($states.context.Execution.RedriveCount) ? $states.context.Execution.RedriveCount : 0)=0 and $millis()<$writeUntil,'Redriven or expired write Task'); \"${ecs_cluster_arn}\") %}",
+        "Service": "${ecs_service_name}",
+        "TaskDefinition": "{% $tdArn %}"
+      },
+      "Next": "ReleaseWait",
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "FenceRollback"
+        }
+      ],
+      "Assign": {
+        "deadline": "{% $millis()+240000 %}"
+      },
+      "TimeoutSeconds": 60
+    },
+    "ReleaseWait": {
+      "Type": "Wait",
+      "Seconds": 10,
+      "Next": "ReleaseReadGroup"
+    },
+    "ReleaseReadGroup": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:autoscaling:describeAutoScalingGroups",
+      "Arguments": {
+        "AutoScalingGroupNames": [
+          "${asg_name}"
+        ]
+      },
+      "Next": "ReleaseReadService",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "States.TaskFailed"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 2,
+          "BackoffRate": 2
+        }
+      ],
+      "Assign": {
+        "group": "{% $states.result.AutoScalingGroups[0] %}"
+      },
+      "TimeoutSeconds": 60,
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "FenceRollback"
+        }
+      ]
+    },
+    "ReleaseReadService": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:ecs:describeServices",
+      "Arguments": {
+        "Cluster": "${ecs_cluster_arn}",
+        "Services": [
+          "${ecs_service_name}"
+        ]
+      },
+      "Next": "ReleaseState",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "States.TaskFailed"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 2,
+          "BackoffRate": 2
+        }
+      ],
+      "Assign": {
+        "service": "{% $states.result.Services[0] %}"
+      },
+      "TimeoutSeconds": 60,
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "FenceRollback"
+        }
+      ]
+    },
+    "ReleaseState": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Condition": "{% $service.DesiredCount=0 or $not($target in $group.Instances[LifecycleState='InService' and HealthStatus='Healthy'].InstanceId) %}",
+          "Next": "FenceLeaveForFailover"
+        },
+        {
+          "Condition": "{% $millis()>=$deadline or ($service.Deployments[Status='PRIMARY'][0].TaskDefinition=$tdArn and $service.Deployments[Status='PRIMARY'][0].FailedTasks>=2) %}",
+          "Next": "FenceRollback"
+        },
+        {
+          "Condition": "{% $service.Deployments[Status='PRIMARY'][0].RunningCount=1 %}",
+          "Next": "FenceReleaseSmoke"
+        }
+      ],
+      "Default": "ReleaseWait"
+    },
+    "FenceReleaseSmoke": {
+      "Type": "Task",
+      "Comment": "Atomic arming/mode/maintenance and lease fence; TTL is never authorization.",
+      "Resource": "arn:aws:states:::aws-sdk:dynamodb:transactWriteItems",
+      "Arguments": {
+        "TransactItems": [
+          {
+            "ConditionCheck": {
+              "TableName": "${table_name}",
+              "Key": {
+                "pk": {
+                  "S": "maintenance"
+                }
+              },
+              "ConditionExpression": "attribute_not_exists(pk)"
+            }
+          },
+          {
+            "ConditionCheck": {
+              "TableName": "${table_name}",
+              "Key": {
+                "pk": {
+                  "S": "mode"
+                }
+              },
+              "ConditionExpression": "attribute_exists(enabled) AND enabled = :yes AND #scope = :scope AND approvalRef = :approval AND (#scope = :production OR (#scope = :rehearsal AND armedUntil = :armedUntil AND armedUntil > :nowUtc)) AND #state IN (:s0) AND :currentRedrive = :zero AND :writeUntil > :nowMs",
+              "ExpressionAttributeNames": {
+                "#scope": "scope",
+                "#state": "state"
+              },
+              "ExpressionAttributeValues": {
+                ":yes": {
+                  "Bool": true
+                },
+                ":scope": {
+                  "S": "{% $mode.scope.S %}"
+                },
+                ":approval": {
+                  "S": "{% $mode.approvalRef.S %}"
+                },
+                ":production": {
+                  "S": "production"
+                },
+                ":rehearsal": {
+                  "S": "rehearsal"
+                },
+                ":armedUntil": {
+                  "S": "{% $exists($mode.armedUntil.S) ? $mode.armedUntil.S : '' %}"
+                },
+                ":nowUtc": {
+                  "S": "{% $fromMillis($millis()) %}"
+                },
+                ":currentRedrive": {
+                  "N": "{% $string($exists($states.context.Execution.RedriveCount) ? $states.context.Execution.RedriveCount : 0) %}"
+                },
+                ":zero": {
+                  "N": "0"
+                },
+                ":writeUntil": {
+                  "N": "{% $string($writeUntil) %}"
+                },
+                ":nowMs": {
+                  "N": "{% $string($millis()) %}"
+                },
+                ":s0": {
+                  "S": "spot-active"
+                }
+              }
+            }
+          },
+          {
+            "Update": {
+              "TableName": "${table_name}",
+              "Key": {
+                "pk": {
+                  "S": "lock#runtime"
+                }
+              },
+              "UpdateExpression": "SET lastWrite = :label, lastWriteAt = :now",
+              "ConditionExpression": "#owner = :owner AND lockToken = :token AND expiresAt > :minExpiry AND writeUntil = :writeUntil AND writeUntil > :now AND redriveCount = :zero AND :currentRedrive = :zero",
+              "ExpressionAttributeNames": {
+                "#owner": "owner"
+              },
+              "ExpressionAttributeValues": {
+                ":owner": {
+                  "S": "{% $states.context.Execution.Id %}"
+                },
+                ":token": {
+                  "S": "{% $token %}"
+                },
+                ":minExpiry": {
+                  "N": "{% $string($millis() + ${write_margin_ms}) %}"
+                },
+                ":writeUntil": {
+                  "N": "{% $string($writeUntil) %}"
+                },
+                ":now": {
+                  "N": "{% $string($millis()) %}"
+                },
+                ":zero": {
+                  "N": "0"
+                },
+                ":label": {
+                  "S": "FenceReleaseSmoke"
+                },
+                ":currentRedrive": {
+                  "N": "{% $string($exists($states.context.Execution.RedriveCount) ? $states.context.Execution.RedriveCount : 0) %}"
+                }
+              }
+            }
+          }
+        ]
+      },
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "FenceRollback"
+        }
+      ],
+      "Next": "ReleaseSmoke",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "DynamoDb.TransactionCanceledException"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 2,
+          "BackoffRate": 2,
+          "JitterStrategy": "FULL"
+        }
+      ],
+      "TimeoutSeconds": 60
+    },
+    "ReleaseSmoke": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:ssm:sendCommand",
+      "Arguments": {
+        "DocumentName": "{% ($assert(($exists($states.context.Execution.RedriveCount) ? $states.context.Execution.RedriveCount : 0)=0 and $millis()<$writeUntil,'Redriven or expired write Task'); \"${spot_smoke_document_name}\") %}",
+        "DocumentVersion": "2",
+        "InstanceIds": [
+          "{% $target %}"
+        ],
+        "TimeoutSeconds": 300,
+        "Parameters": {
+          "expectedImageSha": [
+            "{% $liveSha %}"
+          ],
+          "expectedImageRepository": [
+            "${expected_image_repository}"
+          ],
+          "expectedTaskDefinitionArn": [
+            "{% $tdArn %}"
+          ],
+          "checkMode": [
+            "endToEnd"
+          ],
+          "cloudFrontDomain": [
+            "${cloudfront_domain}"
+          ]
+        }
+      },
+      "Next": "ReleaseSmokeWait",
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "FenceRollback"
+        }
+      ],
+      "Assign": {
+        "commandId": "{% $states.result.Command.CommandId %}",
+        "polls": 0
+      },
+      "TimeoutSeconds": 60
+    },
+    "ReleaseSmokeWait": {
+      "Type": "Wait",
+      "Seconds": 5,
+      "Next": "ReleaseSmokeRead"
+    },
+    "ReleaseSmokeRead": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:ssm:getCommandInvocation",
+      "Arguments": {
+        "CommandId": "{% $commandId %}",
+        "InstanceId": "{% $target %}"
+      },
+      "Next": "ReleaseSmokeChoice",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "States.TaskFailed"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 2,
+          "BackoffRate": 2
+        }
+      ],
+      "Assign": {
+        "commandStatus": "{% $states.result.Status %}",
+        "commandCode": "{% $states.result.ResponseCode %}",
+        "polls": "{% $polls+1 %}"
+      },
+      "TimeoutSeconds": 60,
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "FenceRollback"
+        }
+      ]
+    },
+    "ReleaseSmokeChoice": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Condition": "{% $commandStatus = 'Success' and $commandCode = 0 %}",
+          "Next": "Released"
+        },
+        {
+          "Condition": "{% $commandStatus in ['Pending','InProgress','Delayed'] and $polls<10 %}",
+          "Next": "ReleaseSmokeWait"
+        }
+      ],
+      "Default": "ReleaseWait"
+    },
+    "Released": {
+      "Type": "Pass",
+      "Assign": {
+        "outcome": "ok",
+        "result": "RELEASED",
+        "reason": ""
+      },
+      "Next": "AttestRelease"
+    },
+    "AttestRelease": {
+      "Type": "Task",
+      "Comment": "Atomic arming/mode/maintenance and lease fence; TTL is never authorization.",
+      "Resource": "arn:aws:states:::aws-sdk:dynamodb:transactWriteItems",
+      "Arguments": {
+        "TransactItems": [
+          {
+            "ConditionCheck": {
+              "TableName": "${table_name}",
+              "Key": {
+                "pk": {
+                  "S": "maintenance"
+                }
+              },
+              "ConditionExpression": "attribute_not_exists(pk)"
+            }
+          },
+          {
+            "ConditionCheck": {
+              "TableName": "${table_name}",
+              "Key": {
+                "pk": {
+                  "S": "mode"
+                }
+              },
+              "ConditionExpression": "attribute_exists(enabled) AND enabled = :yes AND #scope = :scope AND approvalRef = :approval AND (#scope = :production OR (#scope = :rehearsal AND armedUntil = :armedUntil AND armedUntil > :nowUtc)) AND #state IN (:s0) AND :currentRedrive = :zero AND :writeUntil > :nowMs",
+              "ExpressionAttributeNames": {
+                "#scope": "scope",
+                "#state": "state"
+              },
+              "ExpressionAttributeValues": {
+                ":yes": {
+                  "Bool": true
+                },
+                ":scope": {
+                  "S": "{% $mode.scope.S %}"
+                },
+                ":approval": {
+                  "S": "{% $mode.approvalRef.S %}"
+                },
+                ":production": {
+                  "S": "production"
+                },
+                ":rehearsal": {
+                  "S": "rehearsal"
+                },
+                ":armedUntil": {
+                  "S": "{% $exists($mode.armedUntil.S) ? $mode.armedUntil.S : '' %}"
+                },
+                ":nowUtc": {
+                  "S": "{% $fromMillis($millis()) %}"
+                },
+                ":currentRedrive": {
+                  "N": "{% $string($exists($states.context.Execution.RedriveCount) ? $states.context.Execution.RedriveCount : 0) %}"
+                },
+                ":zero": {
+                  "N": "0"
+                },
+                ":writeUntil": {
+                  "N": "{% $string($writeUntil) %}"
+                },
+                ":nowMs": {
+                  "N": "{% $string($millis()) %}"
+                },
+                ":s0": {
+                  "S": "spot-active"
+                }
+              }
+            }
+          },
+          {
+            "Update": {
+              "TableName": "${table_name}",
+              "Key": {
+                "pk": {
+                  "S": "lock#runtime"
+                }
+              },
+              "UpdateExpression": "SET lastWrite = :label, lastWriteAt = :now",
+              "ConditionExpression": "#owner = :owner AND lockToken = :token AND expiresAt > :minExpiry AND writeUntil = :writeUntil AND writeUntil > :now AND redriveCount = :zero AND :currentRedrive = :zero",
+              "ExpressionAttributeNames": {
+                "#owner": "owner"
+              },
+              "ExpressionAttributeValues": {
+                ":owner": {
+                  "S": "{% $states.context.Execution.Id %}"
+                },
+                ":token": {
+                  "S": "{% $token %}"
+                },
+                ":minExpiry": {
+                  "N": "{% $string($millis() + ${write_margin_ms}) %}"
+                },
+                ":writeUntil": {
+                  "N": "{% $string($writeUntil) %}"
+                },
+                ":now": {
+                  "N": "{% $string($millis()) %}"
+                },
+                ":zero": {
+                  "N": "0"
+                },
+                ":label": {
+                  "S": "AttestRelease"
+                },
+                ":currentRedrive": {
+                  "N": "{% $string($exists($states.context.Execution.RedriveCount) ? $states.context.Execution.RedriveCount : 0) %}"
+                }
+              }
+            }
+          },
+          {
+            "Put": {
+              "TableName": "${table_name}",
+              "Item": {
+                "pk": {
+                  "S": "{% 'ready#' & $target %}"
+                },
+                "instanceId": {
+                  "S": "{% $target %}"
+                },
+                "sha": {
+                  "S": "{% $liveSha %}"
+                },
+                "taskDefinition": {
+                  "S": "{% $tdArn %}"
+                },
+                "readyAt": {
+                  "N": "{% $string($millis()) %}"
+                },
+                "validUntil": {
+                  "N": "{% $string($millis()+600000) %}"
+                },
+                "ttl": {
+                  "N": "{% $string($floor($millis()/1000)+86400) %}"
+                }
+              }
+            }
+          },
+          {
+            "Update": {
+              "TableName": "${table_name}",
+              "Key": {
+                "pk": {
+                  "S": "{% 'instance#' & $target %}"
+                }
+              },
+              "UpdateExpression": "SET healthFailures=:none",
+              "ExpressionAttributeValues": {
+                ":none": {
+                  "N": "0"
+                }
+              }
+            }
+          }
+        ]
+      },
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "Failure"
+        }
+      ],
+      "Next": "ReadDesired",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "DynamoDb.TransactionCanceledException"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 2,
+          "BackoffRate": 2,
+          "JitterStrategy": "FULL"
+        }
+      ],
+      "TimeoutSeconds": 60
+    },
+    "FenceRollback": {
+      "Type": "Task",
+      "Comment": "Atomic arming/mode/maintenance and lease fence; TTL is never authorization.",
+      "Resource": "arn:aws:states:::aws-sdk:dynamodb:transactWriteItems",
+      "Arguments": {
+        "TransactItems": [
+          {
+            "ConditionCheck": {
+              "TableName": "${table_name}",
+              "Key": {
+                "pk": {
+                  "S": "maintenance"
+                }
+              },
+              "ConditionExpression": "attribute_not_exists(pk)"
+            }
+          },
+          {
+            "ConditionCheck": {
+              "TableName": "${table_name}",
+              "Key": {
+                "pk": {
+                  "S": "mode"
+                }
+              },
+              "ConditionExpression": "attribute_exists(enabled) AND enabled = :yes AND #scope = :scope AND approvalRef = :approval AND (#scope = :production OR (#scope = :rehearsal AND armedUntil = :armedUntil AND armedUntil > :nowUtc)) AND #state IN (:s0) AND :currentRedrive = :zero AND :writeUntil > :nowMs",
+              "ExpressionAttributeNames": {
+                "#scope": "scope",
+                "#state": "state"
+              },
+              "ExpressionAttributeValues": {
+                ":yes": {
+                  "Bool": true
+                },
+                ":scope": {
+                  "S": "{% $mode.scope.S %}"
+                },
+                ":approval": {
+                  "S": "{% $mode.approvalRef.S %}"
+                },
+                ":production": {
+                  "S": "production"
+                },
+                ":rehearsal": {
+                  "S": "rehearsal"
+                },
+                ":armedUntil": {
+                  "S": "{% $exists($mode.armedUntil.S) ? $mode.armedUntil.S : '' %}"
+                },
+                ":nowUtc": {
+                  "S": "{% $fromMillis($millis()) %}"
+                },
+                ":currentRedrive": {
+                  "N": "{% $string($exists($states.context.Execution.RedriveCount) ? $states.context.Execution.RedriveCount : 0) %}"
+                },
+                ":zero": {
+                  "N": "0"
+                },
+                ":writeUntil": {
+                  "N": "{% $string($writeUntil) %}"
+                },
+                ":nowMs": {
+                  "N": "{% $string($millis()) %}"
+                },
+                ":s0": {
+                  "S": "spot-active"
+                }
+              }
+            }
+          },
+          {
+            "Update": {
+              "TableName": "${table_name}",
+              "Key": {
+                "pk": {
+                  "S": "lock#runtime"
+                }
+              },
+              "UpdateExpression": "SET lastWrite = :label, lastWriteAt = :now",
+              "ConditionExpression": "#owner = :owner AND lockToken = :token AND expiresAt > :minExpiry AND writeUntil = :writeUntil AND writeUntil > :now AND redriveCount = :zero AND :currentRedrive = :zero",
+              "ExpressionAttributeNames": {
+                "#owner": "owner"
+              },
+              "ExpressionAttributeValues": {
+                ":owner": {
+                  "S": "{% $states.context.Execution.Id %}"
+                },
+                ":token": {
+                  "S": "{% $token %}"
+                },
+                ":minExpiry": {
+                  "N": "{% $string($millis() + ${write_margin_ms}) %}"
+                },
+                ":writeUntil": {
+                  "N": "{% $string($writeUntil) %}"
+                },
+                ":now": {
+                  "N": "{% $string($millis()) %}"
+                },
+                ":zero": {
+                  "N": "0"
+                },
+                ":label": {
+                  "S": "FenceRollback"
+                },
+                ":currentRedrive": {
+                  "N": "{% $string($exists($states.context.Execution.RedriveCount) ? $states.context.Execution.RedriveCount : 0) %}"
+                }
+              }
+            }
+          }
+        ]
+      },
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "RollbackFailed"
+        }
+      ],
+      "Next": "Rollback",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "DynamoDb.TransactionCanceledException"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 2,
+          "BackoffRate": 2,
+          "JitterStrategy": "FULL"
+        }
+      ],
+      "TimeoutSeconds": 60
+    },
+    "Rollback": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:ecs:updateService",
+      "Arguments": {
+        "Cluster": "{% ($assert(($exists($states.context.Execution.RedriveCount) ? $states.context.Execution.RedriveCount : 0)=0 and $millis()<$writeUntil,'Redriven or expired write Task'); \"${ecs_cluster_arn}\") %}",
+        "Service": "${ecs_service_name}",
+        "TaskDefinition": "{% $previousTd %}"
+      },
+      "Next": "RollbackWait",
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "RollbackFailed"
+        }
+      ],
+      "Assign": {
+        "deadline": "{% $millis()+240000 %}",
+        "tdArn": "{% $previousTd %}",
+        "liveSha": "{% $previousSha %}"
+      },
+      "TimeoutSeconds": 60,
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "States.TaskFailed"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 2,
+          "BackoffRate": 2
+        }
+      ]
+    },
+    "RollbackWait": {
+      "Type": "Wait",
+      "Seconds": 10,
+      "Next": "RollbackReadGroup"
+    },
+    "RollbackReadGroup": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:autoscaling:describeAutoScalingGroups",
+      "Arguments": {
+        "AutoScalingGroupNames": [
+          "${asg_name}"
+        ]
+      },
+      "Next": "RollbackReadService",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "States.TaskFailed"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 2,
+          "BackoffRate": 2
+        }
+      ],
+      "Assign": {
+        "group": "{% $states.result.AutoScalingGroups[0] %}"
+      },
+      "TimeoutSeconds": 60,
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "RollbackFailed"
+        }
+      ]
+    },
+    "RollbackReadService": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:ecs:describeServices",
+      "Arguments": {
+        "Cluster": "${ecs_cluster_arn}",
+        "Services": [
+          "${ecs_service_name}"
+        ]
+      },
+      "Next": "RollbackState",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "States.TaskFailed"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 2,
+          "BackoffRate": 2
+        }
+      ],
+      "Assign": {
+        "service": "{% $states.result.Services[0] %}"
+      },
+      "TimeoutSeconds": 60,
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "RollbackFailed"
+        }
+      ]
+    },
+    "RollbackState": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Condition": "{% $service.DesiredCount=0 or $not($target in $group.Instances[LifecycleState='InService' and HealthStatus='Healthy'].InstanceId) %}",
+          "Next": "RolledBackSpotLost"
+        },
+        {
+          "Condition": "{% $millis()>=$deadline or ($service.Deployments[Status='PRIMARY'][0].TaskDefinition=$tdArn and $service.Deployments[Status='PRIMARY'][0].FailedTasks>=2) %}",
+          "Next": "RollbackFailed"
+        },
+        {
+          "Condition": "{% $service.Deployments[Status='PRIMARY'][0].RunningCount=1 %}",
+          "Next": "FenceRollbackSmoke"
+        }
+      ],
+      "Default": "RollbackWait"
+    },
+    "FenceRollbackSmoke": {
+      "Type": "Task",
+      "Comment": "Atomic arming/mode/maintenance and lease fence; TTL is never authorization.",
+      "Resource": "arn:aws:states:::aws-sdk:dynamodb:transactWriteItems",
+      "Arguments": {
+        "TransactItems": [
+          {
+            "ConditionCheck": {
+              "TableName": "${table_name}",
+              "Key": {
+                "pk": {
+                  "S": "maintenance"
+                }
+              },
+              "ConditionExpression": "attribute_not_exists(pk)"
+            }
+          },
+          {
+            "ConditionCheck": {
+              "TableName": "${table_name}",
+              "Key": {
+                "pk": {
+                  "S": "mode"
+                }
+              },
+              "ConditionExpression": "attribute_exists(enabled) AND enabled = :yes AND #scope = :scope AND approvalRef = :approval AND (#scope = :production OR (#scope = :rehearsal AND armedUntil = :armedUntil AND armedUntil > :nowUtc)) AND #state IN (:s0) AND :currentRedrive = :zero AND :writeUntil > :nowMs",
+              "ExpressionAttributeNames": {
+                "#scope": "scope",
+                "#state": "state"
+              },
+              "ExpressionAttributeValues": {
+                ":yes": {
+                  "Bool": true
+                },
+                ":scope": {
+                  "S": "{% $mode.scope.S %}"
+                },
+                ":approval": {
+                  "S": "{% $mode.approvalRef.S %}"
+                },
+                ":production": {
+                  "S": "production"
+                },
+                ":rehearsal": {
+                  "S": "rehearsal"
+                },
+                ":armedUntil": {
+                  "S": "{% $exists($mode.armedUntil.S) ? $mode.armedUntil.S : '' %}"
+                },
+                ":nowUtc": {
+                  "S": "{% $fromMillis($millis()) %}"
+                },
+                ":currentRedrive": {
+                  "N": "{% $string($exists($states.context.Execution.RedriveCount) ? $states.context.Execution.RedriveCount : 0) %}"
+                },
+                ":zero": {
+                  "N": "0"
+                },
+                ":writeUntil": {
+                  "N": "{% $string($writeUntil) %}"
+                },
+                ":nowMs": {
+                  "N": "{% $string($millis()) %}"
+                },
+                ":s0": {
+                  "S": "spot-active"
+                }
+              }
+            }
+          },
+          {
+            "Update": {
+              "TableName": "${table_name}",
+              "Key": {
+                "pk": {
+                  "S": "lock#runtime"
+                }
+              },
+              "UpdateExpression": "SET lastWrite = :label, lastWriteAt = :now",
+              "ConditionExpression": "#owner = :owner AND lockToken = :token AND expiresAt > :minExpiry AND writeUntil = :writeUntil AND writeUntil > :now AND redriveCount = :zero AND :currentRedrive = :zero",
+              "ExpressionAttributeNames": {
+                "#owner": "owner"
+              },
+              "ExpressionAttributeValues": {
+                ":owner": {
+                  "S": "{% $states.context.Execution.Id %}"
+                },
+                ":token": {
+                  "S": "{% $token %}"
+                },
+                ":minExpiry": {
+                  "N": "{% $string($millis() + ${write_margin_ms}) %}"
+                },
+                ":writeUntil": {
+                  "N": "{% $string($writeUntil) %}"
+                },
+                ":now": {
+                  "N": "{% $string($millis()) %}"
+                },
+                ":zero": {
+                  "N": "0"
+                },
+                ":label": {
+                  "S": "FenceRollbackSmoke"
+                },
+                ":currentRedrive": {
+                  "N": "{% $string($exists($states.context.Execution.RedriveCount) ? $states.context.Execution.RedriveCount : 0) %}"
+                }
+              }
+            }
+          }
+        ]
+      },
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "RollbackFailed"
+        }
+      ],
+      "Next": "RollbackSmoke",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "DynamoDb.TransactionCanceledException"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 2,
+          "BackoffRate": 2,
+          "JitterStrategy": "FULL"
+        }
+      ],
+      "TimeoutSeconds": 60
+    },
+    "RollbackSmoke": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:ssm:sendCommand",
+      "Arguments": {
+        "DocumentName": "{% ($assert(($exists($states.context.Execution.RedriveCount) ? $states.context.Execution.RedriveCount : 0)=0 and $millis()<$writeUntil,'Redriven or expired write Task'); \"${spot_smoke_document_name}\") %}",
+        "DocumentVersion": "2",
+        "InstanceIds": [
+          "{% $target %}"
+        ],
+        "TimeoutSeconds": 300,
+        "Parameters": {
+          "expectedImageSha": [
+            "{% $liveSha %}"
+          ],
+          "expectedImageRepository": [
+            "${expected_image_repository}"
+          ],
+          "expectedTaskDefinitionArn": [
+            "{% $tdArn %}"
+          ],
+          "checkMode": [
+            "endToEnd"
+          ],
+          "cloudFrontDomain": [
+            "${cloudfront_domain}"
+          ]
+        }
+      },
+      "Next": "RollbackSmokeWait",
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "RollbackFailed"
+        }
+      ],
+      "Assign": {
+        "commandId": "{% $states.result.Command.CommandId %}",
+        "polls": 0
+      },
+      "TimeoutSeconds": 60
+    },
+    "RollbackSmokeWait": {
+      "Type": "Wait",
+      "Seconds": 5,
+      "Next": "RollbackSmokeRead"
+    },
+    "RollbackSmokeRead": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:ssm:getCommandInvocation",
+      "Arguments": {
+        "CommandId": "{% $commandId %}",
+        "InstanceId": "{% $target %}"
+      },
+      "Next": "RollbackSmokeChoice",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "States.TaskFailed"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 2,
+          "BackoffRate": 2
+        }
+      ],
+      "Assign": {
+        "commandStatus": "{% $states.result.Status %}",
+        "commandCode": "{% $states.result.ResponseCode %}",
+        "polls": "{% $polls+1 %}"
+      },
+      "TimeoutSeconds": 60,
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "RollbackFailed"
+        }
+      ]
+    },
+    "RollbackSmokeChoice": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Condition": "{% $commandStatus = 'Success' and $commandCode = 0 %}",
+          "Next": "RolledBack"
+        },
+        {
+          "Condition": "{% $commandStatus in ['Pending','InProgress','Delayed'] and $polls<10 %}",
+          "Next": "RollbackSmokeWait"
+        }
+      ],
+      "Default": "RollbackWait"
+    },
+    "RolledBack": {
+      "Type": "Pass",
+      "Assign": {
+        "outcome": "ok",
+        "result": "ROLLED_BACK",
+        "reason": "not-healthy"
+      },
+      "Next": "AttestRollback"
+    },
+    "AttestRollback": {
+      "Type": "Task",
+      "Comment": "Atomic arming/mode/maintenance and lease fence; TTL is never authorization.",
+      "Resource": "arn:aws:states:::aws-sdk:dynamodb:transactWriteItems",
+      "Arguments": {
+        "TransactItems": [
+          {
+            "ConditionCheck": {
+              "TableName": "${table_name}",
+              "Key": {
+                "pk": {
+                  "S": "maintenance"
+                }
+              },
+              "ConditionExpression": "attribute_not_exists(pk)"
+            }
+          },
+          {
+            "ConditionCheck": {
+              "TableName": "${table_name}",
+              "Key": {
+                "pk": {
+                  "S": "mode"
+                }
+              },
+              "ConditionExpression": "attribute_exists(enabled) AND enabled = :yes AND #scope = :scope AND approvalRef = :approval AND (#scope = :production OR (#scope = :rehearsal AND armedUntil = :armedUntil AND armedUntil > :nowUtc)) AND #state IN (:s0) AND :currentRedrive = :zero AND :writeUntil > :nowMs",
+              "ExpressionAttributeNames": {
+                "#scope": "scope",
+                "#state": "state"
+              },
+              "ExpressionAttributeValues": {
+                ":yes": {
+                  "Bool": true
+                },
+                ":scope": {
+                  "S": "{% $mode.scope.S %}"
+                },
+                ":approval": {
+                  "S": "{% $mode.approvalRef.S %}"
+                },
+                ":production": {
+                  "S": "production"
+                },
+                ":rehearsal": {
+                  "S": "rehearsal"
+                },
+                ":armedUntil": {
+                  "S": "{% $exists($mode.armedUntil.S) ? $mode.armedUntil.S : '' %}"
+                },
+                ":nowUtc": {
+                  "S": "{% $fromMillis($millis()) %}"
+                },
+                ":currentRedrive": {
+                  "N": "{% $string($exists($states.context.Execution.RedriveCount) ? $states.context.Execution.RedriveCount : 0) %}"
+                },
+                ":zero": {
+                  "N": "0"
+                },
+                ":writeUntil": {
+                  "N": "{% $string($writeUntil) %}"
+                },
+                ":nowMs": {
+                  "N": "{% $string($millis()) %}"
+                },
+                ":s0": {
+                  "S": "spot-active"
+                }
+              }
+            }
+          },
+          {
+            "Update": {
+              "TableName": "${table_name}",
+              "Key": {
+                "pk": {
+                  "S": "lock#runtime"
+                }
+              },
+              "UpdateExpression": "SET lastWrite = :label, lastWriteAt = :now",
+              "ConditionExpression": "#owner = :owner AND lockToken = :token AND expiresAt > :minExpiry AND writeUntil = :writeUntil AND writeUntil > :now AND redriveCount = :zero AND :currentRedrive = :zero",
+              "ExpressionAttributeNames": {
+                "#owner": "owner"
+              },
+              "ExpressionAttributeValues": {
+                ":owner": {
+                  "S": "{% $states.context.Execution.Id %}"
+                },
+                ":token": {
+                  "S": "{% $token %}"
+                },
+                ":minExpiry": {
+                  "N": "{% $string($millis() + ${write_margin_ms}) %}"
+                },
+                ":writeUntil": {
+                  "N": "{% $string($writeUntil) %}"
+                },
+                ":now": {
+                  "N": "{% $string($millis()) %}"
+                },
+                ":zero": {
+                  "N": "0"
+                },
+                ":label": {
+                  "S": "AttestRollback"
+                },
+                ":currentRedrive": {
+                  "N": "{% $string($exists($states.context.Execution.RedriveCount) ? $states.context.Execution.RedriveCount : 0) %}"
+                }
+              }
+            }
+          },
+          {
+            "Put": {
+              "TableName": "${table_name}",
+              "Item": {
+                "pk": {
+                  "S": "{% 'ready#' & $target %}"
+                },
+                "instanceId": {
+                  "S": "{% $target %}"
+                },
+                "sha": {
+                  "S": "{% $liveSha %}"
+                },
+                "taskDefinition": {
+                  "S": "{% $tdArn %}"
+                },
+                "readyAt": {
+                  "N": "{% $string($millis()) %}"
+                },
+                "validUntil": {
+                  "N": "{% $string($millis()+600000) %}"
+                },
+                "ttl": {
+                  "N": "{% $string($floor($millis()/1000)+86400) %}"
+                }
+              }
+            }
+          },
+          {
+            "Update": {
+              "TableName": "${table_name}",
+              "Key": {
+                "pk": {
+                  "S": "{% 'instance#' & $target %}"
+                }
+              },
+              "UpdateExpression": "SET healthFailures=:none",
+              "ExpressionAttributeValues": {
+                ":none": {
+                  "N": "0"
+                }
+              }
+            }
+          }
+        ]
+      },
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "Release"
+        }
+      ],
+      "Next": "Release",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "DynamoDb.TransactionCanceledException"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 2,
+          "BackoffRate": 2,
+          "JitterStrategy": "FULL"
+        }
+      ],
+      "TimeoutSeconds": 60
+    },
+    "FenceLeaveForFailover": {
+      "Type": "Task",
+      "Comment": "Atomic arming/mode/maintenance and lease fence; TTL is never authorization.",
+      "Resource": "arn:aws:states:::aws-sdk:dynamodb:transactWriteItems",
+      "Arguments": {
+        "TransactItems": [
+          {
+            "ConditionCheck": {
+              "TableName": "${table_name}",
+              "Key": {
+                "pk": {
+                  "S": "maintenance"
+                }
+              },
+              "ConditionExpression": "attribute_not_exists(pk)"
+            }
+          },
+          {
+            "ConditionCheck": {
+              "TableName": "${table_name}",
+              "Key": {
+                "pk": {
+                  "S": "mode"
+                }
+              },
+              "ConditionExpression": "attribute_exists(enabled) AND enabled = :yes AND #scope = :scope AND approvalRef = :approval AND (#scope = :production OR (#scope = :rehearsal AND armedUntil = :armedUntil AND armedUntil > :nowUtc)) AND #state IN (:s0) AND :currentRedrive = :zero AND :writeUntil > :nowMs",
+              "ExpressionAttributeNames": {
+                "#scope": "scope",
+                "#state": "state"
+              },
+              "ExpressionAttributeValues": {
+                ":yes": {
+                  "Bool": true
+                },
+                ":scope": {
+                  "S": "{% $mode.scope.S %}"
+                },
+                ":approval": {
+                  "S": "{% $mode.approvalRef.S %}"
+                },
+                ":production": {
+                  "S": "production"
+                },
+                ":rehearsal": {
+                  "S": "rehearsal"
+                },
+                ":armedUntil": {
+                  "S": "{% $exists($mode.armedUntil.S) ? $mode.armedUntil.S : '' %}"
+                },
+                ":nowUtc": {
+                  "S": "{% $fromMillis($millis()) %}"
+                },
+                ":currentRedrive": {
+                  "N": "{% $string($exists($states.context.Execution.RedriveCount) ? $states.context.Execution.RedriveCount : 0) %}"
+                },
+                ":zero": {
+                  "N": "0"
+                },
+                ":writeUntil": {
+                  "N": "{% $string($writeUntil) %}"
+                },
+                ":nowMs": {
+                  "N": "{% $string($millis()) %}"
+                },
+                ":s0": {
+                  "S": "spot-active"
+                }
+              }
+            }
+          },
+          {
+            "Update": {
+              "TableName": "${table_name}",
+              "Key": {
+                "pk": {
+                  "S": "lock#runtime"
+                }
+              },
+              "UpdateExpression": "SET lastWrite = :label, lastWriteAt = :now",
+              "ConditionExpression": "#owner = :owner AND lockToken = :token AND expiresAt > :minExpiry AND writeUntil = :writeUntil AND writeUntil > :now AND redriveCount = :zero AND :currentRedrive = :zero",
+              "ExpressionAttributeNames": {
+                "#owner": "owner"
+              },
+              "ExpressionAttributeValues": {
+                ":owner": {
+                  "S": "{% $states.context.Execution.Id %}"
+                },
+                ":token": {
+                  "S": "{% $token %}"
+                },
+                ":minExpiry": {
+                  "N": "{% $string($millis() + ${write_margin_ms}) %}"
+                },
+                ":writeUntil": {
+                  "N": "{% $string($writeUntil) %}"
+                },
+                ":now": {
+                  "N": "{% $string($millis()) %}"
+                },
+                ":zero": {
+                  "N": "0"
+                },
+                ":label": {
+                  "S": "FenceLeaveForFailover"
+                },
+                ":currentRedrive": {
+                  "N": "{% $string($exists($states.context.Execution.RedriveCount) ? $states.context.Execution.RedriveCount : 0) %}"
+                }
+              }
+            }
+          }
+        ]
+      },
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "RollbackFailed"
+        }
+      ],
+      "Next": "LeaveForFailover",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "DynamoDb.TransactionCanceledException"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 2,
+          "BackoffRate": 2,
+          "JitterStrategy": "FULL"
+        }
+      ],
+      "TimeoutSeconds": 60
+    },
+    "LeaveForFailover": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:ecs:updateService",
+      "Arguments": {
+        "Cluster": "{% ($assert(($exists($states.context.Execution.RedriveCount) ? $states.context.Execution.RedriveCount : 0)=0 and $millis()<$writeUntil,'Redriven or expired write Task'); \"${ecs_cluster_arn}\") %}",
+        "Service": "${ecs_service_name}",
+        "TaskDefinition": "{% $previousTd %}"
+      },
+      "Next": "RolledBackSpotLost",
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "RollbackFailed"
+        }
+      ],
+      "TimeoutSeconds": 60,
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "States.TaskFailed"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 2,
+          "BackoffRate": 2
+        }
+      ]
+    },
+    "RolledBackSpotLost": {
+      "Type": "Pass",
+      "Assign": {
+        "outcome": "ok",
+        "result": "ROLLED_BACK",
+        "reason": "spot-lost"
+      },
+      "Next": "Release"
+    },
+    "RollbackFailed": {
+      "Type": "Pass",
+      "Assign": {
+        "outcome": "ok",
+        "result": "ROLLBACK_FAILED",
+        "reason": "previous-not-healthy"
+      },
+      "Next": "Release"
+    },
+    "AlreadyLive": {
+      "Type": "Pass",
+      "Assign": {
+        "outcome": "ok",
+        "result": "ALREADY_LIVE",
+        "reason": ""
+      },
+      "Next": "FenceLiveSmoke"
+    },
+    "FenceLiveSmoke": {
+      "Type": "Task",
+      "Comment": "Atomic arming/mode/maintenance and lease fence; TTL is never authorization.",
+      "Resource": "arn:aws:states:::aws-sdk:dynamodb:transactWriteItems",
+      "Arguments": {
+        "TransactItems": [
+          {
+            "ConditionCheck": {
+              "TableName": "${table_name}",
+              "Key": {
+                "pk": {
+                  "S": "maintenance"
+                }
+              },
+              "ConditionExpression": "attribute_not_exists(pk)"
+            }
+          },
+          {
+            "ConditionCheck": {
+              "TableName": "${table_name}",
+              "Key": {
+                "pk": {
+                  "S": "mode"
+                }
+              },
+              "ConditionExpression": "attribute_exists(enabled) AND enabled = :yes AND #scope = :scope AND approvalRef = :approval AND (#scope = :production OR (#scope = :rehearsal AND armedUntil = :armedUntil AND armedUntil > :nowUtc)) AND #state IN (:s0) AND :currentRedrive = :zero AND :writeUntil > :nowMs",
+              "ExpressionAttributeNames": {
+                "#scope": "scope",
+                "#state": "state"
+              },
+              "ExpressionAttributeValues": {
+                ":yes": {
+                  "Bool": true
+                },
+                ":scope": {
+                  "S": "{% $mode.scope.S %}"
+                },
+                ":approval": {
+                  "S": "{% $mode.approvalRef.S %}"
+                },
+                ":production": {
+                  "S": "production"
+                },
+                ":rehearsal": {
+                  "S": "rehearsal"
+                },
+                ":armedUntil": {
+                  "S": "{% $exists($mode.armedUntil.S) ? $mode.armedUntil.S : '' %}"
+                },
+                ":nowUtc": {
+                  "S": "{% $fromMillis($millis()) %}"
+                },
+                ":currentRedrive": {
+                  "N": "{% $string($exists($states.context.Execution.RedriveCount) ? $states.context.Execution.RedriveCount : 0) %}"
+                },
+                ":zero": {
+                  "N": "0"
+                },
+                ":writeUntil": {
+                  "N": "{% $string($writeUntil) %}"
+                },
+                ":nowMs": {
+                  "N": "{% $string($millis()) %}"
+                },
+                ":s0": {
+                  "S": "spot-active"
+                }
+              }
+            }
+          },
+          {
+            "Update": {
+              "TableName": "${table_name}",
+              "Key": {
+                "pk": {
+                  "S": "lock#runtime"
+                }
+              },
+              "UpdateExpression": "SET lastWrite = :label, lastWriteAt = :now",
+              "ConditionExpression": "#owner = :owner AND lockToken = :token AND expiresAt > :minExpiry AND writeUntil = :writeUntil AND writeUntil > :now AND redriveCount = :zero AND :currentRedrive = :zero",
+              "ExpressionAttributeNames": {
+                "#owner": "owner"
+              },
+              "ExpressionAttributeValues": {
+                ":owner": {
+                  "S": "{% $states.context.Execution.Id %}"
+                },
+                ":token": {
+                  "S": "{% $token %}"
+                },
+                ":minExpiry": {
+                  "N": "{% $string($millis() + ${write_margin_ms}) %}"
+                },
+                ":writeUntil": {
+                  "N": "{% $string($writeUntil) %}"
+                },
+                ":now": {
+                  "N": "{% $string($millis()) %}"
+                },
+                ":zero": {
+                  "N": "0"
+                },
+                ":label": {
+                  "S": "FenceLiveSmoke"
+                },
+                ":currentRedrive": {
+                  "N": "{% $string($exists($states.context.Execution.RedriveCount) ? $states.context.Execution.RedriveCount : 0) %}"
+                }
+              }
+            }
+          }
+        ]
+      },
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "Failure"
+        }
+      ],
+      "Next": "LiveSmoke",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "DynamoDb.TransactionCanceledException"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 2,
+          "BackoffRate": 2,
+          "JitterStrategy": "FULL"
+        }
+      ],
+      "TimeoutSeconds": 60
+    },
+    "LiveSmoke": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:ssm:sendCommand",
+      "Arguments": {
+        "DocumentName": "{% ($assert(($exists($states.context.Execution.RedriveCount) ? $states.context.Execution.RedriveCount : 0)=0 and $millis()<$writeUntil,'Redriven or expired write Task'); \"${spot_smoke_document_name}\") %}",
+        "DocumentVersion": "2",
+        "InstanceIds": [
+          "{% $target %}"
+        ],
+        "TimeoutSeconds": 300,
+        "Parameters": {
+          "expectedImageSha": [
+            "{% $liveSha %}"
+          ],
+          "expectedImageRepository": [
+            "${expected_image_repository}"
+          ],
+          "expectedTaskDefinitionArn": [
+            "{% $tdArn %}"
+          ],
+          "checkMode": [
+            "endToEnd"
+          ],
+          "cloudFrontDomain": [
+            "${cloudfront_domain}"
+          ]
+        }
+      },
+      "Next": "LiveSmokeWait",
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "Failure"
+        }
+      ],
+      "Assign": {
+        "commandId": "{% $states.result.Command.CommandId %}",
+        "polls": 0
+      },
+      "TimeoutSeconds": 60
+    },
+    "LiveSmokeWait": {
+      "Type": "Wait",
+      "Seconds": 10,
+      "Next": "LiveSmokeRead"
+    },
+    "LiveSmokeRead": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:ssm:getCommandInvocation",
+      "Arguments": {
+        "CommandId": "{% $commandId %}",
+        "InstanceId": "{% $target %}"
+      },
+      "Next": "LiveSmokeChoice",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "States.TaskFailed"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 2,
+          "BackoffRate": 2
+        }
+      ],
+      "Assign": {
+        "commandStatus": "{% $states.result.Status %}",
+        "commandCode": "{% $states.result.ResponseCode %}",
+        "polls": "{% $polls+1 %}"
+      },
+      "TimeoutSeconds": 60,
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "Failure"
+        }
+      ]
+    },
+    "LiveSmokeChoice": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Condition": "{% $commandStatus = 'Success' and $commandCode = 0 %}",
+          "Next": "AttestRelease"
+        },
+        {
+          "Condition": "{% $commandStatus in ['Pending','InProgress','Delayed'] and $polls < 36 %}",
+          "Next": "LiveSmokeWait"
+        }
+      ],
+      "Default": "Failure"
+    },
+    "ReadDesired": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:ssm:getParameter",
+      "Arguments": {
+        "Name": "${desired_image_parameter}"
+      },
+      "Next": "DesiredChoice",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "States.TaskFailed"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 2,
+          "BackoffRate": 2
+        }
+      ],
+      "Assign": {
+        "desired": "{% $states.result.Parameter.Value %}"
+      },
+      "TimeoutSeconds": 60,
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "Failure"
+        }
+      ]
+    },
+    "DesiredChoice": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Condition": "{% $desired=$liveSha %}",
+          "Next": "Release"
+        }
+      ],
+      "Default": "FenceSetDesired"
+    },
+    "FenceSetDesired": {
+      "Type": "Task",
+      "Comment": "Atomic arming/mode/maintenance and lease fence; TTL is never authorization.",
+      "Resource": "arn:aws:states:::aws-sdk:dynamodb:transactWriteItems",
+      "Arguments": {
+        "TransactItems": [
+          {
+            "ConditionCheck": {
+              "TableName": "${table_name}",
+              "Key": {
+                "pk": {
+                  "S": "maintenance"
+                }
+              },
+              "ConditionExpression": "attribute_not_exists(pk)"
+            }
+          },
+          {
+            "ConditionCheck": {
+              "TableName": "${table_name}",
+              "Key": {
+                "pk": {
+                  "S": "mode"
+                }
+              },
+              "ConditionExpression": "attribute_exists(enabled) AND enabled = :yes AND #scope = :scope AND approvalRef = :approval AND (#scope = :production OR (#scope = :rehearsal AND armedUntil = :armedUntil AND armedUntil > :nowUtc)) AND #state IN (:s0) AND :currentRedrive = :zero AND :writeUntil > :nowMs",
+              "ExpressionAttributeNames": {
+                "#scope": "scope",
+                "#state": "state"
+              },
+              "ExpressionAttributeValues": {
+                ":yes": {
+                  "Bool": true
+                },
+                ":scope": {
+                  "S": "{% $mode.scope.S %}"
+                },
+                ":approval": {
+                  "S": "{% $mode.approvalRef.S %}"
+                },
+                ":production": {
+                  "S": "production"
+                },
+                ":rehearsal": {
+                  "S": "rehearsal"
+                },
+                ":armedUntil": {
+                  "S": "{% $exists($mode.armedUntil.S) ? $mode.armedUntil.S : '' %}"
+                },
+                ":nowUtc": {
+                  "S": "{% $fromMillis($millis()) %}"
+                },
+                ":currentRedrive": {
+                  "N": "{% $string($exists($states.context.Execution.RedriveCount) ? $states.context.Execution.RedriveCount : 0) %}"
+                },
+                ":zero": {
+                  "N": "0"
+                },
+                ":writeUntil": {
+                  "N": "{% $string($writeUntil) %}"
+                },
+                ":nowMs": {
+                  "N": "{% $string($millis()) %}"
+                },
+                ":s0": {
+                  "S": "spot-active"
+                }
+              }
+            }
+          },
+          {
+            "Update": {
+              "TableName": "${table_name}",
+              "Key": {
+                "pk": {
+                  "S": "lock#runtime"
+                }
+              },
+              "UpdateExpression": "SET lastWrite = :label, lastWriteAt = :now",
+              "ConditionExpression": "#owner = :owner AND lockToken = :token AND expiresAt > :minExpiry AND writeUntil = :writeUntil AND writeUntil > :now AND redriveCount = :zero AND :currentRedrive = :zero",
+              "ExpressionAttributeNames": {
+                "#owner": "owner"
+              },
+              "ExpressionAttributeValues": {
+                ":owner": {
+                  "S": "{% $states.context.Execution.Id %}"
+                },
+                ":token": {
+                  "S": "{% $token %}"
+                },
+                ":minExpiry": {
+                  "N": "{% $string($millis() + ${write_margin_ms}) %}"
+                },
+                ":writeUntil": {
+                  "N": "{% $string($writeUntil) %}"
+                },
+                ":now": {
+                  "N": "{% $string($millis()) %}"
+                },
+                ":zero": {
+                  "N": "0"
+                },
+                ":label": {
+                  "S": "FenceSetDesired"
+                },
+                ":currentRedrive": {
+                  "N": "{% $string($exists($states.context.Execution.RedriveCount) ? $states.context.Execution.RedriveCount : 0) %}"
+                }
+              }
+            }
+          }
+        ]
+      },
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "Failure"
+        }
+      ],
+      "Next": "SetDesired",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "DynamoDb.TransactionCanceledException"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 2,
+          "BackoffRate": 2,
+          "JitterStrategy": "FULL"
+        }
+      ],
+      "TimeoutSeconds": 60
+    },
+    "SetDesired": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:ssm:putParameter",
+      "Arguments": {
+        "Name": "{% ($assert(($exists($states.context.Execution.RedriveCount) ? $states.context.Execution.RedriveCount : 0)=0 and $millis()<$writeUntil,'Redriven or expired write Task'); \"${desired_image_parameter}\") %}",
+        "Value": "{% $liveSha %}",
+        "Type": "String",
+        "Overwrite": true
+      },
+      "Next": "Release",
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "Failure"
+        }
+      ],
+      "TimeoutSeconds": 60
+    },
+    "RolledBackEnd": {
+      "Type": "Fail",
+      "Error": "ROLLED_BACK",
+      "Cause": "{% 'The new image was taken back and the service has the previous revision again. Reason: ' & $reason %}"
+    },
+    "RollbackFailedEnd": {
+      "Type": "Fail",
+      "Error": "ROLLBACK_FAILED",
+      "Cause": "The previous revision did not pass its check, or could not be set. origin-guard decides about the On-Demand host from its next runs."
+    }
+  }
+}

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reproducible ASL sources. Offline only: writes the five local JSON templates.
+"""Reproducible ASL sources. Offline only: writes the six local JSON templates.
 No AWS SDK, credentials, subprocess or network. JSONata uses the official evaluator in tests.
 """
 import copy
@@ -245,7 +245,7 @@ JST_TIME=lambda x:"$fromMillis("+x+",'[H01]:[m01]','+0900')"
 RESUME_EXPECTED=("($until:="+COOLDOWN_UNTIL+"; "+FAILBACK_OPEN.replace('<=$millis()','<=$until')+" and "+JST_TIME('$until')+"<'20:30')")
 
 class Build:
- def __init__(self,name):
+ def __init__(self,name,legacy=True):
   self.name=name; self.s={}
   self.add('ReadMode',{'Type':'Task','Resource':'arn:aws:states:::dynamodb:getItem','Arguments':{'TableName':TABLE,'Key':{'pk':S('mode')},'ConsistentRead':True},'Assign':{'request':E('$states.input'),'mode':E('$exists($states.result.Item) ? $states.result.Item : {}')},'Next':'ReadMaintenance'})
   self.add('ReadMaintenance',{'Type':'Task','Resource':'arn:aws:states:::dynamodb:getItem','Arguments':{'TableName':TABLE,'Key':{'pk':S('maintenance')},'ConsistentRead':True},'Assign':{'maintenance':E('$exists($states.result.Item.pk.S)')},'Next':'ArmGate'})
@@ -253,11 +253,11 @@ class Build:
   self.add('Init',{'Type':'Pass','Assign':{'token':E('$uuid()'),'runKey':E("$request.trigger='event' and $type($request.event.id)='string' ? $request.event.id : $request.scheduledTime"),'startedAt':E('$millis()'),'writeUntil':E('$toMillis($states.context.Execution.StartTime) + ${write_window_ms}'),'redrive':E('$exists($states.context.Execution.RedriveCount) ? $states.context.Execution.RedriveCount : 0'),'polls':0,'attempts':0,'rdsWaitUntil':0,'odBootAt':0,'outcome':'ok','failure':'Runtime.Failed','target':'','holder':'','liveSha':'','tdArn':'','commandId':'','event':E('$exists($request.event) ? $request.event : {}'),'nowJst':E("$fromMillis($millis(), '[Y0001]-[M01]-[D01]T[H01]:[m01]:[s01]', '+0900')"),'dayKey':E("'day#' & $fromMillis($millis(), '[Y0001]-[M01]-[D01]', '+0900')")},'Next':'ValidateInput'})
   valid = r"$request.trigger in ['scheduler','event','manual'] and $type($request.scheduledTime) = 'string' and $length($request.scheduledTime) > 0 and $length($request.scheduledTime) < 512 and $redrive = 0 and $millis() < $writeUntil and ($request.trigger = 'manual' or ($contains($request.scheduledTime, /^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,9})?Z$/) and $toMillis($states.context.Execution.StartTime) - $toMillis($request.scheduledTime) >= -60000 and $toMillis($states.context.Execution.StartTime) - $toMillis($request.scheduledTime) <= 1200000))"
   valid += " and ($request.trigger!='event' or ($type($request.event.id)='string' and $length($request.event.id)>0 and $length($request.event.id)<=128))"
-  self.choice('ValidateInput',[(valid,'ReadLegacyRdsStart')],'BadInput')
-  self.legacy()
+  self.choice('ValidateInput',[(valid,'ReadLegacyRdsStart' if legacy else 'Begin')],'BadInput')
+  if legacy:self.legacy()
   self.fail('NotArmed','NotArmed','Arming, approval, expiry, trigger or maintenance check failed; no write occurred.')
   self.fail('BadInput','BadInput','Invalid, redriven or stale input; no write occurred.')
-  self.fail('InterlockFailed','Legacy.Interlock','Legacy schedule contract differs; no runtime write permitted.')
+  if legacy:self.fail('InterlockFailed','Legacy.Interlock','Legacy schedule contract differs; no runtime write permitted.')
   self.fail('Failed','Runtime.Failed','A task, invariant, lease, readiness or timeout failed. Inspect execution history; independent backstops remain required.')
   self.add('Done',{'Type':'Succeed'})
   self.add('Failure',{'Type':'Pass','Assign':{'outcome':'failed'},'Next':'Release'})
@@ -364,7 +364,7 @@ class Build:
   self.s[n]['Arguments']['Input']=E('$string({'+','.join(pairs)+'})')
  def finish(self):
   # Compile public write-state edges through their dedicated fence, then verify the resulting graph in tests.
-  harden(self)
+  if self.name!='api-release':harden(self)
   for n,state in self.s.items():
    for edge in ['Next','Default']:
     if state.get(edge) in self.s and ('Fence'+state[edge]) in self.s and n != 'Fence'+state[edge]:state[edge]='Fence'+state[edge]
@@ -379,8 +379,9 @@ class Build:
   for state in self.s.values():
    resource=state.get('Resource','');op=resource.split(':')[-1]
    if resource.startswith('arn:aws:states:::aws-sdk:') and not op.startswith(('get','describe','list','batchGet')) and op!='transactWriteItems':
-    key=next(iter(state['Arguments']));original=state['Arguments'][key]
-    state['Arguments'][key]=E("($assert(($exists($states.context.Execution.RedriveCount) ? $states.context.Execution.RedriveCount : 0)=0 and $millis()<$writeUntil,'Redriven or expired write Task'); "+literal(original)+')')
+    guard=lambda original:E("($assert(($exists($states.context.Execution.RedriveCount) ? $states.context.Execution.RedriveCount : 0)=0 and $millis()<$writeUntil,'Redriven or expired write Task'); "+literal(original)+')')
+    if isinstance(state['Arguments'],str):state['Arguments']=guard(state['Arguments']);continue
+    key=next(iter(state['Arguments']));state['Arguments'][key]=guard(state['Arguments'][key])
   # AWS SDK integrations use PascalCase AttributeValue Bool; optimized DDB reads retain BOOL.
   def sdk_values(x):
    if isinstance(x,list):return [sdk_values(v) for v in x]
@@ -388,7 +389,9 @@ class Build:
    return x
   for state in self.s.values():
    if state.get('Resource','').startswith('arn:aws:states:::aws-sdk:dynamodb:'):state['Arguments']=sdk_values(state['Arguments'])
-  return {'Comment':'P3-a real disabled-runtime definition; control table is empty until a separate approved arming session. Failures never broaden targets or authorization.','QueryLanguage':'JSONata','TimeoutSeconds':'__timeout_seconds__','StartAt':'ReadMode','States':self.s}
+  comment='P3-a real disabled-runtime definition; control table is empty until a separate approved arming session. Failures never broaden targets or authorization.'
+  if self.name=='api-release':comment='Release one API image to the serving Spot host, check it and put the previous one back when it is not healthy. Started by the approved CI job only.'
+  return {'Comment':comment,'QueryLanguage':'JSONata','TimeoutSeconds':'__timeout_seconds__','StartAt':'ReadMode','States':self.s}
 
 def harden(b):
  s=b.s
@@ -888,6 +891,13 @@ def harden(b):
   # a notice during day-open's launch is still recorded for PromotionPolicy.
   signal=next(c for c in s['SignalChoice']['Choices'] if c['Next']=='SetSignal')
   s['SignalChoice']['Choices'].insert(s['SignalChoice']['Choices'].index(signal),{'Condition':E("$mode.state.S='day-close' and ("+signal['Condition'][3:-3]+")"),'Next':'Done'})
+  # A release (api-release) stops the API task, whose STOPPED event starts this run, and holds the lease for longer than
+  # BootstrapBusy waits. Only a refresh ends quietly: the release checks the same host itself, and the next tick refreshes it
+  # again. A Spot notice, a launch or a promotion that could not get the lease still fails and is reported.
+  s['BootstrapBusy']['Choices'].append({'Condition':E("$dispatch='refresh'"),'Next':'ReadBusyLease'})
+  b.read('ReadBusyLease','dynamodb','getItem',{'TableName':TABLE,'Key':{'pk':S('lock#runtime')},'ConsistentRead':True},'BusyLeaseChoice',{'busyLease':E('$exists($states.result.Item) ? $states.result.Item : {}')})
+  b.choice('BusyLeaseChoice',[("$contains($busyLease.owner.S, ':execution:${name_prefix}-api-release:')",'ReleaseInProgress')],'Failed')
+  b.add('ReleaseInProgress',{'Type':'Succeed','Comment':'A release holds the lease and checks this host itself. No lease, no write.','Output':{'outcome':'api-release-in-progress'}})
  # Last, so that no rewrite above changes where these new states fail to.
  lease_handoff(b)
 
@@ -1256,7 +1266,127 @@ def day_close():
  b.modewrite('OffMode','off','Release',['day-close'])
  return b.finish()
 
+# --- api-release: one API image, from the approved CI job to the serving Spot host -------------------------------------------
+# Weekdays, long after day-open and ready-check, and early enough to end before day-close (22:00).
+RELEASE_FROM,RELEASE_UNTIL='08:05','21:30'
+RELEASE_POLL_SECONDS=10
+# From UpdateService. The slowest start measured is about 136 s (a new image pulled, t3a.medium).
+RELEASE_HEALTH_MS=240000
+RELEASE_SMOKE_SECONDS,RELEASE_SMOKE_POLLS=5,10
+RELEASE_FAILED_TASKS=2
+# A migration is applied only while the database can be restored to a moment this recent.
+RELEASE_BACKUP_AGE_MS=900000
+# What describeTaskDefinition adds to a registered task definition. Everything else is a setting: it is carried over as it is,
+# so a new one in the template can never be lost here (an invalid one is refused by RegisterTaskDefinition, before any change).
+TASK_DEFINITION_READ_ONLY=['TaskDefinitionArn','Family','Revision','Status','RequiresAttributes','Compatibilities','RegisteredAt','DeregisteredAt','RegisteredBy','DeleteRequestedAt']
+TEMPLATE_SETTINGS="$sift($t, function($v,$k){$not($k in "+json.dumps(TASK_DEFINITION_READ_ONLY,separators=(',',':'))+")})"
+# The settings of a task definition in one comparable string: everything but the image of the API, which is what a release
+# sets by itself. The order of the variables does not matter.
+SETTINGS_OF=lambda x:("($t:="+x+"; $string($merge(["+TEMPLATE_SETTINGS+", {'ContainerDefinitions':[$t.ContainerDefinitions.$merge([$, {'Image':Name='api' ? '' : Image,'Environment':[Environment^(Name)],'Secrets':[Secrets^(Name)]}])]}])))")
+
+def api_release():
+ b=Build('api-release',legacy=False);s=b.s
+ spot=['spot-active']
+ # The result is one name for the CI job: the output of a run that SUCCEEDED, the error of one that FAILED (and is mailed).
+ # Nothing was changed by a run that ends NOT_NOW, BASE_CHANGED, SETTINGS_PENDING, NO_BACKUP or NO_IMAGE.
+ def result(n,name,reason,nxt='Release'):b.add(n,{'Type':'Pass','Assign':{'outcome':'ok','result':name,'reason':reason},'Next':nxt})
+ s['NotArmed']={'Type':'Succeed','Comment':'Not armed, or under maintenance; no write occurred.','Output':{'result':'NOT_NOW','reason':'not-armed'}}
+ s['Init']['Assign'].update({'result':'','reason':'','previousSha':'','previousTd':'','deadline':0,'restorableAt':''})
+ s['ValidateInput']['Choices'][0]['Condition']=E(s['ValidateInput']['Choices'][0]['Condition'][3:-3]+" and $request.trigger='manual' and $count($keys($request))=5"
+  " and $type($request.imageSha)='string' and $contains($request.imageSha, /^[0-9a-f]{40}$/) and $type($request.expectedCurrentSha)='string' and $contains($request.expectedCurrentSha, /^[0-9a-f]{40}$/) and $type($request.migration)='boolean'")
+ jst="$fromMillis($millis(),'[H01]:[m01]','+0900')"
+ b.choice('Begin',[(f"$mode.scope.S='production' and $mode.state.S='spot-active' and $number($fromMillis($millis(),'[F1]','+0900'))<=5 and {jst}>='{RELEASE_FROM}' and {jst}<'{RELEASE_UNTIL}'",'BootstrapGate')],'NotServing')
+ result('NotServing','NOT_NOW','not-serving','Done')
+ b.bootstrap('ReleaseSnapshot',spot)
+ # A refused transaction is a busy lease (or a mode that just moved): waited for, then NOT_NOW. Any other error is a failure.
+ s['Bootstrap']['Catch']=[{'ErrorEquals':['DynamoDb.TransactionCanceledException'],'Next':'BootstrapBusy'},{'ErrorEquals':['States.ALL'],'Next':'Failed'}]
+ s['BootstrapBusy']['Default']='LeaseBusy'
+ result('LeaseBusy','NOT_NOW','lease-busy','Done')
+ # Everything is read under the lease, so no other workflow can move it.
+ b.snapshot('ReleaseSnapshot','ServingGate')
+ s['ReadTaskDefinition']['Assign']['live']=E('$states.result.TaskDefinition')
+ healthy="$group.Instances[LifecycleState='InService' and HealthStatus='Healthy'].InstanceId"
+ b.choice('ServingGate',[("$count($group.Instances)=1 and $holder in "+healthy+" and $instances[InstanceId=$holder][0].State.Name='running' and $instances[InstanceId=$holder][0].IamInstanceProfile.Arn='${spot_instance_profile_arn}'"
+  " and $not($exists($holderRecord.interruptionAt)) and $not($exists($holderRecord.terminatingAt)) and $instances[InstanceId='${od_instance_id}'][0].State.Name='stopped' and $db.DbInstanceStatus='available'"
+  " and $service.DesiredCount=1 and $service.RunningCount=1 and $service.PendingCount=0 and $count($service.Deployments)=1",'ReadTemplate')],'NotServingNow')
+ result('NotServingNow','NOT_NOW','not-serving')
+ # The release is the Terraform template with the image alone set. The template's own image does not exist.
+ b.read('ReadTemplate','ecs','describeTaskDefinition',{'TaskDefinition':'${template_family}'},'TemplateGate',{'template':E('$states.result.TaskDefinition')})
+ b.choice('TemplateGate',[("$template.Family='${template_family}' and $template.Status='ACTIVE' and $template.ContainerDefinitions[Name='api'][0].Image='${expected_image_repository}:${template_image_tag}'",'BuildRelease')],'Failure')
+ b.add('BuildRelease',{'Type':'Pass','Assign':{'target':E('$holder'),'previousSha':E('$liveSha'),'previousTd':E('$tdArn'),'sameSettings':E(SETTINGS_OF('$template')+'='+SETTINGS_OF('$live')),
+  'release':E("($t:=$template; $image:='${expected_image_repository}:' & $request.imageSha; $merge(["+TEMPLATE_SETTINGS+", {'Family':'${service_family}','ContainerDefinitions':[$t.ContainerDefinitions.($.Name='api' ? $merge([$, {'Image':$image}]) : $)]}]))")},'Next':'ReleaseChoice'})
+ # One release changes the image or the settings, never both: settings that Terraform changed and nobody released yet would
+ # otherwise go live with the next image. They are released first, with the image in service.
+ b.choice('ReleaseChoice',[('$sameSettings and $request.imageSha=$liveSha','AlreadyLive'),('$liveSha!=$request.expectedCurrentSha','BaseChanged'),
+  ('$sameSettings or $request.imageSha=$liveSha','ReadImages')],'SettingsPending')
+ result('BaseChanged','BASE_CHANGED','base-changed')
+ result('SettingsPending','SETTINGS_PENDING','settings-not-released')
+ # Both images: the one to run, and the one to go back to (the repository keeps a limited number).
+ b.read('ReadImages','ecr','describeImages',{'RepositoryName':'${image_repository_name}','ImageIds':E("[$distinct([$request.imageSha, $liveSha]).{'ImageTag':$}]")},'BackupGate')
+ s['ReadImages']['Retry'].insert(0,{'ErrorEquals':['Ecr.ImageNotFoundException'],'IntervalSeconds':1,'MaxAttempts':0})
+ s['ReadImages']['Catch']=[{'ErrorEquals':['Ecr.ImageNotFoundException'],'Next':'NoImage'},{'ErrorEquals':['States.ALL'],'Next':'Failure'}]
+ result('NoImage','NO_IMAGE','image-missing')
+ b.choice('BackupGate',[('$request.migration=false','Register'),(f"$db.BackupRetentionPeriod>=1 and $millis()-$toMillis($db.LatestRestorableTime)<={RELEASE_BACKUP_AGE_MS}",'RecordBackup')],'NoBackup')
+ b.add('RecordBackup',{'Type':'Pass','Assign':{'restorableAt':E('$db.LatestRestorableTime')},'Next':'Register'})
+ result('NoBackup','NO_BACKUP','no-recent-restore-point')
+ # A revision that is registered and never used changes nothing.
+ b.write('Register','ecs','registerTaskDefinition',E('$release'),'Deploy',spot,assign={'tdArn':E('$states.result.TaskDefinition.TaskDefinitionArn'),'liveSha':E('$request.imageSha')})
+ update=lambda td:{'Cluster':'${ecs_cluster_arn}','Service':'${ecs_service_name}','TaskDefinition':E(td)}
+ deadline={'deadline':E(f'$millis()+{RELEASE_HEALTH_MS}')}
+ b.write('Deploy','ecs','updateService',update('$tdArn'),'ReleaseWait',spot,assign=deadline,catch='Rollback')
+ # The service at one task definition, until the host passes the end-to-end smoke. The previous task always stops first, so
+ # the site answers with errors from here to that smoke. A Spot host that is going away ends the watch at once: the lease is
+ # what the waiting od-standby needs for the failover.
+ def watch(prefix,passed,failed,lost):
+  b.wait(prefix+'Wait',RELEASE_POLL_SECONDS,prefix+'ReadGroup')
+  b.read(prefix+'ReadGroup','autoscaling','describeAutoScalingGroups',{'AutoScalingGroupNames':['${asg_name}']},prefix+'ReadService',{'group':E('$states.result.AutoScalingGroups[0]')})
+  b.read(prefix+'ReadService','ecs','describeServices',{'Cluster':'${ecs_cluster_arn}','Services':['${ecs_service_name}']},prefix+'State',{'service':E('$states.result.Services[0]')})
+  primary="$service.Deployments[Status='PRIMARY'][0]"
+  b.choice(prefix+'State',[("$service.DesiredCount=0 or $not($target in "+healthy+")",lost),
+   (f"$millis()>=$deadline or ({primary}.TaskDefinition=$tdArn and {primary}.FailedTasks>={RELEASE_FAILED_TASKS})",failed),
+   (primary+'.RunningCount=1',prefix+'Smoke')],prefix+'Wait')
+  b.local_smoke(prefix+'Smoke','$target','${spot_smoke_document_name}',passed,'endToEnd',spot)
+  s[prefix+'SmokeWait']['Seconds']=RELEASE_SMOKE_SECONDS
+  s[prefix+'SmokeChoice']['Choices'][1]['Condition']=E(f"$commandStatus in ['Pending','InProgress','Delayed'] and $polls<{RELEASE_SMOKE_POLLS}")
+  s[prefix+'SmokeChoice']['Default']=prefix+'Wait'
+  for n in ['ReadGroup','ReadService','Smoke','SmokeRead']:s[prefix+n]['Catch']=[{'ErrorEquals':['States.ALL'],'Next':failed}]
+  s['Fence'+prefix+'Smoke']['Catch']=[{'ErrorEquals':['States.ALL'],'Next':failed}]
+ watch('Release','Released','Rollback','LeaveForFailover')
+ result('Released','RELEASED','','AttestRelease')
+ b.attest('AttestRelease','ReadDesired',spot,spot=True)
+ # The previous revision again, never the previous settings with another image. The database is not rolled back.
+ b.write('Rollback','ecs','updateService',update('$previousTd'),'RollbackWait',spot,assign={**deadline,'tdArn':E('$previousTd'),'liveSha':E('$previousSha')},catch='RollbackFailed')
+ watch('Rollback','RolledBack','RollbackFailed','RolledBackSpotLost')
+ result('RolledBack','ROLLED_BACK','not-healthy','AttestRollback')
+ b.attest('AttestRollback','Release',spot,spot=True)
+ s['AttestRollback']['Catch']=[{'ErrorEquals':['States.ALL'],'Next':'Release'}]
+ b.write('LeaveForFailover','ecs','updateService',update('$previousTd'),'RolledBackSpotLost',spot,catch='RollbackFailed')
+ result('RolledBackSpotLost','ROLLED_BACK','spot-lost')
+ result('RollbackFailed','ROLLBACK_FAILED','previous-not-healthy')
+ # Going back is the one write that is tried again: it sets the same revision, so a repeat changes nothing more.
+ for n in ['Rollback','LeaveForFailover']:
+  s[n]['Retry']=copy.deepcopy(READ_RETRY);s['Fence'+n]['Catch']=[{'ErrorEquals':['States.ALL'],'Next':'RollbackFailed'}]
+ # The same image and settings already serve: a run that ended between the update and its record, or a repeat. Checked, then recorded.
+ result('AlreadyLive','ALREADY_LIVE','','LiveSmoke')
+ b.local_smoke('LiveSmoke','$target','${spot_smoke_document_name}','AttestRelease','endToEnd',spot)
+ b.read('ReadDesired','ssm','getParameter',{'Name':'${desired_image_parameter}'},'DesiredChoice',{'desired':E('$states.result.Parameter.Value')})
+ b.choice('DesiredChoice',[('$desired=$liveSha','Release')],'SetDesired')
+ b.write('SetDesired','ssm','putParameter',{'Name':'${desired_image_parameter}','Value':E('$liveSha'),'Type':'String','Overwrite':True},'Release',spot)
+ for state in s.values():
+  if state['Type']=='Task' and state['Resource'].split(':')[-1].startswith(('describe','get')):
+   for catch in state['Catch']:
+    if catch['Next']=='Failed':catch['Next']='Failure'
+ for n in ['ReadMode','ReadMaintenance']:s[n]['Catch']=[{'ErrorEquals':['States.ALL'],'Next':'Failed'}]
+ s['SnapshotGate']['Default']='Failure'
+ s['Failure']['Assign']={'outcome':'failed','result':'','reason':'failed'}
+ b.s['EndChoice']['Choices']=[{'Condition':E(c),'Next':n} for c,n in [("$result='ROLLED_BACK'",'RolledBackEnd'),("$result='ROLLBACK_FAILED'",'RollbackFailedEnd'),("$outcome='ok' and $result!=''",'Done')]]
+ s['Done']['Output']={k:E('$'+k) for k in ['result','reason','previousSha','restorableAt']}
+ s['Done']['Output']['imageSha']=E('$request.imageSha')
+ b.add('RolledBackEnd',{'Type':'Fail','Error':'ROLLED_BACK','Cause':E("'The new image was taken back and the service has the previous revision again. Reason: ' & $reason")})
+ b.add('RollbackFailedEnd',{'Type':'Fail','Error':'ROLLBACK_FAILED','Cause':'The previous revision did not pass its check, or could not be set. origin-guard decides about the On-Demand host from its next runs.'})
+ return b.finish()
+
 if __name__=='__main__':
- for name,fn in [('day-open',day_open),('ready-check',ready_check),('day-close',day_close),('origin-guard',origin_guard),('od-standby',od_standby)]:
+ for name,fn in [('day-open',day_open),('ready-check',ready_check),('day-close',day_close),('origin-guard',origin_guard),('od-standby',od_standby),('api-release',api_release)]:
   d=fn();text=json.dumps(d,indent=2,ensure_ascii=False).replace('"__timeout_seconds__"','${timeout_seconds}')+'\n';(D/(name+'.asl.json')).write_text(text)
   print(name,len(d['States']),'states')

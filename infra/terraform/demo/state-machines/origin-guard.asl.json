@@ -1152,6 +1152,10 @@
         {
           "Condition": "{% $millis() < $startedAt + 120000 %}",
           "Next": "WaitLease"
+        },
+        {
+          "Condition": "{% $dispatch='refresh' %}",
+          "Next": "ReadBusyLease"
         }
       ],
       "Default": "Failed"
@@ -6141,6 +6145,59 @@
         "dispatch": "associate"
       },
       "Next": "PromotionPolicy"
+    },
+    "ReadBusyLease": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:getItem",
+      "Arguments": {
+        "TableName": "${table_name}",
+        "Key": {
+          "pk": {
+            "S": "lock#runtime"
+          }
+        },
+        "ConsistentRead": true
+      },
+      "Next": "BusyLeaseChoice",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "States.TaskFailed"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 2,
+          "BackoffRate": 2
+        }
+      ],
+      "Assign": {
+        "busyLease": "{% $exists($states.result.Item) ? $states.result.Item : {} %}"
+      },
+      "TimeoutSeconds": 60,
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "Failed"
+        }
+      ]
+    },
+    "BusyLeaseChoice": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Condition": "{% $contains($busyLease.owner.S, ':execution:${name_prefix}-api-release:') %}",
+          "Next": "ReleaseInProgress"
+        }
+      ],
+      "Default": "Failed"
+    },
+    "ReleaseInProgress": {
+      "Type": "Succeed",
+      "Comment": "A release holds the lease and checks this host itself. No lease, no write.",
+      "Output": {
+        "outcome": "api-release-in-progress"
+      }
     }
   }
 }

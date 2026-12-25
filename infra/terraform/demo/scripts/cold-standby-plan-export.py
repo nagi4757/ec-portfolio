@@ -28,6 +28,12 @@ GRANT_LOCALS = ("alerts.tf",)
 # P3-c: the legacy schedules and the night Spot backstop, rendered the same way.
 CUTOVER_RESOURCES = {"scheduler.tf": ("aws_scheduler_schedule.runtime",), "compute_spot.tf": ("aws_autoscaling_schedule.ecs_spot_backstop",)}
 CUTOVER_LOCALS = ("scheduler.tf",)
+# The API release workflow, its role and the two GitHub policies of its CI jobs.
+RELEASE_FILE = "api_release.tf"
+RELEASE_RESOURCES = {RELEASE_FILE: ("aws_iam_role.runtime_api_release", "aws_iam_role_policy.runtime_api_release", "aws_sfn_state_machine.api_release",
+                                    "aws_iam_role.github_api_publish", "aws_iam_role_policy.github_api_publish", "aws_iam_role_policy.github_backend_release")}
+BASE_LOCALS = {"locals.tf": {"name_prefix", "aws_region", "ecs_spot_name"},
+               "ecs_application.tf": {"ecs_api_family", "ecs_api_template_family", "ecs_api_template_image_tag"}}
 REF = re.compile(r'(?:data\.[A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_][A-Za-z0-9_]*|aws_[A-Za-z0-9_]+\.[A-Za-z_][A-Za-z0-9_]*|local\.[A-Za-z_][A-Za-z0-9_]*|each\.(?:value|key)|path\.module)(?:\[(?:"[^"\n]+"|[0-9]+)\]|\.[A-Za-z_][A-Za-z0-9_]*)*')
 
 
@@ -228,11 +234,15 @@ def fixture_context(account="000000000000"):
         "aws_ecs_service": {"api": {"id": arn("ecs", "service/ec-portfolio-demo/ec-portfolio-demo-api"), "name": "ec-portfolio-demo-api"}},
         "aws_autoscaling_group": {"ecs_spot": {"name": "ec-portfolio-demo-ecs-spot", "arn": arn("autoscaling", "autoScalingGroup:00000000-0000-0000-0000-000000000000:autoScalingGroupName/ec-portfolio-demo-ecs-spot")}},
         "aws_iam_instance_profile": {"ecs_spot": {"arn": "arn:aws:iam::" + account + ":instance-profile/ec-portfolio-demo-ecs-spot"}, "ec2": {"arn": "arn:aws:iam::" + account + ":instance-profile/ec-portfolio-demo-ec2"}},
-        "aws_ecr_repository": {"demo_api": {"repository_url": account + ".dkr.ecr.ap-northeast-1.amazonaws.com/ec-portfolio-demo-api"}},
+        "aws_ecr_repository": {"demo_api": {"repository_url": account + ".dkr.ecr.ap-northeast-1.amazonaws.com/ec-portfolio-demo-api",
+                                            "name": "ec-portfolio-demo-api", "arn": arn("ecr", "repository/ec-portfolio-demo-api")}},
+        "aws_iam_openid_connect_provider": {"github_actions": {"arn": "arn:aws:iam::" + account + ":oidc-provider/token.actions.githubusercontent.com"}},
         "aws_cloudfront_distribution": {"api": {"domain_name": "dexample.cloudfront.net"}},
         "aws_ssm_parameter": {"deploy_desired_image_sha": {"name": "/ec-portfolio/demo/deploy/desired-image-sha", "arn": arn("ssm", "parameter/ec-portfolio/demo/deploy/desired-image-sha")}},
         "aws_scheduler_schedule_group": {"runtime": {"name": "ec-portfolio-demo-runtime"}},
-        "aws_iam_role": {"scheduler": {"arn": "arn:aws:iam::" + account + ":role/ec-portfolio-demo-scheduler"}},
+        "aws_iam_role": {"scheduler": {"arn": "arn:aws:iam::" + account + ":role/ec-portfolio-demo-scheduler"},
+                         "ecs_task_execution": {"arn": "arn:aws:iam::" + account + ":role/ec-portfolio-demo-ecs-task-execution"},
+                         "github_backend_deploy": {"id": "ec-portfolio-demo-github-backend-deploy"}},
         "aws_sns_topic": {"alerts": {"arn": arn("sns", "ec-portfolio-demo-alerts")}},
     }
 
@@ -240,13 +250,14 @@ def fixture_context(account="000000000000"):
 def complete_context(context):
     context = json.loads(json.dumps(context))
     account = context["data"]["aws_caller_identity"]["current"]["account_id"]
-    for key, suffix in (("runtime_orchestrator", "orchestrator"), ("runtime_eip_writer", "eip-writer"), ("runtime_events", "events")):
+    for key, suffix in (("runtime_orchestrator", "orchestrator"), ("runtime_eip_writer", "eip-writer"), ("runtime_events", "events"), ("runtime_api_release", "api-release")):
         context.setdefault("aws_iam_role", {})[key] = {"id": "ec-portfolio-demo-runtime-" + suffix, "arn": "arn:aws:iam::" + account + ":role/ec-portfolio-demo-runtime-" + suffix}
     keys = ("day_open", "ready_check", "day_close", "origin_guard", "od_standby")
     context["aws_sfn_state_machine"] = {"runtime": {key: {"arn": "arn:aws:states:ap-northeast-1:" + account + ":stateMachine:ec-portfolio-demo-" + key.replace("_", "-")} for key in keys}}
     context["aws_cloudwatch_event_rule"] = {key: {"name": "ec-portfolio-demo-" + key.replace("_", "-"), "arn": "arn:aws:events:ap-northeast-1:" + account + ":rule/ec-portfolio-demo-" + key.replace("_", "-")}
                                             for key in ("origin_guard_signals", "spot_capacity_unavailable", "runtime_orchestration_failed")}
     context["aws_iam_role"].setdefault("scheduler", {}).setdefault("id", "ec-portfolio-demo-scheduler")
+    context["aws_iam_role"]["github_api_publish"] = {"id": "ec-portfolio-demo-github-api-publish"}
     return context
 
 
@@ -270,15 +281,26 @@ def export_cutover(context, terraform=TF_DEFAULT, backstop=True):
     return render(context, runtime_locals + cutover_locals, resources, terraform)
 
 
+def export_release(context, terraform=TF_DEFAULT):
+    """The API release: every resource of api_release.tf, with the runtime locals they read."""
+    _, blocks = body((DEMO / RELEASE_FILE).read_text())
+    if sorted(".".join(labels) for kind, labels, _ in blocks if kind == "resource") != sorted(RELEASE_RESOURCES[RELEASE_FILE]) or \
+            any(kind not in ("locals", "resource") for kind, _, _ in blocks):
+        raise ValueError("unexpected block in " + RELEASE_FILE)
+    runtime_locals, _ = source()
+    release_locals, resources = grant_source(RELEASE_RESOURCES, (RELEASE_FILE,))
+    return render(context, runtime_locals + release_locals, resources, terraform)
+
+
 def render(context, locals_list, resources, terraform=TF_DEFAULT):
     # These are the actual existing HCL declarations used by new expressions.
     base = {}
-    for filename, wanted in (("locals.tf", {"name_prefix", "aws_region", "ecs_spot_name"}), ("ecs_application.tf", {"ecs_api_image_sha"})):
+    for filename, wanted in BASE_LOCALS.items():
         _, blocks = body((DEMO / filename).read_text())
         for kind, labels, contents in blocks:
             if kind == "locals":
                 base.update({k: v for k, v in contents[0].items() if k in wanted})
-    if set(base) != {"name_prefix", "aws_region", "ecs_spot_name", "ecs_api_image_sha"}:
+    if set(base) != set().union(*BASE_LOCALS.values()):
         raise ValueError("missing actual base locals")
     context = complete_context(context)
     fragments = ["locals {\n context = jsondecode(" + json.dumps(json.dumps(context)) + ")\n" + "\n".join(k + " = " + v for k, v in base.items()) + "\n}"]

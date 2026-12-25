@@ -723,7 +723,7 @@ The DAEMON service is what the bootstrap's post phase relies on: every host that
 | Container | Image | User | Listens on | Notes |
 | --- | --- | --- | --- | --- |
 | `valkey` | `valkey/valkey@sha256:16625369f78a3844287f298799bebb7f4e59d0f7f40e789779d60e890f3d4399` (the `8.1.9-alpine` linux/amd64 manifest) | `999:1000` | `127.0.0.1:6379` only | `--bind 127.0.0.1 --protected-mode yes --save '' --appendonly no`; health check `valkey-cli -h 127.0.0.1 -p 6379 ping` |
-| `api` | `<ecr repository>:05d5f4de42e5ea273fc986874e5c486d42c48ddb` | `10001:10001` | `127.0.0.1:8080` only | starts after `valkey` is `HEALTHY`; `SERVER_ADDRESS=127.0.0.1`, `JAVA_TOOL_OPTIONS=-Djava.net.preferIPv4Stack=true`, `REDIS_HOST=127.0.0.1` |
+| `api` | the image in service, set by the [`api-release` workflow](#backend-release-the-api-release-workflow-code-only); Terraform keeps the rest of the container | `10001:10001` | `127.0.0.1:8080` only | starts after `valkey` is `HEALTHY`; `SERVER_ADDRESS=127.0.0.1`, `JAVA_TOOL_OPTIONS=-Djava.net.preferIPv4Stack=true`, `REDIS_HOST=127.0.0.1` |
 
 - Both containers are essential, unprivileged, run with `no-new-privileges`, and log to the log group with the `awslogs` driver through the execution role (`ECS_ENABLE_AWSLOGS_EXECUTIONROLE_OVERRIDE=true`, Phase 6C-4b).
 - The Valkey user comes from the image itself: its `/etc/passwd` reads `valkey:x:999:1000` (linux/amd64 manifest `sha256:16625369f78a3844287f298799bebb7f4e59d0f7f40e789779d60e890f3d4399`). The task definition pins that digest rather than the tag, because a tag is only resolved when the first task starts, which with the group at desired 0 is long after the apply. Neither user is 0, so the IMDS guard rejects both.
@@ -3065,6 +3065,100 @@ healthy.
 - The procedure takes at least 80 minutes. When the Spot leaves in that time, the running On-Demand host is adopted only after them.
 - `stuckFailoverTests` in `runtime-asl.test.mjs` replays the procedure, each unmet condition and the ends without an operator.
 
+## Backend release: the `api-release` workflow (code only)
+
+**Not applied.** `api_release.tf` takes the API image out of Terraform. After its apply, one approval in GitHub releases an image: no pull request that pins it, no plan and no apply. Terraform keeps everything else about the task. Until the apply, the workflow does not exist, and since this change the source has no image pin either: the apply follows the merge directly, and no API release is made in between.
+
+| Before | After |
+| --- | --- |
+| a pull request pins the image, then a saved plan, gate, apply, convergence plan, `od-standby` run and refresh-only apply | one execution of `api-release`, started by the approved GitHub job |
+| `aws_ecs_task_definition.api` is the revision that runs | the workflow registers the revision that runs; `aws_ecs_task_definition.api_template` is the template it copies |
+| the service follows the pin | the service ignores `task_definition` in Terraform |
+
+### The template and the images
+
+- **Template.** `aws_ecs_task_definition.api_template`, family `ec-portfolio-demo-api-template`: every setting of the API task, with `set-by-api-release` as the tag of the API image. The tag does not exist in the repository, so a task started from the template by mistake fails at the pull and runs nothing. A family of its own keeps a changed template from becoming the latest revision of `ec-portfolio-demo-api`.
+- **The revision that runs.** Family `ec-portfolio-demo-api`, as today. A `removed` block with `destroy = false` takes the current revision out of the state without deregistering it.
+- **A setting changed in Terraform** changes the template alone. It reaches the service with a release of the image that already runs (`Run workflow`, `settings`), and only with that one: see `SETTINGS_PENDING` below.
+- **Measurement.** `aws_ecs_task_definition.measurement[0]` has a pin of its own, `measurement_api_image_sha`. It changes in the pull request that enables a measurement, to the image in service, and `measurement-plan-gate.sh` compares it with `desired-image-sha`. A release therefore never touches the measurement stack.
+
+### One release
+
+Input: `trigger`, `scheduledTime`, `imageSha`, `expectedCurrentSha` and `migration`, and nothing else.
+
+1. Refuse without a change (`NOT_NOW`) unless production is armed, it is a weekday between 08:05 and 21:30 JST, the mode is `spot-active` and the lease is free (it waits up to 120 seconds for the lease). An approval outside those hours is refused, not queued.
+2. Take the lease, read again, and compare the image in service with `expectedCurrentSha` (`BASE_CHANGED`). With another image than the one in service, the settings of the template must be those of the service (`SETTINGS_PENDING`). Both images must be in ECR (`NO_IMAGE`). With `migration`, the last restorable time of the database must be at most 15 minutes old (`NO_BACKUP`).
+3. Register a revision from the template with the new image and move the service to it. The DAEMON service stops the old task first, so the API is away for one to two minutes.
+4. Pass only when the new revision runs and answers end to end through the origin, within 240 seconds. Then record `desired-image-sha`.
+5. Otherwise set the previous revision back, wait until it is healthy and end `FAILED` with `ROLLED_BACK`. When that fails too, `ROLLBACK_FAILED`: the failure mail goes out and an operator takes over.
+
+**One release changes the image or the settings, never both.** Without this, a setting that was applied and not released yet, or one that a release took back, would go live with the next image, unseen by the person who approves that image. The comparison is the whole template against the revision in service, except the tag of the API image and the order of the variables.
+
+| Situation | Image release or rollback to an earlier image | `settings` |
+| --- | --- | --- |
+| right after the adoption: the template is the revision in service | runs | `ALREADY_LIVE`, nothing restarts |
+| a setting was applied and not released | `SETTINGS_PENDING` | runs; then the image release runs |
+| a `settings` release ended `ROLLED_BACK` | `SETTINGS_PENDING` | tries the same settings again. To go on without them, put the template back by an apply |
+| a release goes back by itself | sets the previous revision, image and settings; nothing is compared | the same |
+
+An image that needs a new setting comes after that setting, so the image in service has to accept it first. ECS has not been seen to describe a registered copy of the template exactly like the template: run `settings` once after the first image release and expect `ALREADY_LIVE`. A `RELEASED` there means that the two differ at every release, and the next image would be refused.
+
+When the Spot leaves during a release, the workflow sets the previous revision back and gives the lease up at once, so the failover starts with the previous image. `origin-guard` does not fail its refresh while a release holds the lease; a Spot notice or a launch still does.
+
+The On-Demand standby takes the released image at its next boot (`desired-image-sha`), so `last-known-good-image-sha` follows later.
+
+**Migrations.** Flyway runs them when the new image starts. They must only add. After a rollback the schema keeps them: the previous image starts on the newer schema with a Flyway warning. A migration that fails half-way stops the new image, not the previous one.
+
+### Roles
+
+| Role | Can |
+| --- | --- |
+| `ec-portfolio-demo-runtime-api-release` | what the steps above need: the lease and mode items, a revision of the API family, the API service, the smoke document on the Spot hosts, `desired-image-sha` |
+| `ec-portfolio-demo-github-api-publish` | push an image from `main` and read `desired-image-sha`; no release |
+| `ec-portfolio-demo-github-backend-deploy` (existing) | in addition, start `api-release` and read its execution |
+
+### Plan gate (`release-workflow`)
+
+```bash
+scripts/cold-standby-plan-gate.sh release-workflow <saved.tfplan> <plan.json> <account sha256> <desired SHA>@<version>
+```
+
+The adoption is **7 to add, 2 to change, 0 to destroy**, and one resource Terraform forgets:
+
+- created: the template, the workflow, its role and policy, the publish role and policy, and the policy that starts the workflow. Every value the plan knows is the source's; only what AWS assigns is unknown;
+- the template is the revision that runs, attribute by attribute, except the family, its name tag and the image tag;
+- changed: `origin_guard` (three states and one branch) and the pattern of the failure rule (one more workflow);
+- forgotten: `aws_ecs_task_definition.api`, the revision the service runs, not destroyed;
+- no-op: the API service and both measurement resources. Nothing restarts.
+
+The shapes come from an offline plan of these resources with AWS provider 6.62.0 and Terraform 1.16.0 (`fixtures/terraform116-provider662-release-workflow.json`), not from a plan of the Demo root. A first real plan with any other shape is a STOP.
+
+After the adoption every other mode reads the state without that revision. The modes with the read-back of `desired-image-sha` as their last argument also take what a release leaves, so no release needs a refresh-only apply:
+
+- the `task_definition` of the API service, from one revision of its family to another;
+- `desired-image-sha`: from one SHA to another with the version up. The refreshed value and version are exactly the ones read back right before the plan (the mode's last argument);
+- `last-known-good-image-sha`: from one SHA to another with the version up. It moves when the On-Demand standby next boots.
+
+Of both parameters nothing but the value and the version may differ, as in the real plan of 2026-12-08, the one saved plan in which both values had moved. The marker `pending-migration-image-sha` is not taken: a drift of it is refused. Before the adoption nothing of this applies. The `api-*` and `api-code-*` modes below refuse this source, which has no pin; a later change removes them. The PAY.JP gate (`payjp-plan-gate.py`) still judges a new revision of `aws_ecs_task_definition.api` and refuses the adopted state: it changes before the first PAY.JP apply.
+
+### Adoption
+
+1. The Access statements (`infra/terraform/access`, one administrator session).
+2. The marker `pending-migration-image-sha` is `none`, and the last release by pin has ended with its refresh-only apply. `measurement_api_image_sha` names the image in service.
+3. Merge, saved plan, `release-workflow`, apply and convergence. Nothing restarts, so it needs no maintenance window: between two `origin-guard` ticks, with no workflow running.
+4. The GitHub side: the Environment `demo-backend` accepts only `main` before the release role is used, then the workflow change.
+5. The first release through it, on a weekday between 08:05 and 21:30.
+
+### Not verified
+
+- Any call on AWS. The ASL is tested with a local interpreter, and the policies are compared with it action by action.
+- The condition `ecs:task-definition` on `ecs:UpdateService` with the revision wildcard. It fails closed: the policy simulation before the first release checks it.
+- The outage of one to two minutes is an estimate from the API's startup time.
+
+### Rollback
+
+A release goes back by itself, or by a release of the previous image. The adoption is not undone by reverting the pull request: Terraform would register a new revision. Unused, the workflow changes nothing, and the pin would need an import of the running revision and a review of its own.
+
 ## Backend release: the API image pin
 
 **Not applied.** The API release is a pull request that changes only `local.ecs_api_image_sha` in `ecs_application.tf` to an image the Publish job has already pushed, then a saved plan, gate, apply and convergence plan, each with its own approval. A release whose migrations differ from the running image's is a manual migration release (the [Flyway migration gate](#flyway-migration-gate)): the Publish of its commit records the SHA as `pending-migration-image-sha`, and the Publish of a later `main` commit clears it once the release is complete (#197, a change of its own). Four gate modes check the plans of that sequence; the other modes are unchanged and refuse these plans.
@@ -3336,7 +3430,7 @@ Tests: `DatabasePatchTests` in `scripts/cold-standby-plan-test.py` (6 tests), wi
 `drift_check` takes a third form from its caller, with the role's address: `{"fields": ["inline_policy"], "previous_inline_policies": [{policy address: document}, ...]}`, one entry for each apply that can have been the last, with the documents that apply replaced. It is accepted only if:
 
 - the copy is now exactly the role's `aws_iam_role_policy` resources in the refreshed state, by name and JSON content, and the plan starts from them (it may change them again);
-- the copy was before the same but for the policies of one entry, each with exactly the document named there;
+- the copy was before the same but for the policies of one entry, each with exactly the document named there (`null` for a policy that apply created, which the copy did not have);
 - nothing else of the role drifts, and the configuration does not set `inline_policy`.
 
 The PAY.JP steps themselves are not judged here but by `scripts/payjp-plan-gate.py`. Of the modes of this gate, the three that can be the first plan of another change after a step pass it, by themselves and with no argument: `api-release`, `cognito` and `spot-alerts` (`role_policy_copies`). Every other mode still refuses such a drift, the converged, rollback and settle modes of a release included: the release's apply stored the copies, so a copy that moves after it was moved by someone else.
@@ -3346,6 +3440,8 @@ The three modes take the drift for `aws_iam_role.ec2` and `aws_iam_role.ecs_task
 - the role's policies in the state are exactly the reviewed ones by address and name (`PAYJP_ROLES`, six and three);
 - the plan leaves each of them as it is, nothing unknown: their content is what the reviewed source, the commit the plan was made from, renders to;
 - the PAY.JP parameters in the state are exactly the ones of one stage, and one step from a stage next to it explains every role that moved. The documents of that stage are built from the stored ones with its PAY.JP ARNs.
+
+The [`release-workflow` apply](#plan-gate-release-workflow) leaves the same drift in three other roles, each for the policy it created: `aws_iam_role.runtime_api_release`, `aws_iam_role.github_api_publish` and `aws_iam_role.github_backend_deploy` (`RELEASE_ROLES`, `RELEASE_ROLE_CREATED`, compared with the `.tf` files). The same modes take it, under the same first two conditions: the policies are the reviewed ones, the plan leaves them as they are, and the copy differed only by lacking the created policy. The result lists them as `release_roles`.
 
 The result then names the stage and the roles (`role_policy_copies`); a plan without the drift is judged, and reported, as before. The apply stores the copies, so only the first plan after a step shows them. A release whose apply stopped before it stored them is a STOP with its own recovery plan, not a reason to widen the other modes.
 
