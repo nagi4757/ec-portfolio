@@ -1,0 +1,234 @@
+/* The tables of the Admin's order, product and category screens. On a narrow screen a list
+   (.admin-list) shows each row as one card: the same cells, placed by their cell-* class. */
+
+.admin-table-scroll {
+  overflow-x: auto;
+}
+
+.admin-table {
+  width: 100%;
+  border-collapse: collapse;
+  background: #fff;
+  border: 1px solid #eee;
+  border-radius: 8px;
+  overflow: hidden;
+}
+
+.admin-table thead tr {
+  background: #f7f8fa;
+}
+
+.admin-table tbody tr {
+  border-bottom: 1px solid #eee;
+}
+
+.admin-table th {
+  padding: 10px 14px;
+  text-align: left;
+  font-size: 13px;
+  font-weight: 600;
+  color: #555;
+  border-bottom: 1px solid #eee;
+}
+
+.admin-table td {
+  padding: 12px 14px;
+  font-size: 14px;
+}
+
+.admin-table .is-strong {
+  font-weight: 600;
+}
+
+.admin-table .is-one-line {
+  white-space: nowrap;
+}
+
+.admin-orders { min-width: 840px; }
+.admin-products { min-width: 1080px; }
+.admin-categories { min-width: 640px; }
+.admin-order-items { min-width: 680px; }
+.admin-products .cell-name { min-width: 200px; }
+.admin-categories .cell-name { min-width: 140px; }
+
+/* A long text: two lines, then an ellipsis. */
+.admin-two-lines {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+
+.admin-status-select {
+  padding: 4px 8px;
+  border-radius: 4px;
+  border: 1px solid #ddd;
+  font-size: 13px;
+}
+
+/* The buttons of one row: all the same size. */
+.admin-row-actions {
+  display: flex;
+  gap: 8px;
+}
+
+.admin-row-button {
+  min-width: 84px;
+  padding: 4px 10px;
+  border: 1px solid currentColor;
+  border-radius: 6px;
+  background: #fff;
+  color: #2b6cb0;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.5;
+  text-align: center;
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.admin-row-button.is-danger {
+  color: #c53030;
+}
+
+.product-image {
+  display: block;
+  border: 1px solid #e2e8f0;
+  border-radius: 6px;
+  background: #f1f5f9;
+  object-fit: cover;
+}
+
+.product-image.is-small { width: 48px; height: 48px; }
+.product-image.is-preview { width: 160px; height: 160px; }
+
+/* Between a phone and a desktop: the table fits the screen. */
+@media (max-width: 1080px) {
+  .admin-list { min-width: 0; }
+  .admin-list th { padding: 10px 8px; }
+  .admin-list td { padding: 12px 8px; }
+  .admin-list .cell-id { white-space: nowrap; }
+  .admin-list .cell-name,
+  .admin-list .cell-description { overflow-wrap: anywhere; }
+  .admin-products .cell-name { min-width: 96px; }
+  .admin-products .cell-stock { white-space: normal; word-break: keep-all; }
+  .admin-products .admin-row-actions { flex-direction: column; }
+}
+
+@media (max-width: 640px) {
+  .admin-list,
+  .admin-list tbody {
+    display: block;
+  }
+
+  .admin-list {
+    border: none;
+    border-radius: 0;
+    background: none;
+    overflow: visible;
+  }
+
+  .admin-list thead {
+    display: none;
+  }
+
+  .admin-table.admin-list tbody tr {
+    display: grid;
+    align-items: center;
+    gap: 6px 12px;
+    margin-bottom: 12px;
+    padding: 14px;
+    border: 1px solid #eee;
+    border-radius: 10px;
+    background: #fff;
+  }
+
+  .admin-table.admin-list td {
+    min-width: 0;
+    padding: 0;
+  }
+
+  .admin-list td:empty { display: none; }
+  .admin-list td[colspan] { grid-column: 1 / -1; }
+
+  /* The column's heading, where the value alone does not say what it is. */
+  .admin-list td[data-label]::before {
+    content: attr(data-label);
+    margin-right: 8px;
+    color: #666;
+    font-size: 12px;
+    font-weight: 400;
+  }
+
+  .admin-list .cell-id { grid-area: id; }
+  .admin-list .cell-image { grid-area: image; align-self: start; }
+  .admin-list .cell-name { grid-area: name; font-size: 15px; font-weight: 600; }
+  .admin-list .cell-price { grid-area: price; }
+  .admin-list .cell-stock { grid-area: stock; }
+  .admin-list .cell-status { grid-area: status; justify-self: end; }
+  .admin-list .cell-description { grid-area: description; color: #555; }
+  .admin-list .cell-actions { grid-area: actions; margin-top: 6px; }
+  .admin-list .cell-user { grid-area: user; }
+  .admin-list .cell-time { grid-area: time; }
+  .admin-list .cell-quantity { grid-area: quantity; }
+  .admin-list .cell-total { grid-area: total; }
+
+  .admin-products tbody tr {
+    grid-template-columns: 72px 1fr auto;
+    grid-template-areas:
+      "image name name"
+      "image id id"
+      "image price status"
+      "stock stock stock"
+      "description description description"
+      "actions actions actions";
+  }
+
+  .admin-categories tbody tr {
+    grid-template-columns: 1fr auto;
+    grid-template-areas:
+      "name id"
+      "description description"
+      "actions actions";
+  }
+
+  .admin-orders tbody tr {
+    grid-template-columns: 1fr auto;
+    grid-template-areas:
+      "id status"
+      "user user"
+      "price price"
+      "time time"
+      "actions actions";
+  }
+
+  .admin-orders .cell-id { font-size: 15px; }
+
+  .admin-order-items tbody tr {
+    grid-template-columns: 1fr auto;
+    grid-template-areas:
+      "name name"
+      "id id"
+      "price quantity"
+      "total total";
+  }
+
+  .admin-list .admin-row-actions {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+  }
+
+  .admin-list .admin-row-button {
+    min-width: 0;
+    padding: 9px 8px;
+  }
+
+  .admin-list .admin-status-select {
+    display: block;
+    width: 100%;
+    margin-top: 4px;
+    padding: 9px 8px;
+  }
+
+  .product-image.is-small { width: 72px; height: 72px; }
+}

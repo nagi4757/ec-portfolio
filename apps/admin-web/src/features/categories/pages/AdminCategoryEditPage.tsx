@@ -4,6 +4,7 @@ import { useTranslation } from 'react-i18next'
 import { CategoryApi } from '@/features/categories/api'
 import type { Category, CreateCategory, UpdateCategory } from '@/types/category'
 import CategoryForm from '../components/CategoryForm'
+import { formPage } from '@/components/adminFormStyles'
 import { ApiError } from '@/lib/api'
 
 export default function AdminCategoryEditPage() {
@@ -82,10 +83,16 @@ export default function AdminCategoryEditPage() {
     if (isEdit && (loading || initial?.id !== categoryId)) return <div style={{ padding: 24 }}>{t('admin.common.loading')}</div>
 
     return (
-        <div style={{ padding: 24 }}>
+        <div style={formPage}>
             <h1>{isNew ? t('admin.category.createTitle') : t('admin.category.editTitle', { id })}</h1>
             {saveError && <p role="alert" style={{ color: '#e53e3e' }}>{t(saveError)}</p>}
-            <CategoryForm key={id ?? 'new'} initial={isNew ? null : initial} onSubmit={handleSubmit} submitting={saving} />
+            <CategoryForm
+                key={id ?? 'new'}
+                initial={isNew ? null : initial}
+                onSubmit={handleSubmit}
+                submitting={saving}
+                onCancel={() => navigate('/categories')}
+            />
         </div>
     )
 }
