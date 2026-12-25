@@ -84,6 +84,11 @@ locals {
     key => "arn:${data.aws_partition.current.partition}:states:${local.aws_region}:${data.aws_caller_identity.current.account_id}:stateMachine:${workflow.name}"
   }
 
+  # The release workflow (api_release.tf), by name for the same reason. It is not
+  # one of the five: no schedule, signal or parent starts it.
+  api_release_name = "${local.name_prefix}-api-release"
+  api_release_arn  = "arn:${data.aws_partition.current.partition}:states:${local.aws_region}:${data.aws_caller_identity.current.account_id}:stateMachine:${local.api_release_name}"
+
   runtime_orchestrator_workflows = [for key, workflow in local.runtime_workflows : key if workflow.role == "orchestrator"]
 
   # Also built from names, so every policy and trust document below is known at
@@ -250,7 +255,6 @@ resource "aws_sfn_state_machine" "runtime" {
     origin_guard_arn           = local.runtime_state_machine_arns.origin_guard
     od_standby_arn             = local.runtime_state_machine_arns.od_standby
     cloudfront_domain          = aws_cloudfront_distribution.api.domain_name
-    expected_image_sha         = local.ecs_api_image_sha
     expected_image_repository  = aws_ecr_repository.demo_api.repository_url
     scheduler_group_name       = "${local.name_prefix}-runtime"
     name_prefix                = local.name_prefix
@@ -473,7 +477,7 @@ resource "aws_cloudwatch_event_rule" "runtime_orchestration_failed" {
     "detail-type" = ["Step Functions Execution Status Change"]
     detail = {
       status          = ["FAILED", "TIMED_OUT", "ABORTED"]
-      stateMachineArn = values(local.runtime_state_machine_arns)
+      stateMachineArn = concat(values(local.runtime_state_machine_arns), [local.api_release_arn])
     }
   })
 

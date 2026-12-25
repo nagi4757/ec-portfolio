@@ -64,13 +64,24 @@ locals {
   # measurement task gets it.
   measurement_gc_log_option = "-Xlog:gc,gc+init:stdout:uptime,level,tags"
 
-  # The production containers from the list the production task definition
-  # encodes (ecs_application.tf), so the measurement task runs what production
-  # runs. Not the provider's read-back of that task definition: its JSON
+  # The API image the measurement runs. Production's own is set by each release
+  # and is not in Terraform, so this one is a pin, and before a measurement it is
+  # set to the image in service (desired-image-sha): Flyway migrates the shared
+  # database at startup, so a newer image would migrate it and an older one would
+  # measure something else. A measurement is a reviewed change anyway; a data
+  # source would replace this task definition after every release.
+  measurement_api_image_sha = "05d5f4de42e5ea273fc986874e5c486d42c48ddb"
+
+  # The production containers from the list the production template encodes
+  # (ecs_application.tf), with that image, so the measurement task runs what
+  # production runs. Not the provider's read-back of the template: its JSON
   # differs from the configured value (ECS adds empty lists), so a plan that
-  # replaced the production task definition saw one measurement definition
-  # and the apply another.
-  measurement_production_containers = local.ecs_api_container_definitions
+  # replaced the template saw one measurement definition and the apply another.
+  measurement_production_containers = [
+    for container in local.ecs_api_container_definitions : container.name != "api" ? container : merge(container, {
+      image = "${aws_ecr_repository.demo_api.repository_url}:${local.measurement_api_image_sha}"
+    })
+  ]
 
   # Only two things change: every container logs to the measurement log group
   # under a measure- prefix, and the API adds GC logging.

@@ -81,9 +81,11 @@ user_data="$(printf '%s\n' '#!/usr/bin/env bash' \
     'readonly LIFECYCLE_HOOK_NAME="ec-portfolio-demo-ecs-spot-measure-launching"' \
     'readonly EIP_ALLOCATION_ID_VALUE=""' | base64 | tr -d '\n')"
 
-api_image="$ACCOUNT.dkr.ecr.ap-northeast-1.amazonaws.com/ec-portfolio-demo-api:868efcc04316de89e73174c48d42619cd4466a14"
+api_repository="$ACCOUNT.dkr.ecr.ap-northeast-1.amazonaws.com/ec-portfolio-demo-api"
+api_sha="868efcc04316de89e73174c48d42619cd4466a14"
 
-production_containers="$(jq -cn --arg image "$api_image" '[
+# The template of the service: its image is a placeholder, and the recorded SHA names the image in service.
+production_containers="$(jq -cn --arg image "$api_repository:set-by-api-release" '[
   {name: "valkey", image: "valkey/valkey@sha256:16625369f78a3844287f298799bebb7f4e59d0f7f40e789779d60e890f3d4399", essential: true, user: "999:1000",
    logConfiguration: {logDriver: "awslogs", options: {"awslogs-group": "/ec-portfolio/demo/ecs/api", "awslogs-stream-prefix": "valkey"}}},
   {name: "api", image: $image, essential: true, user: "10001:10001",
@@ -98,12 +100,12 @@ helper() {
         logConfiguration: {logDriver: "awslogs", options: {"awslogs-group": "/ec-portfolio/demo/ecs/measure", "awslogs-stream-prefix": $name}}}'
 }
 
-measurement_containers="$(jq -cn --argjson production "$production_containers" \
+measurement_containers="$(jq -cn --argjson production "$production_containers" --arg image "$api_repository:$api_sha" \
     --argjson probe "$(helper memory-probe)" --argjson driver "$(helper load-driver)" '
     ($production | map(
         .logConfiguration.options["awslogs-group"] = "/ec-portfolio/demo/ecs/measure"
         | .logConfiguration.options["awslogs-stream-prefix"] = "measure-\(.name)"
-        | if .name == "api" then .environment = [{name: "JAVA_TOOL_OPTIONS", value: "-Djava.net.preferIPv4Stack=true -Xlog:gc,gc+init:stdout:uptime,level,tags"}] else . end))
+        | if .name == "api" then .image = $image | .environment = [{name: "JAVA_TOOL_OPTIONS", value: "-Djava.net.preferIPv4Stack=true -Xlog:gc,gc+init:stdout:uptime,level,tags"}] else . end))
     + [$probe, ($driver + {dependsOn: [{containerName: "api", condition: "START"}]})]')"
 
 # The after values of the 13 measurement resources, as the enable plan has them.
@@ -135,7 +137,7 @@ measurement_after="$(jq -cn --arg ud "$user_data" --arg containers "$measurement
 }')"
 
 production_changes="$(jq -cn --arg account "$ACCOUNT" --arg runtime "$RUNTIME_BUCKET" --arg tls "$TLS_BUCKET" \
-    --arg containers "$production_containers" '
+    --arg containers "$production_containers" --arg desired "$api_sha" '
   ["aws_ecs_cluster.demo", "aws_ecs_capacity_provider.ecs_spot", "aws_ecs_cluster_capacity_providers.demo",
    "aws_ecs_service.api", "aws_launch_template.ecs_spot", "aws_autoscaling_group.ecs_spot",
    "aws_autoscaling_lifecycle_hook.ecs_spot_launching", "aws_iam_role.ecs_spot", "aws_iam_instance_profile.ecs_spot",
@@ -151,7 +153,8 @@ production_changes="$(jq -cn --arg account "$ACCOUNT" --arg runtime "$RUNTIME_BU
   + [{address: "aws_ecr_repository.demo_api", mode: "managed", change: {actions: ["no-op"], after: {arn: "arn:aws:ecr:ap-northeast-1:\($account):repository/ec-portfolio-demo-api"}}},
      {address: "aws_s3_bucket.runtime_artifacts", mode: "managed", change: {actions: ["no-op"], after: {bucket: $runtime}}},
      {address: "aws_s3_bucket.origin_tls", mode: "managed", change: {actions: ["no-op"], after: {bucket: $tls}}},
-     {address: "aws_ecs_task_definition.api", mode: "managed", change: {actions: ["no-op"], after: {container_definitions: $containers}}},
+     {address: "aws_ecs_task_definition.api_template", mode: "managed", change: {actions: ["no-op"], after: {container_definitions: $containers}}},
+     {address: "aws_ssm_parameter.deploy_desired_image_sha", mode: "managed", change: {actions: ["no-op"], after: {value: $desired}}},
      {address: "data.aws_caller_identity.current", mode: "data", change: {actions: ["read"], after: {}}}]')"
 
 # plan <applyable> <measurement changes as a JSON array>
@@ -303,6 +306,12 @@ expect_reject enable enable.json "PG5 container api logs outside the measurement
     "($td) |= (fromjson | map(if .name == \"api\" then .logConfiguration.options[\"awslogs-group\"] = \"/ec-portfolio/demo/ecs/api\" else . end) | tojson)"
 expect_reject enable enable.json "PG5 measurement API image differs from the production API image" \
     "($td) |= (fromjson | map(if .name == \"api\" then .image = \"$ACCOUNT.dkr.ecr.ap-northeast-1.amazonaws.com/ec-portfolio-demo-api:0000000000000000000000000000000000000000\" else . end) | tojson)"
+expect_reject enable enable.json "PG5 measurement API image differs from the production API image" \
+    'after("aws_ssm_parameter.deploy_desired_image_sha").value = "0000000000000000000000000000000000000000"'
+expect_reject enable enable.json "PG5 measurement API image differs from the production API image" \
+    'after("aws_ssm_parameter.deploy_desired_image_sha").value = "latest"'
+expect_reject enable enable.json "PG5 measurement API image differs from the production API image" \
+    '(after("aws_ecs_task_definition.api_template").container_definitions) |= gsub("ec-portfolio-demo-api"; "another")'
 expect_reject enable enable.json "PG5 measurement API lacks the GC logging option" \
     "($td) |= (fromjson | map(if .name == \"api\" then .environment = [{name: \"JAVA_TOOL_OPTIONS\", value: \"-Djava.net.preferIPv4Stack=true\"}] else . end) | tojson)"
 expect_reject enable enable.json "PG5 helper memory-probe" \

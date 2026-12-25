@@ -52,7 +52,7 @@ decide() {
 # The Demo root files the exporter renders or the gate reads.
 gate_terraform_file() {
     case "$1" in
-        runtime_orchestration.tf | runtime_iam.tf | runtime_documents.tf) return 0 ;;
+        api_release.tf | runtime_orchestration.tf | runtime_iam.tf | runtime_documents.tf) return 0 ;;
         scheduler.tf | alerts.tf | compute_spot.tf | locals.tf | ecs_application.tf) return 0 ;;
         ecs_measurement.tf) return 0 ;;
     esac
@@ -70,6 +70,7 @@ independent_demo_file() {
         network.tf | origin.tf | origin_tls_backup.tf | outputs.tf | parameters.tf | providers.tf) return 0 ;;
         runtime_artifacts.tf | runtime_parameters.tf | security.tf | variables.tf | versions.tf) return 0 ;;
         scripts/measurement-plan-gate.sh | scripts/measurement-plan-gate.test.sh) return 0 ;;
+        scripts/api-release.mutation.mjs | scripts/api-release.test.mjs) return 0 ;;
         scripts/runtime-asl-build.py | scripts/runtime-asl.mutation.mjs | scripts/runtime-asl.test.mjs) return 0 ;;
         scripts/runtime-iam.test.py | scripts/runtime-schedule.test.py) return 0 ;;
         scripts/ssm/ssm_documents.py | scripts/ssm/ssm_runtime.py | scripts/ssm/ssm_test.py) return 0 ;;

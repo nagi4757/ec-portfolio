@@ -76,6 +76,10 @@ override_resource {
 
 # Postconditions compare these ARNs with the ones built from their names.
 override_resource {
+  target = aws_sfn_state_machine.api_release
+  values = { arn = "arn:aws:states:ap-northeast-1:000000000000:stateMachine:ec-portfolio-demo-api-release" }
+}
+override_resource {
   target = aws_sfn_state_machine.runtime["day_open"]
   values = { arn = "arn:aws:states:ap-northeast-1:000000000000:stateMachine:ec-portfolio-demo-day-open" }
 }
@@ -160,11 +164,11 @@ run "off_changes_nothing" {
     error_message = "Off must grant the host role exactly today's seven deployment parameters."
   }
   assert {
-    condition     = [for item in one([for container in jsondecode(aws_ecs_task_definition.api.container_definitions) : container if container.name == "api"]).environment : item.name] == var.expected_environment
+    condition     = [for item in one([for container in jsondecode(aws_ecs_task_definition.api_template.container_definitions) : container if container.name == "api"]).environment : item.name] == var.expected_environment
     error_message = "Off must keep the task environment exactly today's (the mock provider)."
   }
   assert {
-    condition     = [for item in one([for container in jsondecode(aws_ecs_task_definition.api.container_definitions) : container if container.name == "api"]).secrets : item.name] == var.expected_secrets
+    condition     = [for item in one([for container in jsondecode(aws_ecs_task_definition.api_template.container_definitions) : container if container.name == "api"]).secrets : item.name] == var.expected_secrets
     error_message = "Off must keep the task secrets exactly today's."
   }
 }
@@ -211,8 +215,8 @@ run "parameters_store_the_secrets_only" {
     error_message = "Parameters must not grant the host role anything new."
   }
   assert {
-    condition = ([for item in one([for container in jsondecode(aws_ecs_task_definition.api.container_definitions) : container if container.name == "api"]).environment : item.name] == var.expected_environment &&
-    [for item in one([for container in jsondecode(aws_ecs_task_definition.api.container_definitions) : container if container.name == "api"]).secrets : item.name] == var.expected_secrets)
+    condition = ([for item in one([for container in jsondecode(aws_ecs_task_definition.api_template.container_definitions) : container if container.name == "api"]).environment : item.name] == var.expected_environment &&
+    [for item in one([for container in jsondecode(aws_ecs_task_definition.api_template.container_definitions) : container if container.name == "api"]).secrets : item.name] == var.expected_secrets)
     error_message = "Parameters must not change the task."
   }
 }
@@ -230,7 +234,7 @@ run "on_configures_both_paths" {
 
   assert {
     condition = {
-      for item in one([for container in jsondecode(aws_ecs_task_definition.api.container_definitions) : container if container.name == "api"]).environment : item.name => item.value if startswith(item.name, "APP_PAYMENT_")
+      for item in one([for container in jsondecode(aws_ecs_task_definition.api_template.container_definitions) : container if container.name == "api"]).environment : item.name => item.value if startswith(item.name, "APP_PAYMENT_")
       } == {
       APP_PAYMENT_PROVIDER                  = "payjp"
       APP_PAYMENT_PAYJP_MODE                = "test"
@@ -241,12 +245,12 @@ run "on_configures_both_paths" {
     error_message = "On must give the task exactly the PAY.JP test-mode environment."
   }
   assert {
-    condition     = [for item in one([for container in jsondecode(aws_ecs_task_definition.api.container_definitions) : container if container.name == "api"]).environment : item.name if !startswith(item.name, "APP_PAYMENT_")] == var.expected_environment
+    condition     = [for item in one([for container in jsondecode(aws_ecs_task_definition.api_template.container_definitions) : container if container.name == "api"]).environment : item.name if !startswith(item.name, "APP_PAYMENT_")] == var.expected_environment
     error_message = "On must keep every other environment value."
   }
   assert {
     condition = {
-      for item in one([for container in jsondecode(aws_ecs_task_definition.api.container_definitions) : container if container.name == "api"]).secrets : item.name => item.valueFrom
+      for item in one([for container in jsondecode(aws_ecs_task_definition.api_template.container_definitions) : container if container.name == "api"]).secrets : item.name => item.valueFrom
       } == {
       APP_AUTH_JWT_SECRET            = aws_ssm_parameter.auth_jwt_secret.arn
       DB_PASSWORD                    = aws_ssm_parameter.db_master_password.arn
@@ -285,7 +289,7 @@ run "drain_turns_new_checkouts_off" {
   }
 
   assert {
-    condition = (one([for item in one([for container in jsondecode(aws_ecs_task_definition.api.container_definitions) : container if container.name == "api"]).environment : item.value if item.name == "APP_PAYMENT_PAYJP_NEWCHECKOUTSENABLED"]) == "false" &&
+    condition = (one([for item in one([for container in jsondecode(aws_ecs_task_definition.api_template.container_definitions) : container if container.name == "api"]).environment : item.value if item.name == "APP_PAYMENT_PAYJP_NEWCHECKOUTSENABLED"]) == "false" &&
     aws_ssm_parameter.runtime_payjp_new_checkouts_enabled[0].value == "false")
     error_message = "The drain must turn new checkouts off on the task and the standby."
   }

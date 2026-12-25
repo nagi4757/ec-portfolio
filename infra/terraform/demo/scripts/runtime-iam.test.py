@@ -96,6 +96,44 @@ def verify_grants(resources,grants,context):
     require(sorted(events['Condition']['ArnEquals']['aws:SourceArn'])==notifying,'Events statement accepts a rule that does not notify the topic')
     return {'scheduler_start':targets,'topic_sources':notifying,'legacy_statements_unchanged':True}
 
+def verify_release(resources):
+    """The API release: its role holds exactly the calls of its definition, each on its one resource, and neither GitHub
+    role can do more than its half: publish an image, or start the workflow and read how it ends."""
+    prefix='arn:aws:%s:ap-northeast-1:000000000000:'
+    statements=lambda address:{s['Sid']:s for s in json.loads(resources[address]['policy'])['Statement']}
+    role=statements('aws_iam_role_policy.runtime_api_release')
+    required=calls(json.loads(resources['aws_sfn_state_machine.api_release']['definition']))
+    grants={a for s in role.values() for a in listify(s['Action'])}-{'iam:PassRole'}
+    require(grants==required,'Release action/call mismatch: missing='+str(sorted(required-grants))+' unused='+str(sorted(grants-required)))
+    require(all(s['Effect']=='Allow' and set(s)<={'Sid','Effect','Action','Resource','Condition'} for s in role.values()),'Release statement shape')
+    stars={a for s in role.values() if '*' in listify(s['Resource']) for a in listify(s['Action'])}
+    require(stars=={'autoscaling:DescribeAutoScalingGroups','ec2:DescribeInstances','ec2:DescribeAddresses','ec2:DescribeNetworkInterfaceAttribute','ecs:DescribeTaskDefinition','ssm:GetCommandInvocation'},'Release resource-star action')
+    revisions=prefix%'ecs'+'task-definition/ec-portfolio-demo-api:*'
+    desired=prefix%'ssm'+'parameter/ec-portfolio/demo/deploy/desired-image-sha'
+    exact={'RegisterApiRevision':(revisions,None),'SetApiRevision':(prefix%'ecs'+'service/ec-portfolio-demo/ec-portfolio-demo-api',{'ArnLike':{'ecs:task-definition':revisions}}),
+           'PassTaskExecutionRole':('arn:aws:iam::000000000000:role/ec-portfolio-demo-ecs-task-execution',{'StringEquals':{'iam:PassedToService':'ecs-tasks.amazonaws.com'}}),
+           'SendSpotSmoke':(prefix%'ssm'+'document/ec-portfolio-demo-spot-smoke',None),'RecordDesiredImage':(desired,None),'FindImages':(prefix%'ecr'+'repository/ec-portfolio-demo-api',None)}
+    for sid,(resource,condition) in exact.items():
+        require(role[sid]['Resource']==resource and role[sid].get('Condition')==condition,'Release scope '+sid)
+    keys=lambda sid:sorted(k for operator in role[sid]['Condition'] if operator!='Null' for k in role[sid]['Condition'][operator]['dynamodb:LeadingKeys'])
+    require(all(role[sid]['Condition'].get('Null')=={'dynamodb:LeadingKeys':'false'} and role[sid]['Resource']==prefix%'dynamodb'+'table/ec-portfolio-demo-runtime-control' for sid in ('ReadReleaseState','CheckReleaseFence','WriteReleaseRecords')),'Release control scope')
+    require(keys('WriteReleaseRecords')==['instance#*','lock#runtime','ready#*','run#api-release#*'] and keys('CheckReleaseFence')==['maintenance','mode'] and keys('ReadReleaseState')==['instance#*','maintenance','mode'],'Release control keys')
+    trust=json.loads(resources['aws_iam_role.runtime_api_release']['assume_role_policy'])['Statement']
+    machine=prefix%'states'+'stateMachine:ec-portfolio-demo-api-release'
+    require(trust==[{'Effect':'Allow','Principal':{'Service':'states.amazonaws.com'},'Action':'sts:AssumeRole','Condition':{'StringEquals':{'aws:SourceAccount':'000000000000'},'ArnEquals':{'aws:SourceArn':machine}}}],'Release role trust')
+    publish_trust=json.loads(resources['aws_iam_role.github_api_publish']['assume_role_policy'])['Statement']
+    require(publish_trust==[{'Sid':'GitHubMainPublication','Effect':'Allow','Principal':{'Federated':'arn:aws:iam::000000000000:oidc-provider/token.actions.githubusercontent.com'},'Action':'sts:AssumeRoleWithWebIdentity',
+             'Condition':{'StringEquals':{'token.actions.githubusercontent.com:aud':'sts.amazonaws.com','token.actions.githubusercontent.com:sub':'repo:nagi4757/ec-portfolio:ref:refs/heads/main'}}}],'Publish role trust')
+    repository=prefix%'ecr'+'repository/ec-portfolio-demo-api'
+    publish=statements('aws_iam_role_policy.github_api_publish')
+    require({sid:s['Resource'] for sid,s in publish.items()}=={'GetEcrAuthorizationToken':'*','PublishImmutableApiImage':repository,'ReadLiveImage':desired},'Publish scope')
+    require(publish['GetEcrAuthorizationToken']['Action']==['ecr:GetAuthorizationToken'] and publish['ReadLiveImage']['Action']==['ssm:GetParameter']
+            and set(publish['PublishImmutableApiImage']['Action'])=={'ecr:BatchCheckLayerAvailability','ecr:BatchGetImage','ecr:CompleteLayerUpload','ecr:DescribeImages','ecr:InitiateLayerUpload','ecr:PutImage','ecr:UploadLayerPart'},'Publish actions')
+    release=statements('aws_iam_role_policy.github_backend_release')
+    require({sid:(s['Action'],s['Resource']) for sid,s in release.items()}=={'StartApiRelease':(['states:StartExecution'],machine),'ReadApiRelease':(['states:DescribeExecution'],prefix%'states'+'execution:ec-portfolio-demo-api-release:*')},'Release job scope')
+    require(resources['aws_iam_role_policy.github_backend_release']['role']=='ec-portfolio-demo-github-backend-deploy','Release job role')
+    return {'calls':sorted(required),'exact_action_set':True}
+
 SCHEDULED_TIME='<aws.scheduler.scheduled-time>'
 SCHEDULE_INPUTS={key:'{"scheduledTime":"'+SCHEDULED_TIME+'","trigger":"scheduler"}' for key in ('day_open','ready_check','origin_guard_tick')}
 SCHEDULE_INPUTS['day_close']='{"parkEip":"od","rdsStop":"schedule","scheduledTime":"'+SCHEDULED_TIME+'","trigger":"scheduler"}'
@@ -134,6 +172,30 @@ if __name__=='__main__':
         except (ValueError,KeyError,TypeError):refused+=1
     require(refused==len(negatives),'A widened grant passed the contract')
     report['p3c0_grants']['widening_refused']=str(refused)+'/'+str(len(negatives))
+    release=module.export_release(module.fixture_context())['resources']
+    report['api_release']=verify_release(release)
+    def changed_release(address,edit,field='policy'):
+        copy=json.loads(json.dumps(release));document=json.loads(copy[address][field]);edit(document['Statement'] if field!='definition' else document['States']);copy[address][field]=json.dumps(document);return copy
+    by_sid=lambda statements,sid:next(s for s in statements if s['Sid']==sid)
+    run,publish,start='aws_iam_role_policy.runtime_api_release','aws_iam_role_policy.github_api_publish','aws_iam_role_policy.github_backend_release'
+    negatives=[changed_release(run,lambda s:by_sid(s,'RegisterApiRevision').update(Resource='*')),changed_release(run,lambda s:by_sid(s,'SetApiRevision').pop('Condition')),
+               changed_release(run,lambda s:by_sid(s,'PassTaskExecutionRole').update(Resource='arn:aws:iam::000000000000:role/*')),changed_release(run,lambda s:by_sid(s,'PassTaskExecutionRole').pop('Condition')),
+               changed_release(run,lambda s:by_sid(s,'SendSpotSmoke').update(Resource='arn:aws:ssm:ap-northeast-1::document/AWS-RunShellScript')),
+               changed_release(run,lambda s:by_sid(s,'WriteReleaseRecords')['Condition']['ForAllValues:StringLike']['dynamodb:LeadingKeys'].append('mode')),
+               changed_release(run,lambda s:by_sid(s,'WriteReleaseRecords').pop('Condition')),changed_release(run,lambda s:by_sid(s,'RecordDesiredImage').update(Resource='*')),
+               changed_release(run,lambda s:s.append({'Sid':'Extra','Effect':'Allow','Action':['ec2:StopInstances'],'Resource':'*'})),changed_release(run,lambda s:by_sid(s,'RecordDesiredImage')['Action'].remove('ssm:PutParameter')),
+               changed_release('aws_iam_role.runtime_api_release',lambda s:s[0].pop('Condition'),'assume_role_policy'),
+               changed_release('aws_iam_role.github_api_publish',lambda s:s[0]['Condition']['StringEquals'].update({'token.actions.githubusercontent.com:sub':'repo:nagi4757/ec-portfolio:*'}),'assume_role_policy'),
+               changed_release(publish,lambda s:by_sid(s,'PublishImmutableApiImage').update(Resource='*')),changed_release(publish,lambda s:by_sid(s,'ReadLiveImage')['Action'].append('ssm:PutParameter')),
+               changed_release(publish,lambda s:s.append(dict(by_sid(s,'ReadLiveImage'),Sid='Extra'))),changed_release(start,lambda s:by_sid(s,'StartApiRelease').update(Resource='*')),
+               changed_release(start,lambda s:by_sid(s,'StartApiRelease')['Action'].append('states:StopExecution')),
+               changed_release('aws_sfn_state_machine.api_release',lambda s:s['Deploy'].update(Resource='arn:aws:states:::aws-sdk:ecs:deleteService'),'definition')]
+    refused=0
+    for case in negatives:
+        try:verify_release(case)
+        except (ValueError,KeyError,TypeError):refused+=1
+    require(refused==len(negatives),'A widened release grant passed the contract')
+    report['api_release']['widening_refused']=str(refused)+'/'+str(len(negatives))
     report['schedule_inputs']={'raw_literal_placeholder':verify_schedule_inputs(resources)}
     # Each changed input must be refused, the escaped one too although it decodes to the same JSON.
     def changed(key,edit):

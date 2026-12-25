@@ -68,7 +68,8 @@ readonly PRODUCTION_ADDRESSES='[
   "aws_ecs_cluster.demo",
   "aws_ecs_capacity_provider.ecs_spot",
   "aws_ecs_cluster_capacity_providers.demo",
-  "aws_ecs_task_definition.api",
+  "aws_ecs_task_definition.api_template",
+  "aws_ssm_parameter.deploy_desired_image_sha",
   "aws_ecs_service.api",
   "aws_launch_template.ecs_spot",
   "aws_autoscaling_group.ecs_spot",
@@ -145,8 +146,12 @@ def group_violations:
 
 def task_definition_violations:
   after_of("aws_ecs_task_definition.measurement[0]") as $td
-  | ((after_of("aws_ecs_task_definition.api").container_definitions // "[]") | fromjson
-      | map(select(.name == "api")) | first // {} | .image) as $production_image
+  # The image in service: the repository of the template and the tag api-release
+  # recorded. The revision that runs is not in the plan (api_release.tf).
+  | ((after_of("aws_ecs_task_definition.api_template").container_definitions // "[]") | fromjson
+      | map(select(.name == "api")) | first // {} | .image // "" | split(":") | .[0]) as $repository
+  | (after_of("aws_ssm_parameter.deploy_desired_image_sha").value // "") as $desired
+  | (if $repository != "" and ($desired | test("^[0-9a-f]{40}$")) then "\($repository):\($desired)" else null end) as $production_image
   | (if [$td.family, $td.network_mode] != ["ec-portfolio-demo-api-measure", "host"] then "PG5 task definition family or network mode" else empty end),
     (if ($td.task_role_arn // null) != null then "PG5 task definition has a task role" else empty end),
     (if ($td.container_definitions | type) != "string" then "PG5 task definition containers are unknown in the plan"

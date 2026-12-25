@@ -38,6 +38,9 @@ resource "aws_iam_role" "github_backend_deploy" {
   }
 }
 
+# Replaced step by step by api_release.tf: the image is published with
+# github_api_publish and released by the api-release workflow, which this role
+# may start. The two policies below stay until the jobs that use them are gone.
 data "aws_iam_policy_document" "github_backend_deploy" {
   statement {
     sid    = "GetEcrAuthorizationToken"

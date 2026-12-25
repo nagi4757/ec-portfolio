@@ -384,6 +384,28 @@ COGNITO_PLANNED_OUTPUTS = {"cognito_app_client_ids": {"sensitive": False}, "cogn
 COGNITO_OUTPUT_REFERENCES = {"cognito_app_client_ids": ["aws_cognito_user_pool_client.app"], "cognito_issuer": ["aws_cognito_user_pool.demo.endpoint"],
                              "cognito_managed_login_url": ["aws_cognito_user_pool_domain.demo.domain", "local.aws_region"],
                              "cognito_user_pool_id": ["aws_cognito_user_pool.demo.id"]}
+# Releases without Terraform (api_release.tf): the apply that hands the API image to the api-release workflow.
+RELEASE_GUARD = P3C1_GUARD
+RELEASE_RULE = "aws_cloudwatch_event_rule.runtime_orchestration_failed"
+RELEASE_SERVICE = "aws_ecs_service.api"
+RELEASE_MACHINE = "aws_sfn_state_machine.api_release"
+RELEASE_TEMPLATE = "aws_ecs_task_definition.api_template"
+RELEASE_FAMILY, RELEASE_TAG = "ec-portfolio-demo-api-template", "set-by-api-release"
+RELEASE_CREATES = frozenset(exporter.RELEASE_RESOURCES[exporter.RELEASE_FILE]) | {RELEASE_TEMPLATE}
+RELEASE_GUARD_ADDED = frozenset({"ReadBusyLease", "BusyLeaseChoice", "ReleaseInProgress"})
+RELEASE_BUSY = {"Condition": "{% $dispatch='refresh' %}", "Next": "ReadBusyLease"}
+# What AWS provider 6.62.0 plans for these creates (an offline plan of the reviewed source, 2026-12-24): unknown because
+# AWS assigns it or the source leaves it to the provider, unknown because the role is created with it, and the defaults.
+RELEASE_COMPUTED = {
+    "aws_iam_role": ("arn", "create_date", "id", "inline_policy", "managed_policy_arns", "name_prefix", "unique_id"),
+    "aws_iam_role_policy": ("id", "name_prefix"),
+    "aws_sfn_state_machine": ("arn", "creation_date", "description", "encryption_configuration", "id", "logging_configuration", "name_prefix", "revision_id",
+                              "state_machine_version_arn", "status", "tracing_configuration", "version_description")}
+RELEASE_REFERENCES = {"aws_iam_role_policy.runtime_api_release": ("role",), "aws_iam_role_policy.github_api_publish": ("role",), RELEASE_MACHINE: ("role_arn",)}
+RELEASE_DEFAULTS = {
+    "aws_iam_role": {"force_detach_policies": False, "max_session_duration": 3600, "path": "/", "permissions_boundary": None},
+    "aws_iam_role_policy": {},
+    "aws_sfn_state_machine": {"publish": False, "region": "ap-northeast-1", "timeouts": None}}
 USAGE = ("usage: cold-standby-plan-gate.sh p3a <saved.tfplan> <plan.json> <approved-account-sha256>\n"
          "       cold-standby-plan-gate.sh p3a2 <saved.tfplan> <plan.json> <approved-account-sha256>\n"
          "       cold-standby-plan-gate.sh p3a3 <saved.tfplan> <plan.json> <approved-account-sha256>\n"
@@ -407,6 +429,7 @@ USAGE = ("usage: cold-standby-plan-gate.sh p3a <saved.tfplan> <plan.json> <appro
          "       cold-standby-plan-gate.sh p3c9 <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>\n"
          "       cold-standby-plan-gate.sh p3c8 <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>\n"
          "       cold-standby-plan-gate.sh spot-alerts <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>\n"
+         "       cold-standby-plan-gate.sh release-workflow <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>\n"
          "       cold-standby-plan-gate.sh cognito <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>\n"
          "       cold-standby-plan-gate.sh api-release <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version> <pending-migration-image-sha>@<pending-version>\n"
          "       cold-standby-plan-gate.sh api-converged <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version> <pending-migration-image-sha|none>@<pending-version>\n"
@@ -502,7 +525,10 @@ def context_from_plan(plan, approved_account_sha):
                                       ("aws_ecs_service", "api", "id"), ("aws_iam_instance_profile", "ecs_spot", "arn"),
                                       ("aws_iam_instance_profile", "ec2", "arn"), ("aws_ecr_repository", "demo_api", "repository_url"),
                                       ("aws_scheduler_schedule_group", "runtime", "name"), ("aws_sns_topic", "alerts", "arn"),
-                                      ("aws_ssm_parameter", "deploy_desired_image_sha", "name"), ("aws_ssm_parameter", "deploy_desired_image_sha", "arn")):
+                                      ("aws_ssm_parameter", "deploy_desired_image_sha", "name"), ("aws_ssm_parameter", "deploy_desired_image_sha", "arn"),
+                                      ("aws_ecr_repository", "demo_api", "name"), ("aws_ecr_repository", "demo_api", "arn"),
+                                      ("aws_iam_openid_connect_provider", "github_actions", "arn"), ("aws_iam_role", "ecs_task_execution", "arn"),
+                                      ("aws_iam_role", "github_backend_deploy", "id")):
         check(c[resource_type][name][attr] == reference[resource_type][name][attr], "PG0 scope " + resource_type + "." + name)
     db = c["aws_db_instance"]["demo"]
     check(db["identifier"] == "ec-portfolio-demo-mariadb" and db["arn"] == "arn:aws:rds:ap-northeast-1:" + account + ":db:" + db["identifier"], "PG0 database scope")
@@ -676,7 +702,8 @@ def drift_check(plan, first_refresh=None):
             # apply stores each policy but not the role's copy of it, so the next refresh moves the copy. Now it is exactly
             # the role's policies in the refreshed state; before it was that but for the policies the last apply changed,
             # each with exactly the document it had. The caller names them: one {policy address: that document} for each
-            # apply that can have been the last. The plan itself may change those policies again, from the refreshed state.
+            # apply that can have been the last, None for a policy that apply created. The plan itself may change those
+            # policies again, from the refreshed state.
             separate = {name: item.get("values", {}) for name, item in prior.items()
                         if name.startswith("aws_iam_role_policy.") and item.get("values", {}).get("role") == after.get("name")}
             check(changed == {"inline_policy"} and bool(separate) and
@@ -685,7 +712,8 @@ def drift_check(plan, first_refresh=None):
             check(inline_documents(after["inline_policy"]) == stored, "PG4 role policies refreshed value")
             old = inline_documents(before["inline_policy"])
             check(any(bool(last) and set(last) <= set(separate) and
-                      old == {**stored, **{separate[name]["name"]: document for name, document in last.items()}}
+                      old == {name: document for name, document in {**stored, **{separate[name]["name"]: document for name, document in last.items()}}.items()
+                              if document is not None}
                       for last in rule["previous_inline_policies"]), "PG4 role policies previous value")
             config = indexed(plan.get("configuration", {}).get("root_module", {}).get("resources", []), "PG4 config")
             check("inline_policy" not in config.get(address, {}).get("expressions", {}), "PG4 configured role policies")
@@ -793,6 +821,20 @@ PAYJP_ROLES = {
         "aws_iam_role_policy.ec2_acme_dns_route53": "acme-dns-route53",
     },
 }
+# The three roles the release-workflow apply gives a policy (api_release.tf), the same way: every separate policy of the
+# role (address: name), and the one that apply created.
+RELEASE_ROLES = {
+    "aws_iam_role.runtime_api_release": {"aws_iam_role_policy.runtime_api_release": "api-release"},
+    "aws_iam_role.github_api_publish": {"aws_iam_role_policy.github_api_publish": "api-image-publish"},
+    "aws_iam_role.github_backend_deploy": {
+        "aws_iam_role_policy.github_backend_deploy": "api-image-publish",
+        "aws_iam_role_policy.github_backend_deploy_runtime": "runtime-deploy-command",
+        "aws_iam_role_policy.github_backend_release": "api-release",
+    },
+}
+RELEASE_ROLE_CREATED = {"aws_iam_role.runtime_api_release": "aws_iam_role_policy.runtime_api_release",
+                        "aws_iam_role.github_api_publish": "aws_iam_role_policy.github_api_publish",
+                        "aws_iam_role.github_backend_deploy": "aws_iam_role_policy.github_backend_release"}
 PAYJP_PARAMETER_ARN = re.compile(r"(arn:[a-z-]+:ssm:[a-z0-9-]+:[0-9]{12}:parameter)/ec-portfolio/demo/")
 
 
@@ -871,8 +913,11 @@ def role_policy_copies(plan, prior_managed):
     when neither did, and the mode then judges the plan as without this rule.
     A moved role has exactly the reviewed policies, by address and name, and the plan leaves each as it is: the
     refreshed document is the one the reviewed source renders to. drift_check then holds the role's copy to those
-    documents now, and to the ones of the stage before."""
-    roles = sorted({drift.get("address") for drift in plan.get("resource_drift", []) if isinstance(drift, dict)} & set(PAYJP_ROLES))
+    documents now, and to the ones of the stage before.
+    The release-workflow apply leaves the same drift in three other roles (RELEASE_ROLES): their copies lack the policy
+    it created."""
+    reviewed = {**PAYJP_ROLES, **RELEASE_ROLES}
+    roles = sorted({drift.get("address") for drift in plan.get("resource_drift", []) if isinstance(drift, dict)} & set(reviewed))
     if not roles:
         return {}, {}
     prior = {address: item.get("values") or {} for address, item in prior_managed.items()}
@@ -880,13 +925,19 @@ def role_policy_copies(plan, prior_managed):
     for role in roles:
         separate = {address: values for address, values in prior.items()
                     if address.startswith("aws_iam_role_policy.") and values.get("role") == prior.get(role, {}).get("name")}
-        check({address: values.get("name") for address, values in separate.items()} == PAYJP_ROLES[role], "ROLECOPY reviewed policies " + role)
+        check({address: values.get("name") for address, values in separate.items()} == reviewed[role], "ROLECOPY reviewed policies " + role)
         for address, values in separate.items():
             change = changes.get(address, {}).get("change", {})
             check(change.get("actions") == ["no-op"] and change.get("before") == change.get("after") == values and not change.get("after_unknown"),
                   "ROLECOPY policy not as reviewed " + address)
-    stage = payjp_stage(prior)
-    return payjp_role_rules(prior, stage, payjp_arns(prior), roles), {"role_policy_copies": {"payjp_stage": stage, "roles": roles}}
+    released, extended = [role for role in roles if role in RELEASE_ROLES], [role for role in roles if role in PAYJP_ROLES]
+    rules = {role: {"fields": ["inline_policy"], "previous_inline_policies": [{RELEASE_ROLE_CREATED[role]: None}]} for role in released}
+    copies = {"release_roles": released} if released else {}
+    if extended:
+        stage = payjp_stage(prior)
+        rules.update(payjp_role_rules(prior, stage, payjp_arns(prior), extended))
+        copies.update(payjp_stage=stage, roles=extended)
+    return rules, {"role_policy_copies": copies}
 
 
 def patch_raised(old, new, family):
@@ -1500,6 +1551,18 @@ def reviewed(source, address, change, label):
     values_check(source["resources"][address], change.get("after"), change.get("after_unknown", {}), source["expressions"][address.split("[")[0]], label + " " + address)
 
 
+def release_adopted(addresses):
+    """True once api-release owns the API image: the state has the template and no longer the revision that runs."""
+    return RELEASE_TEMPLATE in addresses and P3C1_TASK not in addresses
+
+
+def required_root(addresses):
+    """What the refreshed state must hold: every existing and P3-a resource, and since the adoption the template in place
+    of the task definition the service ran."""
+    required = (EXISTING | NEW) - {P3A2_POLICY}
+    return (required - {P3C1_TASK}) | RELEASE_CREATES if release_adopted(addresses) else required
+
+
 def cutover_common(plan, rendered, grants, label, updating=frozenset()):
     """The state every cutover plan starts from: every definition and document the reviewed source, P3-c0 applied, one EIP writer.
     A definition the mode itself updates (`updating`) is judged by the mode against the definition it replaces."""
@@ -1508,7 +1571,7 @@ def cutover_common(plan, rendered, grants, label, updating=frozenset()):
     managed = {address: value for address, value in changes.items() if value.get("mode") == "managed"}
     prior = indexed(resources(plan.get("prior_state", {}).get("values", {}).get("root_module", {})), label + " prior")
     prior_managed = {address: value for address, value in prior.items() if value.get("mode") == "managed"}
-    check((EXISTING | NEW) - {P3A2_POLICY} <= set(prior_managed), label + " wrong/incomplete root")
+    check(required_root(prior_managed) <= set(prior_managed), label + " wrong/incomplete root")
     check(P3A2_POLICY not in prior_managed, label + " promotion policy returned")
     for address, name in P3A3_DOCUMENTS.items():
         stored = prior_managed[address].get("values", {})
@@ -1528,7 +1591,7 @@ def cutover_common(plan, rendered, grants, label, updating=frozenset()):
 
 def planned_check(plan, managed, label):
     planned = indexed(resources(plan.get("planned_values", {}).get("root_module", {})), label + " planned")
-    present = {a for a, r in managed.items() if r["change"].get("actions") != ["delete"]}
+    present = {a for a, r in managed.items() if r["change"].get("actions") not in (["delete"], ["forget"])}
     check({a for a, r in planned.items() if r.get("mode") == "managed"} == present, label + " planned resource coverage")
     for address, resource in planned.items():
         if resource.get("mode") == "managed":
@@ -1716,12 +1779,16 @@ def p3c1_running_image(values):
 def p3c1_desired(plan, prior_managed, read_back):
     """The desired image parameter: in the refreshed state the SHA and version read back from AWS right before the plan,
     and the SHA of the last-known-good parameter and of the running task definition. At most one drift of it, the same
-    SHA written again (version up, nothing else, bound to the refreshed state). Returns the plan without that drift."""
+    SHA written again (version up, nothing else, bound to the refreshed state). Returns the plan without that drift.
+    Once api-release owns the image, released_parameters takes what a release left on the two parameters instead."""
     match = P3C1_READ_BACK.fullmatch(read_back) if isinstance(read_back, str) else None
     check(match is not None, "P3C1 desired read-back format")
     desired = prior_managed[P3C1_DESIRED].get("values", {})
     check(desired.get("value") == match[1] and type(desired.get("version")) is int and desired["version"] == int(match[2]), "P3C1 desired read-back")
-    check(desired["value"] == prior_managed[P3C1_LAST_GOOD].get("values", {}).get("value") == p3c1_running_image(prior_managed[P3C1_TASK].get("values", {})), "P3C1 desired image")
+    if release_adopted(prior_managed):  # The running image is not in the state any more, and the standby follows a release later.
+        plan = released_parameters(plan, prior_managed)
+    else:
+        check(desired["value"] == prior_managed[P3C1_LAST_GOOD].get("values", {}).get("value") == p3c1_running_image(prior_managed[P3C1_TASK].get("values", {})), "P3C1 desired image")
     drifts = [drift for drift in plan.get("resource_drift", []) if isinstance(drift, dict) and drift.get("address") == P3C1_DESIRED]
     check(len(drifts) <= 1, "P3C1 desired drift duplicate")
     for drift in drifts:
@@ -1731,6 +1798,22 @@ def p3c1_desired(plan, prior_managed, read_back):
               and isinstance(before, dict) and isinstance(after, dict) and set(before) == set(after) and p3a2_changed_keys(before, after) == {"version"}
               and after == desired and type(before.get("version")) is int and before["version"] < after["version"], "P3C1 desired drift")
     return {**plan, "resource_drift": [drift for drift in plan.get("resource_drift", []) if not (isinstance(drift, dict) and drift.get("address") == P3C1_DESIRED)]}
+
+
+def released_parameters(plan, prior_managed):
+    """The plan without what the releases since the last apply left on the desired image parameter and, from the next boot
+    of the On-Demand standby on, on the last-known-good one: at most one drift each, from a SHA to a SHA (or the same one
+    written again), with the version up and nothing else, bound to the refreshed state. Called by p3c1_desired alone: only
+    once api-release owns the image, and after the desired one is exactly the SHA and version read back from AWS. The
+    marker of a pending migration is not one of them: api-release never writes it."""
+    for address in (P3C1_DESIRED, P3C1_LAST_GOOD):
+        drift, plan = api_take_drift(plan, address, "RELEASED " + address)
+        if drift is None:
+            continue
+        values = [(drift.get("change", {}).get(side) or {}).get("value") for side in ("before", "after")]
+        check(all(isinstance(value, str) and API_SHA.fullmatch(value) for value in values), "RELEASED parameter value " + address)
+        api_parameter_drift(drift, prior_managed[address].get("values", {}), *values, "RELEASED " + address)
+    return plan
 
 
 def p3c_state(prior_managed, rendered, ignores, label):
@@ -3137,6 +3220,147 @@ def validate_spot_alerts(plan, rendered, grants, read_back, ignores=None):
             "scope": "saved-plan gate only; apply still requires separate approval"}
 
 
+def release_created(managed, configuration, rendered, address, common_tags):
+    """One create of api_release.tf: the reviewed configuration, every value the plan knows, and unknown only what AWS
+    assigns, the source leaves to the provider, or refers to a role created with it."""
+    kind = address.split(".")[0]
+    create, expected = managed[address]["change"], dict(rendered["resources"][address])
+    check(create.get("actions") == ["create"] and create.get("before") is None and not create.get("importing") and not managed[address].get("previous_address"),
+          "RELEASE create " + address)
+    configured = configuration.get(address, {})
+    check(configured.get("mode") == "managed" and configured.get("provider_config_key") == "aws" and "count_expression" not in configured and "for_each_expression" not in configured,
+          "RELEASE configuration " + address)
+    config_check(rendered["expressions"][address], configured.get("expressions"), expected, address)
+    unknown = set(RELEASE_COMPUTED[kind]) | set(RELEASE_REFERENCES.get(address, ()))
+    check(unknown_leaves(create.get("after_unknown")) == {"/" + key for key in unknown}, "RELEASE unknown " + address)
+    if "tags" in expected:
+        expected["tags_all"] = {**common_tags, **expected["tags"]}
+    planned = {**RELEASE_DEFAULTS[kind], **expected, **dict.fromkeys(unknown, "P3A_UNKNOWN_LEAF")}
+    actual = normalize_unknown(create.get("after"), create.get("after_unknown"))
+    read = lambda values: {key: strict_json(value) if key in ("assume_role_policy", "policy", "definition") else value for key, value in values.items()}
+    check(read(actual) == read(planned), "RELEASE planned values " + address)
+
+
+def release_template(managed, prior_managed, common_tags):
+    """The template: the settings of the revision that runs, attribute by attribute, in a family of its own and with the
+    placeholder tag for the image. So the first release changes the image and nothing else. Returns that revision."""
+    entry, stored = managed[RELEASE_TEMPLATE], prior_managed[P3C1_TASK].get("values", {})
+    create = entry["change"]
+    after = create.get("after")
+    check(create.get("actions") == ["create"] and create.get("before") is None and not create.get("importing") and not entry.get("previous_address"), "RELEASE template create")
+    check(isinstance(after, dict) and set(after) == API_TASK_AFTER and set(stored) == API_TASK_AFTER | API_TASK_COMPUTED, "RELEASE template keys")
+    check(create.get("after_unknown") == API_TASK_UNKNOWN, "RELEASE template unknown")
+    name = {"Name": RELEASE_FAMILY}
+    own = {"family": RELEASE_FAMILY, "tags": name, "tags_all": {**common_tags, **name}}
+    for key in sorted(API_TASK_AFTER - {"container_definitions"}):
+        before = None if key in API_TASK_EMPTY_TO_NULL and stored.get(key) == "" else stored.get(key)
+        check(after.get(key) == own.get(key, before), "RELEASE template attribute " + key)
+    old, new = api_containers(stored.get("container_definitions"), "RELEASE running"), api_containers(after.get("container_definitions"), "RELEASE template")
+    check([c["name"] for c in old] == [c["name"] for c in new], "RELEASE template containers")
+    repository = api_image(old, "RELEASE running")[0]
+    for running, planned in zip(old, new):
+        check(set(running) - set(planned) <= API_AWS_DEFAULTS and set(planned) <= set(running), "RELEASE template container keys " + planned["name"])
+        if planned["name"] == "api":
+            check(planned["image"] == repository + ":" + RELEASE_TAG, "RELEASE template image")
+            running, planned = {**running, "image": None}, {**planned, "image": None}
+        check(api_canonical(running, API_AWS_DEFAULTS - set(planned)) == api_canonical(planned), "RELEASE template container " + planned["name"])
+    return stored
+
+
+def release_guard_previous(definition):
+    """origin_guard before it: without the three states, a lease that stays busy fails every dispatch."""
+    document = json.loads(json.dumps(definition))
+    last = document["States"]["BootstrapBusy"]["Choices"].pop()
+    check(last == RELEASE_BUSY, "RELEASE guard busy branch")
+    for name in RELEASE_GUARD_ADDED:
+        del document["States"][name]
+    return document
+
+
+def validate_release_workflow(plan, rendered, grants, release, read_back, ignores=None):
+    """7 add / 2 change / 0 destroy, and one resource Terraform stops managing, on the converged runtime state: Terraform
+    gives up the API image (api_release.tf). Created: the template, the api-release workflow with its role, the publish
+    role and the grant to start the workflow. Changed: origin_guard, which ends quietly when a release holds the lease,
+    and the failure mail, which takes the new workflow too. Forgotten and not destroyed: the revision the service runs.
+    The service and both measurement resources are no-op, so nothing restarts. Every other resource and output no-op,
+    and no drift beyond the allow-list but the desired image parameter written again with the same SHA (p3c1_desired)
+    and the role copies a PAY.JP step left (role_policy_copies)."""
+    changes, managed, prior, prior_managed = cutover_common(plan, rendered, grants, "RELEASE", updating={RELEASE_GUARD})
+    check(not RELEASE_CREATES & set(prior), "RELEASE resource already in the state")
+    actions = {address: value.get("change", {}).get("actions") for address, value in managed.items()}
+    check({address: action for address, action in actions.items() if action != ["no-op"]} ==
+          {**dict.fromkeys(RELEASE_CREATES, ["create"]), RELEASE_GUARD: ["update"], RELEASE_RULE: ["update"], P3C1_TASK: ["forget"]}, "RELEASE exact changes")
+    check(set(managed) == set(prior_managed) | RELEASE_CREATES, "RELEASE all prior resources represented")
+    for address, resource in prior_managed.items():
+        if actions[address] != ["no-op"]:
+            continue
+        change = managed[address]["change"]
+        check(change.get("before") == change.get("after") == resource.get("values"), "RELEASE existing changed " + address)
+        check(not change.get("after_unknown") and not managed[address].get("previous_address") and not change.get("importing"), "RELEASE existing unknown/moved")
+    p3c_state(prior_managed, rendered, ignores, "RELEASE")
+    owner = plan.get("variables", {}).get("owner", {}).get("value")
+    check(isinstance(owner, str) and owner.strip() != "", "RELEASE owner variable")
+    common_tags = {"Environment": "demo", "Owner": owner, "Project": "ec-portfolio"}
+    configuration = indexed(plan.get("configuration", {}).get("root_module", {}).get("resources", []), "RELEASE configuration")
+    check(P3C1_TASK not in configuration, "RELEASE revision still configured")
+    check(set(release["resources"]) == RELEASE_CREATES - {RELEASE_TEMPLATE}, "RELEASE source resources")
+    for address in sorted(release["resources"]):
+        release_created(managed, configuration, release, address, common_tags)
+    check(not eip_writer(release["resources"][RELEASE_MACHINE]["definition"]), "RELEASE EIP writer")
+    running = release_template(managed, prior_managed, common_tags)
+    forgotten = managed[P3C1_TASK]
+    check(forgotten.get("action_reason") == "delete_because_no_resource_config" and forgotten["change"].get("before") == running and forgotten["change"].get("after") is None
+          and not forgotten["change"].get("after_unknown") and not forgotten.get("previous_address") and "deposed" not in forgotten, "RELEASE forgotten revision")
+    check(prior_managed[RELEASE_SERVICE]["values"].get("task_definition") == running.get("arn"), "RELEASE service runs the forgotten revision")
+    before, after = p3a3_update(managed, prior, RELEASE_GUARD, set())
+    check(p3a2_changed_keys(before, after) == {"definition"}, "RELEASE guard changed fields")
+    old, new = strict_json(before["definition"]), strict_json(after["definition"])
+    check(new == strict_json(rendered["resources"][RELEASE_GUARD]["definition"]), "RELEASE guard reviewed definition")
+    old_states, new_states = p3c1_states(old, "before"), p3c1_states(new, "after")
+    check(set(new_states) - set(old_states) == RELEASE_GUARD_ADDED and set(old_states) <= set(new_states), "RELEASE guard added states")
+    check(release_guard_previous(new) == old, "RELEASE guard changes beyond the reviewed states")
+    before, after = p3a3_update(managed, prior, RELEASE_RULE, set())
+    check(p3a2_changed_keys(before, after) == {"event_pattern"}, "RELEASE rule changed fields")
+    pattern = strict_json(after["event_pattern"])
+    check(pattern == strict_json(rendered["resources"][RELEASE_RULE]["event_pattern"]), "RELEASE rule reviewed pattern")
+    check(pattern["detail"]["stateMachineArn"].pop().endswith(":stateMachine:" + release["resources"][RELEASE_MACHINE]["name"]) and pattern == strict_json(before["event_pattern"]),
+          "RELEASE rule previous pattern")
+    cutover_tail(plan, managed, "RELEASE")
+    remaining = p3c1_desired(plan, prior_managed, read_back)
+    rules, copies = role_policy_copies(remaining, prior_managed)
+    drift_check(remaining, rules)
+    desired = prior_managed[P3C1_DESIRED]["values"]
+    return {"result": "PASS", "mode": "release-workflow", **copies, "creates": len(RELEASE_CREATES), "changes": 2, "destroys": 0, "forgets": 1,
+            "running_revision": running["revision"], "desired_image_sha": desired["value"], "desired_version": desired["version"],
+            "scope": "saved-plan gate only; apply still requires separate approval"}
+
+
+def released_service(plan):
+    """The plan without what a release since the last apply left on the API service: its task_definition, from one
+    revision of the API's own family to another, in the one drift of the service, bound to the refreshed state and to a
+    no-op planned change. What else that drift holds stays for the posture check, which takes desired_count alone. Only
+    when api-release owns the revision; before that the plan is returned as it is, and so refused."""
+    drifts = plan.get("resource_drift", [])
+    prior = indexed(resources(plan.get("prior_state", {}).get("values", {}).get("root_module", {})), "RELEASED prior")
+    entries = [d for d in drifts if isinstance(d, dict) and d.get("address") == RELEASE_SERVICE] if isinstance(drifts, list) else []
+    if not release_adopted(prior) or not entries:
+        return plan
+    check(len(entries) == 1, "RELEASED service drift duplicate")
+    change = entries[0].get("change", {})
+    before, after = change.get("before"), change.get("after")
+    if not isinstance(before, dict) or not isinstance(after, dict) or before.get("task_definition") == after.get("task_definition"):
+        return plan
+    planned = indexed(plan.get("resource_changes", []), "RELEASED changes").get(RELEASE_SERVICE, {}).get("change", {})
+    check(change.get("actions") == ["update"] and not change.get("after_unknown") and not change.get("importing") and not entries[0].get("previous_address"), "RELEASED service drift action")
+    check(prior[RELEASE_SERVICE].get("values") == after and planned.get("actions") == ["no-op"] and planned.get("before") == planned.get("after") == after, "RELEASED service drift binding")
+    account = after.get("cluster", "").split(":")[4:5]
+    revisions = [re.fullmatch(r"arn:aws:ecs:ap-northeast-1:([0-9]{12}):task-definition/ec-portfolio-demo-api:[1-9][0-9]*", str(values.get("task_definition"))) for values in (before, after)]
+    check(all(revisions) and [match[1] for match in revisions] == account * 2, "RELEASED service revision")
+    left = {**before, "task_definition": after["task_definition"]}
+    rest = [] if left == after else [{**entries[0], "change": {**change, "before": left}}]
+    return {**plan, "resource_drift": [d for d in drifts if d is not entries[0]] + rest}
+
+
 def cognito_planned(owner):
     """Every value the plan knows for each Cognito create; the unknown ones are COGNITO_COMPUTED and COGNITO_REFERENCES.
     The pool: Essentials tier, deletion protection, email as the sign-in name, self sign-up closed, MFA required with
@@ -3645,8 +3869,8 @@ def gate(saved_value, plan_value, approved_account_sha, mode="p3a", read_back=No
     check(saved_plan_json(saved) == shown, "PG0 plan JSON is not the saved plan")
     context = context_from_plan(shown, approved_account_sha)
     # Every mode judges the plan with the posture drift taken out, and only that (api_posture_view: the backend release
-    # modes read the plan as every other mode before that).
-    plan = runtime_posture(api_posture_view(shown, mode, posture), posture)
+    # modes read the plan as every other mode before that), and before it the revision a release set (released_service).
+    plan = runtime_posture(api_posture_view(released_service(shown), mode, posture), posture)
     if mode == "p3a2":
         result = validate_p3a2(plan)
     elif mode == "p3a3":
@@ -3691,6 +3915,8 @@ def gate(saved_value, plan_value, approved_account_sha, mode="p3a", read_back=No
         result = validate_p3c8(plan, exporter.export(context), exporter.export_grants(context), read_back)
     elif mode == "spot-alerts":
         result = validate_spot_alerts(plan, exporter.export(context), exporter.export_grants(context), read_back)
+    elif mode == "release-workflow":
+        result = validate_release_workflow(plan, exporter.export(context), exporter.export_grants(context), exporter.export_release(context), read_back)
     elif mode == "cognito":
         result = validate_cognito(plan, exporter.export(context), exporter.export_grants(context), read_back, cognito_contract.real_inputs())
     elif mode in API_ARGUMENTS:
@@ -3720,13 +3946,13 @@ def verify(saved_value, saved_sha, commit):
 
 
 def main(argv):
-    # p3c1 to p3c9, spot-mixed, spot-bundle, spot-alerts and cognito alone take a fifth argument: the desired image parameter read back right before the plan.
+    # p3c1 to p3c9, spot-mixed, spot-bundle, spot-alerts, release-workflow and cognito alone take a fifth argument: the desired image parameter read back right before the plan.
     # The backend release modes take the arguments API_ARGUMENTS names.
-    read_back_modes = ("p3c1", "p3c2", "p3c3", "p3c4", "p3c5", "spot-mixed", "spot-bundle", "p3c6", "p3c7", "p3c9", "p3c8", "spot-alerts", "cognito")
+    read_back_modes = ("p3c1", "p3c2", "p3c3", "p3c4", "p3c5", "spot-mixed", "spot-bundle", "p3c6", "p3c7", "p3c9", "p3c8", "spot-alerts", "release-workflow", "cognito")
     posture = None
     if len(argv) > 3 and argv[1] != "verify" and argv[2] == "--runtime-posture":
         posture, argv = argv[3], argv[:2] + argv[4:]
-    if len(argv) < 2 or argv[1] not in ("p3a", "p3a2", "p3a3", "p3a4", "p3a5", "p3a6", "p3c0", "p3a7", "p3a8", "p3c", "p3r", "p3c1", "p3c2", "p3c3", "p3c4", "p3c5", "spot-mixed", "spot-bundle", "p3c6", "p3c7", "p3c9", "p3c8", "spot-alerts", "cognito", *API_ARGUMENTS, "verify") \
+    if len(argv) < 2 or argv[1] not in ("p3a", "p3a2", "p3a3", "p3a4", "p3a5", "p3a6", "p3c0", "p3a7", "p3a8", "p3c", "p3r", "p3c1", "p3c2", "p3c3", "p3c4", "p3c5", "spot-mixed", "spot-bundle", "p3c6", "p3c7", "p3c9", "p3c8", "spot-alerts", "release-workflow", "cognito", *API_ARGUMENTS, "verify") \
             or len(argv) != (6 if argv[1] in read_back_modes else 5 + len(API_ARGUMENTS.get(argv[1], ()))) or posture not in (None, *RUNTIME_POSTURES):
         print(USAGE, file=sys.stderr)
         return 2

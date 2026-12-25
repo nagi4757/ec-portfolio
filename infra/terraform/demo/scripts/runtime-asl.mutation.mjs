@@ -8,7 +8,7 @@ import {spotAttestations,attestRun,failOnce,lateDay,spentDay,duplicatePrepares} 
 import {bootingOd,odRunningEvent,proofRequested,failbackChild,failbackInput,odStopRequested,failbackParent,failbackParentInput,readDoc,fixture,transform,evaluate,contract,vars,replay,caughtResponseLossFixture,notReady,readyResult,hostFailure,prepareFixture,prepareInput,sent,afterFirstRead,raceSpot,raceFixture,guardSignal,guardPromote,foreignLease,QUIESCE,orphanFixture,reconcile,awsWrites,crossedClose,failingRun,racingPrepares,closeFixture,closeInput,runClose,closing,lostResponse,handoff,odHeldClose,closeHandoff,handoffDecisions,LEASE_HANDOFF,RDS_START_PENDING,rdsStart,rdsPolls,recoveredPromotion,spotRecovered,readers,readerRun,guardNotice,preparesSent,peerFixture,guardPrepare,lateDuplicate,preparing,withHook,interruptedSpot,odStateEvent,guardHealth,failingRefresh,promoteOdChild,promoteOdInput,staleEniError,accessDeniedError,ec2Cause,SPOT_ENI,unheldOd,unheldOdAt,adoptRun,adoptRequested,failbackReady,supersededRefresh,cancelCause} from './runtime-asl.test.mjs';
 const fixed=Date.parse('2026-10-21T09:00:00.000Z'),SPOT='i-00000000000000002';
 const owner='arn:aws:states:ap-northeast-1:111111111111:execution:MOCK:test',token='MOCK-token',until=fixed+8880000;
-const names=['day-open','ready-check','day-close','origin-guard','od-standby'];
+const names=['day-open','ready-check','day-close','origin-guard','od-standby','api-release'];
 let killed=0,controls=0;const byType={};
 function scrub(tx){for(const item of tx){const v=Object.values(item)[0],expr=(v.ConditionExpression??'')+' '+(v.UpdateExpression??'');for(const k of Object.keys(v.ExpressionAttributeNames??{}))if(!new RegExp(k+'(?![A-Za-z0-9_])').test(expr))delete v.ExpressionAttributeNames[k];for(const k of Object.keys(v.ExpressionAttributeValues??{}))if(!new RegExp(k+'(?![A-Za-z0-9_])').test(expr))delete v.ExpressionAttributeValues[k];}}
 async function prepared(st){
@@ -54,7 +54,7 @@ for(const name of names){const doc=readDoc(name);contract(doc,name);
  for(const[label,part,context]of cases){const bindings=context();assert.equal(await evaluate(arm,bindings,fixed),false);assert.ok(arm.includes(part),part);assert.equal(await evaluate(arm.replace(part,'true'),bindings,fixed),true);killed++;byType['ArmGate-'+label]=(byType['ArmGate-'+label]??0)+1;controls++;}
  // Redrive starts at an external failed Task. Weakening its argument guard must be detected by a bad current context.
  for(const[n,st]of Object.entries(doc.States))if(st.Type==='Task'&&st.Resource.includes('aws-sdk:')&&!/:(get|describe|list|transactWriteItems)/i.test(st.Resource)){
-  const first=Object.values(st.Arguments)[0];const b={writeUntil:until,target:SPOT,liveSha:vars.expected_image_sha,states:{context:{Execution:{RedriveCount:1}}}};await assert.rejects(()=>evaluate(first,b,fixed),e=>e.code==='D3141');const mutant=first.replace(/\$assert\([\s\S]+?,'Redriven or expired write Task'\); /,'');assert.notEqual(first,mutant);await evaluate(mutant,b,fixed);killed++;byType['direct-redrive']=(byType['direct-redrive']??0)+1;controls++;
+  const first=typeof st.Arguments==='string'?st.Arguments:Object.values(st.Arguments)[0];const b={writeUntil:until,target:SPOT,liveSha:vars.expected_image_sha,states:{context:{Execution:{RedriveCount:1}}}};await assert.rejects(()=>evaluate(first,b,fixed),e=>e.code==='D3141');const mutant=first.replace(/\$assert\([\s\S]+?,'Redriven or expired write Task'\); /,'');assert.notEqual(first,mutant);await evaluate(mutant,b,fixed);killed++;byType['direct-redrive']=(byType['direct-redrive']??0)+1;controls++;
  }
 }
 
@@ -789,5 +789,8 @@ await behavioral('approval-reset-no-write','origin-guard',()=>fixture({mode:md()
  await pm2('operator-refusal-hidden',async doc=>(await ends(op(),'failover-prep')(doc)).r.status==='PASS',s=>cut(stopMode(s)[2],' and $not($exists($request.expectedHolder))',''));
  await pm2('operator-refusal-stops',stops(op(),raceSpot,null,'failover-prep'),s=>{s.StopModeChoice.Default='FenceStopOd'});
  await pm2('supervision-deadline',async doc=>{const m=runningOd('od-active',OD);m.store.set('day#2026-10-21',{pk:{S:'day#2026-10-21'},odDeadline:{N:String(m.now-1)}});await replay(doc,m,{...auto,action:'supervise'},1500,'stop');return m.o.odState==='running'},s=>{s.PathChoice.Choices=s.PathChoice.Choices.filter(x=>x.Next!=='FenceStopOd')});
+}
+{
+ const {apiReleaseMutants}=await import('./api-release.mutation.mjs');const n=await apiReleaseMutants();killed+=n;byType['api-release-behavior']=n;
 }
 console.log('RESULT: ASL MUTATION PASS '+killed+'/'+killed+' killed; unmutated controls='+controls+'; '+JSON.stringify(byType)+'; real AWS calls=0');
