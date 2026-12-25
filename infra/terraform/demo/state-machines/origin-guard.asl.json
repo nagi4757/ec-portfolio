@@ -4189,7 +4189,7 @@
           "Next": "Failure"
         }
       ],
-      "Next": "Release",
+      "Next": "ReleaseLaunchTally",
       "Retry": [
         {
           "ErrorEquals": [
@@ -4202,6 +4202,174 @@
         }
       ],
       "TimeoutSeconds": 60
+    },
+    "ReleaseLaunchTally": {
+      "Type": "Task",
+      "Comment": "Atomic arming/mode/maintenance and lease fence; TTL is never authorization.",
+      "Resource": "arn:aws:states:::aws-sdk:dynamodb:transactWriteItems",
+      "Arguments": {
+        "TransactItems": [
+          {
+            "ConditionCheck": {
+              "TableName": "${table_name}",
+              "Key": {
+                "pk": {
+                  "S": "maintenance"
+                }
+              },
+              "ConditionExpression": "attribute_not_exists(pk)"
+            }
+          },
+          {
+            "ConditionCheck": {
+              "TableName": "${table_name}",
+              "Key": {
+                "pk": {
+                  "S": "mode"
+                }
+              },
+              "ConditionExpression": "attribute_exists(enabled) AND enabled = :yes AND #scope = :scope AND approvalRef = :approval AND (#scope = :production OR (#scope = :rehearsal AND armedUntil = :armedUntil AND armedUntil > :nowUtc)) AND #state IN (:s0, :s1, :s2, :s3, :s4, :s5, :s6) AND :currentRedrive = :zero AND :writeUntil > :nowMs",
+              "ExpressionAttributeNames": {
+                "#scope": "scope",
+                "#state": "state"
+              },
+              "ExpressionAttributeValues": {
+                ":yes": {
+                  "Bool": true
+                },
+                ":scope": {
+                  "S": "{% $mode.scope.S %}"
+                },
+                ":approval": {
+                  "S": "{% $mode.approvalRef.S %}"
+                },
+                ":production": {
+                  "S": "production"
+                },
+                ":rehearsal": {
+                  "S": "rehearsal"
+                },
+                ":armedUntil": {
+                  "S": "{% $exists($mode.armedUntil.S) ? $mode.armedUntil.S : '' %}"
+                },
+                ":nowUtc": {
+                  "S": "{% $fromMillis($millis()) %}"
+                },
+                ":currentRedrive": {
+                  "N": "{% $string($exists($states.context.Execution.RedriveCount) ? $states.context.Execution.RedriveCount : 0) %}"
+                },
+                ":zero": {
+                  "N": "0"
+                },
+                ":writeUntil": {
+                  "N": "{% $string($writeUntil) %}"
+                },
+                ":nowMs": {
+                  "N": "{% $string($millis()) %}"
+                },
+                ":s0": {
+                  "S": "off"
+                },
+                ":s1": {
+                  "S": "spot-active"
+                },
+                ":s2": {
+                  "S": "failover-prep"
+                },
+                ":s3": {
+                  "S": "od-active"
+                },
+                ":s4": {
+                  "S": "failback"
+                },
+                ":s5": {
+                  "S": "day-close"
+                },
+                ":s6": {
+                  "S": "degraded"
+                }
+              }
+            }
+          },
+          {
+            "Delete": {
+              "TableName": "${table_name}",
+              "Key": {
+                "pk": {
+                  "S": "lock#runtime"
+                }
+              },
+              "ConditionExpression": "#owner = :owner AND lockToken = :token AND expiresAt > :minExpiry AND writeUntil = :writeUntil AND writeUntil > :now AND redriveCount = :zero AND :currentRedrive = :zero",
+              "ExpressionAttributeNames": {
+                "#owner": "owner"
+              },
+              "ExpressionAttributeValues": {
+                ":owner": {
+                  "S": "{% $states.context.Execution.Id %}"
+                },
+                ":token": {
+                  "S": "{% $token %}"
+                },
+                ":minExpiry": {
+                  "N": "{% $string($millis() + ${write_margin_ms}) %}"
+                },
+                ":writeUntil": {
+                  "N": "{% $string($writeUntil) %}"
+                },
+                ":now": {
+                  "N": "{% $string($millis()) %}"
+                },
+                ":zero": {
+                  "N": "0"
+                },
+                ":currentRedrive": {
+                  "N": "{% $string($exists($states.context.Execution.RedriveCount) ? $states.context.Execution.RedriveCount : 0) %}"
+                }
+              }
+            }
+          }
+        ]
+      },
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "Failed"
+        }
+      ],
+      "Next": "LaunchNoticeChoice",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "DynamoDb.TransactionCanceledException"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 2,
+          "BackoffRate": 2,
+          "JitterStrategy": "FULL"
+        }
+      ],
+      "TimeoutSeconds": 60
+    },
+    "LaunchNoticeChoice": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Condition": "{% $event.\"detail-type\"='EC2 Instance Launch Unsuccessful' and ($not($contains($lowercase($type($event.detail.StatusMessage)='string' ? $event.detail.StatusMessage : ''), /no spot capacity available|do not have sufficient .* capacity/)) or ($launchTally.failures=1 and $toMillis($request.scheduledTime)>$launchTally.since)) %}",
+          "Next": "SpotLaunchFailing"
+        }
+      ],
+      "Default": "Done"
+    },
+    "SpotLaunchFailing": {
+      "Type": "Succeed",
+      "Comment": "A Spot launch failure that is mailed (#184). Recorded, lease released.",
+      "Output": {
+        "outcome": "spot-launch-failing",
+        "cause": "{% $contains($lowercase($type($event.detail.StatusMessage)='string' ? $event.detail.StatusMessage : ''), /no spot capacity available|do not have sufficient .* capacity/) ? 'capacity' : 'other' %}",
+        "notice": "{% $contains($lowercase($type($event.detail.StatusMessage)='string' ? $event.detail.StatusMessage : ''), /no spot capacity available|do not have sufficient .* capacity/) ? 'A Spot launch failed for lack of capacity. Auto Scaling retries by itself, and the next capacity failures of this shortage send no mail. While the On-Demand host serves, a tick after the third failure pauses the launches and sends one.' : 'A Spot launch failed for a reason other than capacity. Check the activity history of the Auto Scaling group.' %}"
+      }
     },
     "ObserveCandidateChoice": {
       "Type": "Choice",

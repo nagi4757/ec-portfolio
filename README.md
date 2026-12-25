@@ -327,6 +327,7 @@ docs              アーキテクチャ設計、ADR、構成図
   - `day-open` が DB の起動を待つ間に RDS のマイナーバージョンアップグレードが始まると、待たずに失敗します。修正は、起動待ちと同じ 20 分を上限に、アップグレードの終了も待ちます。`day-open` の開始前からアップグレード中の場合は、修正後も書き込みなしで失敗します。アップグレード中は On-Demand host への failover も開始しません（[#213](https://github.com/nagi4757/ec-portfolio/issues/213)）。
   - 運用者が `od-standby` を手動の stop で実行すると、EIP の holder を確認しないため、サービス中の On-Demand host も停止します（replay で確認、本番では未発生）。修正は、手動の stop にも holder の指定（`expectedHolder`）を必須にし、lease の取得後に読み直して照合します。On-Demand host が holder なら、何も変えずに終わります。`origin-guard` が行う自動の stop には、holder の条件を加えません（[#220](https://github.com/nagi4757/ec-portfolio/issues/220)）。
   - `origin-guard` が最初に読んだ mode が、その後の読み取りの遅れ（再試行など、約 4 秒以上）で古くなると、failover が起動したばかりの On-Demand host を不要な起動と判断して停止します。Spot の中断による failover では、EIP の holder がないまま終わることがあります（replay で確認、本番では未発生）。修正は、`od-standby` の stop が lease の取得後に mode を読み直し、failover か failback の途中なら host を止めません。その場合、自動の stop は正常に終わり、運用者の stop は `FAILED` で終わります（[#222](https://github.com/nagi4757/ec-portfolio/issues/222)）。
+- Spot の空き容量が足りない間、Auto Scaling の起動の失敗 1 回ごとに通知メールが届きます（2026-12-14 は 1 回の不足で 14 通）。不足の始まり、起動の一時停止、再開と、容量不足以外の原因の失敗だけを通知する修正はコードにあり、AWS には未適用です（[#184](https://github.com/nagi4757/ec-portfolio/issues/184)）。
 
 そのほかの未解決の課題は [GitHub Issues](https://github.com/nagi4757/ec-portfolio/issues) で管理しています。
 

@@ -232,6 +232,18 @@ cool=lambda x:re.sub(r'\$('+'|'.join(COOL_READS)+r')\b',lambda v:'$'+COOL_READS[
 COOLDOWN_UNTIL=("($at:=("+LAUNCH_FAILED+") ? $day.lastLaunchFailureAt.N : $day.lastLaunchEventAt.N;"
  " ($exists($at) and $number($at)>0 ? $number($at) : $millis())+3600000)")
 
+# #184: the milestones of a Spot shortage, as the output of an execution that did its work and released its lease. The rule
+# spot_capacity_unavailable mails these outputs and nothing else of a shortage, so no state here can fail or delay a recovery.
+# A failure is a milestone when it is the first one counted since the latest success or resume (or in a new 60-minute window),
+# and always when its message is not one of the two capacity messages: a quota, a permission or a template needs a person.
+LAUNCH_CAPACITY="$contains($lowercase($type($event.detail.StatusMessage)='string' ? $event.detail.StatusMessage : ''), /no spot capacity available|do not have sufficient .* capacity/)"
+LAUNCH_NOTICE=("$event.\"detail-type\"='EC2 Instance Launch Unsuccessful' and ($not("+LAUNCH_CAPACITY+")"
+ " or ($launchTally.failures=1 and $toMillis($request.scheduledTime)>$launchTally.since))")
+# Whether a tick can still resume the launches today: the FAILBACK_OPEN conditions at the end of the cooldown, and the last
+# tick that resumes is the one of 20:30.
+JST_TIME=lambda x:"$fromMillis("+x+",'[H01]:[m01]','+0900')"
+RESUME_EXPECTED=("($until:="+COOLDOWN_UNTIL+"; "+FAILBACK_OPEN.replace('<=$millis()','<=$until')+" and "+JST_TIME('$until')+"<'20:30')")
+
 class Build:
  def __init__(self,name):
   self.name=name; self.s={}
@@ -540,7 +552,11 @@ def harden(b):
   # nothing. Event times come from the validated scheduledTime (the event's time), capped at now. A redelivered event
   # never gets here: the run# item of its id refuses the second Bootstrap.
   b.add('LaunchTally',{'Type':'Pass','Assign':{'launchTally':E(LAUNCH_TALLY)},'Next':'RecordLaunchDay'})
-  b.control('RecordLaunchDay',{'Update':{'TableName':TABLE,'Key':{'pk':S(E('$dayKey'))},'UpdateExpression':'SET launchWindowStart=:window, launchCount=:count, abandonCount=:abandon, launchFailures=:failures, launchFailureTimes=:failureTimes, launchFailuresSince=:since, launchSuccesses=:successes, lastLaunchFailureAt=:lastFailure, lastLaunchEventAt=:lastEvent, #ttl=:ttl','ExpressionAttributeNames':{'#ttl':'ttl'},'ExpressionAttributeValues':{':window':N('$launchTally.window'),':count':N('$launchTally.count'),':abandon':N('$launchTally.abandon'),':failures':N('$launchTally.failures'),':failureTimes':S(E('$launchTally.failureTimes')),':since':N('$launchTally.since'),':successes':N('$launchTally.successes'),':lastFailure':N('$launchTally.lastFailure'),':lastEvent':N('$launchTally.lastEvent'),':ttl':N('$floor($millis()/1000)+172800')}}},'Release')
+  b.control('RecordLaunchDay',{'Update':{'TableName':TABLE,'Key':{'pk':S(E('$dayKey'))},'UpdateExpression':'SET launchWindowStart=:window, launchCount=:count, abandonCount=:abandon, launchFailures=:failures, launchFailureTimes=:failureTimes, launchFailuresSince=:since, launchSuccesses=:successes, lastLaunchFailureAt=:lastFailure, lastLaunchEventAt=:lastEvent, #ttl=:ttl','ExpressionAttributeNames':{'#ttl':'ttl'},'ExpressionAttributeValues':{':window':N('$launchTally.window'),':count':N('$launchTally.count'),':abandon':N('$launchTally.abandon'),':failures':N('$launchTally.failures'),':failureTimes':S(E('$launchTally.failureTimes')),':since':N('$launchTally.since'),':successes':N('$launchTally.successes'),':lastFailure':N('$launchTally.lastFailure'),':lastEvent':N('$launchTally.lastEvent'),':ttl':N('$floor($millis()/1000)+172800')}}},'ReleaseLaunchTally')
+  b.release('ReleaseLaunchTally','LaunchNoticeChoice')
+  b.choice('LaunchNoticeChoice',[(LAUNCH_NOTICE,'SpotLaunchFailing')],'Done')
+  b.add('SpotLaunchFailing',{'Type':'Succeed','Comment':'A Spot launch failure that is mailed (#184). Recorded, lease released.','Output':{'outcome':'spot-launch-failing','cause':E(LAUNCH_CAPACITY+" ? 'capacity' : 'other'"),
+   'notice':E(LAUNCH_CAPACITY+" ? 'A Spot launch failed for lack of capacity. Auto Scaling retries by itself, and the next capacity failures of this shortage send no mail. While the On-Demand host serves, a tick after the third failure pauses the launches and sends one.' : 'A Spot launch failed for a reason other than capacity. Check the activity history of the Auto Scaling group.'")}})
  if b.name=='od-standby':
   # The 60-minute cooldown is persisted and resumed by a later tick, never a 60-minute Wait inside a 45-minute execution.
   idx=next(i for i,c in enumerate(s['Supervision']['Choices']) if c['Next']=='SelectFailback')
@@ -555,9 +571,14 @@ def harden(b):
   s['PathChoice']['Choices'].insert(0,{'Condition':E("$path='cooldown'"),'Next':'RecordCooldown'})
   s['PathChoice']['Choices'].insert(0,{'Condition':E("$path='resume'"),'Next':'ResumeSpot'})
   b.control('RecordCooldown',{'Update':{'TableName':TABLE,'Key':{'pk':S(E('$dayKey'))},'UpdateExpression':'SET cooldownUntil=:until','ExpressionAttributeValues':{':until':N(cool(COOLDOWN_UNTIL))}}},'CoolSpot',['od-active'])
-  b.write('CoolSpot','autoscaling','setDesiredCapacity',{'AutoScalingGroupName':'${asg_name}','DesiredCapacity':0,'HonorCooldown':False},'Release',['od-active'])
+  b.write('CoolSpot','autoscaling','setDesiredCapacity',{'AutoScalingGroupName':'${asg_name}','DesiredCapacity':0,'HonorCooldown':False},'ReleaseCooldown',['od-active'])
+  b.release('ReleaseCooldown','SpotCooldownStarted')
+  b.add('SpotCooldownStarted',{'Type':'Succeed','Comment':'The Spot launches are paused (#184). Recorded, lease released.','Output':{'outcome':'spot-cooldown-started','until':E(JST_TIME(cool(COOLDOWN_UNTIL))),
+   'notice':E("'Spot launches are paused until ' & "+JST_TIME(cool(COOLDOWN_UNTIL))+" & ' JST after repeated launch failures or losses. The On-Demand host serves. ' & ("+cool(RESUME_EXPECTED)+" ? 'The first tick after that resumes them and sends a mail, if a failback is still possible then.' : 'No tick is expected to resume them today: the On-Demand host serves until day-close.')")}})
   b.write('ResumeSpot','autoscaling','setDesiredCapacity',{'AutoScalingGroupName':'${asg_name}','DesiredCapacity':1,'HonorCooldown':False},'ResetCooldown',['od-active'])
-  b.control('ResetCooldown',{'Update':{'TableName':TABLE,'Key':{'pk':S(E('$dayKey'))},'UpdateExpression':'SET cooldownUntil=:zero, launchCount=:zero, abandonCount=:zero, launchWindowStart=:now, launchFailures=:zero, launchFailureTimes=:none, launchFailuresSince=:now, launchSuccesses=:zero','ExpressionAttributeValues':{':zero':{'N':'0'},':none':S(''),':now':N('$millis()')}}},'Release',['od-active'])
+  b.control('ResetCooldown',{'Update':{'TableName':TABLE,'Key':{'pk':S(E('$dayKey'))},'UpdateExpression':'SET cooldownUntil=:zero, launchCount=:zero, abandonCount=:zero, launchWindowStart=:now, launchFailures=:zero, launchFailureTimes=:none, launchFailuresSince=:now, launchSuccesses=:zero','ExpressionAttributeValues':{':zero':{'N':'0'},':none':S(''),':now':N('$millis()')}}},'ReleaseResume',['od-active'])
+  b.release('ReleaseResume','SpotResumed')
+  b.add('SpotResumed',{'Type':'Succeed','Comment':'The cooldown is over (#184). Recorded, lease released.','Output':{'outcome':'spot-resumed','notice':'The cooldown is over and Spot launches are resumed. A new failure sends a new mail; a failback follows once a Spot host is ready.'}})
   # Capacity errors are retried only through a new fence. Other errors fail closed.
   s['StartOd']['Catch']=[{'ErrorEquals':['Ec2.InsufficientInstanceCapacityException'],'Next':'StartRetry'},{'ErrorEquals':['States.ALL'],'Next':'Failure'}]
   b.add('StartRetry',{'Type':'Pass','Assign':{'attempts':E('$attempts+1')},'Next':'StartRetryChoice'})

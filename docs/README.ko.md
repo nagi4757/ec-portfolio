@@ -327,6 +327,7 @@ docs              아키텍처 설계, ADR, 구성도
   - `day-open`이 DB 기동을 기다리는 동안 RDS 마이너 버전 업그레이드가 시작되면, 기다리지 않고 실패합니다. 수정은 기동 대기와 같은 20분을 상한으로 업그레이드가 끝나는 것도 기다립니다. `day-open` 시작 전부터 업그레이드 중이면 수정 후에도 쓰기 없이 실패합니다. 업그레이드 중에는 On-Demand host로의 failover도 시작하지 않습니다([#213](https://github.com/nagi4757/ec-portfolio/issues/213)).
   - 운영자가 `od-standby`를 수동 stop으로 실행하면 EIP의 holder를 확인하지 않아, 서비스 중인 On-Demand host도 정지합니다(replay로 확인, 운영에서는 미발생). 수정은 수동 stop에도 holder 지정(`expectedHolder`)을 필수로 하고, lease를 얻은 뒤 다시 읽어 대조합니다. On-Demand host가 holder이면 아무것도 바꾸지 않고 끝납니다. `origin-guard`가 하는 자동 stop에는 holder 조건을 넣지 않습니다([#220](https://github.com/nagi4757/ec-portfolio/issues/220)).
   - `origin-guard`가 처음 읽은 mode가 그 뒤의 읽기 지연(재시도 등, 약 4초 이상)으로 오래된 값이 되면, failover가 방금 기동한 On-Demand host를 불필요한 기동으로 보고 정지합니다. Spot 중단에 따른 failover에서는 EIP의 holder가 없는 상태로 끝날 수 있습니다(replay로 확인, 운영에서는 미발생). 수정은 `od-standby`의 stop이 lease를 얻은 뒤 mode를 다시 읽고, failover나 failback 중이면 host를 정지하지 않습니다. 이때 자동 stop은 정상 종료되고, 운영자의 stop은 `FAILED`로 끝납니다([#222](https://github.com/nagi4757/ec-portfolio/issues/222)).
+- Spot 용량이 부족한 동안 Auto Scaling의 기동 실패 1회마다 알림 메일이 옵니다(2026-12-14에는 한 번의 부족으로 14통). 부족의 시작, 기동의 일시 중지, 재개와, 용량 부족이 아닌 원인의 실패만 알리는 수정은 코드에 있으며 AWS에는 아직 적용하지 않았습니다([#184](https://github.com/nagi4757/ec-portfolio/issues/184)).
 
 그 밖의 미해결 과제는 [GitHub Issues](https://github.com/nagi4757/ec-portfolio/issues)에서 관리합니다.
 

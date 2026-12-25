@@ -420,21 +420,27 @@ resource "aws_cloudwatch_event_target" "origin_guard_signals_od_standby" {
   depends_on = [aws_iam_role_policy.runtime_events]
 }
 
-# Notification only. The topic policy accepts this rule since P3-c0; the rule
-# is enabled in P3-c.
+# Notification only: the milestones of a Spot shortage, not every failed launch
+# (#184). origin-guard and od-standby end with these outcomes after their work,
+# with the lease released: the first failure of a shortage or one that is not
+# for lack of capacity, the pause of the launches, and their resume. A workflow
+# that fails before that is reported by runtime_orchestration_failed below. The
+# name stays: the topic policy and the Apply role name this rule.
 resource "aws_cloudwatch_event_rule" "spot_capacity_unavailable" {
   name        = "${local.name_prefix}-spot-capacity-unavailable"
-  description = "A production Spot launch failed"
+  description = "A Spot shortage started, paused the launches or ended"
   state       = "ENABLED"
 
   # P3-c: Terraform finishes the legacy schedules before it enables this.
   depends_on = [aws_scheduler_schedule.runtime]
 
   event_pattern = jsonencode({
-    source        = ["aws.autoscaling"]
-    "detail-type" = ["EC2 Instance Launch Unsuccessful"]
+    source        = ["aws.states"]
+    "detail-type" = ["Step Functions Execution Status Change"]
     detail = {
-      AutoScalingGroupName = [aws_autoscaling_group.ecs_spot.name]
+      status          = ["SUCCEEDED"]
+      stateMachineArn = [local.runtime_state_machine_arns["origin_guard"], local.runtime_state_machine_arns["od_standby"]]
+      output          = [for outcome in ["spot-launch-failing", "spot-cooldown-started", "spot-resumed"] : { wildcard = "*${outcome}*" }]
     }
   })
 
@@ -443,19 +449,13 @@ resource "aws_cloudwatch_event_rule" "spot_capacity_unavailable" {
   }
 }
 
-# Only the group name is placed in the message: values from an event are not
-# escaped into the template.
+# The execution's own output, which carries the notice, is the whole message. An
+# input transformer would not escape its quotes into a template.
 resource "aws_cloudwatch_event_target" "spot_capacity_unavailable" {
-  rule      = aws_cloudwatch_event_rule.spot_capacity_unavailable.name
-  target_id = "alerts"
-  arn       = aws_sns_topic.alerts.arn
-
-  input_transformer {
-    input_paths = {
-      group = "$.detail.AutoScalingGroupName"
-    }
-    input_template = "\"Demo Spot launch failed in <group>. The cold standby decides whether the On-Demand host takes the origin; see the group's activity history.\""
-  }
+  rule       = aws_cloudwatch_event_rule.spot_capacity_unavailable.name
+  target_id  = "alerts"
+  arn        = aws_sns_topic.alerts.arn
+  input_path = "$.detail.output"
 }
 
 # FAILED, TIMED_OUT and ABORTED alike: a timed-out or aborted execution runs no

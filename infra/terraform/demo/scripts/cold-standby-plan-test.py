@@ -1203,16 +1203,19 @@ class EntryTests(unittest.TestCase):
 
     def call(self, *argv, demo=None):
         """Every mode before the cutover is judged against the source it was planned from, where the new schedules
-        and rules are DISABLED; p3c, p3c1 to p3c9, cognito and the backend release modes against today's. demo= runs the gate on another source tree instead."""
+        and rules are DISABLED; p3c, p3c1 to p3c9, cognito and the backend release modes against today's without the change of
+        spot-alerts, and spot-alerts against today's. demo= runs the gate on another source tree instead."""
         stdout, stderr = io.StringIO(), io.StringIO()
-        live_export = G.exporter.export
+        source_export = G.exporter.export
+        live_export = source_export if argv[:1] == ("spot-alerts",) else (lambda *a, **k: before_spot_alerts(source_export(*a, **k)))
         with contextlib.ExitStack() as stack:
             stack.enter_context(mock.patch.object(G.subprocess, "run", side_effect=self.fake_run))
             stack.enter_context(mock.patch.object(sys, "stdout", stdout))
             stack.enter_context(mock.patch.object(sys, "stderr", stderr))
+            stack.enter_context(mock.patch.object(G.exporter, "export", side_effect=live_export))
             if demo is not None:
                 stack.enter_context(mock.patch.object(G.exporter, "DEMO", demo))
-            elif argv[:1] not in (("p3c",), ("p3c1",), ("p3c2",), ("p3c3",), ("p3c4",), ("p3c5",), ("p3c6",), ("p3c7",), ("p3c9",), ("p3c8",), ("cognito",), *((mode,) for mode in G.API_ARGUMENTS)):
+            elif argv[:1] not in (("p3c",), ("p3c1",), ("p3c2",), ("p3c3",), ("p3c4",), ("p3c5",), ("p3c6",), ("p3c7",), ("p3c9",), ("p3c8",), ("spot-alerts",), ("cognito",), *((mode,) for mode in G.API_ARGUMENTS)):
                 planned_from = p3a7_reviewed if argv[:1] == ("p3a7",) else (lambda rendered: rendered)
                 stack.enter_context(mock.patch.object(G.exporter, "export", side_effect=lambda *a, **k: planned_from(inert(live_export(*a, **k)))))
             code = G.main(["cold-standby-plan-gate.py", *argv])
@@ -2823,6 +2826,7 @@ def suite():
                                unittest.defaultTestLoader.loadTestsFromTestCase(P3c7Tests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(P3c9Tests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(P3c8Tests),
+                               unittest.defaultTestLoader.loadTestsFromTestCase(SpotAlertsTests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(CutoverDriftTests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(DatabasePatchTests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(RolePoliciesTests),
@@ -3096,6 +3100,8 @@ BACKSTOP_SOURCE = {"scheduled_action_name": "ec-portfolio-demo-ecs-spot-backstop
                    "recurrence": "15 0-6,22-23 * * *", "time_zone": "Asia/Tokyo", "min_size": 0, "max_size": 2, "desired_capacity": 0}
 # 2026-10-21T00:00:01Z is 09:00:01 in Tokyo: the last backstop ran at 06:15, the next runs at 22:15.
 BACKSTOP_LAST, BACKSTOP_NEXT = "2026-10-20T21:15:00Z", "2026-10-21T13:15:00Z"
+# Today's source, and the one every mode before spot-alerts was planned from: without the change of #184.
+SOURCE_LIVE = None
 RENDERED_LIVE = None
 CUTOVER = None
 ROLLBACK = None
@@ -3679,7 +3685,7 @@ class P3rTests(CutoverCase):
             demo = reverted_source(temporary)
             with mock.patch.object(ORIGINAL.exporter, "DEMO", demo):
                 context = ORIGINAL.exporter.fixture_context()
-                self.assertEqual(ORIGINAL.exporter.export(context), RENDERED)
+                self.assertEqual(before_spot_alerts(ORIGINAL.exporter.export(context)), RENDERED)
                 self.assertEqual(ORIGINAL.exporter.export_cutover(context, backstop=False), ROLLBACK)
                 self.assertRaises(ValueError, ORIGINAL.exporter.export_cutover, context)
                 self.assertEqual(ORIGINAL.group_ignores(), [])
@@ -3977,6 +3983,47 @@ def before_runtime_recovery(rendered):
     resources = rendered["resources"]
     return {**rendered, "resources": {**resources, **{address: {**resources[address], "definition": without_runtime_recovery(address, resources[address]["definition"])}
                                                       for address in (OPEN, STANDBY)}}}
+
+
+# The next change after P3-c8 (spot-alerts, #184): in origin_guard and od_standby the release after a recorded launch, after the
+# pause of the launches and after their resume is a state of its own that can end with an outcome, and the rule and the target
+# of the Spot mails take those outcomes. The source P3-c8 was applied from is today's without them, undone here (written out,
+# not read from the gate) and anchored to the digests of that source. spot-alerts is the mode of its own (SpotAlertsTests).
+SPOT_ALERTS_REVIEWED = {GUARD: "00d8fba8e828e6a4524bfd9962591f036061fc01eac684a70b70c69a0f3b75ff", STANDBY: "26459a04b58243e952a7a1d0d0821219efcfa9788eca0ba37b006380cfd697fd"}
+SPOT_ALERTS_STATES = {GUARD: {"RecordLaunchDay": ("ReleaseLaunchTally", "LaunchNoticeChoice", "SpotLaunchFailing")},
+                      STANDBY: {"CoolSpot": ("ReleaseCooldown", "SpotCooldownStarted"), "ResetCooldown": ("ReleaseResume", "SpotResumed")}}
+SPOT_RULE, SPOT_TARGET = "aws_cloudwatch_event_rule.spot_capacity_unavailable", "aws_cloudwatch_event_target.spot_capacity_unavailable"
+# Both as provider 6.62.0 plans the change on the values the state holds (2026-12-23, offline plan with MOCK credentials):
+# an update in place, nothing unknown, the emptied block an empty list.
+SPOT_ALERTS_REAL = json.loads((HERE / "fixtures/terraform116-provider662-spot-alerts.json").read_text())
+
+
+def without_spot_alerts(address, definition):
+    """The definition before #184: the reviewed source without the states it adds, their work back on the shared Release."""
+    document = json.loads(definition)
+    states = document["States"]
+    for work, added in SPOT_ALERTS_STATES.get(address, {}).items():
+        assert states[work]["Next"] == added[0], (address, work)
+        states[work]["Next"] = "Release"
+        for name in added:
+            del states[name]
+    return json.dumps(document)
+
+
+def before_spot_alerts(rendered):
+    """A render as the source before #184 gives it: the two definitions, the rule and its target. A tree that never had the
+    change (the P3-r source is today's edited) is taken the same way."""
+    result = copy.deepcopy(rendered)
+    resources, expressions = result["resources"], result["expressions"]
+    for address in SPOT_ALERTS_STATES:
+        resources[address]["definition"] = without_spot_alerts(address, resources[address]["definition"])
+    rule, target = (SPOT_ALERTS_REAL[address]["before"] for address in (SPOT_RULE, SPOT_TARGET))
+    resources[SPOT_RULE].update(description=rule["description"], event_pattern=rule["event_pattern"])
+    expressions[SPOT_RULE]["event_pattern"] = {"refs": ["aws_autoscaling_group.ecs_spot.name"]}
+    del resources[SPOT_TARGET]["input_path"], expressions[SPOT_TARGET]["input_path"]
+    resources[SPOT_TARGET]["input_transformer"] = copy.deepcopy(target["input_transformer"])
+    expressions[SPOT_TARGET]["input_transformer"] = [{"input_paths": {"refs": []}, "input_template": {"refs": []}}]
+    return result
 
 
 def p3c1_stored(address, edit=None, source=None):
@@ -7551,6 +7598,229 @@ class P3c8Tests(CutoverCase):
 
 
 
+def spot_alerts_plan(rendered=None, stored=None):
+    """#184 on the state P3-c8 left, the runtime bundle's with the five definitions of the source before it: origin_guard and
+    od_standby update from those (or `stored`, by address) to the reviewed source (or `rendered`), definition only, and the
+    rule and the target of the Spot mails as the provider planned them; everything else no-op."""
+    plan = p3c6_bundled()
+    source = rendered or SOURCE_LIVE
+    for address in SPOT_ALERTS_STATES:
+        values = {**after(plan, address), "definition": (stored or {}).get(address, RENDERED_LIVE["resources"][address]["definition"])}
+        bind_refreshed(plan, address, values)
+        resource(plan, address)["change"].update(actions=["update"], after={**values, "definition": source["resources"][address]["definition"]}, after_unknown={})
+    for address, real in SPOT_ALERTS_REAL.items():
+        bind_refreshed(plan, address, {**copy.deepcopy(real["before"]), **copy.deepcopy((stored or {}).get(address, {}))})
+        resource(plan, address)["change"].update(actions=["update"], after=copy.deepcopy(real["after"]), after_unknown={})
+    p3a3_sync(plan)
+    return plan
+
+
+class SpotAlertsTests(CutoverCase):
+    """validate_spot_alerts on the exact 0 / 4 / 0 plan over the state P3-c8 left."""
+    CHANGED = (GUARD, STANDBY, SPOT_RULE, SPOT_TARGET)
+
+    def reject(self, mutate, prefix, rendered=None, stored=None, ignores=None, sync=True, read_back=P3C1_READ_BACK):
+        plan = spot_alerts_plan(rendered, stored)
+        mutate(plan)
+        if sync:
+            p3a3_sync(plan)
+        self.judge(lambda: G.validate_spot_alerts(plan, rendered or SOURCE_LIVE, GRANTS, read_back, ignores), prefix)
+
+    def passes(self, call):
+        """A positive case: a refusal fails the test, so a mutant that refuses the exact plan is killed too."""
+        try:
+            return call()
+        except G.Rejected as error:
+            self.fail("the exact plan was refused: %s" % error)
+
+    @staticmethod
+    def stored(address, edit):
+        document = json.loads(RENDERED_LIVE["resources"][address]["definition"])
+        edit(document["States"])
+        return {address: json.dumps(document)}
+
+    @staticmethod
+    def rendered(address, edit):
+        rendered = copy.deepcopy(SOURCE_LIVE)
+        document = json.loads(rendered["resources"][address]["definition"])
+        edit(document["States"])
+        rendered["resources"][address]["definition"] = json.dumps(document)
+        return rendered
+
+    def test_exact_plan_passes_with_and_without_allowed_drift(self):
+        plan = spot_alerts_plan()
+        judge = lambda: G.validate_spot_alerts(plan, SOURCE_LIVE, GRANTS, P3C1_READ_BACK)
+        result = self.passes(judge)
+        self.assertEqual({k: result[k] for k in ("result", "mode", "creates", "changes", "destroys", "desired_image_sha", "desired_version")},
+                         {"result": "PASS", "mode": "spot-alerts", "creates": 0, "changes": 4, "destroys": 0, "desired_image_sha": P3C1_SHA, "desired_version": 31})
+        self.assertEqual({r["address"] for r in plan["resource_changes"] if r["change"]["actions"] != ["no-op"]}, set(self.CHANGED))
+        plan["resource_drift"] = [backstop_drift(plan), desired_drift(plan)]
+        self.passes(judge)
+
+    def test_the_transition_is_from_p3c8_to_the_reviewed_source(self):
+        """Before: the definitions P3-c7 (origin_guard) and P3-c8 (od_standby) left. After: the reviewed ones. The other three
+        machines, and every other rendered value, are the same in both sources."""
+        kept = {GUARD: HEALTH_FAILURES_REVIEWED[GUARD], STANDBY: RUNTIME_RECOVERY_REVIEWED[STANDBY]}
+        for address, digest in kept.items():
+            before, live = (source["resources"][address]["definition"] for source in (RENDERED_LIVE, SOURCE_LIVE))
+            self.assertEqual((canonical_digest(before), canonical_digest(live)), (digest, SPOT_ALERTS_REVIEWED[address]), address)
+            self.assertEqual(G.spot_alerts_previous(address, json.loads(live)), json.loads(before), address)
+        moved = {address for address, values in SOURCE_LIVE["resources"].items() if values != RENDERED_LIVE["resources"][address]}
+        self.assertEqual(moved - {GUARD, STANDBY, SPOT_RULE, SPOT_TARGET}, set())
+        self.assertEqual({k: v for k, v in SOURCE_LIVE["expressions"].items() if k not in (SPOT_RULE, SPOT_TARGET)},
+                         {k: v for k, v in RENDERED_LIVE["expressions"].items() if k not in (SPOT_RULE, SPOT_TARGET)})
+        # Written out, not read from the gate.
+        self.assertEqual(G.SPOT_ALERTS_STEPS, {GUARD: (("RecordLaunchDay", "ReleaseLaunchTally", "LaunchNoticeChoice"),),
+                                               STANDBY: (("CoolSpot", "ReleaseCooldown", "SpotCooldownStarted"), ("ResetCooldown", "ReleaseResume", "SpotResumed"))})
+        self.assertEqual({address: G.spot_alerts_added(address) for address in G.SPOT_ALERTS_STEPS},
+                         {address: {name for added in steps.values() for name in added} for address, steps in SPOT_ALERTS_STATES.items()})
+
+    def test_the_provider_s_values_are_the_reviewed_ones(self):
+        """The real update, field by field; the source renders to exactly its new values."""
+        for address, fields in ((SPOT_RULE, {"description", "event_pattern"}), (SPOT_TARGET, {"input_path", "input_transformer"})):
+            real = SPOT_ALERTS_REAL[address]
+            self.assertEqual({key for key in real["before"] if real["before"][key] != real["after"][key]}, fields)
+            rendered = SOURCE_LIVE["resources"][address]
+            self.assertEqual({key: real["after"][key] for key in fields & set(rendered)}, {key: rendered[key] for key in fields & set(rendered)})
+        self.assertEqual((SPOT_ALERTS_REAL[SPOT_TARGET]["after"]["input_path"], SPOT_ALERTS_REAL[SPOT_TARGET]["after"]["input_transformer"]), ("$.detail.output", []))
+
+    def test_every_mode_stays_exact(self):
+        judge = lambda plan: lambda: G.validate_spot_alerts(plan, SOURCE_LIVE, GRANTS, P3C1_READ_BACK)
+        self.judge(judge(p3c_converged()), "SPOTALERTS exact updates")
+        self.judge(judge(p3c8_plan()), "SPOTALERTS machine definition " + OPEN)
+        self.judge(lambda: G.validate_p3c8(spot_alerts_plan(), SOURCE_LIVE, GRANTS, P3C1_READ_BACK), "P3C8 machine definition " + GUARD)
+        self.judge(lambda: G.validate_p3c7(spot_alerts_plan(), SOURCE_LIVE, GRANTS, P3C1_READ_BACK), "P3C7 machine definition " + STANDBY)
+
+    def test_the_other_modes_once_this_is_merged_and_once_it_is_applied(self):
+        """Merged and not applied, the modes still ahead refuse the state; applied, they take it."""
+        def applied(plan):
+            for address in SPOT_ALERTS_STATES:
+                bind_definition(plan, address, SOURCE_LIVE["resources"][address]["definition"])
+            for address, real in SPOT_ALERTS_REAL.items():
+                bind_refreshed(plan, address, copy.deepcopy(real["after"]))
+                noop(plan, address)
+            cognito_sync(plan)
+            return plan
+        judge = lambda plan: G.validate_cognito(plan, SOURCE_LIVE, GRANTS, P3C1_READ_BACK, COGNITO_INPUTS)
+        self.judge(lambda: judge(cognito_plan()), "COGNITO machine definition " + GUARD)
+        self.assertEqual(self.passes(lambda: judge(applied(cognito_plan())))["result"], "PASS")
+
+    def test_anything_else_changing_rejects(self):
+        for other in (OPEN, CLOSE, 'aws_sfn_state_machine.runtime["ready_check"]', "aws_iam_role_policy.runtime_orchestrator", "aws_sns_topic_policy.alerts",
+                      "aws_cloudwatch_event_rule.runtime_orchestration_failed", "aws_cloudwatch_event_target.runtime_orchestration_failed",
+                      "aws_cloudwatch_event_rule.origin_guard_signals", GROUP, "aws_instance.demo", DESIRED, LAST_GOOD):
+            self.reject(lambda p, a=other: self.change(p, a).update(actions=["update"]), "SPOTALERTS exact updates")
+        for address in self.CHANGED:
+            self.reject(lambda p, a=address: self.change(p, a).update(actions=["no-op"]), "SPOTALERTS exact updates")
+            self.reject(lambda p, a=address: self.change(p, a).update(actions=["delete", "create"]), "P3A3 update action " + address)
+            self.reject(lambda p, a=address: self.change(p, a).update(after_unknown={"arn": True}), "P3A3 update unknown " + address)
+            self.reject(lambda p, a=address: resource(p, a).update(previous_address="aws_instance.old"), "P3A3 update import/move " + address)
+            self.reject(lambda p, a=address: self.change(p, a).update(before={**self.change(p, a)["before"], "arn": "stale"}), "P3A3 update not bound to refreshed state " + address)
+        self.reject(lambda p: p["resource_changes"].remove(resource(p, "aws_instance.demo")), "SPOTALERTS all prior resources represented")
+        self.reject(lambda p: self.change(p, CLOSE)["after"].update(definition="{}"), "SPOTALERTS existing changed " + CLOSE)
+        self.reject(lambda p: self.change(p, "aws_instance.demo").update(before={"MOCK": "other"}, after={"MOCK": "other"}), "SPOTALERTS existing changed")
+        self.reject(lambda p: self.change(p, CLOSE).update(after_unknown={"definition": True}), "SPOTALERTS existing unknown/moved")
+        self.reject(lambda p: resource(p, "aws_instance.demo").update(previous_address="aws_instance.old"), "SPOTALERTS existing unknown/moved")
+        self.reject(lambda p: self.change(p, "aws_instance.demo").update(importing={"id": "i-0123456789abcdef0"}), "SPOTALERTS existing unknown/moved")
+
+    def test_the_definitions_are_the_reviewed_ones(self):
+        for address in SPOT_ALERTS_STATES:
+            unreviewed = json.loads(SOURCE_LIVE["resources"][address]["definition"])
+            unreviewed["States"]["Release"]["Comment"] = "unreviewed"
+            self.reject(lambda p, a=address, d=json.dumps(unreviewed): self.change(p, a)["after"].update(definition=d), "SPOTALERTS machine reviewed definition " + address)
+            self.reject(lambda p, a=address: self.change(p, a)["after"].update(name="another"), "SPOTALERTS machine changed fields " + address)
+            # What the state holds: not yet P3-c8's, edited by hand, or already the new one.
+            self.reject(lambda p: None, "SPOTALERTS definition changes beyond the reviewed states " + address, stored=self.stored(address, lambda s: s["Release"].update(TimeoutSeconds=99)))
+            self.reject(lambda p: None, "SPOTALERTS added states " + address, stored=self.stored(address, lambda s: s.update(Retired={"Type": "Succeed"})))
+            self.reject(lambda p: None, "SPOTALERTS machine changed fields " + address, stored={address: SOURCE_LIVE["resources"][address]["definition"]})
+        self.reject(lambda p: None, "SPOTALERTS added states " + STANDBY,
+                    stored={STANDBY: without_runtime_recovery(STANDBY, RENDERED_LIVE["resources"][STANDBY]["definition"])})
+
+    def test_the_new_states_are_read_by_the_gate(self):
+        def state(name, edit):
+            return lambda states: edit(states[name])
+        cases = [
+            (GUARD, "SPOTALERTS added states", lambda states: states.pop("SpotLaunchFailing")),
+            (GUARD, "SPOTALERTS added states", lambda states: states.update(Extra={"Type": "Succeed"})),
+            (STANDBY, "SPOTALERTS added states", lambda states: states.pop("HolderLeaving")),
+            (GUARD, "SPOTALERTS definition changes beyond", state("ReadLaunchDay", lambda s: s.update(TimeoutSeconds=99))),
+            (STANDBY, "SPOTALERTS definition changes beyond", state("RecordCooldown", lambda s: s.update(Next="ResumeSpot"))),
+            (GUARD, "SPOTALERTS launch choice", state("LaunchNoticeChoice", lambda s: s.update(Default="Failed"))),
+            (GUARD, "SPOTALERTS launch choice", state("LaunchNoticeChoice", lambda s: s["Choices"][0].update(Next="Reconcile"))),
+            (GUARD, "SPOTALERTS launch choice", state("LaunchNoticeChoice", lambda s: s["Choices"].append({"Condition": "{% true %}", "Next": "Failed"}))),
+        ]
+        for address, steps in G.SPOT_ALERTS_STEPS.items():
+            for work, release, follow in steps:
+                cases += [(address, "SPOTALERTS release " + release, state(work, lambda s: s.update(Next="Release"))),
+                          (address, "SPOTALERTS release " + release, state(release, lambda s: s.update(Next="Done"))),
+                          (address, "SPOTALERTS release " + release, state(release, lambda s: s["Arguments"]["TransactItems"].pop())),
+                          (address, "SPOTALERTS release " + release, state(release, lambda s, f=follow: s["Catch"][0].update(Next=f)))]
+            for name in G.SPOT_ALERTS_ENDS[address]:
+                cases += [(address, "SPOTALERTS end " + name, state(name, lambda s: s["Output"].update(outcome="other"))),
+                          (address, "SPOTALERTS end " + name, state(name, lambda s: s.update(Type="Pass"))),
+                          (address, "SPOTALERTS end " + name, state(name, lambda s: s.update(Assign={"x": 1})))]
+        for address, prefix, edit in cases:
+            self.reject(lambda p: None, prefix, rendered=self.rendered(address, edit))
+
+    def test_the_rule_and_its_target(self):
+        pattern = json.loads(SPOT_ALERTS_REAL[SPOT_RULE]["after"]["event_pattern"])
+        def ruled(edit):
+            """The same change of the pattern in the source and in the plan."""
+            changed = copy.deepcopy(pattern)
+            edit(changed)
+            rendered = copy.deepcopy(SOURCE_LIVE)
+            rendered["resources"][SPOT_RULE]["event_pattern"] = json.dumps(changed)
+            return rendered, lambda p: self.change(p, SPOT_RULE)["after"].update(event_pattern=json.dumps(changed))
+        for edit in (lambda e: e["detail"]["output"].pop(), lambda e: e["detail"].pop("output"), lambda e: e["detail"].update(status=["SUCCEEDED", "FAILED"]),
+                     lambda e: e.update(source=["aws.autoscaling"]), lambda e: e["detail"]["stateMachineArn"].pop(),
+                     lambda e: e["detail"]["output"].append({"wildcard": "*"})):
+            rendered, planned = ruled(edit)
+            self.reject(planned, "SPOTALERTS rule outcomes", rendered=rendered)
+        for address, field, value in ((SPOT_RULE, "event_pattern", "{}"), (SPOT_RULE, "description", "other"), (SPOT_TARGET, "input_path", "$.detail"),
+                                      (SPOT_TARGET, "input_transformer", [{"input_paths": {}, "input_template": "\"x\""}])):
+            self.reject(lambda p: self.change(p, address)["after"].update({field: value}), "SPOTALERTS reviewed values " + address)
+        for address, field, value in ((SPOT_RULE, "state", "DISABLED"), (SPOT_RULE, "name", "another"), (SPOT_TARGET, "arn", "another"), (SPOT_TARGET, "target_id", "another")):
+            self.reject(lambda p: self.change(p, address)["after"].update({field: value}), "SPOTALERTS changed fields " + address)
+        for address, field, value in ((SPOT_RULE, "description", "edited by hand"), (SPOT_RULE, "event_pattern", json.dumps({"source": ["aws.ec2"]})),
+                                      (SPOT_TARGET, "input_path", "$.time"), (SPOT_TARGET, "input_transformer", [{"input_paths": {}, "input_template": "\"x\""}])):
+            self.reject(lambda p: None, "SPOTALERTS previous values " + address, stored={address: {field: value}})
+
+    def test_the_state_p3c8_left_is_required(self):
+        self.reject(lambda p: bind_definition(p, OPEN, without_runtime_recovery(OPEN, RENDERED_LIVE["resources"][OPEN]["definition"])), "SPOTALERTS machine definition " + OPEN)
+        self.reject(lambda p: bind_refreshed(p, "aws_cloudwatch_event_rule.runtime_orchestration_failed",
+                                             {**after(p, "aws_cloudwatch_event_rule.runtime_orchestration_failed"), "state": "DISABLED"}), "SPOTALERTS schedule/rule not ENABLED")
+        self.reject(lambda p: None, "SPOTALERTS group desired owner", ignores=["[desired_capacity]", "[min_size]"])
+
+    def test_planned_values_outputs_and_drift(self):
+        def planned_missing(plan):
+            plan["planned_values"]["root_module"]["resources"] = [r for r in plan["planned_values"]["root_module"]["resources"] if r["address"] != "aws_instance.demo"]
+        self.reject(planned_missing, "SPOTALERTS planned resource coverage", sync=False)
+        def output_changed(plan):
+            plan["output_changes"]["aws_region"] = {"actions": ["update"], "before": "ap-northeast-1", "after": "us-east-1", "after_unknown": False}
+        self.reject(output_changed, "SPOTALERTS output changed")
+        self.reject(lambda p: p["resource_drift"].append(other_drift(p, LAST_GOOD)), "PG4 unexpected drift")
+        self.reject(lambda p: p3a7_mirrors(p, (P3A7_ROLE,)), "PG4 unexpected drift")
+        self.reject(lambda p: p["resource_drift"].append(desired_drift(p, after={"value": "0" * 40})), "P3C1 desired drift")
+        self.reject(lambda p: p["resource_drift"].append(desired_drift(p)), "P3C1 desired read-back", read_back=P3C1_SHA + "@30")
+
+    def test_entry_point_and_mode_separation(self):
+        self.assertIn("cold-standby-plan-gate.sh spot-alerts <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>", G.USAGE)
+        entry = EntryTests("test_p3a3_mode_runs_its_own_validation")
+        entry.setUp()
+        with tempfile.TemporaryDirectory() as temporary:
+            plan = spot_alerts_plan()
+            plan["resource_drift"] = [desired_drift(plan)]
+            entry.show_plan = plan
+            saved, path = entry.files(temporary, plan)
+            code, out, err = entry.call("spot-alerts", str(saved), str(path), ACCOUNT_SHA, P3C1_READ_BACK)
+            self.assertEqual(code, 0, err)
+            self.assertEqual({k: json.loads(out)[k] for k in ("mode", "creates", "changes", "destroys")}, {"mode": "spot-alerts", "creates": 0, "changes": 4, "destroys": 0})
+            self.assertEqual(entry.call("spot-alerts", str(saved), str(path), ACCOUNT_SHA)[0], 2)
+            code, out, err = entry.call("p3c8", str(saved), str(path), ACCOUNT_SHA, P3C1_READ_BACK)
+            self.assertEqual(code, 1)
+            self.assertIn("REJECT P3C8 exact updates", err)
+
+
 def bind_refreshed_keep(plan, address):
     """The refreshed state takes the plan's before value, as if AWS had refreshed it so; the plan itself is kept."""
     for r in plan["prior_state"]["values"]["root_module"]["resources"]:
@@ -9124,7 +9394,7 @@ SCOPE_MUTATIONS = [
     ("p3c5: the previous keeps the dispatch edge", '    states["Dispatch"]["Default"] = "WaitStable"\n    states["ReadHolderRecord"]', '    states["ReadHolderRecord"]'),
     ("p3c5: the previous keeps the variable", '    del states["Init"]["Assign"]["stableSkip"]\n', ''),
     ("p3c6: the mode has no entry", 'elif mode == "p3c6":', 'elif mode == "never":'),
-    ("p3c6: no read-back taken", '"spot-bundle", "p3c6", "p3c7", "p3c9", "p3c8", "cognito")', '"spot-bundle", "p3c7", "p3c9", "p3c8", "cognito")'),
+    ("p3c6: no read-back taken", '"spot-bundle", "p3c6", "p3c7", "p3c9", "p3c8", "spot-alerts", "cognito")', '"spot-bundle", "p3c7", "p3c9", "p3c8", "spot-alerts", "cognito")'),
     ("p3c6: od_standby judged as an unchanged machine", 'grants, "P3C6", updating={P3C6_STANDBY})', 'grants, "P3C6")'),
     ("p3c6: more than od_standby changes", 'check(changed == {P3C6_STANDBY}, "P3C6 exact updates")', 'check(P3C6_STANDBY in changed, "P3C6 exact updates")'),
     ("p3c6: a prior resource left out", 'check(set(managed) == set(prior_managed), "P3C6 all prior resources represented")', 'check(set(managed) <= set(prior_managed), "P3C6 all prior resources represented")'),
@@ -9172,7 +9442,7 @@ SCOPE_MUTATIONS = [
     ("p3c6: the measurement group not read", '\n              and prior_managed[BUNDLE_MEASURE_GROUP].get("values", {}).get("launch_template")\n              == [{"id": measure.get("id"), "name": BUNDLE_MEASURE_NAME, "version": str(P3C6_MEASURE_VERSION)}]', ''),
     ("p3c6: the measurement loader not read", '        bundle_loader(measure["user_data"], bundle)\n', ''),
     ("p3c7: the mode has no entry", 'elif mode == "p3c7":', 'elif mode == "never":'),
-    ("p3c7: no read-back taken", '"p3c6", "p3c7", "p3c9", "p3c8", "cognito")', '"p3c6", "p3c9", "p3c8", "cognito")'),
+    ("p3c7: no read-back taken", '"p3c6", "p3c7", "p3c9", "p3c8", "spot-alerts", "cognito")', '"p3c6", "p3c9", "p3c8", "spot-alerts", "cognito")'),
     ("p3c7: origin_guard judged as an unchanged machine", 'grants, "P3C7", updating={P3C7_GUARD})', 'grants, "P3C7")'),
     ("p3c7: more than origin_guard changes", 'check(changed == {P3C7_GUARD}, "P3C7 exact updates")', 'check(P3C7_GUARD in changed, "P3C7 exact updates")'),
     ("p3c7: a prior resource left out", 'check(set(managed) == set(prior_managed), "P3C7 all prior resources represented")', 'check(set(managed) <= set(prior_managed), "P3C7 all prior resources represented")'),
@@ -9217,7 +9487,7 @@ SCOPE_MUTATIONS = [
     ("p3c7: a lower count accepted", 'P3C7_HEALTH = "($exists($holderRecord.healthFailures.N) and $number($holderRecord.healthFailures.N)>=2)"',
      'P3C7_HEALTH = "($exists($holderRecord.healthFailures.N) and $number($holderRecord.healthFailures.N)>=1)"'),
     ("p3c9: the mode has no entry", 'elif mode == "p3c9":', 'elif mode == "never":'),
-    ("p3c9: no read-back taken", '"p3c7", "p3c9", "p3c8", "cognito")', '"p3c7", "p3c8", "cognito")'),
+    ("p3c9: no read-back taken", '"p3c7", "p3c9", "p3c8", "spot-alerts", "cognito")', '"p3c7", "p3c8", "spot-alerts", "cognito")'),
     ("p3c9: od_standby judged as an unchanged machine", 'grants, "P3C9", updating={P3C9_STANDBY})', 'grants, "P3C9")'),
     ("p3c9: more than od_standby changes", 'check(changed == {P3C9_STANDBY}, "P3C9 exact updates")', 'check(P3C9_STANDBY in changed, "P3C9 exact updates")'),
     ("p3c9: a prior resource left out", 'check(set(managed) == set(prior_managed), "P3C9 all prior resources represented")', 'check(set(managed) <= set(prior_managed), "P3C9 all prior resources represented")'),
@@ -9257,7 +9527,7 @@ SCOPE_MUTATIONS = [
     ("p3c9: the previous keeps the branch", '    states["PathChoice"]["Choices"] = [choice for choice in states["PathChoice"]["Choices"] if choice.get("Next") != "ReadPlannedHolder"]\n', ''),
     ("p3c9: the previous keeps the states", '    for name in P3C9_ADDED:\n        del states[name]\n', ''),
     ("p3c8: the mode has no entry", 'elif mode == "p3c8":', 'elif mode == "never":'),
-    ("p3c8: no read-back taken", '"p3c7", "p3c9", "p3c8", "cognito")', '"p3c7", "p3c9", "cognito")'),
+    ("p3c8: no read-back taken", '"p3c7", "p3c9", "p3c8", "spot-alerts", "cognito")', '"p3c7", "p3c9", "spot-alerts", "cognito")'),
     ("p3c8: the two machines judged as unchanged ones", 'grants, "P3C8", updating=machines)', 'grants, "P3C8")'),
     ("p3c8: more than the two machines change", 'check(changed == machines, "P3C8 exact updates")', 'check(machines <= changed, "P3C8 exact updates")'),
     ("p3c8: one of the two machines alone", 'check(changed == machines, "P3C8 exact updates")', 'check(changed <= machines, "P3C8 exact updates")'),
@@ -9313,6 +9583,46 @@ SCOPE_MUTATIONS = [
     ("p3c8: the previous keeps the requested stop", '    states["PathChoice"]["Choices"].remove(p3c7_branches(states, "PathChoice", "ReadStopMode")[0])\n', ''),
     ("p3c8: the previous keeps the holder", '    states["PlannedHolderChoice"] = json.loads(json.dumps(P3C9_HOLDER))\n', ''),
     ("p3c8: the previous keeps the states", '    for name in P3C8_ADDED[address]:\n        del states[name]\n', ''),
+    ("spot-alerts: the mode has no entry", 'elif mode == "spot-alerts":', 'elif mode == "never":'),
+    ("spot-alerts: no read-back taken", '"p3c8", "spot-alerts", "cognito")\n    posture', '"p3c8", "cognito")\n    posture'),
+    ("spot-alerts: the two machines judged as unchanged ones", 'grants, "SPOTALERTS", updating=machines)', 'grants, "SPOTALERTS")'),
+    ("spot-alerts: more than the four resources change", 'check(changed == machines | set(SPOT_ALERTS_BEFORE), "SPOTALERTS exact updates")', 'check(machines | set(SPOT_ALERTS_BEFORE) <= changed, "SPOTALERTS exact updates")'),
+    ("spot-alerts: fewer than the four resources change", 'check(changed == machines | set(SPOT_ALERTS_BEFORE), "SPOTALERTS exact updates")', 'check(changed <= machines | set(SPOT_ALERTS_BEFORE), "SPOTALERTS exact updates")'),
+    ("spot-alerts: a prior resource left out", 'check(set(managed) == set(prior_managed), "SPOTALERTS all prior', 'check(set(managed) <= set(prior_managed), "SPOTALERTS all prior'),
+    ("spot-alerts: an existing value other than the state", 'check(change.get("before") == change.get("after") == resource.get("values"), "SPOTALERTS existing changed "', 'check(change.get("before") == change.get("after"), "SPOTALERTS existing changed "'),
+    ("spot-alerts: an existing resource turned unknown", 'check(not change.get("after_unknown") and not managed[address].get("previous_address") and not change.get("importing"), "SPOTALERTS existing', 'check(not managed[address].get("previous_address") and not change.get("importing"), "SPOTALERTS existing'),
+    ("spot-alerts: an existing resource moved", 'and not managed[address].get("previous_address") and not change.get("importing"), "SPOTALERTS existing', 'and not change.get("importing"), "SPOTALERTS existing'),
+    ("spot-alerts: an existing resource imported", ' and not change.get("importing"), "SPOTALERTS existing unknown/moved"', ', "SPOTALERTS existing unknown/moved"'),
+    ("spot-alerts: the state P3-c left not read", '    p3c_state(prior_managed, rendered, ignores, "SPOTALERTS")\n', ''),
+    ("spot-alerts: fields beside the definition", 'check(p3a2_changed_keys(before, after) == {"definition"}, "SPOTALERTS machine changed fields "', 'check("definition" in p3a2_changed_keys(before, after), "SPOTALERTS machine changed fields "'),
+    ("spot-alerts: the source not compared", 'check(new == strict_json(reviewed["definition"]), "SPOTALERTS machine reviewed definition "', 'check(True, "SPOTALERTS machine reviewed definition "'),
+    ("spot-alerts: states added allowed", 'set(new_states) - set(old_states) == spot_alerts_added(address) and', 'set(new_states) - set(old_states) >= spot_alerts_added(address) and'),
+    ("spot-alerts: states removed allowed", '== spot_alerts_added(address) and set(old_states) <= set(new_states), "SPOTALERTS', '== spot_alerts_added(address), "SPOTALERTS'),
+    ("spot-alerts: the new content not read", '    spot_alerts_reviewed(address, new_states)\n', ''),
+    ("spot-alerts: the previous not compared", 'check(spot_alerts_previous(address, new) == old, "SPOTALERTS definition', 'check(True, "SPOTALERTS definition'),
+    ("spot-alerts: the previous keeps the releases", '        document["States"][work]["Next"] = "Release"\n', '        pass\n'),
+    ("spot-alerts: the previous keeps the states", '    for name in spot_alerts_added(address):\n        del document["States"][name]\n', ''),
+    ("spot-alerts: the work not read", 'check(states[work].get("Next") == release and states[release] ==', 'check(states[release] =='),
+    ("spot-alerts: the release not compared", 'states[release] == {**states["Release"], "Next": follow}, "SPOTALERTS release "', 'states[release].get("Next") == follow, "SPOTALERTS release "'),
+    ("spot-alerts: an end with more than its output", 'check(set(end) == {"Type", "Comment", "Output"} and end["Type"]', 'check(end["Type"]'),
+    ("spot-alerts: an end that is not one", 'end["Type"] == "Succeed" and end["Output"].get("outcome") == outcome', 'end["Output"].get("outcome") == outcome'),
+    ("spot-alerts: the outcome not compared", 'end["Type"] == "Succeed" and end["Output"].get("outcome") == outcome', 'end["Type"] == "Succeed"'),
+    ("spot-alerts: the launch default not compared", 'choice.get("Default") == "Done" and [item', '[item'),
+    ("spot-alerts: the launch branches not compared", ' and [item.get("Next") for item in choice.get("Choices", [])] == ["SpotLaunchFailing"]', ''),
+    ("spot-alerts: other fields of the rule or the target", 'check(p3a2_changed_keys(before, after) == set(kept), "SPOTALERTS changed fields "', 'check(p3a2_changed_keys(before, after) >= set(kept), "SPOTALERTS changed fields "'),
+    ("spot-alerts: the previous values not compared", 'check(read(before) == kept, "SPOTALERTS previous values "', 'check(True, "SPOTALERTS previous values "'),
+    ("spot-alerts: the reviewed values not compared", 'check(read(after) == read({"input_transformer": [], **reviewed}), "SPOTALERTS reviewed values "', 'check(True, "SPOTALERTS reviewed values "'),
+    ("spot-alerts: the pattern not read", '    spot_alerts_pattern(strict_json(managed[SPOT_ALERTS_RULE]["change"]["after"]["event_pattern"]))\n', ''),
+    ("spot-alerts: the source of the events", 'check(pattern.get("source") == ["aws.states"] and detail.get("status")', 'check(detail.get("status")'),
+    ("spot-alerts: the status of the executions", ' and detail.get("status") == ["SUCCEEDED"]\n', '\n'),
+    ("spot-alerts: the outcomes of the rule", '\n          and detail.get("output") == [{"wildcard": "*" + outcome + "*"} for outcome in outcomes]', ''),
+    ("spot-alerts: the workflows of the rule", '\n          and [arn.rsplit(":", 1)[-1] for arn in detail.get("stateMachineArn", [])] == ["ec-portfolio-demo-origin-guard", "ec-portfolio-demo-od-standby"]', ''),
+    ("spot-alerts: the tail not checked", '    cutover_tail(plan, managed, "SPOTALERTS")\n', ''),
+    ("spot-alerts: the desired drift not taken out", '    cutover_tail(plan, managed, "SPOTALERTS")\n    remaining = p3c1_desired(plan, prior_managed, read_back)\n', '    cutover_tail(plan, managed, "SPOTALERTS")\n    remaining = plan\n'),
+    ("spot-alerts: the drift check skipped", '    cutover_tail(plan, managed, "SPOTALERTS")\n    remaining = p3c1_desired(plan, prior_managed, read_back)\n    rules, copies = role_policy_copies(remaining, prior_managed)\n    drift_check(remaining, rules)\n',
+     '    cutover_tail(plan, managed, "SPOTALERTS")\n    remaining = p3c1_desired(plan, prior_managed, read_back)\n    rules, copies = role_policy_copies(remaining, prior_managed)\n'),
+    ("spot-alerts: the role copies refused", '"SPOTALERTS")\n    remaining = p3c1_desired(plan, prior_managed, read_back)\n    rules, copies = role_policy_copies(remaining, prior_managed)\n    drift_check(remaining, rules)\n',
+     '"SPOTALERTS")\n    remaining = p3c1_desired(plan, prior_managed, read_back)\n    rules, copies = role_policy_copies(remaining, prior_managed)\n    drift_check(remaining)\n'),
     ("p3c4: the mode has no entry", 'elif mode == "p3c4":', 'elif mode == "never":'),
     ("p3c4: origin_guard judged as an unchanged machine", 'grants, "P3C4", updating={P3C4_GUARD})', 'grants, "P3C4")'),
     ("p3c4: the drift check skipped", '    cutover_tail(plan, managed, "P3C4")\n    settled = p3c1_desired(plan, prior_managed, read_back)\n    drift_check(settled)\n',
@@ -9567,7 +9877,7 @@ SCOPE_MUTATIONS = [
     ("spot-mixed: the group already on a policy", '\n          and before.get("mixed_instances_policy") in SPOTMIX_EMPTY and after.get("launch_template") == template, "SPOTMIX group template reference"',
      '\n          and after.get("launch_template") == template, "SPOTMIX group template reference"'),
     ("spot-bundle: the mode has no entry", 'elif mode == "spot-bundle":', 'elif mode == "never":'),
-    ("spot-bundle: no read-back taken", '"p3c5", "spot-mixed", "spot-bundle", "p3c6", "p3c7", "p3c9", "p3c8", "cognito")', '"p3c5", "spot-mixed", "p3c6", "p3c7", "p3c9", "p3c8", "cognito")'),
+    ("spot-bundle: no read-back taken", '"p3c5", "spot-mixed", "spot-bundle", "p3c6", "p3c7", "p3c9", "p3c8", "spot-alerts", "cognito")', '"p3c5", "spot-mixed", "p3c6", "p3c7", "p3c9", "p3c8", "spot-alerts", "cognito")'),
     ("spot-bundle: the drift check skipped", '    settled = p3c1_desired(plan, prior_managed, read_back)\n    drift_check(settled)\n    desired = prior_managed[P3C1_DESIRED]["values"]\n    return {"result": "PASS", "mode": "spot-bundle"',
      '    settled = p3c1_desired(plan, prior_managed, read_back)\n    desired = prior_managed[P3C1_DESIRED]["values"]\n    return {"result": "PASS", "mode": "spot-bundle"'),
     ("spot-bundle: the mode accepts the mirrors", '    drift_check(settled)\n    desired = prior_managed[P3C1_DESIRED]["values"]\n    return {"result": "PASS", "mode": "spot-bundle"',
@@ -9822,14 +10132,15 @@ def payjp_only(stage, previous=None, *roles):
 
 
 class RolePolicyCopyTests(CutoverCase):
-    """role_policy_copies: the drift a PAY.JP step leaves in two roles, in the first plan of another change. Two modes
+    """role_policy_copies: the drift a PAY.JP step leaves in two roles, in the first plan of another change. Three modes
     take it, for those two roles alone, and only between exactly the reviewed policies and the ones of the stage before."""
     MODES = {"api-release": (api_release_plan, lambda plan: api_judge("api-release", plan)),
+             "spot-alerts": (spot_alerts_plan, lambda plan: G.validate_spot_alerts(plan, SOURCE_LIVE, GRANTS, P3C1_READ_BACK)),
              "cognito": (cognito_plan, lambda plan: G.validate_cognito(plan, RENDERED_LIVE, GRANTS, P3C1_READ_BACK, COGNITO_INPUTS))}
 
     @staticmethod
     def rule(plan):
-        """The rule and the drift check behind it, as each of the two modes runs them."""
+        """The rule and the drift check behind it, as each of the three modes runs them."""
         rules, copies = G.role_policy_copies(plan, {item["address"]: item for item in plan["prior_state"]["values"]["root_module"]["resources"]})
         G.drift_check(plan, rules)
         return copies
@@ -9854,7 +10165,7 @@ class RolePolicyCopyTests(CutoverCase):
 
     def test_beside_the_drift_each_mode_takes_already(self):
         desired = lambda plan: api_parameter_drift(plan, DESIRED, API_OLD, 30)
-        for mode, others in {"api-release": (desired,), "cognito": (desired_drift, backstop_drift)}.items():
+        for mode, others in {"api-release": (desired,), "cognito": (desired_drift, backstop_drift), "spot-alerts": (desired_drift, backstop_drift)}.items():
             factory, validate = self.MODES[mode]
             with self.subTest(mode=mode):
                 plan = payjp_left(payjp_state(factory(), "parameters"), "off", HOST_ROLE, EXECUTION_ROLE)
@@ -10463,7 +10774,7 @@ def mutation_runs(source):
         if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name) or call.func.id != "check" or len(call.args) != 2:
             continue
         code = message_code(call.args[1])
-        if code in selected or code in prefixes or (code or "").startswith(("P3A2 ", "P3A3 ", "P3A6 ", "P3C0 ", "P3A7 ", "P3A8 ", "P3C ", "P3R ", "P3C1 ", "P3C2 ", "P3C3 ", "P3C4 ", "P3C5 ", "P3C6 ", "P3C7 ", "P3C9 ", "P3C8 ", "SPOTMIX ", "BUNDLE ", "COGNITO ", "API ", "POSTURE ", "ROLECOPY ", "PJ ", "<label> ", "PG4 removed inline")):
+        if code in selected or code in prefixes or (code or "").startswith(("P3A2 ", "P3A3 ", "P3A6 ", "P3C0 ", "P3A7 ", "P3A8 ", "P3C ", "P3R ", "P3C1 ", "P3C2 ", "P3C3 ", "P3C4 ", "P3C5 ", "P3C6 ", "P3C7 ", "P3C9 ", "P3C8 ", "SPOTALERTS ", "SPOTMIX ", "BUNDLE ", "COGNITO ", "API ", "POSTURE ", "ROLECOPY ", "PJ ", "<label> ", "PG4 removed inline")):
             chosen.append((call, code))
     lines = source.splitlines(keepends=True)
     runs = []
@@ -10606,7 +10917,8 @@ if __name__ == "__main__":
     sys.addaudithook(offline_process_audit)
     # Actual HCL is evaluated once; behavioural cases reuse the independent
     # console result. It is not a policy implementation copied into fixtures.
-    RENDERED_LIVE = ORIGINAL.exporter.export(ORIGINAL.exporter.fixture_context())
+    SOURCE_LIVE = ORIGINAL.exporter.export(ORIGINAL.exporter.fixture_context())
+    RENDERED_LIVE = before_spot_alerts(SOURCE_LIVE)
     RENDERED = inert(RENDERED_LIVE)
     GRANTS = ORIGINAL.exporter.export_grants(ORIGINAL.exporter.fixture_context())
     CUTOVER = ORIGINAL.exporter.export_cutover(ORIGINAL.exporter.fixture_context())

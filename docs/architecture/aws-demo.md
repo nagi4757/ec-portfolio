@@ -311,6 +311,7 @@ Sources: [Parameter Store](https://docs.aws.amazon.com/systems-manager/latest/us
 - CloudWatch Logs retention is 7 days; `Never expire` is not used. Request and response bodies, JWTs, `Authorization` headers, passwords and secret values are never logged.
 - No Container Insights, high-resolution custom metrics or always-on VPC Flow Logs.
 - A failed workflow execution alerts through SNS, and a CloudWatch alarm watches the EventBridge Scheduler `InvocationDroppedCount`.
+- Every failed Spot launch sends a mail today. A change that mails only the milestones of a shortage (its first failure, the pause and the resume of the launches, and any failure that is not for lack of capacity) is in the code and **not applied yet** ([#184](https://github.com/nagi4757/ec-portfolio/issues/184)).
 - An AWS Budget watches the whole account with a monthly limit of **30.30 USD**, tax included, credits and refunds excluded. It alerts; it does not stop spending.
 
 | Threshold | Meaning | Response |
