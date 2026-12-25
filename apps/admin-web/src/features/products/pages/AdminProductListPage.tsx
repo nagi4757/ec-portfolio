@@ -6,6 +6,7 @@ import { ProductApi } from '@/features/products/api'
 import ProductImage from '@/features/products/components/ProductImage'
 import type { Product } from '@/types/product'
 import { ApiError } from '@/lib/api'
+import { pageTitle, useTitle } from '@/lib/pageTitle'
 
 type StatusAction = {
     productId: number
@@ -14,6 +15,7 @@ type StatusAction = {
 
 export default function AdminProductListPage() {
     const { t } = useTranslation()
+    useTitle(pageTitle(t('admin.product.title')))
     const [items, setItems] = useState<Product[]>([])
     const [loading, setLoading] = useState(true)
     const [loadError, setLoadError] = useState<string | null>(null)

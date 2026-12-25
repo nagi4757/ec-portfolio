@@ -6,6 +6,7 @@ import { authApi } from '@/features/auth/api'
 import { card, errorBox, page, secondaryButton, text } from '@/features/auth/components/adminAuthStyles'
 import { ApiError, isApiErrorCode } from '@/lib/api'
 import { cognitoMember } from '@/lib/cognitoAuth'
+import { pageTitle, useTitle } from '@/lib/pageTitle'
 
 type Props = {
     session: CognitoSession
@@ -21,6 +22,7 @@ type Step = { kind: 'processing' } | { kind: 'error'; message: string }
 export default function AuthCallbackPage({ session }: Props) {
     const navigate = useNavigate()
     const { t } = useTranslation()
+    useTitle(pageTitle(t('admin.auth.title')))
     const [callbackUrl] = useState(() => window.location.href)
     const [step, setStep] = useState<Step>({ kind: 'processing' })
 

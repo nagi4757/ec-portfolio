@@ -10,6 +10,7 @@ import { openPaymentOrderId } from '@/features/checkout/payjp/openPayment'
 import { submitCheckout as submitForSession } from '@/features/checkout/submission'
 import { authStore } from '@/lib/authStore'
 import { cartStore } from '@/lib/cartStore'
+import { pageTitle, useTitle } from '@/lib/pageTitle'
 import type { CartResponse } from '@/types/cart'
 import { DEMO_PAYMENT_METHODS, DEMO_PAYMENT_METHOD_TRANSLATION_KEY, PAYJP_PAYMENT_METHOD_ID } from '@/types/checkout'
 import type { ShippingAddress } from '@/types/order'
@@ -29,6 +30,7 @@ const EMPTY_ADDRESS: ShippingAddress = {
 
 export default function CheckoutPage() {
     const { t } = useTranslation()
+    useTitle(pageTitle(t('store.checkout.title')))
     const navigate = useNavigate()
     const [cart, setCart] = useState<CartResponse | null>(null)
     const [address, setAddress] = useState<ShippingAddress>(EMPTY_ADDRESS)

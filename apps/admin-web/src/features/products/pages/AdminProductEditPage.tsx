@@ -7,6 +7,7 @@ import ProductForm from '../components/ProductForm'
 import { formPage } from '@/components/adminFormStyles'
 import { saveEdit } from '../updatePayload'
 import { ApiError, isApiErrorCode } from '@/lib/api'
+import { pageTitle, useTitle } from '@/lib/pageTitle'
 
 const STOCK_CONFLICT = 'admin.feedback.stockConflict'
 const CHANGED_SINCE_LOAD = 'admin.feedback.changedSinceLoad'
@@ -20,6 +21,8 @@ export default function AdminProductEditPage() {
     const isNew = !id
     const productId = id ? Number(id) : null
     const isEdit = !isNew && productId !== null && Number.isSafeInteger(productId) && productId > 0
+    const name = isNew ? t('admin.product.createTitle') : isEdit ? t('admin.product.editTitle', { id }) : undefined
+    useTitle(pageTitle(name))
 
     const [initial, setInitial] = useState<Product | null>(null)
     const [loading, setLoading] = useState(isEdit)
@@ -124,7 +127,7 @@ export default function AdminProductEditPage() {
 
     return (
         <div style={formPage}>
-            <h1>{isNew ? t('admin.product.createTitle') : t('admin.product.editTitle', { id })}</h1>
+            <h1>{name}</h1>
             {saveError && <p role="alert" style={{ color: '#e53e3e' }}>{t(saveError)}</p>}
             {(saveError === STOCK_CONFLICT || saveError === CHANGED_SINCE_LOAD) && (
                 // Refetches from the server; the new key rebuilds the form from that

@@ -1,7 +1,9 @@
 export const storeKo = {
     store: {
+        siteTitle: 'EC Store｜생활 잡화 온라인 숍',
         navigation: {
             cart: '장바구니',
+            cartWithProducts: '장바구니, 상품 {{count}}개',
             myOrders: '내 주문',
             signedInUser: '{{name}}님',
         },

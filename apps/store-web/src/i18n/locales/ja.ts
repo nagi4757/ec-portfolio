@@ -1,7 +1,9 @@
 export const storeJa = {
     store: {
+        siteTitle: 'EC Store｜暮らしの雑貨オンラインショップ',
         navigation: {
             cart: 'カート',
+            cartWithProducts: 'カート、商品{{count}}点',
             myOrders: '注文履歴',
             signedInUser: '{{name}} 様',
         },

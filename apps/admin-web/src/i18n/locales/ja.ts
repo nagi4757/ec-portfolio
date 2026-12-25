@@ -93,7 +93,7 @@ export const adminJa = {
         order: {
             listTitle: '注文管理',
             empty: '注文がありません。',
-            detailTitle: '注文詳細 #{{id}}',
+            detailTitle: '注文詳細',
             backToList: '注文一覧',
             backToListButton: '一覧に戻る',
             missingId: '注文IDがありません。',

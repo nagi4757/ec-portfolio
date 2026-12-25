@@ -3,6 +3,7 @@ import { useNavigate } from 'react-router-dom'
 import { authApi } from '@/features/auth/api'
 import { authStore } from '@/lib/authStore'
 import { ApiError } from '@/lib/api'
+import { pageTitle, useTitle } from '@/lib/pageTitle'
 import LanguageSwitcher from '@/components/LanguageSwitcher'
 import { useTranslation } from 'react-i18next'
 import CognitoAdminSignIn from '@/features/auth/components/CognitoAdminSignIn'
@@ -17,6 +18,7 @@ export default function LoginPage() {
 function LegacyLoginForm() {
     const navigate = useNavigate()
     const { t } = useTranslation()
+    useTitle(pageTitle(t('admin.auth.title')))
     const [email, setEmail] = useState('')
     const [password, setPassword] = useState('')
     const [error, setError] = useState<string | null>(null)

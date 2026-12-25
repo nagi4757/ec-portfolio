@@ -5,6 +5,7 @@ import { formatDateTime } from '@ec/i18n'
 import { badge, listPage, listSummary, rowLink } from '@/components/adminStyles'
 import { OrderAdminApi } from '@/features/orders/api'
 import { isApiErrorCode } from '@/lib/api'
+import { pageTitle, useTitle } from '@/lib/pageTitle'
 import { ORDER_STATUS_TRANSITIONS, ORDER_STATUS_TRANSLATION_KEY } from '@/types/order'
 import type { OrderListResponse, OrderStatus } from '@/types/order'
 
@@ -22,6 +23,7 @@ const statusColor: Record<OrderStatus, string> = {
 
 export default function AdminOrderListPage() {
     const { t } = useTranslation()
+    useTitle(pageTitle(t('admin.order.listTitle')))
     const [data, setData] = useState<OrderListResponse | null>(null)
     const [page, setPage] = useState(1)
     const [loading, setLoading] = useState(true)

@@ -18,6 +18,7 @@ import { actFor, checkWhileProcessing, confirmAndCheck, finishPaid, recordPaymen
 import { payjpPayments } from '@/features/checkout/payjp/payments'
 import { authStore, type AuthSession } from '@/lib/authStore'
 import { cognitoSession } from '@/lib/cognitoAuth'
+import { pageTitle, useTitle } from '@/lib/pageTitle'
 
 const VIEW_MESSAGE_KEY: Record<Exclude<PaymentView['kind'], 'pay'>, string> = {
     awaiting: 'store.payjp.notCompleted',
@@ -40,6 +41,7 @@ const VIEW_MESSAGE_KEY: Record<Exclude<PaymentView['kind'], 'pay'>, string> = {
  */
 export default function PayjpPaymentPage({ returned = false }: { returned?: boolean }) {
     const { t, i18n } = useTranslation()
+    useTitle(pageTitle(t('store.payjp.title')))
     const navigate = useNavigate()
     const params = useParams()
     const orderId = Number(params.orderId)
