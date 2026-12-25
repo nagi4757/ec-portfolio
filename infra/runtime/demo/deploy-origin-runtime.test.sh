@@ -98,6 +98,11 @@ printf '#!/usr/bin/env bash\necho smoke\n' >"$CLONE/infra/runtime/demo/origin-sm
 git -C "$CLONE" add -A && git -C "$CLONE" commit -q -m "without the rotation check"
 readonly INCOMPLETE_SHA="$(git -C "$CLONE" rev-parse HEAD)"
 printf '#!/usr/bin/env bash\necho rotation\n' >"$CLONE/infra/runtime/demo/origin-token-rotation-check.sh"
+# The boot set is delivered as it is in the repository, so its size is the real one.
+readonly BOOT_FILES="install-api-convergence.sh deploy-api-from-ssm.sh deploy-api.sh converge-origin-runtime.sh ec-portfolio-api-converge.service ec-portfolio-origin-tls-refresh.service"
+for name in $BOOT_FILES; do
+    cp "$SCRIPT_DIRECTORY/$name" "$CLONE/infra/runtime/demo/$name"
+done
 git -C "$CLONE" add -A && git -C "$CLONE" commit -q -m "release"
 readonly RELEASE_SHA="$(git -C "$CLONE" rev-parse HEAD)"
 git -C "$CLONE" remote add origin "$REMOTE_REPOSITORY"
@@ -179,6 +184,34 @@ render_payload "$RELEASE_SHA" "$sandbox" >"$work_directory/payload-3.sh"
 run_payload "$work_directory/payload-3.sh"
 ((payload_status != 0)) || fail "A symlinked release path must stop the install."
 [[ -z "$(ls -A "$work_directory/elsewhere")" ]] || fail "Nothing may be written through a symlink."
+
+# --- 4b. the boot set goes to its own release directory, complete for the installer -
+sandbox="$work_directory/host-boot"
+mkdir -p "$sandbox"
+export RUNTIME_SET=boot
+with_script "$RELEASE_SHA" 'collect_artifacts; build_origin_install_commands' >"$work_directory/boot.json"
+unset RUNTIME_SET
+jq -r '.[]' "$work_directory/boot.json" |
+    sed "s|/opt/ec-portfolio/runtime/demo/boot|$sandbox/boot|g" >"$work_directory/payload-boot.sh"
+run_payload "$work_directory/payload-boot.sh"
+((payload_status == 0)) || fail "The boot set must install: $payload_output"
+[[ "$(ls "$sandbox")" == "boot" ]] || fail "The boot set must stay out of the origin releases and of the installed files."
+for name in $BOOT_FILES; do
+    cmp -s "$sandbox/boot/$RELEASE_SHA/$name" "$SCRIPT_DIRECTORY/$name" || fail "$name must be the committed content."
+done
+[[ "$(ls "$sandbox/boot/$RELEASE_SHA" | wc -l | tr -d ' ')" == "$(wc -w <<<"$BOOT_FILES" | tr -d ' ')" ]] ||
+    fail "The boot set must hold exactly its files."
+# Every file the installer asks for next to itself must be in the set.
+bundled_files="$(sed -n 's/^readonly [A-Z_]*_FILE="\(.*\)"$/\1/p' "$SCRIPT_DIRECTORY/install-api-convergence.sh" | sort)"
+[[ "$bundled_files" == "$(tr ' ' '\n' <<<"$BOOT_FILES" | sort)" ]] ||
+    fail "The boot set must be exactly what install-api-convergence.sh installs."
+# The largest request known to be accepted by SendCommand is the uncompressed
+# origin set, 50,879 bytes; no limit is documented for it.
+[[ "$(wc -c <"$work_directory/boot.json")" -lt 50000 ]] || fail "The boot set must stay below the size known to work."
+status=0
+output="$(RUNTIME_SET=other bash "$DEPLOY_SCRIPT" plan 2>&1)" || status=$?
+((status != 0)) || fail "An unknown set must be refused."
+assert_contains "$output" "RUNTIME_SET must be origin or boot" "The refusal must say why."
 
 # --- 5. a payload that does not match its checksum installs nothing -------------
 sandbox="$work_directory/host-4"

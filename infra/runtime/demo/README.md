@@ -27,9 +27,10 @@ CloudFrontからEC2 originへの通信はHTTPS `443`だけを使用します。N
 | `deploy-api.sh` | ECR pull、SSM secret取得、Valkey/APIの安全な起動・交換 |
 | `deploy-api-from-ssm.sh` | SSM Parameter Storeからdeployment contractを解決し`deploy-api.sh`へ引き渡すhost-side wrapper（Phase 5F-2a） |
 | `deploy-runtime.sh` | GitHub ActionsからSSM Run Commandで4 artifactを検証し、installerとwrapperを順に実行するCI側orchestrator（Phase 5F-2b / 5F-3b） |
-| `deploy-origin-runtime.sh` | merge済みorigin/mainのorigin scriptsを、SSM Run Commandでrelease別directoryへ検証付きinstallするoperator用script |
+| `deploy-origin-runtime.sh` | merge済みorigin/mainのorigin scripts、または起動時に使うfile一式（`RUNTIME_SET=boot`）を、SSM Run Commandでrelease別directoryへ検証付きで置くoperator用script |
 | `install-api-convergence.sh` | runtime scriptsとboot convergence unitを冪等にinstall・enableするhost-side installer |
-| `ec-portfolio-api-converge.service` | EC2起動時にdesired image SHAへ収束するsystemd oneshot unit |
+| `ec-portfolio-api-converge.service` | EC2起動時にdesired image SHAへ収束し、続けてorigin設定を承認済みbundleへ収束するsystemd oneshot unit |
+| `converge-origin-runtime.sh` | On-Demand host専用。origin設定をSpotと同じ承認済みruntime bundleに合わせ、できない時は以前の設定のまま続ける（#187） |
 | `smoke-check.sh` | secret不要のcontainer、port、readiness検証 |
 | `configure-origin.sh` | Nginx install、TLS origin設定、SSM origin verification設定 |
 | `origin-smoke-check.sh` | HTTPS、証明書、origin verification、非公開portの検証 |
@@ -212,7 +213,7 @@ unitは`KillMode=control-group`、`KillSignal=SIGTERM`、`SendSIGKILL=yes`、`Fi
 
 ### installer contract
 
-`install-api-convergence.sh`はroot実行とAmazon Linux 2023を検証し、bundle内の3 executable scriptsを`root:root` `0755`、unitを`root:root` `0644`でinstallします。その後、次の順序だけを実行します。
+`install-api-convergence.sh`はroot実行とAmazon Linux 2023を検証し、同じdirectoryの4 executable scriptsを`root:root` `0755`、unit 2つを`root:root` `0644`でinstallします。1つでも足りなければ何もinstallしません。`ec-portfolio-origin-tls-refresh.service`はfileを置くだけで、enableと、そのscriptのinstallは`configure-acme.sh`が行います。その後、次の順序だけを実行します。
 
 1. `systemctl daemon-reload`
 2. `systemctl enable ec-portfolio-api-converge.service`
@@ -220,9 +221,85 @@ unitは`KillMode=control-group`、`KillSignal=SIGTERM`、`SendSIGKILL=yes`、`Fi
 
 各systemd操作は30秒でtimeoutし、さらに5秒後にkillします。installerは冪等で、2回実行しても同じfileとenable状態へ収束します。`enable --now`、`start`、`restart`、`reset-failed`は使用しないため、installer実行そのものがboot convergenceを開始することはありません。自動retryも行いません。
 
+### origin 設定の収束（#187）
+
+> **現在の状態**: コードだけです。承認済み bundle を示す parameter、host role の読み取り権限、`origin-smoke-check.sh`を含む bundle は Terraform のコードにあり、AWS には未適用です（[Demo Terraform README](../../terraform/demo/README.md#on-demand-origin-bundle-187-code-only)）。On-Demand host への導入もまだです。それまで On-Demand host の origin 設定は、operator が最後に実行した`configure-origin.sh`の結果のままです。
+
+Spot host は起動のたびに、launch template が固定した runtime bundle から origin 設定を作ります。On-Demand host は disk に残った設定を使うため、bundle を変えた後の failover では古い設定で応答することがあります。`ec-portfolio-api-converge.service`は、API の収束が成功した後に 2 つ目の`ExecStart`として`converge-origin-runtime.sh`を実行し、この差をなくします。
+
+1. `/ec-portfolio/demo/runtime/origin-bundle`を読みます。値は`<bucket> <version id> <SHA-256>`の 1 行で、launch template と同じ Terraform resource から書きます。
+2. 最後に適用した bundle と同じで、設定 file も適用した時のままなら終わります。parameter の読み取り 1 回だけです。
+3. 違えば、その version の archive を取得し、展開する前に archive 全体の SHA-256 を、展開した後に`bundle.sha256`を検証します。
+4. 今の設定を保存してから、bundle の`configure-origin.sh`を`ORIGIN_SMOKE_MODE=standalone`で実行します。
+
+| 状況 | 動作 |
+| --- | --- |
+| parameter を読めない、値の形式が違う、取得できない、checksum が違う、On-Demand 用の`origin-smoke-check.sh`が bundle にない | 設定に触れず、以前の設定のまま続ける |
+| `configure-origin.sh`の失敗、時間切れ、SIGTERM | 保存した設定に戻し、`nginx -t`の後に reload する |
+| SIGKILL や電源断で途中で止まった | 次の起動で、Nginx より前に動く`ec-portfolio-origin-tls-refresh.service`の`ExecStartPre`（`converge-origin-runtime.sh recover`）が保存した設定に戻す |
+
+- **収束できなくても unit は成功で終わります。** origin 設定が古いことだけを理由に failover を止めないためです。Nginx が実際に正常かは、これまでどおり`od-readiness`が確認します。SIGTERM で止められた時だけ`143`で終わります。
+- `ExecStartPost`は使いません。systemd の状態が`start-post`になり、`od-readiness`が失敗と判定するためです。`ExecStart`が 2 つの間は`activating` / `start`のままで、`od-readiness`は`convergence-in-progress`として再確認します。
+- 全体は 90 秒以内に終わります（作業 50 秒、SIGKILL までの猶予 10 秒、復元 最大 28 秒）。残りが 25 秒未満なら変更を始めません。
+- 保存した設定は token map を含むため、root だけが読める`/var/lib/ec-portfolio/origin-runtime/`に置き、変更が終わり次第消します。結果は同じ場所の`last-result`（日時、`outcome`、`reason`）と`installed`に残ります。
+- token の rotation はこの対象ではありません。token だけが変わっても収束せず、下記の rotation 手順をそのまま使います。rotation の途中（origin が 2 つの token を受理している間）に bundle を変えないでください。収束は SSM の token だけの map を作ります。
+- host の最初の origin 設定は、これまでどおり operator が`configure-origin.sh`で行います。
+
+#### On-Demand host への導入（operator）
+
+`deploy-api-from-ssm.sh`、`deploy-api.sh`、`converge-origin-runtime.sh`、unit 2 つを一度に導入します。CI からは配送しません。
+
+前提:
+
+- PR が`main`に merge 済みで、`SOURCE_SHA`が`origin/main`と一致すること。
+- **PAY.JP の段階`parameters`を適用し、収束 plan が`No changes`であること。** 同じ installer が入れる`deploy-api-from-ssm.sh`が`payment-provider`を必須とするためです。それより前に導入すると、すべての収束が止まり failover もできません。
+- runtime が`maintenance`で、On-Demand host を承認のうえで起動していること。
+
+手順:
+
+1. file 一式を release directory に置きます。この時点では何も変わりません。
+
+   ```bash
+   git fetch origin main
+   export SOURCE_SHA="$(git rev-parse origin/main)" RUNTIME_SET=boot
+   infra/runtime/demo/deploy-origin-runtime.sh plan
+   EC2_INSTANCE_ID="<Terraform output ec2_instance_id>" infra/runtime/demo/deploy-origin-runtime.sh deploy
+   ```
+
+2. 置き換える file を残し、installer を実行します（host 上、root、1 回の`AWS-RunShellScript`）。
+
+   ```bash
+   set -euo pipefail
+   umask 077
+   release=/opt/ec-portfolio/runtime/demo/boot/<SOURCE_SHA>
+   replaced=/opt/ec-portfolio/runtime/demo/boot/replaced-by-<SOURCE_SHA>
+   mkdir "$replaced"
+   cp -p /opt/ec-portfolio/runtime/demo/{deploy-api-from-ssm.sh,deploy-api.sh,install-api-convergence.sh} \
+     /etc/systemd/system/{ec-portfolio-api-converge.service,ec-portfolio-origin-tls-refresh.service} "$replaced/"
+   "$release/install-api-convergence.sh"
+   systemctl show ec-portfolio-api-converge.service -p ExecStart
+   systemctl show ec-portfolio-origin-tls-refresh.service -p ExecStartPre
+   ```
+
+   installer は unit を start しません。次の起動から有効になります。
+
+3. host を停止し、もう一度起動して確認します（read-only）。
+
+   ```bash
+   systemctl show ec-portfolio-api-converge.service -p Result -p ExecMainStatus -p ExecMainStartTimestamp -p InactiveEnterTimestamp
+   journalctl -b -u ec-portfolio-api-converge.service --no-pager | grep -F '[origin-converge]'
+   cat /var/lib/ec-portfolio/origin-runtime/last-result
+   ```
+
+   parameter がまだない間の期待値は`Result=success`と`outcome=kept-previous reason=parameter-unreadable`です。
+
+戻す時は、`replaced-by-<SOURCE_SHA>/`の`install-api-convergence.sh`を実行します。置き換える前の file と unit に戻り、2 つ目の`ExecStart`もなくなります。`ec-portfolio-origin-tls-refresh.service`は同じ directory から`/etc/systemd/system/`へ`install -m 0644`で戻し、`systemctl daemon-reload`します。
+
+実際の host での動作（systemd の状態と順序、追加される時間、payload の受け付け）は NOT VERIFIED です。offline で確認しているのは`converge-origin-runtime.test.sh`、`install-api-convergence.test.sh`、`deploy-origin-runtime.test.sh`の範囲です。
+
 ## CI駆動deployment（Phase 5F-2b）
 
-> **この節は、使わなくなった`deploy-runtime.sh`の契約の記録です。** どの workflow も`deploy-runtime.sh`を実行せず、CI は desired image SHA を記録しません（`deploy-runtime.test.sh`が検証します）。今の release は下の「API の release」のとおりです。`deploy-runtime.sh`、`publish-api-image.sh`の`ensure-image`以外の mode、対応する grant は、自動の release が 2 回成功した後に削除します（#235）。
+> **この節は、使わなくなった`deploy-runtime.sh`の契約の記録です。** どの workflow も`deploy-runtime.sh`を実行せず、CI は desired image SHA を記録しません（`deploy-runtime.test.sh`が検証します）。今の release は下の「API の release」のとおりです。`deploy-runtime.sh`が送る 4 artifact は今の installer に足りず（#187 で 6 file になりました）、実行しても installer が何も install せずに失敗します。`deploy-runtime.sh`、`publish-api-image.sh`の`ensure-image`以外の mode、対応する grant は、自動の release が 2 回成功した後に削除します（#235）。
 
 `main`へのpush時、GitHub Actionsの`deploy-api` jobが`deploy-runtime.sh`を実行していました。checkout済みのwrapper、deploy script、convergence installer、systemd unitの4 artifactをbase64で送り、host側で4つすべてのSHA256を検証します。検証はtemporary directoryの作成より前に行い、1つでも不一致ならinstallerもwrapperも実行せず、hostへfileを作成・installしません。
 
@@ -599,6 +676,7 @@ On-Demand host（以下 OD）は disk 上の certbot state を boot 間で保持
 ```text
 network-online.target
   -> ec-portfolio-origin-tls-refresh.service   (After=/Wants= network-online.target)
+       ExecStartPre=-converge-origin-runtime.sh recover   (途中で止まった origin 設定の変更を戻す。#187)
        -> nginx.service                         (Before=, ordering only)
        -> ec-portfolio-api-converge.service     (Before=, ordering only)
        -> ec-portfolio-certbot-renew.service    (Before=, ordering only)
@@ -1035,7 +1113,7 @@ ECS の無料 metric は container 使用量と reservation の比で、host の
 
 ## HTTPS origin configuration
 
-`configure-origin.sh`はAmazon Linux 2023専用です。rootでNginx packageをidempotentにinstallし、既存設定を退避してから管理対象設定を検証・反映します。`nginx -t`、service activation、listener検証に加え、bundle内の`origin-smoke-check.sh`によるTLS/hostname/header/readiness検証がすべて成功した場合だけ設定をcommitします。途中で失敗した場合は以前の設定とservice状態をbest-effortで復元し、元の検証failure exit codeを維持します。
+`configure-origin.sh`はAmazon Linux 2023専用です。rootで実行し、Nginxが無い時だけpackageをinstallし、既存設定を退避してから管理対象設定を検証・反映します。`nginx -t`、service activation、listener検証に加え、bundle内の`origin-smoke-check.sh`によるTLS/hostname/header/readiness検証がすべて成功した場合だけ設定をcommitします。途中で失敗した場合は以前の設定とservice状態をbest-effortで復元し、元の検証failure exit codeを維持します。SIGTERM、SIGINT、SIGHUPで止められた時も同じく復元し、143、130、129で終わります（この動作とpackageの判定はコードにあり、Spot hostが使うbundleには未反映、#187）。SIGKILLでは復元できません。
 
 AWS SSM APIは30秒、systemd操作は30秒、origin smokeは120秒、Nginx package installは10分を上限とし、外部依存やpackage managerを無期限に待機しません。AWS CLI自身にもconnect 10秒/read 20秒のtimeoutを設定します。
 
@@ -1077,7 +1155,8 @@ AWS CLIのRegionがhostで設定されていない場合のみ、non-secretの`A
 
 - source: `SOURCE_SHA`のgit object（working treeではない）。実行時点の`origin/main`と一致しなければ失敗します。
 - 対象: `configure-origin.sh`、`origin-smoke-check.sh`、`origin-token-rotation-check.sh`。`configure-origin.sh`は同じdirectoryのsmoke checkを、rotation checkは同じdirectoryの`configure-origin.sh`を使うため、この3つで自己完結します。
-- 転送: `deploy-runtime.sh`と同じinline base64。hostはfileを1つも作る前に全artifactのSHA-256を検証します。
+- `RUNTIME_SET=boot`を付けると、代わりに起動時に使う6 fileを`/opt/ec-portfolio/runtime/demo/boot/<SOURCE_SHA>/`へ置きます。使い方は「On-Demand host への導入（operator）」を参照してください。
+- 転送: gzipで圧縮したinline base64。hostはfileを1つも作る前に、展開した全artifactのSHA-256を検証します。
 - 設置: `/opt/ec-portfolio/runtime/demo/origin/<SOURCE_SHA>/`（root 0700、file root 0700）。同じ親directory内のstagingへ書き込み、再検証してから1回のrenameで公開するため、release directoryは完全な状態か存在しないかのどちらかです。
 - 既存releaseは変更しません。同じreleaseが既にあれば検証だけ行い、差分・余分なfile・symlinkがあれば失敗します。
 - 「current」pointerは持ちません。scriptは明示したrelease directoryから実行し、rollbackは以前のrelease directory（またはこの仕組み以前から存在するfile）を使うことです。本scriptは既存releaseを削除・変更しません。

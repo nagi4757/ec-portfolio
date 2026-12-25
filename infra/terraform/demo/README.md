@@ -563,7 +563,7 @@ Applied on 2026-09-28 (24 added) and converged on 2026-09-29: after a refresh-on
 
 `bootstrap-spot-host.sh` is larger than the 16 KiB EC2 raw user-data limit on its own, so the bundle cannot be embedded in the launch template. It is published to S3 instead and the launch template carries only a loader.
 
-Thirteen files are packed into one `tar.gz` by `data.archive_file.spot_runtime_bundle`: `bootstrap-spot-host.sh`, the eleven artifacts the bootstrap requires (three of them added in Phase 6C-4a and two in Phase 6C-5c-2, see below), and a `bundle.sha256` manifest generated from `filesha256` over the same reviewed files. The files are listed one by one rather than swept from `infra/runtime/demo/`, which also holds the standalone host's scripts and every test suite.
+Fourteen files are packed into one `tar.gz` by `data.archive_file.spot_runtime_bundle`: `bootstrap-spot-host.sh`, the twelve artifacts the bootstrap requires (three of them added in Phase 6C-4a, two in Phase 6C-5c-2, see below, and `origin-smoke-check.sh`, which only the On-Demand standby runs, for [#187](#on-demand-origin-bundle-187-code-only); the bundle on AWS does not have that one yet), and a `bundle.sha256` manifest generated from `filesha256` over the same reviewed files. The files are listed one by one rather than swept from `infra/runtime/demo/`, which also holds the standalone host's scripts and every test suite.
 
 The archive is written to `.terraform/ec-portfolio/` so building it never dirties the working tree, and uploaded to a stable key with the object **version** carrying the identity:
 
@@ -585,7 +585,7 @@ reviewed repository files
     -> launch template user_data       (pinned bucket + version ID + hash)
       -> archive verified on the host
         -> bundle.sha256 verified by bootstrap-spot-host.sh
-          -> the eleven required artifacts
+          -> the twelve required artifacts
 ```
 
 ### Bundle rollback
@@ -3020,6 +3020,96 @@ It adds no drift rule of its own: `drift_check`, `p3c1_desired` and, because it 
 
 Revert the change and apply (its own reviewed check). The change adds no attribute, so either version of a workflow reads the other's day item.
 
+## On-Demand origin bundle (#187, code only)
+
+**Not applied.** A Spot host builds its Nginx configuration from the approved runtime bundle at every launch; the On-Demand standby keeps the
+one an operator last installed, so today it serves without the per-viewer limits. `converge-origin-runtime.sh` brings the standby to the same
+bundle at its boot ([runtime README](../../runtime/demo/README.md)). This change gives it what it reads.
+
+### The change
+
+- `aws_ssm_parameter.runtime_origin_bundle`, `/ec-portfolio/demo/runtime/origin-bundle`: `<bucket> <version id> <SHA-256>`, from the same three
+  resources the launch template pins. One apply moves both, so the two hosts cannot be told different bundles. Not a secret.
+- `aws_iam_role_policy.ec2_origin_runtime_bundle` on the On-Demand role: `ssm:GetParameter` on that parameter and `s3:GetObjectVersion` on the
+  one bundle key. No `s3:GetObject`, no `s3:ListBucket`, no wildcard.
+- The bundle gains `origin-smoke-check.sh`, the standby's own check. A Spot host verifies the file like the others and does not run it.
+- `configure-origin.sh`, in the same bundle: a run stopped by SIGTERM, SIGINT or SIGHUP restores the previous configuration (bash gives the
+  EXIT trap the status 0 after an untrapped signal, so it did not), and an installed Nginx is not installed again, so a boot waits for no
+  package repository. Spot hosts get both with their next launch.
+
+### Plan delta
+
+`Plan: 2 to add, 5 to change, 0 to destroy.`: the two creates above, and as in [the bundle update of #121](#runtime-bundle-update-the-nginx-per-viewer-limits-121)
+the bundle object, `aws_launch_template.ecs_spot` (version 7 to 8), `aws_autoscaling_group.ecs_spot`, and the measurement template (2 to 3) and
+group. Without the measurement stack, 2 / 3 / 0. Expected from the source, the real bundle plan of 2026-12-21 and an offline plan of the two creates with
+provider 6.62.0 and MOCK credentials.
+
+### Order
+
+1. An Access change first: the Apply role creates, reads, updates and tags this one parameter name, the Plan role reads its tags. No delete:
+   a rollback writes the previous value.
+2. The boot files are installed on the On-Demand host in a step of its own, after the storage change of #230: the scripts they come with
+   need its two read permissions. Without the parameter they change nothing.
+3. This change is merged right before its own apply. Merged and not applied, every other mode refuses the plan (it creates two resources).
+4. A bundle change waits for a token rotation to end: a convergence writes a token map with the current token only.
+
+The first plan after the apply shows `aws_iam_role.ec2` with one more policy in its `inline_policy` copy. The next apply stores it.
+[A role's copy of its policies](#plan-gate-a-roles-copy-of-its-policies-previous_inline_policies) lists the modes that take it.
+
+### Plan gate (`origin-bundle`)
+
+```bash
+scripts/cold-standby-plan-gate.sh origin-bundle "$PRIVATE_DIR/origin-bundle.tfplan" "$PRIVATE_DIR/origin-bundle.plan.json" <sha256 of the 12-digit account id> <desired image SHA>@<its version>
+```
+
+The mode accepts exactly that delta on the state `release-workflow` leaves, also when `api-release` has released an image since then. The bundle it replaces is the one approved and applied on 2026-12-22
+(`156f3dac…`, written out in the gate): the [rollback](#rollback-origin-bundle-rollback) returns to it. The bundle, the two templates and the two groups are judged by the functions of
+`spot-bundle`, from template version 7 and measurement version 2. Of the parameter it reads every known value, the tags its siblings have, that the
+value is unknown, and that the value is made of the bucket, the version id and the archive digest in this order. The role policy is the exact
+document, on the On-Demand role, for that parameter and that key. Everything else is a no-op. The drift it takes is that of `spot-alerts`.
+
+As for `spot-bundle`, the Spot group is updated, so its capacity cannot drift: the plan is made in the posture the last apply recorded.
+
+### Tests
+
+- `scripts/cold-standby-plan-test.py`: 468 tests (440 before). `OriginBundleTests` changes one thing at a time in a plan built from the shapes above
+  (`fixtures/terraform116-provider662-origin-bundle.json`), and checks the role copy the apply leaves in the next plan.
+  `OriginBundleRollbackTests` does the same for the way back.
+- `converge-origin-runtime.test.sh` compares the parameter's name, form and order in `runtime_parameters.tf` with the script that reads it.
+- `configure-origin.test.sh` runs the whole script with stubs, with a signal at each point of the change.
+- `tests/payjp.tftest.hcl` plans and applies the root with mock providers.
+
+Not confirmed: anything on AWS or on a real host. The plan's real shape is compared with the gate's fixture before the apply.
+
+### Rollback (`origin-bundle-rollback`)
+
+Revert the files that make the bundle, in a pull request of their own: `infra/runtime/demo/bootstrap-spot-host.sh` and `configure-origin.sh` with
+their tests, the file list in `runtime_artifacts.tf`, and the loader template. The parameter, the role policy and the gate stay. With these six files
+reverted, the archive provider builds the digest approved before, and the suites that read them pass.
+
+```bash
+scripts/cold-standby-plan-gate.sh origin-bundle-rollback [--runtime-posture day|rest] "$PRIVATE_DIR/rollback.tfplan" "$PRIVATE_DIR/rollback.plan.json" <sha256 of the 12-digit account id> <desired image SHA>@<its version>
+```
+
+`Plan: 0 to add, 6 to change, 0 to destroy.` (0 / 4 / 0 without the measurement stack): the bundle object, the two templates (versions 8 to 9 and 3 to 4),
+their groups and the parameter. The mode refuses any other change, and it accepts this one only if:
+
+- the bundle's new digest is that of the archive approved before (`156f3dac…`). The archive is built from the files alone, so the digest is the content;
+- the loader template of the source is the one of that time, by its digest. The plan cannot show the rendered loader (the object's version is unknown);
+- the parameter names the object being replaced, only its value and version change, and the value is made of the same three parts.
+
+A failed Spot start can be the reason to go back, and then the group's capacity has moved since the last apply. The plan names the posture it was made in,
+as for every mode, and the gate accepts the drift of the group's `desired_capacity` toward it, and of the API service's `desired_count`.
+
+An apply of `origin-bundle` that stopped halfway is completed first; from there no mode takes a rollback.
+
+After the apply, a Spot host gets the previous bundle with its next launch; a running host is not changed. The On-Demand standby refuses that bundle at boot
+(it has no `origin-smoke-check.sh`), records `bundle-invalid`, and starts with the configuration it already has. Applying the bundle of #187 again after a rollback
+needs a mode of its own: the versions have moved on.
+
+Not confirmed: the plan's shape is from an offline plan of provider 6.62.0 with MOCK values for the object and the parameter, and from the real bundle plan of
+2026-12-21 for the others.
+
 ## Operator recovery of a failover stopped by the promotion limit (#206)
 
 A prepare whose promote-od child is refused by the limit of two promotions in 30 minutes does not complete. The mode stays
@@ -3437,19 +3527,20 @@ Tests: `DatabasePatchTests` in `scripts/cold-standby-plan-test.py` (6 tests), wi
 - the copy was before the same but for the policies of one entry, each with exactly the document named there (`null` for a policy that apply created, which the copy did not have);
 - nothing else of the role drifts, and the configuration does not set `inline_policy`.
 
-The PAY.JP steps themselves are not judged here but by `scripts/payjp-plan-gate.py`. Of the modes of this gate, the three that can be the first plan of another change after a step pass it, by themselves and with no argument: `api-release`, `cognito` and `spot-alerts` (`role_policy_copies`). Every other mode still refuses such a drift, the converged, rollback and settle modes of a release included: the release's apply stored the copies, so a copy that moves after it was moved by someone else.
+The PAY.JP steps themselves are not judged here but by `scripts/payjp-plan-gate.py`. Of the modes of this gate, the five that can be the first plan of another change after a step pass it, by themselves and with no argument: `api-release`, `cognito`, `spot-alerts`, `origin-bundle` and `origin-bundle-rollback` (`role_policy_copies`). Every other mode still refuses such a drift, the converged, rollback and settle modes of a release included: the release's apply stored the copies, so a copy that moves after it was moved by someone else.
 
-The three modes take the drift for `aws_iam_role.ec2` and `aws_iam_role.ecs_task_execution` alone, and only if, beside the conditions above:
+The five modes take the drift for `aws_iam_role.ec2` and `aws_iam_role.ecs_task_execution` alone, and only if, beside the conditions above:
 
-- the role's policies in the state are exactly the reviewed ones by address and name (`PAYJP_ROLES`, six and three);
+- the role's policies in the state are exactly the reviewed ones by address and name (`PAYJP_ROLES`, seven and three), but one the plan itself creates (`origin-bundle` creates the seventh);
 - the plan leaves each of them as it is, nothing unknown: their content is what the reviewed source, the commit the plan was made from, renders to;
-- the PAY.JP parameters in the state are exactly the ones of one stage, and one step from a stage next to it explains every role that moved. The documents of that stage are built from the stored ones with its PAY.JP ARNs.
+- the PAY.JP parameters in the state are exactly the ones of one stage, and one step from a stage next to it explains every role that moved. The documents of that stage are built from the stored ones with its PAY.JP ARNs;
+- or `aws_iam_role.ec2` moved alone and its copy differs by `origin-runtime-bundle-read` only, missing before and there now: what the [`origin-bundle` apply](#on-demand-origin-bundle-187-code-only) leaves.
 
 The [`release-workflow` apply](#plan-gate-release-workflow) leaves the same drift in three other roles, each for the policy it created: `aws_iam_role.runtime_api_release`, `aws_iam_role.github_api_publish` and `aws_iam_role.github_backend_deploy` (`RELEASE_ROLES`, `RELEASE_ROLE_CREATED`, compared with the `.tf` files). The same modes take it, under the same first two conditions: the policies are the reviewed ones, the plan leaves them as they are, and the copy differed only by lacking the created policy. The result lists them as `release_roles`.
 
 The result then names the stage and the roles (`role_policy_copies`); a plan without the drift is judged, and reported, as before. The apply stores the copies, so only the first plan after a step shows them. A release whose apply stopped before it stored them is a STOP with its own recovery plan, not a reason to widen the other modes.
 
-**Not seen in a real plan yet**: the convergence plan right after the `parameters` step is the first one with this drift. Its shape is compared with the rule before a plan of one of the four modes relies on it.
+**Not seen in a real plan yet**: the convergence plan right after the `parameters` step is the first one with this drift. Its shape is compared with the rule before a plan of one of the six modes relies on it.
 
 Tests: `RolePoliciesTests` and `RolePolicyCopyTests` in `scripts/cold-standby-plan-test.py` (404 tests, 391 before). The 18 mutants added with the first two modes are the checks and each condition above.
 

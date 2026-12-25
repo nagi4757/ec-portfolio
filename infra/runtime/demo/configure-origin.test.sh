@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 
-# Behaviour tests for the origin verification map of configure-origin.sh.
+# Behaviour tests for configure-origin.sh: the origin verification map, the
+# rendered configuration, and what a run leaves behind when it is stopped.
 #
 # The script is sourced rather than executed: it requires root, Nginx and
 # systemd, while the map logic under test is plain functions. Each case runs in
-# its own subshell so a fail() inside the script only ends that case. Tokens are
-# throwaway fixtures; no AWS call is made.
+# its own subshell so a fail() inside the script only ends that case. Section 6
+# runs the whole main() on a copy whose paths point into a sandbox, with stubs
+# for the host's commands. Tokens are throwaway fixtures; no AWS call is made.
 
 set -euo pipefail
 
@@ -203,7 +205,152 @@ for header, expected in cases.items():
     assert actual == expected, (header, actual, expected)
 PY
 
-# --- 6. static contract ------------------------------------------------------
+# --- 6. a whole run: stopped by a signal, failed, and with Nginx installed ----
+
+sandbox="$work_directory/sandbox"
+run_stubs="$sandbox/bin"
+readonly PYTHON="$(command -v python3)"
+mkdir -p "$run_stubs" "$sandbox/bundle" "$sandbox/run"
+# The real script with its three host locations moved into the sandbox. Root is
+# needed only for the file owners, which the install stub drops.
+sed -e "s|/etc/nginx|$sandbox/etc/nginx|g" -e "s|/run/ec-portfolio-demo-origin|$sandbox/run/origin|g" \
+    -e 's/(( EUID != 0 ))/false/' "$CONFIGURE_SCRIPT" >"$sandbox/bundle/configure-origin.sh"
+
+# Each stub records its call, sends the scenario's signal to the script when the
+# scenario names its call, and then succeeds: the signal alone has to undo the
+# change. timeout replaces itself with its command, so the parent is the script.
+cat >"$run_stubs/stub" <<'STUB'
+#!/usr/bin/env bash
+name="$(basename -- "$0")"
+call="$name${1:+ $1}"
+printf '%s\n' "$call" >>"$SANDBOX/calls"
+if [[ "$call" == "${SIGNAL_AT:-}" && ! -e "$SANDBOX/signalled" ]]; then
+    : >"$SANDBOX/signalled"
+    kill -s "$SIGNAL" "$PPID"
+fi
+case "$call" in
+    "aws ssm") printf '%s\n' "$FIXTURE_TOKEN" ;;
+    "dnf install") cp "$SANDBOX/bin/stub" "$SANDBOX/bin/nginx" ;;
+    "systemctl is-active") [[ -e "$SANDBOX/nginx-active" ]] ;;
+    "systemctl start") : >"$SANDBOX/nginx-active" ;;
+    "systemctl stop") rm -f "$SANDBOX/nginx-active" ;;
+    # What Nginx serves from now on.
+    "systemctl reload") cat "$SANDBOX"/etc/nginx/nginx.conf "$SANDBOX"/etc/nginx/ec-portfolio-demo/*.conf >"$SANDBOX/loaded" ;;
+    "ss -H") [[ "$*" != *":443" ]] || echo LISTEN ;;
+    origin-smoke-check.sh) exit "${SMOKE_STATUS:-0}" ;;
+esac
+STUB
+cat >"$run_stubs/timeout" <<'STUB'
+#!/usr/bin/env bash
+while [[ "$1" == --* ]]; do shift; done
+shift
+exec "$@"
+STUB
+cat >"$run_stubs/install" <<'STUB'
+#!/usr/bin/env bash
+arguments=()
+while (($# > 0)); do
+    case "$1" in
+        -o | -g) shift 2 ;;
+        *) arguments+=("$1"); shift ;;
+    esac
+done
+exec /usr/bin/install "${arguments[@]}"
+STUB
+chmod 0755 "$run_stubs"/*
+for name in aws dnf ss systemctl; do cp "$run_stubs/stub" "$run_stubs/$name"; done
+cp "$run_stubs/stub" "$sandbox/bundle/origin-smoke-check.sh"
+
+# A host whose Nginx serves a previous configuration.
+reset_host() {
+    rm -rf "$sandbox/etc" "$sandbox/calls" "$sandbox/signalled" "$sandbox/loaded"
+    mkdir -p "$sandbox/etc/nginx/ec-portfolio-demo"
+    printf 'previous main\n' >"$sandbox/etc/nginx/nginx.conf"
+    printf 'previous secret\n' >"$sandbox/etc/nginx/ec-portfolio-demo/origin-secret.conf"
+    printf 'previous server\n' >"$sandbox/etc/nginx/ec-portfolio-demo/origin-server.conf"
+    : >"$sandbox/nginx-active"
+    cp "$run_stubs/stub" "$run_stubs/nginx"
+}
+
+# Runs main() with the given environment and sets run_status. The signals start
+# at their defaults: a suite started in the background inherits SIGINT ignored,
+# and bash cannot trap a signal that was ignored when it started.
+configure() {
+    run_status=0
+    env PATH="$run_stubs:/usr/bin:/bin" SANDBOX="$sandbox" FIXTURE_TOKEN="$NEW_TOKEN" \
+        ORIGIN_SERVER_NAME=origin.example.test ORIGIN_CERT_FILE=/etc/test/cert.pem ORIGIN_KEY_FILE=/etc/test/key.pem "$@" \
+        "$PYTHON" -I -c 'import os, signal, sys
+for number in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+    signal.signal(number, signal.SIG_DFL)
+os.execvp(sys.argv[1], sys.argv[1:])' \
+        bash -c 'source "$1"; validate_platform() { :; }; validate_inputs() { :; }; main' _ "$sandbox/bundle/configure-origin.sh" \
+        >"$sandbox/output" 2>&1 || run_status=$?
+    ! grep -qF "$NEW_TOKEN" "$sandbox/output" || fail "A run must not print the token."
+    [[ -z "$(ls -A "$sandbox/run")" ]] || fail "A run must remove its runtime directory."
+}
+
+installed() {
+    cat "$sandbox/etc/nginx/nginx.conf" "$sandbox"/etc/nginx/ec-portfolio-demo/*.conf
+}
+
+readonly PREVIOUS_CONFIGURATION=$'previous main\nprevious secret\nprevious server'
+
+assert_restored() {
+    [[ "$(installed)" == "$PREVIOUS_CONFIGURATION" ]] || fail "$1: the previous configuration must come back."
+    [[ "$(cat "$sandbox/loaded")" == "$PREVIOUS_CONFIGURATION" ]] || fail "$1: Nginx must load the previous configuration again."
+    [[ -e "$sandbox/nginx-active" ]] || fail "$1: Nginx must keep running."
+}
+
+# A run that nothing stops keeps the new configuration, and asks no package
+# repository on a host that has Nginx.
+reset_host
+configure
+[[ "$run_status" == 0 ]] || fail "A run on a host with Nginx must succeed: $(cat "$sandbox/output")"
+[[ "$(installed)" == *"$NEW_TOKEN"* && "$(cat "$sandbox/loaded")" == "$(installed)" ]] || fail "A successful run must keep and load the new configuration."
+! grep -q '^dnf' "$sandbox/calls" || fail "A host with Nginx must not call dnf."
+
+# Without Nginx the package is installed, once.
+reset_host
+rm "$run_stubs/nginx" "$sandbox/nginx-active"
+configure
+[[ "$run_status" == 0 && "$(grep -c '^dnf install$' "$sandbox/calls")" == 1 ]] || fail "A host without Nginx must install it once."
+[[ -e "$sandbox/nginx-active" ]] || fail "A host without Nginx must end with Nginx running."
+
+# Stopped after the files were replaced: before Nginx loads them, and during the
+# smoke check, which then passes. HUP and INT are what a closed terminal and
+# Ctrl-C send to an operator's run.
+for at in "nginx -t" "systemctl reload" origin-smoke-check.sh; do
+    for signal in TERM:143 HUP:129 INT:130; do
+        reset_host
+        configure SIGNAL_AT="$at" SIGNAL="${signal%:*}"
+        [[ -e "$sandbox/signalled" ]] || fail "The $signal scenario must reach '$at'."
+        [[ "$run_status" == "${signal#*:}" ]] || fail "SIG${signal%:*} at '$at' must end the run with ${signal#*:}, not $run_status."
+        assert_restored "SIG${signal%:*} at '$at'"
+    done
+done
+
+# A second signal during the restore does not cut it short.
+reset_host
+sed 's|"systemctl reload") |"systemctl reload") [[ ! -e "$SANDBOX/signalled" ]] \|\| kill -s TERM "$PPID"; |' \
+    "$run_stubs/stub" >"$run_stubs/systemctl"
+configure SIGNAL_AT=origin-smoke-check.sh SIGNAL=TERM
+cp "$run_stubs/stub" "$run_stubs/systemctl"
+[[ "$run_status" == 143 ]] || fail "A second signal must not change the exit status: $run_status."
+assert_restored "a second SIGTERM during the restore"
+
+# Stopped before anything was replaced: nothing to undo.
+reset_host
+configure SIGNAL_AT="systemctl is-enabled" SIGNAL=TERM
+[[ "$run_status" == 143 && "$(installed)" == "$PREVIOUS_CONFIGURATION" && ! -e "$sandbox/loaded" ]] ||
+    fail "SIGTERM before the change must leave the host untouched."
+
+# As before: a failed smoke check restores and keeps its status.
+reset_host
+configure SMOKE_STATUS=7
+[[ "$run_status" == 7 ]] || fail "A failed smoke check must keep its status: $run_status."
+assert_restored "a failed smoke check"
+
+# --- 7. static contract ------------------------------------------------------
 
 script_contents="$(cat "$CONFIGURE_SCRIPT")"
 assert_contains "$script_contents" "ORIGIN_VERIFY_RETAIN_INSTALLED_TOKEN,AWS_REGION" \

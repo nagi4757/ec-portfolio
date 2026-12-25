@@ -1,6 +1,6 @@
 # Phase 6C-3: immutable delivery of the Spot runtime bundle.
 #
-# A replacement Spot host has to receive bootstrap-spot-host.sh and the eleven
+# A replacement Spot host has to receive bootstrap-spot-host.sh and the twelve
 # artifacts it requires before it can build itself, and the launch template's
 # user_data cannot carry them: the bootstrap alone is larger than the 16 KiB
 # raw user-data limit. The bundle therefore lives in S3 and the launch template
@@ -20,7 +20,7 @@
 # what an existing launch template version executes.
 
 locals {
-  # The eleven artifacts bootstrap-spot-host.sh requires, and the manifest it
+  # The twelve artifacts bootstrap-spot-host.sh requires, and the manifest it
   # checks them against. The bootstrap verifies that the manifest names each of
   # these exactly once before it runs sha256sum, because sha256sum --check only
   # validates the entries a manifest happens to list: a manifest that simply
@@ -35,10 +35,14 @@ locals {
   # Three are Phase 6C-4a: the container IMDS guard and its unit, and the
   # post-bootstrap unit that finishes the host after user data. The last two are
   # Phase 6C-5c-2: the origin Elastic IP promotion and its unit.
+  # origin-smoke-check.sh is not run on a Spot host: the On-Demand standby takes
+  # its origin configuration from this same bundle (#187), and there
+  # configure-origin.sh validates with it.
   spot_bundle_manifest_artifacts = [
     "sync-origin-tls.sh",
     "renew-origin-cert.sh",
     "configure-origin.sh",
+    "origin-smoke-check.sh",
     "origin-smoke-check-ecs.sh",
     "ec-portfolio-certbot-renew.service",
     "ec-portfolio-certbot-renew.timer",
@@ -52,7 +56,7 @@ locals {
   # bootstrap-spot-host.sh is not a required manifest entry -- it is the
   # consumer of the manifest, not something the manifest is expected to cover.
   # It is protected one level up instead: the archive SHA256 the launch
-  # template pins covers the bootstrap, the manifest and all eleven artifacts
+  # template pins covers the bootstrap, the manifest and all twelve artifacts
   # together, which is the anchor the manifest itself cannot provide.
   spot_bundle_files = concat(
     ["bootstrap-spot-host.sh"],
@@ -68,7 +72,7 @@ locals {
   ])
 }
 
-# Exactly the thirteen files the bundle contract names, listed one by one rather
+# Exactly the fourteen files the bundle contract names, listed one by one rather
 # than swept up from the runtime directory. That directory also holds the
 # standalone host's scripts and every test suite; source_dir would ship all of
 # them to a production host and would quietly grow the bundle whenever an

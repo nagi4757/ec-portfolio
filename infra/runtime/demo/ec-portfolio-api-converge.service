@@ -11,6 +11,9 @@ UMask=0077
 Environment=CONVERGED_READINESS_ATTEMPTS=36
 Environment=CONVERGED_READINESS_INTERVAL_SECONDS=5
 ExecStart=/opt/ec-portfolio/runtime/demo/deploy-api-from-ssm.sh
+# Runs only after the API converged. It exits 0 even when it keeps the previous
+# origin configuration: a failed unit would make od-readiness refuse the host (#187).
+ExecStart=/opt/ec-portfolio/runtime/demo/converge-origin-runtime.sh
 TimeoutStartSec=20min
 TimeoutStartFailureMode=terminate
 TimeoutStopSec=2min

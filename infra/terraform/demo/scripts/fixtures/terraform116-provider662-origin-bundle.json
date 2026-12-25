@@ -1,0 +1,55 @@
+{
+ "aws_iam_role_policy.ec2_origin_runtime_bundle": {
+  "after": {
+   "name": "origin-runtime-bundle-read",
+   "policy": "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Action\":\"ssm:GetParameter\",\"Effect\":\"Allow\",\"Resource\":\"arn:aws:ssm:ap-northeast-1:000000000000:parameter/ec-portfolio/demo/runtime/origin-bundle\",\"Sid\":\"ReadApprovedRuntimeBundle\"},{\"Action\":\"s3:GetObjectVersion\",\"Effect\":\"Allow\",\"Resource\":\"arn:aws:s3:::ec-portfolio-demo-runtime-artifacts-MOCK/runtime/spot-runtime.tar.gz\",\"Sid\":\"ReadPinnedRuntimeBundleVersion\"}]}",
+   "role": "ec-portfolio-demo-ec2"
+  },
+  "after_unknown": {
+   "id": true,
+   "name_prefix": true
+  }
+ },
+ "aws_ssm_parameter.runtime_origin_bundle": {
+  "after": {
+   "allowed_pattern": "^ec-portfolio-demo-runtime-artifacts-[0-9a-z]+ [A-Za-z0-9._-]+ [0-9a-f]{64}$",
+   "description": "Approved runtime bundle of the On-Demand origin: bucket, S3 version ID, SHA-256. Not a secret.",
+   "name": "/ec-portfolio/demo/runtime/origin-bundle",
+   "overwrite": null,
+   "region": "ap-northeast-1",
+   "tags": {
+    "Name": "ec-portfolio-demo-runtime-origin-bundle"
+   },
+   "tags_all": {
+    "Name": "ec-portfolio-demo-runtime-origin-bundle",
+    "Project": "ec-portfolio"
+   },
+   "tier": "Standard",
+   "type": "String",
+   "value_wo": null,
+   "value_wo_version": null
+  },
+  "after_unknown": {
+   "arn": true,
+   "data_type": true,
+   "has_value_wo": true,
+   "id": true,
+   "insecure_value": true,
+   "key_id": true,
+   "tags": {},
+   "tags_all": {},
+   "value": true,
+   "version": true
+  },
+  "value": {
+   "references": [
+    "aws_s3_bucket.runtime_artifacts.bucket",
+    "aws_s3_bucket.runtime_artifacts",
+    "aws_s3_object.spot_runtime_bundle.version_id",
+    "aws_s3_object.spot_runtime_bundle",
+    "data.archive_file.spot_runtime_bundle.output_sha256",
+    "data.archive_file.spot_runtime_bundle"
+   ]
+  }
+ }
+}

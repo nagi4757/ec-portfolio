@@ -430,6 +430,8 @@ USAGE = ("usage: cold-standby-plan-gate.sh p3a <saved.tfplan> <plan.json> <appro
          "       cold-standby-plan-gate.sh p3c8 <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>\n"
          "       cold-standby-plan-gate.sh spot-alerts <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>\n"
          "       cold-standby-plan-gate.sh release-workflow <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>\n"
+         "       cold-standby-plan-gate.sh origin-bundle <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>\n"
+         "       cold-standby-plan-gate.sh origin-bundle-rollback <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>\n"
          "       cold-standby-plan-gate.sh cognito <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>\n"
          "       cold-standby-plan-gate.sh api-release <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version> <pending-migration-image-sha>@<pending-version>\n"
          "       cold-standby-plan-gate.sh api-converged <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version> <pending-migration-image-sha|none>@<pending-version>\n"
@@ -819,8 +821,12 @@ PAYJP_ROLES = {
         "aws_iam_role_policy.ec2_origin_tls_backup": "origin-tls-backup",
         "aws_iam_role_policy.ec2_origin_verification": "origin-verification-read",
         "aws_iam_role_policy.ec2_acme_dns_route53": "acme-dns-route53",
+        "aws_iam_role_policy.ec2_origin_runtime_bundle": "origin-runtime-bundle-read",
     },
 }
+# The last policy above is not PAY.JP's: mode origin-bundle (#187) creates it. The first plan after that apply shows the
+# same kind of copy, without the policy before and with it now.
+ORIGIN_BUNDLE_ROLE, ORIGIN_BUNDLE_POLICY = "aws_iam_role.ec2", "aws_iam_role_policy.ec2_origin_runtime_bundle"
 # The three roles the release-workflow apply gives a policy (api_release.tf), the same way: every separate policy of the
 # role (address: name), and the one that apply created.
 RELEASE_ROLES = {
@@ -900,18 +906,23 @@ def payjp_previous_policies(stage, prior, arns):
 
 def payjp_role_rules(prior, stage, arns, roles):
     """The drift_check rule of each of the moved `roles`. The last step came from a neighbour of the state's stage, and
-    one such step explains every role that moved."""
+    one such step explains every role that moved. The On-Demand role alone can also have been moved by the apply that
+    created ORIGIN_BUNDLE_POLICY."""
     steps = [payjp_previous_policies(previous, prior, arns) for previous in PAYJP_STAGES
              if abs(PAYJP_STAGES.index(previous) - PAYJP_STAGES.index(stage)) == 1]
+    if set(roles) == {ORIGIN_BUNDLE_ROLE}:
+        steps.append({ORIGIN_BUNDLE_POLICY: None})
     return {role: {"fields": ["inline_policy"], "previous_inline_policies": [
         {address: document for address, document in step.items() if address in PAYJP_ROLES[role]} for step in steps]} for role in roles}
 
 
 def role_policy_copies(plan, prior_managed):
-    """For the first plan of another change after a PAY.JP step (api-release, cognito, spot-alerts; every other mode
-    refuses the drift): the drift_check rules of the two roles that moved, and the entry for the result. Both are empty
-    when neither did, and the mode then judges the plan as without this rule.
-    A moved role has exactly the reviewed policies, by address and name, and the plan leaves each as it is: the
+    """For the first plan of another change after a PAY.JP step or the origin-bundle apply (api-release, cognito,
+    spot-alerts, origin-bundle, origin-bundle-rollback; every other mode refuses the drift): the drift_check rules of the two roles that
+    moved, and the entry for the result. Both are empty when neither did, and the mode then judges the plan as without
+    this rule.
+    A moved role has exactly the reviewed policies, by address and name, but one the plan is about to create (the mode
+    judges a create itself), and the plan leaves each as it is: the
     refreshed document is the one the reviewed source renders to. drift_check then holds the role's copy to those
     documents now, and to the ones of the stage before.
     The release-workflow apply leaves the same drift in three other roles (RELEASE_ROLES): their copies lack the policy
@@ -925,7 +936,8 @@ def role_policy_copies(plan, prior_managed):
     for role in roles:
         separate = {address: values for address, values in prior.items()
                     if address.startswith("aws_iam_role_policy.") and values.get("role") == prior.get(role, {}).get("name")}
-        check({address: values.get("name") for address, values in separate.items()} == reviewed[role], "ROLECOPY reviewed policies " + role)
+        expected = {address: name for address, name in reviewed[role].items() if changes.get(address, {}).get("change", {}).get("actions") != ["create"]}
+        check({address: values.get("name") for address, values in separate.items()} == expected, "ROLECOPY reviewed policies " + role)
         for address, values in separate.items():
             change = changes.get(address, {}).get("change", {})
             check(change.get("actions") == ["no-op"] and change.get("before") == change.get("after") == values and not change.get("after_unknown"),
@@ -2433,12 +2445,12 @@ def bundle_loader(user_data, bundle):
     return lines
 
 
-def bundle_template(managed, prior, bundle):
+def bundle_template(managed, prior, bundle, version=BUNDLE_TEMPLATE_VERSION):
     """The template: a new loader and its next version, nothing else. The loader it replaces pinned the bundle object
     being replaced; the new one is unknown until the new S3 version exists."""
     before, after = bundle_update(managed, prior, BUNDLE_TEMPLATE, {"/latest_version", "/user_data"})
     check(p3a2_changed_keys(before, after) == {"latest_version", "user_data"}, "BUNDLE template changed fields")
-    check(before.get("latest_version") == BUNDLE_TEMPLATE_VERSION and before.get("name") == SPOTMIX_NAME and before.get("instance_market_options") in SPOTMIX_EMPTY
+    check(before.get("latest_version") == version and before.get("name") == SPOTMIX_NAME and before.get("instance_market_options") in SPOTMIX_EMPTY
           and isinstance(before.get("id"), str) and before["id"] != "" and isinstance(before.get("user_data"), str), "BUNDLE template identity")
     bundle_loader(before["user_data"], bundle)
     return before["id"]
@@ -2451,7 +2463,7 @@ def bundle_policy(values):
     return policy
 
 
-def bundle_group(managed, prior, template):
+def bundle_group(managed, prior, template, version=BUNDLE_TEMPLATE_VERSION):
     """The group: the #155 Stage 1 MixedInstancesPolicy names the template's next version, nothing else changes. The
     capacity the runtime owns stays as refreshed: this plan neither reads nor sets another."""
     before, after = bundle_update(managed, prior, BUNDLE_GROUP, {SPOTMIX_UNKNOWN})
@@ -2463,7 +2475,7 @@ def bundle_group(managed, prior, template):
     check(isinstance(distribution, dict) and {key: distribution.get(key) for key in SPOTMIX_DISTRIBUTION} == SPOTMIX_DISTRIBUTION
           and isinstance(overrides, list) and [entry.get("instance_type") if isinstance(entry, dict) else None for entry in overrides] == SPOTMIX_TYPES, "BUNDLE group policy")
     old, new = spotmix_leaf(before, SPOTMIX_SPEC), spotmix_leaf(after, SPOTMIX_SPEC)
-    check(isinstance(old, dict) and old == {"launch_template_id": template, "launch_template_name": SPOTMIX_NAME, "version": str(BUNDLE_TEMPLATE_VERSION)},
+    check(isinstance(old, dict) and old == {"launch_template_id": template, "launch_template_name": SPOTMIX_NAME, "version": str(version)},
           "BUNDLE group template reference")
     check(isinstance(new, dict) and new.get("version") is None and set(new) <= BUNDLE_SPEC, "BUNDLE group next version")
     check(bundle_policy(before) == bundle_policy(after), "BUNDLE group policy beyond the version")
@@ -2477,7 +2489,7 @@ def bundle_measurement_switch():
     return values == ["true"]
 
 
-def bundle_measurement(managed, prior, production, bundle):
+def bundle_measurement(managed, prior, production, bundle, version=BUNDLE_MEASURE_VERSION):
     """With the stack on: the measurement template takes a new loader and its next version, nothing else. Its settings
     are the production template's but its own, Spot by its own market options (the production template has none: its
     group's MixedInstancesPolicy asks for Spot), and its loader is the production one, the same bundle pins and no
@@ -2485,7 +2497,7 @@ def bundle_measurement(managed, prior, production, bundle):
     measurement runs leave."""
     before, after = bundle_update(managed, prior, BUNDLE_MEASURE_TEMPLATE, {"/latest_version", "/user_data"})
     check(p3a2_changed_keys(before, after) == {"latest_version", "user_data"}, "BUNDLE measurement template changed fields")
-    check(before.get("latest_version") == before.get("default_version") == BUNDLE_MEASURE_VERSION and before.get("name") == BUNDLE_MEASURE_NAME
+    check((before.get("latest_version"), before.get("default_version")) == (version, BUNDLE_MEASURE_VERSION) and before.get("name") == BUNDLE_MEASURE_NAME
           and before.get("instance_market_options") == SPOTMIX_MARKET and isinstance(before.get("iam_instance_profile"), list)
           and [entry.get("name") if isinstance(entry, dict) else None for entry in before["iam_instance_profile"]] == [BUNDLE_MEASURE_NAME]
           and isinstance(before.get("id"), str) and before["id"] not in ("", production["id"]) and isinstance(before.get("user_data"), str),
@@ -2505,20 +2517,20 @@ def bundle_measurement(managed, prior, production, bundle):
     check((group.get("min_size"), group.get("desired_capacity"), group.get("max_size")) == BUNDLE_MEASURE_SIZES and group.get("name") == BUNDLE_MEASURE_NAME
           and (group.get("capacity_rebalance"), group.get("instance_refresh")) == (False, []) and group.get("mixed_instances_policy") in SPOTMIX_EMPTY,
           "BUNDLE measurement group settings")
-    check(group.get("launch_template") == [{"id": before["id"], "name": BUNDLE_MEASURE_NAME, "version": str(BUNDLE_MEASURE_VERSION)}],
+    check(group.get("launch_template") == [{"id": before["id"], "name": BUNDLE_MEASURE_NAME, "version": str(version)}],
           "BUNDLE measurement group template reference")
     new = planned.get("launch_template")
     check(isinstance(new, list) and len(new) == 1 and isinstance(new[0], dict) and new[0].get("version") is None
           and {key: value for key, value in new[0].items() if key != "version"} == {"id": before["id"], "name": BUNDLE_MEASURE_NAME}, "BUNDLE measurement group next version")
 
 
-def bundle_outputs(plan, old, new):
+def bundle_outputs(plan, old, new, version_before=BUNDLE_TEMPLATE_VERSION):
     """The template version and the bundle version follow their resources (unknown); the bundle digest is the new one,
     known. Every other output no-op, and its planned value the prior one."""
     outputs = plan.get("output_changes")
     check(isinstance(outputs, dict) and BUNDLE_OUTPUTS <= set(outputs), "BUNDLE outputs")
     template, version, digest = outputs[BUNDLE_TEMPLATE_OUTPUT], outputs[BUNDLE_VERSION_OUTPUT], outputs[BUNDLE_DIGEST_OUTPUT]
-    check(isinstance(template, dict) and template.get("actions") == ["update"] and template.get("before") == BUNDLE_TEMPLATE_VERSION
+    check(isinstance(template, dict) and template.get("actions") == ["update"] and template.get("before") == version_before
           and template.get("after_unknown") is True, "BUNDLE template version output")
     check(isinstance(version, dict) and version.get("actions") == ["update"] and version.get("before") == old["version_id"]
           and version.get("after_unknown") is True, "BUNDLE version output")
@@ -3361,6 +3373,162 @@ def released_service(plan):
     return {**plan, "resource_drift": [d for d in drifts if d is not entries[0]] + rest}
 
 
+# #187: the On-Demand standby takes its origin configuration from the Spot runtime bundle at boot. The bundle gains the
+# standby's smoke check and the repaired configure-origin.sh, so it changes as in spot-bundle (#177), from the versions that
+# apply left; and Terraform creates the parameter that names the approved bundle and the role policy that lets the host read
+# both. The two creates are the reviewed source, value by value (their shapes: an offline plan of provider 6.62.0).
+ORIGIN_BUNDLE_PARAMETER, ORIGIN_BUNDLE_BUCKET = "aws_ssm_parameter.runtime_origin_bundle", "aws_s3_bucket.runtime_artifacts"
+ORIGIN_BUNDLE_CREATES = frozenset({ORIGIN_BUNDLE_PARAMETER, ORIGIN_BUNDLE_POLICY})
+ORIGIN_BUNDLE_NAME = "/ec-portfolio/demo/runtime/origin-bundle"
+# An existing parameter of the same Region and account: its ARN and tags say what the new one's are.
+ORIGIN_BUNDLE_SIBLING, ORIGIN_BUNDLE_SIBLING_NAME = "aws_ssm_parameter.runtime_db_host", "/ec-portfolio/demo/runtime/db-host"
+ORIGIN_BUNDLE_PLANNED = {
+    "name": ORIGIN_BUNDLE_NAME, "description": "Approved runtime bundle of the On-Demand origin: bucket, S3 version ID, SHA-256. Not a secret.",
+    "type": "String", "tier": "Standard", "allowed_pattern": "^ec-portfolio-demo-runtime-artifacts-[0-9a-z]+ [A-Za-z0-9._-]+ [0-9a-f]{64}$",
+    "tags": {"Name": "ec-portfolio-demo-runtime-origin-bundle"}, "overwrite": None, "value_wo": None, "value_wo_version": None}
+ORIGIN_BUNDLE_UNKNOWN = {"/arn", "/data_type", "/has_value_wo", "/id", "/insecure_value", "/key_id", "/value", "/version"}
+# The value is unknown until the new object version exists, so the plan shows only what it is made of: the bucket, the
+# version and the archive digest the launch template pins, in this order.
+ORIGIN_BUNDLE_VALUE = ["aws_s3_bucket.runtime_artifacts.bucket", "aws_s3_bucket.runtime_artifacts",
+                       "aws_s3_object.spot_runtime_bundle.version_id", "aws_s3_object.spot_runtime_bundle",
+                       "data.archive_file.spot_runtime_bundle.output_sha256", "data.archive_file.spot_runtime_bundle"]
+
+# The bundle origin-bundle replaces, and the one a rollback returns to: the digest of the archive approved and applied on
+# 2026-12-22 (spot-bundle). origin-bundle reads it too, so a bundle changed in between is found there and not in a rollback.
+ORIGIN_BUNDLE_PREVIOUS = "156f3dace3c9858756025257352d091bd5264d4974fc6e02a930086ce3bcd47e"
+# The loader template that goes with that bundle: it names the bundle's files, and no plan shows the loader it renders.
+ORIGIN_BUNDLE_LOADER = "templates/ecs-spot-user-data.sh.tftpl"
+ORIGIN_BUNDLE_LOADER_PREVIOUS = "cc17e99c591c00fc59893c3e328813aa6626ea6547547ab653a63731e28c2f1e"
+# The state origin-bundle left: each template at the version after the one it replaced.
+ORIGIN_BUNDLE_TEMPLATE_VERSION, ORIGIN_BUNDLE_MEASURE_VERSION = P3C6_TEMPLATE_VERSION + 1, P3C6_MEASURE_VERSION + 1
+
+
+def origin_bundle_create(managed, address, unknown):
+    """One of the two creates: nothing before, moved or imported, and exactly these unknown leaves. Returns the planned values."""
+    change = managed[address]["change"]
+    check(change.get("before") is None and not change.get("importing") and not managed[address].get("previous_address"), "ORIGINBUNDLE create " + address)
+    check(unknown_leaves(change.get("after_unknown")) == unknown and isinstance(change.get("after"), dict), "ORIGINBUNDLE unknown " + address)
+    return change["after"]
+
+
+def origin_bundle_parameter(plan, managed, prior_managed):
+    """The parameter: every known value, the tags of its siblings, and what its value is made of. Returns its ARN."""
+    sibling = prior_managed[ORIGIN_BUNDLE_SIBLING].get("values", {})
+    check(isinstance(sibling.get("arn"), str) and sibling["arn"].endswith(":parameter" + ORIGIN_BUNDLE_SIBLING_NAME) and isinstance(sibling.get("tags_all"), dict),
+          "ORIGINBUNDLE sibling parameter")
+    after = origin_bundle_create(managed, ORIGIN_BUNDLE_PARAMETER, ORIGIN_BUNDLE_UNKNOWN)
+    check(after == {**ORIGIN_BUNDLE_PLANNED, "region": sibling.get("region"), "tags_all": {**sibling["tags_all"], **ORIGIN_BUNDLE_PLANNED["tags"]}},
+          "ORIGINBUNDLE parameter values")
+    configured = indexed(plan.get("configuration", {}).get("root_module", {}).get("resources", []), "ORIGINBUNDLE configuration")
+    check(configured.get(ORIGIN_BUNDLE_PARAMETER, {}).get("expressions", {}).get("value") == {"references": ORIGIN_BUNDLE_VALUE}, "ORIGINBUNDLE parameter value source")
+    return sibling["arn"][:-len(ORIGIN_BUNDLE_SIBLING_NAME)] + ORIGIN_BUNDLE_NAME
+
+
+def origin_bundle_policy(managed, prior_managed, parameter, bundle):
+    """The role policy: on the On-Demand role, reading that one parameter and that one object by version, nothing else."""
+    after = origin_bundle_create(managed, ORIGIN_BUNDLE_POLICY, {"/id", "/name_prefix"})
+    bucket, role = prior_managed[ORIGIN_BUNDLE_BUCKET].get("values", {}), prior_managed[ORIGIN_BUNDLE_ROLE].get("values", {})
+    check(bucket.get("bucket") == bundle["bucket"] and isinstance(bucket.get("arn"), str) and bucket["arn"].endswith(":::" + bundle["bucket"]), "ORIGINBUNDLE bucket")
+    check(isinstance(role.get("name"), str) and set(after) == {"name", "role", "policy"}
+          and (after["name"], after["role"]) == (PAYJP_ROLES[ORIGIN_BUNDLE_ROLE][ORIGIN_BUNDLE_POLICY], role["name"]), "ORIGINBUNDLE policy role")
+    check(strict_json(after["policy"]) == {"Version": "2012-10-17", "Statement": [
+        {"Sid": "ReadApprovedRuntimeBundle", "Effect": "Allow", "Action": "ssm:GetParameter", "Resource": parameter},
+        {"Sid": "ReadPinnedRuntimeBundleVersion", "Effect": "Allow", "Action": "s3:GetObjectVersion", "Resource": bucket["arn"] + "/" + bundle["key"]}]},
+        "ORIGINBUNDLE policy document")
+
+
+def validate_origin_bundle(plan, rendered, grants, read_back, ignores=None, measurement=None):
+    """2 add / 3 change / 0 destroy, 2 / 5 / 0 with the measurement stack on: the runtime bundle, its template and its group
+    as spot-bundle judges them, from the template versions that apply left, and the two creates. Every definition is the
+    reviewed source, every other resource no-op, the outputs as in spot-bundle. No drift beyond the allow-list except the
+    desired image parameter written again with the same SHA and the role copies a PAY.JP step left (role_policy_copies).
+    As for spot-bundle, the group's own capacity cannot drift: make the plan in the posture the last apply recorded."""
+    changes, managed, prior, prior_managed = cutover_common(plan, rendered, grants, "ORIGINBUNDLE")
+    measured = BUNDLE_MEASURED if (bundle_measurement_switch() if measurement is None else measurement) else frozenset()
+    check(BUNDLE_MEASURED & set(prior_managed) == measured, "ORIGINBUNDLE measurement switch vs state")
+    actions = {address: value.get("change", {}).get("actions") for address, value in managed.items()}
+    created = {address for address, action in actions.items() if action == ["create"]}
+    changed = {address for address, action in actions.items() if action not in (["create"], ["no-op"])}
+    check(created == ORIGIN_BUNDLE_CREATES, "ORIGINBUNDLE exact creates")
+    check(changed == {BUNDLE_OBJECT, BUNDLE_TEMPLATE, BUNDLE_GROUP} | measured, "ORIGINBUNDLE exact updates")
+    check(set(managed) - created == set(prior_managed), "ORIGINBUNDLE all prior resources represented")
+    for address, resource in prior_managed.items():
+        if address in changed:
+            continue
+        change = managed[address]["change"]
+        check(change.get("before") == change.get("after") == resource.get("values"), "ORIGINBUNDLE existing changed " + address)
+        check(not change.get("after_unknown") and not managed[address].get("previous_address") and not change.get("importing"), "ORIGINBUNDLE existing unknown/moved")
+    p3c_state(prior_managed, rendered, ignores, "ORIGINBUNDLE")
+    old, new = bundle_object(managed, prior)
+    check(old["source_hash"] == ORIGIN_BUNDLE_PREVIOUS, "ORIGINBUNDLE replaced bundle")
+    bundle_group(managed, prior, bundle_template(managed, prior, old, P3C6_TEMPLATE_VERSION), P3C6_TEMPLATE_VERSION)
+    if measured:
+        bundle_measurement(managed, prior, prior_managed[BUNDLE_TEMPLATE]["values"], old, P3C6_MEASURE_VERSION)
+    origin_bundle_policy(managed, prior_managed, origin_bundle_parameter(plan, managed, prior_managed), old)
+    planned_check(plan, managed, "ORIGINBUNDLE")
+    bundle_outputs(plan, old, new, P3C6_TEMPLATE_VERSION)
+    settled = p3c1_desired(plan, prior_managed, read_back)
+    rules, copies = role_policy_copies(settled, prior_managed)
+    drift_check(settled, rules)
+    desired = prior_managed[P3C1_DESIRED]["values"]
+    return {"result": "PASS", "mode": "origin-bundle", **copies, "creates": len(created), "changes": len(changed), "destroys": 0,
+            "bundle_sha256_before": old["source_hash"], "bundle_sha256_after": new["source_hash"], "template_version_before": P3C6_TEMPLATE_VERSION,
+            "measurement_template_version_before": P3C6_MEASURE_VERSION if measured else None,
+            "desired_image_sha": desired["value"], "desired_version": desired["version"],
+            "scope": "saved-plan gate only; apply still requires separate approval; the post-check compares the live bundle and the parameter's value with bundle_sha256_after"}
+
+
+def origin_bundle_rollback_parameter(plan, managed, prior, bundle):
+    """The parameter follows the bundle: it names the object being replaced, its new value is made of the same three, and
+    nothing else of it changes."""
+    before, after = bundle_update(managed, prior, ORIGIN_BUNDLE_PARAMETER, {"/value", "/version"})
+    check(p3a2_changed_keys(before, after) == {"value", "version"}, "ORIGINROLLBACK parameter changed fields")
+    check(before.get("name") == ORIGIN_BUNDLE_NAME and before.get("value") == " ".join((bundle["bucket"], bundle["version_id"], bundle["source_hash"])),
+          "ORIGINROLLBACK parameter value")
+    configured = indexed(plan.get("configuration", {}).get("root_module", {}).get("resources", []), "ORIGINROLLBACK configuration")
+    check(configured.get(ORIGIN_BUNDLE_PARAMETER, {}).get("expressions", {}).get("value") == {"references": ORIGIN_BUNDLE_VALUE}, "ORIGINROLLBACK parameter value source")
+
+
+def validate_origin_bundle_rollback(plan, rendered, grants, read_back, ignores=None, measurement=None, loader=None):
+    """0 add / 4 change / 0 destroy, 0 / 6 / 0 with the measurement stack on, on the state origin-bundle left: the bundle
+    returns to the content approved before (ORIGIN_BUNDLE_PREVIOUS, by the archive's digest, with the loader template of
+    that time), its template, its group and the parameter follow to their next versions. The parameter and the role policy
+    stay. Every other resource no-op, outputs and drift as in origin-bundle. `loader` is the digest of the reviewed
+    source's loader template unless a test gives it. A failed Spot start may be why the bundle goes back, so with
+    --runtime-posture the group's own capacity may have drifted (api_posture_view)."""
+    changes, managed, prior, prior_managed = cutover_common(plan, rendered, grants, "ORIGINROLLBACK")
+    measured = BUNDLE_MEASURED if (bundle_measurement_switch() if measurement is None else measurement) else frozenset()
+    check(BUNDLE_MEASURED & set(prior_managed) == measured, "ORIGINROLLBACK measurement switch vs state")
+    changed = {address for address, value in managed.items() if value.get("change", {}).get("actions") != ["no-op"]}
+    check(changed == {BUNDLE_OBJECT, BUNDLE_TEMPLATE, BUNDLE_GROUP, ORIGIN_BUNDLE_PARAMETER} | measured, "ORIGINROLLBACK exact updates")
+    check(set(managed) == set(prior_managed), "ORIGINROLLBACK all prior resources represented")
+    for address, resource in prior_managed.items():
+        if address in changed:
+            continue
+        change = managed[address]["change"]
+        check(change.get("before") == change.get("after") == resource.get("values"), "ORIGINROLLBACK existing changed " + address)
+        check(not change.get("after_unknown") and not managed[address].get("previous_address") and not change.get("importing"), "ORIGINROLLBACK existing unknown/moved")
+    p3c_state(prior_managed, rendered, ignores, "ORIGINROLLBACK")
+    old, new = bundle_object(managed, prior)
+    check(new["source_hash"] == ORIGIN_BUNDLE_PREVIOUS, "ORIGINROLLBACK bundle is not the approved one")
+    check((sha(exporter.DEMO / ORIGIN_BUNDLE_LOADER) if loader is None else loader) == ORIGIN_BUNDLE_LOADER_PREVIOUS, "ORIGINROLLBACK loader is not the approved one")
+    bundle_group(managed, prior, bundle_template(managed, prior, old, ORIGIN_BUNDLE_TEMPLATE_VERSION), ORIGIN_BUNDLE_TEMPLATE_VERSION)
+    if measured:
+        bundle_measurement(managed, prior, prior_managed[BUNDLE_TEMPLATE]["values"], old, ORIGIN_BUNDLE_MEASURE_VERSION)
+    origin_bundle_rollback_parameter(plan, managed, prior, old)
+    planned_check(plan, managed, "ORIGINROLLBACK")
+    bundle_outputs(plan, old, new, ORIGIN_BUNDLE_TEMPLATE_VERSION)
+    settled = p3c1_desired(plan, prior_managed, read_back)
+    rules, copies = role_policy_copies(settled, prior_managed)
+    drift_check(settled, rules)
+    desired = prior_managed[P3C1_DESIRED]["values"]
+    return {"result": "PASS", "mode": "origin-bundle-rollback", **copies, "creates": 0, "changes": len(changed), "destroys": 0,
+            "bundle_sha256_before": old["source_hash"], "bundle_sha256_after": new["source_hash"], "template_version_before": ORIGIN_BUNDLE_TEMPLATE_VERSION,
+            "measurement_template_version_before": ORIGIN_BUNDLE_MEASURE_VERSION if measured else None,
+            "desired_image_sha": desired["value"], "desired_version": desired["version"],
+            "scope": "saved-plan gate only; apply still requires separate approval; the post-check compares the live bundle and the parameter's value with bundle_sha256_after"}
+
+
 def cognito_planned(owner):
     """Every value the plan knows for each Cognito create; the unknown ones are COGNITO_COMPUTED and COGNITO_REFERENCES.
     The pool: Essentials tier, deletion protection, email as the sign-in name, self sign-up closed, MFA required with
@@ -3611,17 +3779,19 @@ def api_parameter_drift(drift, stored, before_value, after_value, label):
           and type(before.get("version")) is int and before["version"] < after["version"], label + " drift values")
 
 
-def api_release_posture(plan, posture):
+def api_release_posture(plan, posture, service="aws_ecs_service.api"):
     """The posture drift of the API service in a plan that updates the service itself (api-release, api-rollback):
     runtime_posture binds a capacity drift to a no-op, so here, first, the one drift of the service must be exactly its
     desired_count in the posture's direction, bound to the refreshed state and to the planned update's before (the
-    update itself is judged by api_service). runtime_posture then takes the group's drift as for every mode."""
+    update itself is judged by api_service). runtime_posture then takes the group's drift as for every mode.
+    origin-bundle-rollback updates the Spot group instead: the same for the group and its desired_capacity (the update is
+    judged by bundle_group)."""
     if posture is None:
         return plan
     check(posture in RUNTIME_POSTURES, "POSTURE release unknown")
-    service, capacity = "aws_ecs_service.api", RUNTIME_OWNED["aws_ecs_service.api"]
+    capacity, label = RUNTIME_OWNED[service], "POSTURE release " + ("group" if service == BUNDLE_GROUP else "service")
     drifts = [d for d in plan.get("resource_drift", []) if isinstance(d, dict) and d.get("address") == service]
-    check(len(drifts) <= 1, "POSTURE release service duplicate")
+    check(len(drifts) <= 1, label + " duplicate")
     prior = indexed(resources(plan.get("prior_state", {}).get("values", {}).get("root_module", {})), "POSTURE prior")
     planned = indexed(plan.get("resource_changes", []), "POSTURE changes").get(service, {}).get("change", {})
     for drift in drifts:
@@ -3629,9 +3799,9 @@ def api_release_posture(plan, posture):
         before, after = change.get("before"), change.get("after")
         check(change.get("actions") == ["update"] and not drift.get("previous_address") and not change.get("importing") and not change.get("after_unknown")
               and isinstance(before, dict) and isinstance(after, dict) and prior.get(service, {}).get("values") == after
-              and planned.get("actions") == ["update"] and planned.get("before") == after, "POSTURE release service binding")
+              and planned.get("actions") == ["update"] and planned.get("before") == after, label + " binding")
         changed = {key for key in set(before) | set(after) if before.get(key) != after.get(key)}
-        check(changed == {capacity} and (before.get(capacity), after.get(capacity)) == RUNTIME_POSTURES[posture], "POSTURE release service drift")
+        check(changed == {capacity} and (before.get(capacity), after.get(capacity)) == RUNTIME_POSTURES[posture], label + " drift")
     return {**plan, "resource_drift": [d for d in plan.get("resource_drift", []) if not any(d is x for x in drifts)]}
 
 
@@ -3649,11 +3819,13 @@ def api_refresh_view(plan):
 
 def api_posture_view(plan, mode, posture):
     """The plan the posture is taken from: the refresh-only view for api-settle, the service's own posture drift taken
-    out first for api-release and api-rollback, the plan itself for every other mode."""
+    out first for api-release and api-rollback, the group's for origin-bundle-rollback, the plan itself for every other mode."""
     if mode == "api-settle":
         return api_refresh_view(plan)
     if mode in ("api-release", "api-rollback"):
         return api_release_posture(plan, posture)
+    if mode == "origin-bundle-rollback":
+        return api_release_posture(plan, posture, BUNDLE_GROUP)
     return plan
 
 
@@ -3917,6 +4089,10 @@ def gate(saved_value, plan_value, approved_account_sha, mode="p3a", read_back=No
         result = validate_spot_alerts(plan, exporter.export(context), exporter.export_grants(context), read_back)
     elif mode == "release-workflow":
         result = validate_release_workflow(plan, exporter.export(context), exporter.export_grants(context), exporter.export_release(context), read_back)
+    elif mode == "origin-bundle":
+        result = validate_origin_bundle(plan, exporter.export(context), exporter.export_grants(context), read_back)
+    elif mode == "origin-bundle-rollback":
+        result = validate_origin_bundle_rollback(plan, exporter.export(context), exporter.export_grants(context), read_back)
     elif mode == "cognito":
         result = validate_cognito(plan, exporter.export(context), exporter.export_grants(context), read_back, cognito_contract.real_inputs())
     elif mode in API_ARGUMENTS:
@@ -3946,13 +4122,13 @@ def verify(saved_value, saved_sha, commit):
 
 
 def main(argv):
-    # p3c1 to p3c9, spot-mixed, spot-bundle, spot-alerts, release-workflow and cognito alone take a fifth argument: the desired image parameter read back right before the plan.
+    # p3c1 to p3c9, spot-mixed, spot-bundle, spot-alerts, release-workflow, origin-bundle, its rollback and cognito alone take a fifth argument: the desired image parameter read back right before the plan.
     # The backend release modes take the arguments API_ARGUMENTS names.
-    read_back_modes = ("p3c1", "p3c2", "p3c3", "p3c4", "p3c5", "spot-mixed", "spot-bundle", "p3c6", "p3c7", "p3c9", "p3c8", "spot-alerts", "release-workflow", "cognito")
+    read_back_modes = ("origin-bundle-rollback", "p3c1", "p3c2", "p3c3", "p3c4", "p3c5", "spot-mixed", "spot-bundle", "p3c6", "p3c7", "p3c9", "p3c8", "spot-alerts", "release-workflow", "origin-bundle", "cognito")
     posture = None
     if len(argv) > 3 and argv[1] != "verify" and argv[2] == "--runtime-posture":
         posture, argv = argv[3], argv[:2] + argv[4:]
-    if len(argv) < 2 or argv[1] not in ("p3a", "p3a2", "p3a3", "p3a4", "p3a5", "p3a6", "p3c0", "p3a7", "p3a8", "p3c", "p3r", "p3c1", "p3c2", "p3c3", "p3c4", "p3c5", "spot-mixed", "spot-bundle", "p3c6", "p3c7", "p3c9", "p3c8", "spot-alerts", "release-workflow", "cognito", *API_ARGUMENTS, "verify") \
+    if len(argv) < 2 or argv[1] not in ("origin-bundle-rollback", "p3a", "p3a2", "p3a3", "p3a4", "p3a5", "p3a6", "p3c0", "p3a7", "p3a8", "p3c", "p3r", "p3c1", "p3c2", "p3c3", "p3c4", "p3c5", "spot-mixed", "spot-bundle", "p3c6", "p3c7", "p3c9", "p3c8", "spot-alerts", "release-workflow", "origin-bundle", "cognito", *API_ARGUMENTS, "verify") \
             or len(argv) != (6 if argv[1] in read_back_modes else 5 + len(API_ARGUMENTS.get(argv[1], ()))) or posture not in (None, *RUNTIME_POSTURES):
         print(USAGE, file=sys.stderr)
         return 2

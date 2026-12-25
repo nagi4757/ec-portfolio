@@ -446,6 +446,7 @@ printf 'imds-guard-verify\n' >>"$MARKER_FILE"
 exit 0
 GUARD
 
+    printf '#!/usr/bin/env bash\nexit 0\n' >"$bundle/origin-smoke-check.sh"
     printf '#!/usr/bin/env bash\nexit 0\n' >"$bundle/origin-smoke-check-ecs.sh"
     : >"$bundle/ec-portfolio-certbot-renew.service"
     : >"$bundle/ec-portfolio-certbot-renew.timer"

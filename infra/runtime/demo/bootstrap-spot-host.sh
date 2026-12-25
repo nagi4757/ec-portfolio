@@ -122,6 +122,7 @@ readonly REQUIRED_BUNDLE_ARTIFACTS=(
     "sync-origin-tls.sh"
     "renew-origin-cert.sh"
     "configure-origin.sh"
+    "origin-smoke-check.sh"
     "origin-smoke-check-ecs.sh"
     "ec-portfolio-certbot-renew.service"
     "ec-portfolio-certbot-renew.timer"

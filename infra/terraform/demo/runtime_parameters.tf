@@ -1,5 +1,11 @@
 locals {
-  runtime_parameter_prefix = "/ec-portfolio/demo/runtime"
+  runtime_parameter_prefix   = "/ec-portfolio/demo/runtime"
+  runtime_origin_bundle_name = "${local.runtime_parameter_prefix}/origin-bundle"
+
+  # Built from the name, so the On-Demand role's policy that names the parameter
+  # is known at plan time. The parameter's postcondition checks it against the
+  # ARN AWS returns.
+  runtime_origin_bundle_arn = "arn:${data.aws_partition.current.partition}:ssm:${local.aws_region}:${data.aws_caller_identity.current.account_id}:parameter${local.runtime_origin_bundle_name}"
 
   # Phase 5C CORS contract. The two loopback origins are the Store and Admin Vite
   # dev servers; the two CloudFront origins are derived from the applied Phase 5A
@@ -80,5 +86,33 @@ resource "aws_ssm_parameter" "runtime_cors_allowed_origins" {
 
   tags = {
     Name = "${local.name_prefix}-runtime-cors-allowed-origins"
+  }
+}
+
+# The approved runtime bundle, for the On-Demand standby (#187). A Spot host gets
+# the same three values from its launch template; both come from the same
+# resources, so the two hosts cannot be told different bundles.
+# converge-origin-runtime.sh reads it at boot and accepts exactly this form.
+resource "aws_ssm_parameter" "runtime_origin_bundle" {
+  name            = local.runtime_origin_bundle_name
+  description     = "Approved runtime bundle of the On-Demand origin: bucket, S3 version ID, SHA-256. Not a secret."
+  type            = "String"
+  tier            = "Standard"
+  allowed_pattern = "^ec-portfolio-demo-runtime-artifacts-[0-9a-z]+ [A-Za-z0-9._-]+ [0-9a-f]{64}$"
+  value = join(" ", [
+    aws_s3_bucket.runtime_artifacts.bucket,
+    aws_s3_object.spot_runtime_bundle.version_id,
+    data.archive_file.spot_runtime_bundle.output_sha256,
+  ])
+
+  tags = {
+    Name = "${local.name_prefix}-runtime-origin-bundle"
+  }
+
+  lifecycle {
+    postcondition {
+      condition     = self.arn == local.runtime_origin_bundle_arn
+      error_message = "The parameter ARN differs from the one the On-Demand role's policy names."
+    }
   }
 }
