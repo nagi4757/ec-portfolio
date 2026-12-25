@@ -52,10 +52,10 @@ readonly RUNTIME_DB_NAME_PARAMETER="/ec-portfolio/demo/runtime/db-name"
 readonly RUNTIME_DB_USERNAME_PARAMETER="/ec-portfolio/demo/runtime/db-username"
 readonly RUNTIME_CORS_PARAMETER="/ec-portfolio/demo/runtime/cors-allowed-origins"
 # The API service, and the family of the revisions api-release gives it. What the
-# API does about payments, carts and receipts comes from the revision the service
-# runs, never from a parameter: a parameter changes with an apply, the service only
-# with the release after it, and a failover in between would change the payment
-# provider or the carts.
+# API does about payments, carts, receipts and sign-in comes from the revision the
+# service runs, never from a parameter: a parameter changes with an apply, the
+# service only with the release after it, and a failover in between would change the
+# payment provider, the carts or who can sign in.
 readonly ECS_CLUSTER="ec-portfolio-demo"
 readonly ECS_API_SERVICE="ec-portfolio-demo-api"
 
@@ -89,6 +89,7 @@ payjp_new_checkouts_enabled=""
 cart_store=""
 receipt_storage=""
 receipt_bucket=""
+auth_settings=""
 desired_config_digest=""
 
 log() {
@@ -275,6 +276,7 @@ load_runtime_configuration() {
     load_service_settings
     load_storage_configuration
     load_payment_configuration
+    load_auth_configuration
 }
 
 # The settings of the API container in the revision the service runs, one
@@ -304,7 +306,7 @@ load_service_settings() {
     # A setting every revision has, so an empty answer is never read as "all off".
     [[ "$(service_setting SPRING_PROFILES_ACTIVE)" == "demo" ]] ||
         fail "Revision ${revision##*:} of the API service names no settings of the Demo API."
-    log "Taking the payment, cart and receipt settings of revision ${revision##*:} of the API service."
+    log "Taking the payment, cart, receipt and sign-in settings of revision ${revision##*:} of the API service."
 }
 
 # The value of one setting of that revision, or nothing.
@@ -362,6 +364,25 @@ load_payment_configuration() {
     log "PAY.JP test mode is on for the Demo (new checkouts: $payjp_new_checkouts_enabled)."
 }
 
+# The Cognito and legacy sign-in settings: every APP_AUTH_ setting of the revision,
+# as the NAME=value pairs deploy-api.sh takes, or nothing for a revision without any.
+# deploy-api.sh refuses a name or a value it does not know, so a new setting is never
+# left out in silence.
+load_auth_configuration() {
+    local name value
+
+    auth_settings=""
+    while IFS=$'\t' read -r name value; do
+        [[ "$name" == APP_AUTH_* ]] || continue
+        auth_settings+="${auth_settings:+ }$name=$value"
+    done <<<"$service_settings"
+    if [[ -z "$auth_settings" ]]; then
+        log "The service has no Cognito settings: the API keeps its own sign-in."
+        return 0
+    fi
+    log "Cognito sign-in for the API: $(service_setting APP_AUTH_COGNITO_ENABLED)."
+}
+
 deploy_script_path() {
     local deploy_script="${DEPLOY_API_SCRIPT:-$SCRIPT_DIRECTORY/deploy-api.sh}"
 
@@ -386,6 +407,7 @@ with_deployment_environment() {
         CART_STORE="$cart_store" \
         RECEIPT_STORAGE="$receipt_storage" \
         RECEIPT_BUCKET="$receipt_bucket" \
+        APP_AUTH_SETTINGS="$auth_settings" \
         "$@"
 }
 
