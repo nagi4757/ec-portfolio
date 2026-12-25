@@ -39,7 +39,8 @@ What a plan must be:
     0 and 1, the revision a release put on the service (released_service), and what SHARED_DRIFT names, by the rules of
     cold-standby-plan-gate.py: the next occurrence of the Spot
     and the measurement backstop, the origin address's association, the standby's state and public address, the
-    database's status and latest restorable time, the two image parameters a release moves, and
+    database's status and latest restorable time, the two image parameters a release moves, the ETag CloudFront gives the
+    distribution when the origin request policy it uses changes (the step before does that), and
     the copy two roles keep of their policies, moved by the previous step (payjp_role_rules there);
   - no PAY.JP secret key anywhere in the plan.
 The provider shapes are those of AWS provider 6.62 and Terraform 1.16 (README, "PAY.JP test mode"); the
@@ -77,7 +78,7 @@ SECRET_NAMES = {"APP_PAYMENT_PAYJP_SECRETKEY": "aws_ssm_parameter.payjp_secret_k
                 "APP_PAYMENT_PAYJP_WEBHOOKTOKEN": "aws_ssm_parameter.payjp_webhook_token[0]"}
 # The drifts judged by the cold standby gate's rules. Its allow-list names more addresses; those are refused here.
 DATABASE = "aws_db_instance.demo"
-SHARED_DRIFT = {"aws_autoscaling_schedule.ecs_spot_backstop", "aws_autoscaling_schedule.ecs_spot_measurement_backstop[0]",
+SHARED_DRIFT = {"aws_cloudfront_distribution.api", "aws_autoscaling_schedule.ecs_spot_backstop", "aws_autoscaling_schedule.ecs_spot_measurement_backstop[0]",
                 "aws_eip.ec2_origin", "aws_instance.demo", DATABASE, COLD.P3C1_DESIRED, COLD.P3C1_LAST_GOOD}
 # The database's engine version stays refused here, also once the cold standby gate accepts a minor upgrade (#213).
 DATABASE_DRIFT = {"latest_restorable_time", "status"}

@@ -55,6 +55,7 @@ STORED_SECRET = {"value": "", "insecure_value": None, "allowed_pattern": "", "ha
 EXECUTION_ROLE, HOST_ROLE = "aws_iam_role.ecs_task_execution", "aws_iam_role.ec2"
 SPOT_GROUP = "aws_autoscaling_group.ecs_spot"
 DATABASE = "aws_db_instance.demo"
+DISTRIBUTION = "aws_cloudfront_distribution.api"
 BACKSTOP = "aws_autoscaling_schedule.ecs_spot_backstop"
 MEASUREMENT_BACKSTOP = "aws_autoscaling_schedule.ecs_spot_measurement_backstop[0]"
 ORIGIN = "aws_eip.ec2_origin"
@@ -70,6 +71,7 @@ IMAGE = "RELEASED "
 PLANNED_AT = "2026-12-22T14:30:00Z"
 # What the state held before the refresh, where it differs from what untouched() says AWS reports.
 MOVED = {
+    DISTRIBUTION: {"etag": "MOCK-ETAG-OLD"},
     BACKSTOP: {"start_time": "2026-12-22T14:15:00Z"},
     MEASUREMENT_BACKSTOP: {"start_time": "2026-12-22T12:30:00Z"},
     DATABASE: {"status": "available", "latest_restorable_time": "2026-12-21T22:20:00Z"},
@@ -214,6 +216,8 @@ def untouched():
                "private_ip": "10.0.0.5", "instance_state": "stopped", "public_ip": "", "public_dns": "", "associate_public_ip_address": False},
         ORIGIN: {"id": "eipalloc-MOCK", "allocation_id": "eipalloc-MOCK", "domain": "vpc", "public_ip": "192.0.2.10", "tags": {"Name": "MOCK"},
                  "association_id": "", "instance": "", "network_interface": "", "private_ip": "", "private_dns": None, "public_dns": "ec2-MOCK"},
+        DISTRIBUTION: {"id": "MOCK-distribution", "etag": "MOCK-ETAG", "status": "Deployed", "enabled": True, "web_acl_id": "", "aliases": ["MOCK.example.invalid"],
+                       "default_cache_behavior": [{"origin_request_policy_id": "MOCK-api-policy"}]},
         BACKSTOP: {"id": "MOCK-backstop", "scheduled_action_name": "MOCK-backstop", "autoscaling_group_name": "MOCK-spot",
                    "recurrence": "15 0-6,22-23 * * *", "time_zone": "Asia/Tokyo", "min_size": 0, "max_size": 2, "desired_capacity": 0,
                    "start_time": "2026-12-22T15:15:00Z", "end_time": None},
@@ -703,6 +707,7 @@ class RefusalTests(GateCase):
         others = {
             BACKSTOP: {"end_time": "2026-12-31T15:15:00Z", "autoscaling_group_name": "MOCK-other"},
             MEASUREMENT_BACKSTOP: {"end_time": "2026-12-31T15:30:00Z", "autoscaling_group_name": "MOCK-other"},
+            DISTRIBUTION: {"status": "InProgress", "enabled": False, "web_acl_id": "OTHER", "aliases": [], "default_cache_behavior": [{"origin_request_policy_id": "OTHER"}]},
             DATABASE: {"engine_version_actual": "10.11.17", "engine_version": "10.6", "instance_class": "db.t4g.small", "allocated_storage": 30,
                        "backup_retention_period": 0, "deletion_protection": False, "publicly_accessible": True, "vpc_security_group_ids": ["sg-OTHER"]},
             ORIGIN: {"allocation_id": "eipalloc-OTHER", "public_ip": "192.0.2.20", "domain": "standard", "tags": {"Name": "other"}},
