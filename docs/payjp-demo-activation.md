@@ -115,9 +115,11 @@ All must hold before step 1 of section 5. Any one missing is a stop.
   itself is safe (the server settles it). With the fix the page says the order
   is kept and offers a sign-in whose `returnTo` is the payment path alone
   (`/checkout/payment/{orderId}` or `/return`); after it, the page asks the
-  server for the same order. Only a click starts the sign-in, so a failed
-  sign-in cannot loop. A Cognito 401 while the page is open already ends the
-  session and sends the customer to sign in with the same path.
+  server for the same order. The legacy form that stays below the Cognito
+  sign-in, for members who are not linked yet, comes back to the same path.
+  Only a click starts the sign-in, so a failed sign-in cannot loop. A Cognito
+  401 while the page is open already ends the session and sends the customer to
+  sign in with the same path.
 
 ## 2. Settings delivery
 
@@ -444,7 +446,10 @@ delivery refused by CloudFront.
       status and shows the result.
    5. Afterwards: one order, one attempt, one flow for that checkout (no new
       create in the API log); `sessionStorage` holds no token.
-   6. Signing in as another member on that link shows "not found" for the
+   6. Repeat 1 to 4 as a member who is not linked yet, signed out before the
+      return: the legacy form on the same sign-in page also comes back to the
+      same order.
+   7. Signing in as another member on that link shows "not found" for the
       order. A cancelled or failed sign-in stays on the sign-in page; nothing
       redirects by itself.
 9. **Drain** (only if the fallback is rehearsed): with the switch off, a new

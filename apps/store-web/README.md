@@ -61,7 +61,7 @@ The shared package `packages/auth` (`@ec/auth`) does the OIDC work for both apps
 - Tokens are kept in memory only, never in `localStorage`, `sessionStorage` or a cookie. A reload goes back through managed login, which signs in again without a password while its one-hour session lasts.
 - The access token is refreshed when less than 60 seconds remain, one request at a time. Cognito rotates the refresh token with no grace period, so a refused or lost refresh is never retried: the session ends and the app shows the sign-in page with a session-expired message.
 - A 401 from the API for a Cognito token ends the session in the same way. The exception is `IDENTITY_NOT_LINKED`, which the callback handles.
-- `returnTo` accepts only a path on this site, not an absolute URL, `//host`, a backslash or a sign-in path.
+- `returnTo` accepts only a path on this site, not an absolute URL, `//host`, a backslash or a sign-in path. Both sign-ins on `/login` follow it: the callback after managed login, and the legacy form. Without it, or with a refused value, the sign-in goes to `/`.
 - Sign-out works in three steps:
   1. it revokes the refresh token (`/oauth2/revoke`, up to 3 seconds);
   2. it clears the tokens in memory;

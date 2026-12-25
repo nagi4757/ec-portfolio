@@ -28,7 +28,7 @@ import org.springframework.web.server.ResponseStatusException
 @RequestMapping("/api/user/cart")
 @Tag(name = "User - Cart")
 @SecurityRequirement(name = OpenApiConfig.BEARER_AUTH_NAME)
-@ApiErrorCodes(ApiErrorCode.UNAUTHORIZED)
+@ApiErrorCodes(ApiErrorCode.UNAUTHORIZED, ApiErrorCode.CART_UNAVAILABLE)
 class CartUserController(
     private val cartService: CartService
 ) {

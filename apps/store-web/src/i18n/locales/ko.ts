@@ -284,6 +284,14 @@ export const storeKo = {
                 inProgress: '이 주문의 환불이 이미 진행 중입니다.',
                 notEligible: '이 주문은 현재 상태에서 환불할 수 없습니다.',
             },
+            receipt: {
+                download: '영수증(견본) 다운로드',
+                issuing: '영수증 준비 중...',
+                demoNotice: '데모용 견본입니다. 실제 결제는 이루어지지 않았습니다.',
+                notAvailable: '이 주문의 영수증은 지금 발행할 수 없습니다. 페이지를 새로고침해 주문 상태를 확인해 주세요.',
+                temporarilyUnavailable: '영수증을 일시적으로 발행할 수 없습니다. 잠시 후 다시 시도해 주세요.',
+                failed: '영수증 다운로드에 실패했습니다.',
+            },
             cancel: {
                 confirm: '이 주문을 취소하시겠습니까?',
                 success: '주문을 취소했습니다.',
@@ -296,6 +304,7 @@ export const storeKo = {
                 orderNotFound: '주문을 찾을 수 없습니다.',
                 productNotFound: '상품을 찾을 수 없습니다.',
                 productNotAvailable: '현재 판매 중지된 상품입니다.',
+                cartUnavailable: '지금은 장바구니를 이용할 수 없습니다. 잠시 뒤 장바구니를 확인해 주세요.',
             },
         },
     },

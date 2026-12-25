@@ -25,12 +25,16 @@ import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
+import org.junit.jupiter.api.extension.ExtendWith
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.test.context.SpringBootTest
+import org.springframework.boot.test.system.CapturedOutput
+import org.springframework.boot.test.system.OutputCaptureExtension
 import org.springframework.boot.testcontainers.service.connection.ServiceConnection
 import org.springframework.dao.DataIntegrityViolationException
 import org.springframework.jdbc.core.JdbcTemplate
 import org.springframework.test.context.ActiveProfiles
+import org.springframework.transaction.support.TransactionTemplate
 import org.testcontainers.containers.GenericContainer
 import org.testcontainers.containers.MariaDBContainer
 import org.testcontainers.junit.jupiter.Container
@@ -53,6 +57,7 @@ import java.util.concurrent.atomic.AtomicInteger
 @Testcontainers
 @SpringBootTest
 @ActiveProfiles("integration-test")
+@ExtendWith(OutputCaptureExtension::class)
 class CheckoutOrchestrationIntegrationTest @Autowired constructor(
     private val jdbcTemplate: JdbcTemplate,
     private val productRepository: ProductRepository,
@@ -62,7 +67,8 @@ class CheckoutOrchestrationIntegrationTest @Autowired constructor(
     private val checkoutCoordinator: CheckoutCoordinator,
     private val reservationService: CheckoutReservationService,
     private val paymentResultService: PaymentResultService,
-    private val finalizeService: CheckoutFinalizeService
+    private val finalizeService: CheckoutFinalizeService,
+    private val transactions: TransactionTemplate
 ) {
     // --- A. schema and migration ------------------------------------------------
 
@@ -727,6 +733,32 @@ class CheckoutOrchestrationIntegrationTest @Autowired constructor(
         assertThat(orderCountFor(intruder)).isZero()
 
         cleanup(owner, productId)
+    }
+
+    @Test
+    fun `two accounts that send one key at the same time leave no key in the log`(output: CapturedOutput) {
+        val owner = newUser()
+        val other = newUser()
+        val ownersProduct = newProduct(stock = 5)
+        val othersProduct = newProduct(stock = 5)
+        cartRepository.increment(owner, ownersProduct, 1)
+        cartRepository.increment(other, othersProduct, 1)
+        val key = "raced-${UUID.randomUUID()}"
+
+        val refused = transactions.loseInsertRace(
+            jdbcTemplate,
+            "payment_attempts",
+            first = { reserveOrFail(command(owner, "mock:success", key)) },
+            second = { callCheckout(command(other, "mock:success", key)) }
+        )
+
+        assertThat(refused.error).isEqualTo(ApiErrorCode.PAYMENT_IDEMPOTENCY_CONFLICT)
+        assertThat(orderCountFor(other)).isZero()
+        assertThat(productRepository.findById(othersProduct)?.stockQuantity).isEqualTo(5)
+        assertThat(output).contains("was claimed concurrently").doesNotContain(key)
+
+        cleanup(owner, ownersProduct)
+        cleanup(other, othersProduct)
     }
 
     @Test

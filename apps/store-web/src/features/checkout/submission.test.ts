@@ -192,6 +192,7 @@ describe.each([LEGACY, COGNITO])('a checkout answer that arrives after the membe
         ['PAYMENT_ATTEMPT_IN_PROGRESS', 409],
         ['PAYMENT_IDEMPOTENCY_CONFLICT', 409],
         ['NEW_PAYMENTS_SUSPENDED', 503],
+        ['CART_UNAVAILABLE', 503],
         [null, 500],
     ] as const)('changes nothing in the next member\'s tab when it fails with %s', async (code, status) => {
         const { page, bobKey } = await lateAnswer((reply) => reply.reject(new ApiError(status, code, 'late')))

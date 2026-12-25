@@ -243,7 +243,7 @@ Sources: [Stopping an RDS DB instance temporarily](https://docs.aws.amazon.com/A
 
 - Valkey is reachable only from the API on the same host and is never published.
 - The cart is ephemeral data; orders in RDS are the business record. The cart is cleared after the order transaction completes, so order correctness never depends on Valkey.
-- Persistence is off. A host replacement or the night stop loses the carts; the Demo accepts this. If cart durability becomes a requirement, the data contract is redesigned with a managed cache rather than by adding EBS persistence.
+- Persistence is off. A host replacement or the night stop loses the carts; the Demo accepts this today. The replacement is DynamoDB, not a managed cache or EBS persistence: about $0.01 a month at the assumed traffic against $14.60 for the smallest ElastiCache node or $7.37 for the serverless minimum, no charge during the night stop, and no change to the VPC. The API has the code, off by default; nothing exists in AWS yet ([ADR-005](../adr/ADR-005-dynamodb-cart.md))
 
 ### S3 static hosting
 

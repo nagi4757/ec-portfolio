@@ -313,7 +313,7 @@ Deployment and operations: [infra/runtime/demo/README.md](../infra/runtime/demo/
 ### Planned
 
 - PAY.JP test mode on the Demo. The two-step checkout based on a status lookup of the PAY.JP API v2 Payment Flow (with full refunds and the recovery of unknown outcomes, webhooks with automatic reconciliation, and a stop for new checkouts) merged to main on 2026-12-16. The provider defaults to the mock. PAY.JP runs in test mode only, and a developer machine turns it on with an explicit switch. Steps 1 to 3 ran an E2E against the real API in test mode; webhooks are verified against a stub only ([ADR-004](adr/ADR-004-payjp-v2-payment-provider.md), [docs/payjp-local-test-mode.md](payjp-local-test-mode.md)). For the Demo, the staged Terraform change by `payjp_demo_stage` (`off` / `parameters` / `on`) and its own plan gate are implemented (default `off`) but not applied on AWS: the Demo still uses the mock gateway, and conditions must be resolved first ([docs/payjp-demo-activation.md](payjp-demo-activation.md))
-- Revisit Valkey persistence. The sidecar does not persist, so a host replacement or the night stop loses the carts (an accepted Demo limitation)
+- Move the carts to Amazon DynamoDB ([#230](https://github.com/nagi4757/ec-portfolio/issues/230)). The Valkey sidecar does not persist, so a host replacement or the night stop loses the carts (an accepted Demo limitation). The API and the Store are implemented and tested locally, with Valkey still the default. The AWS resources (table, IAM role) do not exist yet and nothing is applied on the Demo ([ADR-005](adr/ADR-005-dynamodb-cart.md))
 
 ### Known issues
 
@@ -338,6 +338,7 @@ Other open work is tracked in [GitHub Issues](https://github.com/nagi4757/ec-por
 - [ADR-002](adr/ADR-002-cognito-authentication.md) — the move to Amazon Cognito sign-in: the internal ID kept, three conditions for administrator access, token validation and storage, sign-up and account recovery, transition and rollback
 - [ADR-003](adr/ADR-003-cognito-account-management.md) — how email and password changes are done: the options compared and the recommendation (proposed, #145)
 - [ADR-004](adr/ADR-004-payjp-v2-payment-provider.md) — the PAY.JP API v2 idempotency and status lookup contracts as checked, and the payment design with the Payment Flow (implemented up to test mode on a developer machine and merged on 2026-12-16; not applied on the Demo, which keeps the mock gateway)
+- [ADR-005](adr/ADR-005-dynamodb-cart.md) — the carts in DynamoDB: the stores compared, writes that count once although an answer is lost, expiry, and what happens in an outage (the API and the Store are tested locally; nothing is applied in AWS)
 - [Phase 5F-3c boot smoke](phase5f3c-boot-smoke.md) — the record of the boot-time convergence verified on the real host
 - [Cognito rollout](cognito-rollout.md) — the merge order of the Cognito PRs and what was done, the settings delivery, and the Demo E2E steps after the User Pool is created (the PRs were merged on 2026-12-16; the AWS changes, the Demo deploy and the Demo E2E are not done; includes the conditions before any flag is turned on)
 - [Access Terraform](../infra/terraform/access/README.md) — Terraform Plan / Apply permissions and guardrails

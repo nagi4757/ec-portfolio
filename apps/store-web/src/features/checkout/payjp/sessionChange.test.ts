@@ -21,7 +21,7 @@ vi.mock('@/lib/cognitoAuth', async (importOriginal) => {
 const { cognitoMember, cognitoSession } = await import('@/lib/cognitoAuth')
 const { authStore } = await import('@/lib/authStore')
 const { CheckoutAPI } = await import('@/features/checkout/api')
-const { viewFrom } = await import('@/features/checkout/payjp/flow')
+const { signInPath, viewFrom } = await import('@/features/checkout/payjp/flow')
 const { openPaymentOrderId, rememberOpenPayment } = await import('@/features/checkout/payjp/openPayment')
 const { actFor, checkWhileProcessing, confirmAndCheck, recordPaymentView } = await import('@/features/checkout/payjp/paymentAnswer')
 type PaymentView = import('@/features/checkout/payjp/flow').PaymentView
@@ -63,11 +63,11 @@ let cognito: FakeCognito
 let apiCalls: ApiCall[]
 let answer: (path: string) => Response | Promise<Response>
 
-async function cognitoSignIn() {
-    await session.signIn()
+async function cognitoSignIn(returnTo?: string) {
+    await session.signIn({ returnTo })
     const authorize = new URL(harness.navigations.at(-1) ?? '')
     cognito.nonce = authorize.searchParams.get('nonce') ?? ''
-    await session.completeSignIn(`${TEST_CONFIG.redirectUri}?code=c&state=${authorize.searchParams.get('state')}`)
+    return session.completeSignIn(`${TEST_CONFIG.redirectUri}?code=c&state=${authorize.searchParams.get('state')}`)
 }
 
 /** How a member signs in and out of this tab. */
@@ -501,5 +501,48 @@ describe.each([LEGACY, COGNITO])('the first look of the payment page, with $name
         expect(apiCalls).toEqual([RESUME, STATUS, STATUS].map((path) => ({ path, token: kind.tokenOf(ALICE) })))
         expect(look.view.shown).toEqual([{ kind: 'processing' }])
         expect(look.ended).not.toHaveBeenCalled()
+    })
+})
+
+describe('signing in again after the full-page return from 3-D Secure (#169)', () => {
+    /** The page's sign-in button, the managed login and the callback, for the member who signs in. */
+    async function signInAgain(user: AuthUser) {
+        const asked = new URL(signInPath(ALICE_ORDER, true), 'https://store.test').searchParams.get('returnTo')
+        const { returnTo } = await cognitoSignIn(asked ?? undefined)
+        cognitoMember.set(user)
+        return returnTo
+    }
+
+    /** The return page's first look, wired as the page wires it. */
+    async function firstLook() {
+        const view = page()
+        await actFor(authStore.session(), async (asked) => view.show(await checkStatus(), asked), () => undefined)
+        return view.shown
+    }
+
+    beforeEach(() => {
+        // The payment was opened before the browser left. The page loaded anew: this tab's
+        // storage is still there, the Cognito tokens in memory are not.
+        rememberOpenPayment(ALICE_ORDER, ALICE.id)
+        expect(authStore.isLoggedIn()).toBe(false)
+    })
+
+    it('comes back to the same order and asks for its status, without another checkout', async () => {
+        expect(await signInAgain(ALICE)).toBe(`/checkout/payment/${ALICE_ORDER}/return`)
+        // The managed login is told nothing about the order.
+        expect(harness.navigations.at(-1)).not.toMatch(/checkout|501/)
+
+        expect(await firstLook()).toEqual([{ kind: 'processing' }])
+        expect(apiCalls).toEqual([{ path: STATUS, token: 'cognito-1' }])
+        expect(openPaymentOrderId(ALICE.id)).toBe(ALICE_ORDER)
+    })
+
+    it('shows another member who signs in there nothing of the order', async () => {
+        answer = () => json(404, { code: 'ORDER_NOT_FOUND' })
+        await signInAgain(BOB)
+
+        expect(await firstLook()).toEqual([{ kind: 'notFound' }])
+        expect(apiCalls).toEqual([{ path: STATUS, token: 'cognito-1' }])
+        expect(openPaymentOrderId(BOB.id)).toBeNull()
     })
 })

@@ -193,4 +193,12 @@ describe('a signed-out return from 3-D Secure (#169)', () => {
         expect(page()).toContain('returned ? CheckoutAPI.paymentStatus(orderId) : CheckoutAPI.resume(orderId)')
         expect(page()).not.toContain('CheckoutAPI.submit')
     })
+
+    it('comes back to this payment from either sign-in on the sign-in page', () => {
+        // While Cognito is on, members who are not linked yet sign in with the legacy form below it.
+        const login = read('features/auth/pages/LoginPage.tsx')
+        expect(login).toContain("returnTo={params.get('returnTo') ?? undefined}")
+        expect(login).toContain("navigate(safeReturnTo(params.get('returnTo')), { replace: true })")
+        expect(login.match(/navigate\(/g)).toHaveLength(1)
+    })
 })

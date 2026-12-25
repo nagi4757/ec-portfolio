@@ -88,6 +88,9 @@ function showFailure(cause: unknown, userId: number, deps: SubmissionDeps) {
         deps.showError('store.errors.api.productNotAvailable')
     } else if (isApiErrorCode(cause, 'INSUFFICIENT_STOCK')) {
         deps.showError('store.stock.insufficient')
+    } else if (isApiErrorCode(cause, 'CART_UNAVAILABLE')) {
+        // The cart is read before anything is reserved, so the key stays too.
+        deps.showError('store.errors.api.cartUnavailable')
     } else if (isApiErrorCode(cause, 'NEW_PAYMENTS_SUSPENDED')) {
         // Nothing was reserved. The key stays: a later retry of this purchase
         // is the same checkout.

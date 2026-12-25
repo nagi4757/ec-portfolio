@@ -1,6 +1,8 @@
 import { commonJa } from './locales/ja'
 import { commonKo } from './locales/ko'
 
+export { formatDateTime } from './time'
+
 export const SUPPORTED_LOCALES = ['ja', 'ko'] as const
 
 export type SupportedLocale = (typeof SUPPORTED_LOCALES)[number]

@@ -1,8 +1,8 @@
 import { readdirSync, readFileSync } from 'node:fs'
 import { join, relative } from 'node:path'
 import i18next from 'i18next'
-import { describe, expect, it } from 'vitest'
-import { commonResources } from '@ec/i18n'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { commonResources, formatDateTime } from '@ec/i18n'
 import { storeJa } from '@/i18n/locales/ja'
 import { storeKo } from '@/i18n/locales/ko'
 
@@ -129,6 +129,50 @@ describe('amount and postal code formats', () => {
                 expect(key, `${locale}: ${key}`).toMatch(/^money\.[A-Z]{3}$/)
             }
         }
+    })
+})
+
+// Guards issue #231, the time shown on the order screens: the API writes UTC without a zone, the
+// screens read in Japan time, and the zone of the computer they run on changes nothing.
+describe('time format', () => {
+    const originalZone = process.env.TZ
+
+    afterEach(() => {
+        if (originalZone === undefined) delete process.env.TZ
+        else process.env.TZ = originalZone
+    })
+
+    it.each([
+        ['a time without a zone, as UTC', '2026-12-23 14:26:08', '2026-12-23 23:26:08'],
+        ['a time without a zone, over midnight', '2026-12-31 15:00:00', '2027-01-01 00:00:00'],
+        ['a time without a zone, in the ISO form', '2026-12-23T14:26:08.123456', '2026-12-23 23:26:08'],
+        ['a time in UTC', '2026-12-23T14:26:08Z', '2026-12-23 23:26:08'],
+        ['a time in Japan time', '2026-12-23T23:26:08+09:00', '2026-12-23 23:26:08'],
+        ['a time in another zone', '2026-12-23T09:26:08.5-0500', '2026-12-23 23:26:08'],
+    ])('shows %s', async (_, value, shown) => {
+        for (const [zone, offset] of [['UTC', 0], ['Asia/Tokyo', -540], ['America/New_York', 300]] as const) {
+            process.env.TZ = zone
+            expect(new Date('2026-12-23T00:00:00Z').getTimezoneOffset(), zone).toBe(offset)
+            // Loaded again, as a formatter keeps the zone it was made in.
+            vi.resetModules()
+            const loaded = await import('@ec/i18n')
+            expect(loaded.formatDateTime(value), zone).toBe(shown)
+        }
+    })
+
+    it('shows a dash without a time, and a value it cannot read as it came', () => {
+        expect(formatDateTime(null)).toBe('-')
+        for (const value of ['2026-12-23', '2026-13-23 14:26:08', 'yesterday']) {
+            expect(formatDateTime(value)).toBe(value)
+        }
+    })
+
+    it('is used wherever a component shows an order time', () => {
+        const shown = files.filter(({ name }) => name.endsWith('.tsx'))
+            .flatMap(({ name, code }) => [...code.matchAll(/(\w+\()?\w+\.createdAt/g)].map((match) => ({ name, call: match[1] })))
+
+        expect(shown.length).toBeGreaterThan(0)
+        expect(shown.filter(({ call }) => call !== 'formatDateTime(')).toEqual([])
     })
 })
 

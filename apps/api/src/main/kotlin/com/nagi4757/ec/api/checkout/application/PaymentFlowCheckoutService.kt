@@ -289,8 +289,9 @@ class PaymentFlowCheckoutService(
         } catch (conflict: DuplicateKeyException) {
             // A concurrent first request won the unique key; T1 rolled back,
             // including its stock. Adopt the winner, as CheckoutCoordinator does.
-            log.info("Idempotency key {} was claimed concurrently; adopting stored attempt", command.idempotencyKey)
-            paymentAttemptRepository.findByIdempotencyKey(command.idempotencyKey) ?: throw conflict
+            val winner = paymentAttemptRepository.findByIdempotencyKey(command.idempotencyKey) ?: throw conflict
+            log.info("The idempotency key was claimed concurrently; adopting stored attempt {}", winner.id)
+            winner
         }
     }
 

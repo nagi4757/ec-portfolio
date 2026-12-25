@@ -48,6 +48,8 @@ export type Order = {
     totalAmount: number
     shippingAddress: ShippingAddress | null
     createdAt: string | null
+    /** Absent from an API that predates receipts. */
+    receiptAvailable?: boolean
 }
 
 export type OrderSummary = {

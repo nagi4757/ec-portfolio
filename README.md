@@ -313,7 +313,7 @@ docs              アーキテクチャ設計、ADR、構成図
 ### 計画
 
 - PAY.JP test mode の Demo での有効化。PAY.JP API v2 の Payment Flow の status lookup に基づく 2 段階の checkout（全額返金と結果不明の解消、Webhook と自動 reconciliation、新規 checkout の停止を含む）は 2026-12-16 に main に Merge しました。provider の既定は mock です。PAY.JP は test mode でだけ動き、開発者マシンでは明示的な切り替えで有効にできます。段階 1〜3 は test mode で実 API の E2E を確認し、Webhook は stub での確認だけです（[ADR-004](docs/adr/ADR-004-payjp-v2-payment-provider.md)、[docs/payjp-local-test-mode.md](docs/payjp-local-test-mode.md)）。Demo 向けには `payjp_demo_stage`（`off` / `parameters` / `on`）による段階的な Terraform 変更と専用の plan gate を実装しましたが（既定 `off`）、AWS には未適用で、Demo は mock gateway のままです。有効化の前に解決する条件があります（[docs/payjp-demo-activation.md](docs/payjp-demo-activation.md)）
-- Valkey の永続化方針の見直し。現在の sidecar は永続化しないため、host の置き換えと夜間停止でカートの内容は失われます（Demo として許容している制約）
+- カートの保存先の Amazon DynamoDB への移行（[#230](https://github.com/nagi4757/ec-portfolio/issues/230)）。現在の Valkey sidecar は永続化しないため、host の置き換えと夜間停止でカートの内容は失われます（Demo として許容している制約）。API と Store は実装し、ローカルで確認しました（既定は Valkey のまま）。テーブルや IAM role などの AWS リソースは未作成で、Demo には未適用です（[ADR-005](docs/adr/ADR-005-dynamodb-cart.md)）
 
 ### 既知の課題
 
@@ -338,6 +338,7 @@ docs              アーキテクチャ設計、ADR、構成図
 - [ADR-002](docs/adr/ADR-002-cognito-authentication.md) — Amazon Cognito による認証への移行の設計（内部 ID の維持、管理者権限の 3 条件、トークンの検証と保管、会員登録とアカウント復旧、移行とロールバック。英語）
 - [ADR-003](docs/adr/ADR-003-cognito-account-management.md) — メールアドレス変更とパスワード変更の方式の比較と推奨案（提案中、#145。英語）
 - [ADR-004](docs/adr/ADR-004-payjp-v2-payment-provider.md) — PAY.JP API v2 の冪等性と status lookup の契約の確認、Payment Flow による決済の設計（開発者マシンの test mode まで実装し 2026-12-16 に Merge、Demo は未適用で mock gateway のまま。英語）
+- [ADR-005](docs/adr/ADR-005-dynamodb-cart.md) — カートを DynamoDB に保存する設計（保存先の比較、応答が失われても 1 回だけ数える書き込み、期限、障害時の動作。API と Store はローカルで確認済み、AWS は未適用。英語）
 - [Phase 5F-3c boot smoke](docs/phase5f3c-boot-smoke.md) — 起動時の自動収束を実環境で確認した記録（英語）
 - [Cognito rollout](docs/cognito-rollout.md) — Cognito の PR の Merge 順序と実際の結果、設定の受け渡し、User Pool 作成後の Demo E2E の手順（PR の Merge は 2026-12-16 に完了。AWS への適用、Demo への配布、Demo E2E は未実施。flag を有効にする前の条件を含みます。英語）
 - [Access Terraform](infra/terraform/access/README.md) — Terraform の Plan / Apply 権限と guardrail

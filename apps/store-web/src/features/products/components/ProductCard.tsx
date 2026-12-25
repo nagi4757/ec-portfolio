@@ -38,6 +38,8 @@ export function ProductCard({ product }: { product: ProductResponse }) {
                 ? { kind: 'error', messageKey: 'store.product.notAvailable' }
                 : isApiErrorCode(e, 'INSUFFICIENT_STOCK')
                 ? { kind: 'error', messageKey: 'store.stock.insufficient' }
+                : isApiErrorCode(e, 'CART_UNAVAILABLE')
+                ? { kind: 'error', messageKey: 'store.errors.api.cartUnavailable' }
                 : {
                     kind: 'error',
                     fallback: e instanceof Error ? e.message : t('store.cart.addFailed'),

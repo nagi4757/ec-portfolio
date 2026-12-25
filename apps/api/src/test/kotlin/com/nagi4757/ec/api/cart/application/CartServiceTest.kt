@@ -17,12 +17,48 @@ import org.mockito.Mockito.never
 import org.mockito.Mockito.verify
 import org.mockito.Mockito.verifyNoInteractions
 import org.mockito.Mockito.`when`
+import org.mockito.stubbing.Answer
 import org.springframework.http.HttpStatus
+import java.time.Duration
 
 class CartServiceTest {
     private val cartRepository = mock(CartRepository::class.java)
     private val productService = mock(ProductService::class.java)
-    private val cartService = CartService(cartRepository, productService)
+    private var nanos = 0L
+    private val timeLimit = CartTimeLimit(Duration.ofSeconds(3)) { nanos }
+    private val cartService = CartService(cartRepository, productService, timeLimit)
+
+    @Test
+    fun `everything a request does counts toward one time limit`() {
+        val userId = 7L
+        val productId = 101L
+        `when`(productService.get(productId)).thenReturn(product(stockQuantity = 5))
+        val left = mutableListOf<Long>()
+        // Every storage call takes half a second and notes what the request had left when it began.
+        val storageCall = Answer { call ->
+            left += timeLimit.remaining().toMillis()
+            nanos += Duration.ofMillis(500).toNanos()
+            if (call.method.name == "findAll") emptyList<CartItem>() else if (call.method.name == "increment") 1 else null
+        }
+        val service = CartService(mock(CartRepository::class.java, storageCall), productService, timeLimit)
+        val requests = mapOf<String, () -> Unit>(
+            "get" to { service.getCart(userId) },
+            "add" to { service.addItem(userId, productId, 1) },
+            "update" to { service.updateItem(userId, productId, 1) },
+            "remove" to { service.removeItem(userId, productId) },
+            "clear" to { service.clear(userId) }
+        )
+
+        val measured = requests.mapValues { (_, request) -> left.clear(); request(); left.toList() }
+
+        assertEquals(
+            mapOf(
+                "get" to listOf(3000L), "add" to listOf(3000L, 2500L, 2000L), "update" to listOf(3000L, 2500L),
+                "remove" to listOf(3000L, 2500L), "clear" to listOf(3000L)
+            ),
+            measured
+        )
+    }
 
     @Test
     fun `addItem rejects out of stock product`() {
