@@ -2,7 +2,7 @@
 
 <!-- markdownlint-disable MD013 MD060 -->
 
-- Status: Accepted. The API and the Store are implemented and tested locally, off by default (`APP_CART_STORE=valkey`). No table, role or setting exists in AWS, and the Demo keeps its carts in Valkey.
+- Status: Accepted. The API and the Store are implemented and tested locally, off by default (`APP_CART_STORE=valkey`). The table and the role exist in AWS; the Demo keeps its carts in Valkey until `cart_store` is switched.
 - Date: 2026-12-23
 - Related: [#230](https://github.com/nagi4757/ec-portfolio/issues/230), [#229](https://github.com/nagi4757/ec-portfolio/issues/229) (shares the AWS credentials), [ADR-001](ADR-001-cost-optimized-demo-aws.md)
 

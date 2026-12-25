@@ -58,7 +58,7 @@ main branch に実装済みの機能です。
 | カテゴリ | 絞り込み | CRUD |
 | カート | Valkey 上で保持。追加 / 数量変更 / 削除 / 全消去 | — |
 | Checkout | カートから注文を作成し決済。金額はサーバー側でカートから算出 | — |
-| 注文 | 一覧 / 詳細、未決済の legacy 注文のキャンセル | 一覧 / 詳細、サーバー側の遷移表に従う状態変更 |
+| 注文 | 一覧 / 詳細、領収書 PDF（日本語、韓国語）のダウンロード、未決済の legacy 注文のキャンセル | 一覧 / 詳細、サーバー側の遷移表に従う状態変更 |
 | Refund | 返金申請、未確定の返金の再開（reconcile） | 顧客が開始した返金を含む処理と reconcile |
 
 Demo の画面（2026-12-09 撮影）:
@@ -91,7 +91,7 @@ Admin の画面はヘッダーのアカウント表示をマスキングして�
 | Component | 役割 |
 |---|---|
 | CloudFront | Store / Admin / API を別 distribution で配信。独自ドメインと ACM 証明書（us-east-1、DNS 検証）、TLS 終端、日本と韓国のみ許可する geo restriction。API は必要な header だけを origin へ転送し、`X-Origin-Verify` を付与 |
-| S3 | Store / Admin の静的成果物（private bucket + OAC）と、origin TLS state（Let's Encrypt 証明書と ACME account、versioning 付き private bucket） |
+| S3 | Store / Admin の静的成果物（private bucket + OAC）と、origin TLS state（Let's Encrypt 証明書と ACME account、versioning 付き private bucket）、注文の領収書 PDF（private bucket、7 日で削除し、必要な時に作り直す） |
 | Elastic IP / Route 53 | `demo` / `admin` / `api.yoonec.dev` は Route 53 の alias で各 distribution を指し、origin 用の `origin-demo.yoonec.dev` は固定の Elastic IP を指す。origin の切り替えは EIP の付け替えだけで行い、DNS と CloudFront は変更しない |
 | ECS on EC2 Spot | Auto Scaling group（t3a.medium、0〜2 台）の Spot host で ECS service（DAEMON）を実行。Spring Boot API と Valkey を 1 つの task（host network、Valkey は 127.0.0.1 のみ）で動かし、host の Nginx が TLS 終端と `X-Origin-Verify` の検証を行う |
 | On-Demand EC2 | cold standby（t3a.medium）。通常は停止しており、Spot が使えないときだけ workflow が起動して同じ API を Docker で提供 |
@@ -314,7 +314,7 @@ docs              アーキテクチャ設計、ADR、構成図
 
 ### 計画
 
-- カートの保存先の Amazon DynamoDB への移行（[#230](https://github.com/nagi4757/ec-portfolio/issues/230)）。現在の Valkey sidecar は永続化しないため、host の置き換えと夜間停止でカートの内容は失われます（Demo として許容している制約）。API と Store は実装し、ローカルで確認しました（既定は Valkey のまま）。テーブル、IAM role、領収書用の S3 bucketは Terraform のコードにありますが、AWS には未適用です（[ADR-005](docs/adr/ADR-005-dynamodb-cart.md)）
+- カートの保存先の Amazon DynamoDB への移行（[#230](https://github.com/nagi4757/ec-portfolio/issues/230)）。現在の Valkey sidecar は永続化しないため、host の置き換えと夜間停止でカートの内容は失われます（Demo として許容している制約）。API と Store は実装し、ローカルで確認しました（既定は Valkey のまま）。テーブルと IAM role は AWS にあり、切り替えだけが残っています（[ADR-005](docs/adr/ADR-005-dynamodb-cart.md)）
 
 ### 既知の課題
 

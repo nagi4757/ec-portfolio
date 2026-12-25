@@ -717,7 +717,7 @@ Applied since: it is part of the runtime in production since 2026-12-07 ([status
 | `aws_iam_role_policy.ecs_task_execution_ecr_pull` | `ecr-image-pull` | `ecr:GetAuthorizationToken` on `*`; the three pull actions on `ec-portfolio-demo-api` only |
 | `aws_iam_role_policy.ecs_task_execution_runtime_secrets` | `runtime-secrets-read` | `ssm:GetParameters` on the DB password and the JWT secret only; no `kms:Decrypt` (`alias/aws/ssm`) |
 | `aws_iam_role_policy.ecs_task_execution_logs` | `api-task-logs-write` | `logs:CreateLogStream`, `logs:PutLogEvents` on the log group's streams only |
-| `aws_ecs_task_definition.api` | family `ec-portfolio-demo-api` | `host` network, `EC2`, execution role only; the API's own task role is in [api_storage.tf](#carts-and-receipts-on-aws-230-229-code-only), not applied |
+| `aws_ecs_task_definition.api` | family `ec-portfolio-demo-api` | `host` network, `EC2`, execution role only; the API's own task role is in [api_storage.tf](#carts-and-receipts-on-aws-230-229) |
 | `aws_ecs_service.api` | `ec-portfolio-demo-api` in `ec-portfolio-demo` | `DAEMON`, launch type `EC2`, no desired count, no capacity provider strategy, no load balancer, no service connect, execute command off, AZ rebalancing off, no wait for steady state |
 
 The names are the ones the Access IaC grants on (Phase 6C-4 ECS application permissions in `infra/terraform/access/README.md`); a different name fails with an AccessDenied. The three inline policies are the reviewed task execution role document (canonical `77dcb0cccd66dd1b32d4c59bd4a8ebbc1752c957f7b7f90c758aa2bcb9da3374`).
@@ -865,7 +865,7 @@ The names are fixed by the Access IaC ("Phase 6C-5c measurement stack permission
 | `aws_autoscaling_lifecycle_hook.ecs_spot_measurement_launching[0]` | `ec-portfolio-demo-ecs-spot-measure-launching` | LAUNCHING, ABANDON, 3600 s (the production contract) |
 | `aws_autoscaling_schedule.ecs_spot_measurement_backstop[0]` | `ec-portfolio-demo-ecs-spot-measure-backstop` | `30 0-11,16-23 * * *` Asia/Tokyo to 0/0/1 (see cost control) |
 
-The task definition is derived from `local.ecs_api_container_definitions`, the container list `aws_ecs_task_definition.api` encodes, so the measurement runs the production API image and Valkey. Only three things change on them: every container logs to the measurement group under a `measure-` prefix, the API's `JAVA_TOOL_OPTIONS` gains ` -Xlog:gc,gc+init:stdout:uptime,level,tags`, and the API never gets the settings of two features. PAY.JP (settings and secrets of stage `on`): it stays on the mock provider, because its execution role cannot read the two secrets, and with PAY.JP it would run the reconciliation jobs on the production database. [Carts and receipts](#carts-and-receipts-on-aws-230-229-code-only): the task has no role to call AWS with, so it keeps the carts in Valkey and offers no receipts. So a measurement does not include the memory of the PAY.JP client and jobs or of the DynamoDB and S3 clients (not measured). Two non-essential helpers join them, both on the pinned Valkey image as `65534:65534`, read-only, no capability, no new privileges, no port, 16 MiB reserved and 32 MiB hard:
+The task definition is derived from `local.ecs_api_container_definitions`, the container list `aws_ecs_task_definition.api` encodes, so the measurement runs the production API image and Valkey. Only three things change on them: every container logs to the measurement group under a `measure-` prefix, the API's `JAVA_TOOL_OPTIONS` gains ` -Xlog:gc,gc+init:stdout:uptime,level,tags`, and the API never gets the settings of two features. PAY.JP (settings and secrets of stage `on`): it stays on the mock provider, because its execution role cannot read the two secrets, and with PAY.JP it would run the reconciliation jobs on the production database. [Carts and receipts](#carts-and-receipts-on-aws-230-229): the task has no role to call AWS with, so it keeps the carts in Valkey and offers no receipts. So a measurement does not include the memory of the PAY.JP client and jobs or of the DynamoDB and S3 clients (not measured). Two non-essential helpers join them, both on the pinned Valkey image as `65534:65534`, read-only, no capability, no new privileges, no port, 16 MiB reserved and 32 MiB hard:
 
 - `memory-probe`: `ecs-memory-probe.sh` (Phase 6C-5c S0);
 - `load-driver`: `ecs-measurement-load.sh`, started after the API container starts (runtime README).
@@ -3112,11 +3112,10 @@ needs a mode of its own: the versions have moved on.
 Not confirmed: the plan's shape is from an offline plan of provider 6.62.0 with MOCK values for the object and the parameter, and from the real bundle plan of
 2026-12-21 for the others.
 
-## Carts and receipts on AWS (#230, #229, code only)
+## Carts and receipts on AWS (#230, #229)
 
-**Not applied.** The API can keep the carts in DynamoDB and the order receipts in S3; both are off by default. This change creates what it calls
-there and puts the settings into the task template. Applying it changes nothing for a member: the carts stay in Valkey and no receipt is offered. Each
-feature is turned on later, by its own plan and its own release. It comes after the adoption of the [`api-release` workflow](#backend-release-the-api-release-workflow).
+The API can keep the carts in DynamoDB and the order receipts in S3. The table, the bucket, the role and the settings came first and changed nothing for a member. Each
+feature is then switched by its own plan and its own release: **receipts are on, the carts are still in Valkey** (the two values in `api_storage.tf`). It comes after the adoption of the [`api-release` workflow](#backend-release-the-api-release-workflow).
 
 ### The change
 
@@ -3675,7 +3674,7 @@ returns against the built one.
    release follows: the template did not change.
 3. Install the reviewed `deploy-api-from-ssm.sh` and `deploy-api.sh` on the
    On-Demand standby (no CI job delivers them), **after the apply of
-   [`api-storage`](#carts-and-receipts-on-aws-230-229-code-only)**, which brings
+   [`api-storage`](#carts-and-receipts-on-aws-230-229)**, which brings
    the host's two ECS reads they need, **and before step 5**: the scripts they
    replace know nothing of PAY.JP and would serve the mock after a failover.
    Then check one convergence: it logs the revision it took the settings from
