@@ -234,7 +234,7 @@ export default function PayjpPaymentPage({ returned = false }: { returned?: bool
             )}
 
             {/* PAY.JP renders the card input here, in its own frames. */}
-            {view?.kind === 'pay' && <div ref={formHostRef} style={formHostStyle} />}
+            {view?.kind === 'pay' && <div style={formFrameStyle}><div ref={formHostRef} /></div>}
 
             {noticeKey && <p role="alert" style={{ color: 'crimson' }}>{t(noticeKey)}</p>}
 
@@ -276,7 +276,7 @@ const pageStyle: React.CSSProperties = {
 }
 
 const testModeStyle: React.CSSProperties = {
-    margin: '0 0 16px',
+    margin: '12px 0 16px',
     padding: 10,
     border: '1px dashed #f59e0b',
     borderRadius: 8,
@@ -285,7 +285,9 @@ const testModeStyle: React.CSSProperties = {
     fontSize: 13,
 }
 
-const formHostStyle: React.CSSProperties = {
+// PAY.JP sets the height of the element it is mounted in to the height of its form, so
+// that element has no padding or border of its own: they would cut the form's edges.
+const formFrameStyle: React.CSSProperties = {
     minHeight: 120,
     padding: 12,
     border: '1px solid #e5e7eb',
