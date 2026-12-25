@@ -3115,7 +3115,7 @@ Not confirmed: the plan's shape is from an offline plan of provider 6.62.0 with 
 ## Carts and receipts on AWS (#230, #229)
 
 The API can keep the carts in DynamoDB and the order receipts in S3. The table, the bucket, the role and the settings came first and changed nothing for a member. Each
-feature is then switched by its own plan and its own release: **receipts are on, the carts are still in Valkey** (the two values in `api_storage.tf`). It comes after the adoption of the [`api-release` workflow](#backend-release-the-api-release-workflow).
+feature is then switched by its own plan and its own release: **both are on** (the two values in `api_storage.tf`). It comes after the adoption of the [`api-release` workflow](#backend-release-the-api-release-workflow).
 
 ### The change
 

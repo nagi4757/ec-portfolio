@@ -56,7 +56,7 @@ main branch에 구현된 기능입니다.
 | 인증 | 회원가입 / 로그인(JWT) | 관리자 로그인, `ROLE_ADMIN` 라우트 가드 |
 | 상품 | 목록·상세, 키워드 검색, 가격대 필터, 정렬, 페이지네이션 | CRUD, 재고·공개 상태 관리 |
 | 카테고리 | 필터 | CRUD |
-| 장바구니 | Valkey에 보관. 추가 / 수량 변경 / 삭제 / 전체 비우기 | — |
+| 장바구니 | DynamoDB에 저장해 host 교체와 야간 정지 뒤에도 남음. 추가 / 수량 변경 / 삭제 / 전체 비우기 | — |
 | Checkout | 장바구니에서 주문을 생성하고 결제. 금액은 서버가 장바구니에서 산출 | — |
 | 주문 | 목록 / 상세, 영수증 PDF(일본어, 한국어) 다운로드, 미결제 legacy 주문 취소 | 목록 / 상세, 서버 측 전이표를 따르는 상태 변경 |
 | Refund | 환불 신청, 미확정 환불 재개(reconcile) | 고객이 시작한 환불을 포함한 처리와 reconcile |
@@ -95,6 +95,7 @@ Admin 화면은 헤더의 계정 표시를 마스킹했습니다. ID 4는 판매
 | Elastic IP / Route 53 | `demo` / `admin` / `api.yoonec.dev`는 Route 53 alias로 각 distribution을 가리키고, origin용 `origin-demo.yoonec.dev`는 고정 Elastic IP를 가리킴. origin 전환은 EIP를 옮기는 것만으로 하며 DNS와 CloudFront는 바꾸지 않음 |
 | ECS on EC2 Spot | Auto Scaling group(t3a.medium, 0~2대)의 Spot host에서 ECS service(DAEMON)를 실행. Spring Boot API와 Valkey를 하나의 task(host network, Valkey는 127.0.0.1만)로 실행하고, host의 Nginx가 TLS 종료와 `X-Origin-Verify` 검증을 수행 |
 | On-Demand EC2 | cold standby(t3a.medium). 평소에는 정지 상태이며, Spot을 쓸 수 없을 때만 workflow가 기동해 같은 API를 Docker로 제공 |
+| DynamoDB | 회원의 장바구니. 상품마다 item 1개, on-demand, 만료는 TTL로 삭제. API 전용 IAM role만 읽고 씀 |
 | RDS | MariaDB 10.11(db.t4g.micro, Single-AZ), private subnet, 암호화, public access 비활성. 앱은 `sslMode=verify-full`로 접속. 야간과 주말에는 정지 |
 | ECR / Parameter Store | API 이미지를 full Git SHA의 immutable tag로 보관. runtime 설정과 DB password / JWT secret 등의 SecureString, release state를 Parameter Store로 관리 |
 
@@ -312,10 +313,6 @@ docs              아키텍처 설계, ADR, 구성도
 - Amazon Cognito 인증: 인증 설계 방침을 Auth0에서 Amazon Cognito로 바꾸고 착수했습니다. Terraform이 Cognito user pool을 생성·조회하기 위한 IAM 권한 설계와 Demo의 Cognito 리소스(user pool, Store / Admin App Client 등) Terraform 정의를 main에 Merge했습니다. IAM 권한은 2026-12-10에 AWS에 적용했습니다. 리소스 정의는 미적용이고 user pool은 미생성입니다. 정의는 user pool을 만들기 직전까지 Demo root에서 빼 두었습니다(`infra/terraform/demo/deferred/`). 설계는 [ADR-002](adr/ADR-002-cognito-authentication.md)에 정리했습니다. API의 Cognito access token 검증, ID 대응표(`user_identities`), 회원 등록과 이메일 주소 동기화 API와 Store / Admin의 Cognito 로그인(Authorization Code + PKCE, 토큰은 메모리에만 보관, 회원가입·로그인 ID·비밀번호 재설정 안내, 마이페이지)은 feature flag(기본 off) 뒤에 구현해 2026-12-16에 main에 Merge했습니다. Demo에는 아직 배포하지 않았고(배포하면 Flyway V14 / V15가 적용됩니다), Demo에서는 비활성입니다. 현재 인증은 자체 JWT입니다
 - PAY.JP test mode 결제: Demo의 결제를 mock에서 PAY.JP API v2의 test mode로 바꿨습니다(`payjp_demo_stage`는 `on`). 실제 청구는 없습니다. Payment Flow의 status lookup에 기반한 2단계 checkout이며, 전액 환불과 결과 불명 해소, webhook과 자동 reconciliation, 신규 checkout 중지를 포함합니다. 개발자 머신에서는 test mode의 실제 API로 E2E를 확인했습니다. Demo에서의 결제, 취소, 환불, webhook 확인은 이 전환 뒤에 합니다([ADR-004](adr/ADR-004-payjp-v2-payment-provider.md), [docs/payjp-demo-activation.md](payjp-demo-activation.md), [docs/payjp-local-test-mode.md](payjp-local-test-mode.md))
 
-### 계획
-
-- 장바구니 저장소를 Amazon DynamoDB로 이전([#230](https://github.com/nagi4757/ec-portfolio/issues/230)). 현재 Valkey sidecar는 영속화하지 않으므로 host 교체와 야간 정지 시 장바구니 내용이 사라집니다(Demo로서 허용한 제약). API와 Store는 구현해 로컬에서 확인했습니다(기본값은 Valkey 그대로). 테이블과 IAM role은 AWS에 있고, 전환만 남았습니다([ADR-005](adr/ADR-005-dynamodb-cart.md))
-
 ### 알려진 문제
 
 - Spot host가 기동 후 한 번만 수행하는 EIP 자기 승격이 실패하면, 정상이고 readiness를 마친 Spot이 있어도 `origin-guard`는 그 Spot을 승격하지 않고 EIP가 어느 host에도 연결되지 않은 채 On-Demand 기동(prepare)을 기다립니다. 그날의 기동 횟수(3회)를 다 쓴 날은 수동 승격이나 22:00 `day-close`까지 API가 부재합니다(replay로 확인, 운영에서는 미발생). 수정(P3-c4)은 2026-12-16에 AWS에 적용했습니다(운영 미확인. [#141](https://github.com/nagi4757/ec-portfolio/issues/141)).
@@ -340,7 +337,7 @@ docs              아키텍처 설계, ADR, 구성도
 - [ADR-002](adr/ADR-002-cognito-authentication.md) — Amazon Cognito 인증 전환 설계(내부 ID 유지, 관리자 권한의 3가지 조건, 토큰 검증과 보관, 회원가입과 계정 복구, 전환과 롤백. 영어)
 - [ADR-003](adr/ADR-003-cognito-account-management.md) — 이메일 주소 변경과 비밀번호 변경 방식의 비교와 권장안(제안 단계, #145. 영어)
 - [ADR-004](adr/ADR-004-payjp-v2-payment-provider.md) — PAY.JP API v2의 멱등성과 status lookup 계약 확인, Payment Flow 기반 결제 설계(Demo는 test mode로 사용. 영어)
-- [ADR-005](adr/ADR-005-dynamodb-cart.md) — 장바구니를 DynamoDB에 저장하는 설계(저장소 비교, 응답을 잃어도 한 번만 반영되는 쓰기, 만료, 장애 시 동작. API와 Store는 로컬에서 확인, AWS는 미적용. 영어)
+- [ADR-005](adr/ADR-005-dynamodb-cart.md) — 장바구니를 DynamoDB에 저장하는 설계(저장소 비교, 응답을 잃어도 한 번만 반영되는 쓰기, 만료, 장애 시 동작. Demo에서 사용. 영어)
 - [Phase 5F-3c boot smoke](phase5f3c-boot-smoke.md) — 기동 시 자동 수렴을 실제 환경에서 확인한 기록(영어)
 - [Cognito rollout](cognito-rollout.md) — Cognito PR의 Merge 순서와 실제 결과, 설정 전달, User Pool 생성 후 Demo E2E 절차(PR Merge는 2026-12-16 완료. AWS 적용, Demo 배포, Demo E2E는 미실시. flag 활성화 전 조건 포함. 영어)
 - [Access Terraform](../infra/terraform/access/README.md) — Terraform Plan / Apply 권한과 guardrail
