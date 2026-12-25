@@ -4,6 +4,7 @@ import { useTranslation } from 'react-i18next'
 import { ProductApi } from '@/features/products/api'
 import type { Product, CreateProduct, UpdateProduct } from '@/types/product'
 import ProductForm from '../components/ProductForm'
+import { formPage } from '@/components/adminFormStyles'
 import { saveEdit } from '../updatePayload'
 import { ApiError, isApiErrorCode } from '@/lib/api'
 
@@ -122,7 +123,7 @@ export default function AdminProductEditPage() {
     if (isEdit && (loading || initial?.id !== productId)) return <div style={{ padding: 24 }}>{t('admin.common.loading')}</div>
 
     return (
-        <div style={{ padding: 24 }}>
+        <div style={formPage}>
             <h1>{isNew ? t('admin.product.createTitle') : t('admin.product.editTitle', { id })}</h1>
             {saveError && <p role="alert" style={{ color: '#e53e3e' }}>{t(saveError)}</p>}
             {(saveError === STOCK_CONFLICT || saveError === CHANGED_SINCE_LOAD) && (
@@ -138,6 +139,7 @@ export default function AdminProductEditPage() {
                 initial={isNew ? null : initial}
                 onSubmit={handleSubmit}
                 submitting={saving}
+                onCancel={() => navigate('/products')}
             />
         </div>
     )

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Link } from 'react-router-dom'
 import { formatDateTime } from '@ec/i18n'
+import { badge, listPage, listSummary, rowLink } from '@/components/adminStyles'
 import { OrderAdminApi } from '@/features/orders/api'
 import { isApiErrorCode } from '@/lib/api'
 import { ORDER_STATUS_TRANSITIONS, ORDER_STATUS_TRANSLATION_KEY } from '@/types/order'
@@ -74,57 +75,54 @@ export default function AdminOrderListPage() {
     const orders = data?.items ?? []
 
     return (
-        <div style={{ padding: 24 }}>
+        <div style={listPage}>
             <h1 style={{ marginTop: 0 }}>{t('admin.order.listTitle')}</h1>
-            <div style={{ marginBottom: 12, color: '#555', fontSize: 14 }}>
+            <div style={listSummary}>
                 {t('admin.common.summary', { total: data?.total ?? 0, page: data?.page ?? 1 })}
             </div>
 
             {orders.length === 0 ? (
                 <div>{t('admin.order.empty')}</div>
             ) : (
-                <div style={{ overflowX: 'auto' }}>
-                    <table style={{ ...tableStyle, minWidth: 840 }}>
+                <div className="admin-table-scroll">
+                    <table className="admin-table admin-list admin-orders">
                         <thead>
-                            <tr style={{ background: '#f7f8fa' }}>
-                                <th style={th}>{t('admin.order.columns.number')}</th>
-                                <th style={th}>{t('admin.order.columns.userId')}</th>
-                                <th style={th}>{t('admin.order.columns.status')}</th>
-                                <th style={th}>{t('admin.order.columns.total')}</th>
-                                <th style={th}>{t('admin.order.columns.orderedAt')}</th>
-                                <th style={th}>{t('admin.order.columns.changeStatus')}</th>
+                            <tr>
+                                <th>{t('admin.order.columns.number')}</th>
+                                <th>{t('admin.order.columns.userId')}</th>
+                                <th>{t('admin.order.columns.status')}</th>
+                                <th>{t('admin.order.columns.total')}</th>
+                                <th>{t('admin.order.columns.orderedAt')}</th>
+                                <th>{t('admin.order.columns.changeStatus')}</th>
                             </tr>
                         </thead>
                         <tbody>
                             {orders.map((order) => {
                                 const nextStatuses = ORDER_STATUS_TRANSITIONS[order.status]
                                 return (
-                                    <tr key={order.id} style={{ borderBottom: '1px solid #eee' }}>
-                                        <td style={td}>
-                                            <Link to={`/orders/${order.id}`} style={orderLink}>
+                                    <tr key={order.id}>
+                                        <td className="cell-id">
+                                            <Link to={`/orders/${order.id}`} style={rowLink}>
                                                 #{order.id}
                                             </Link>
                                         </td>
-                                        <td style={td}>{order.userId}</td>
-                                        <td style={td}>
-                                            <span style={{
-                                                ...badgeStyle,
-                                                background: statusColor[order.status] ?? '#555',
-                                            }}>
+                                        <td className="cell-user" data-label={t('admin.order.columns.userId')}>{order.userId}</td>
+                                        <td className="cell-status">
+                                            <span style={badge(statusColor[order.status] ?? '#555')}>
                                                 {t(ORDER_STATUS_TRANSLATION_KEY[order.status])}
                                             </span>
                                         </td>
-                                        <td style={{ ...td, fontWeight: 600 }}>
+                                        <td className="cell-price is-strong" data-label={t('admin.order.columns.total')}>
                                             {t('money.JPY', { amount: order.totalAmount })}
                                         </td>
-                                        <td style={td}>{formatDateTime(order.createdAt)}</td>
-                                        <td style={td}>
+                                        <td className="cell-time" data-label={t('admin.order.columns.orderedAt')}>{formatDateTime(order.createdAt)}</td>
+                                        <td className="cell-actions" data-label={t('admin.order.columns.changeStatus')}>
                                             {nextStatuses.length > 0 ? (
                                                 <select
                                                     value=""
                                                     disabled={updatingId === order.id}
                                                     onChange={(e) => changeStatus(order.id, e.target.value as OrderStatus)}
-                                                    style={{ padding: '4px 8px', borderRadius: 4, border: '1px solid #ddd', fontSize: 13 }}
+                                                    className="admin-status-select"
                                                 >
                                                     <option value="" disabled>
                                                         {t('admin.order.transition.select')}
@@ -165,42 +163,4 @@ export default function AdminOrderListPage() {
             </div>
         </div>
     )
-}
-
-const tableStyle: React.CSSProperties = {
-    width: '100%',
-    borderCollapse: 'collapse',
-    background: '#fff',
-    border: '1px solid #eee',
-    borderRadius: 8,
-    overflow: 'hidden',
-}
-
-const th: React.CSSProperties = {
-    padding: '10px 14px',
-    textAlign: 'left',
-    fontSize: 13,
-    fontWeight: 600,
-    color: '#555',
-    borderBottom: '1px solid #eee',
-}
-
-const td: React.CSSProperties = {
-    padding: '12px 14px',
-    fontSize: 14,
-}
-
-const orderLink: React.CSSProperties = {
-    color: '#2b6cb0',
-    textDecoration: 'none',
-    fontWeight: 600,
-}
-
-const badgeStyle: React.CSSProperties = {
-    display: 'inline-block',
-    padding: '2px 10px',
-    borderRadius: 9999,
-    color: '#fff',
-    fontSize: 12,
-    fontWeight: 600,
 }

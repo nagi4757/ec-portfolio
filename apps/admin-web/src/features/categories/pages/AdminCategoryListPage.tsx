@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Link, useNavigate } from 'react-router-dom'
+import { LINK_COLOR, listHeading, listPage, listSummary, solidButton } from '@/components/adminStyles'
 import { CategoryApi } from '@/features/categories/api'
 import type { Category } from '@/types/category'
 import { ApiError } from '@/lib/api'
@@ -49,12 +50,14 @@ export default function AdminCategoryListPage() {
     }
 
     return (
-        <div style={{ padding: 24 }}>
-            <h1>{t('admin.category.title')}</h1>
-
-            <div style={{ marginBottom: 16 }}>
-                <button onClick={() => navigate('/categories/new')}>+ {t('admin.category.new')}</button>
+        <div style={listPage}>
+            <div style={listHeading}>
+                <h1>{t('admin.category.title')}</h1>
+                <button onClick={() => navigate('/categories/new')} style={solidButton(LINK_COLOR)}>+ {t('admin.category.new')}</button>
             </div>
+            {!loading && !loadError && (
+                <div style={listSummary}>{t('admin.common.count', { total: items.length })}</div>
+            )}
 
             {actionError && <p role="alert" style={{ color: '#e53e3e' }}>{t(actionError)}</p>}
 
@@ -66,23 +69,33 @@ export default function AdminCategoryListPage() {
                     <button type="button" onClick={() => void load()}>{t('admin.feedback.retry')}</button>
                 </div>
             ) : (
-                <div style={{ overflowX: 'auto' }}>
-                    <table border={1} cellPadding={8} style={{ minWidth: 640, width: '100%', background: '#fff' }}>
+                <div className="admin-table-scroll">
+                    <table className="admin-table admin-list admin-categories">
                         <thead>
                             <tr>
-                                <th>ID</th><th>{t('admin.category.name')}</th><th>{t('admin.category.description')}</th><th>{t('admin.common.actions')}</th>
+                                <th>ID</th>
+                                <th>{t('admin.category.name')}</th>
+                                <th>{t('admin.category.description')}</th>
+                                <th>{t('admin.common.actions')}</th>
                             </tr>
                         </thead>
                         <tbody>
                             {items.map((c) => (
                                 <tr key={c.id}>
-                                    <td>{c.id}</td>
-                                    <td>{c.name}</td>
-                                    <td>{c.description}</td>
-                                    <td>
-                                        <Link to={`/categories/${c.id}/edit`}>{t('admin.common.edit')}</Link>
-                                        {' | '}
-                                        <button disabled={deletingId !== null} onClick={() => onDelete(c.id)}>{t('admin.common.delete')}</button>
+                                    <td className="cell-id" data-label="ID">{c.id}</td>
+                                    <td className="cell-name is-strong">{c.name}</td>
+                                    <td className="cell-description">{c.description && <div className="admin-two-lines">{c.description}</div>}</td>
+                                    <td className="cell-actions">
+                                        <div className="admin-row-actions">
+                                            <Link to={`/categories/${c.id}/edit`} className="admin-row-button">{t('admin.common.edit')}</Link>
+                                            <button
+                                                disabled={deletingId !== null}
+                                                onClick={() => onDelete(c.id)}
+                                                className="admin-row-button is-danger"
+                                            >
+                                                {t('admin.common.delete')}
+                                            </button>
+                                        </div>
                                     </td>
                                 </tr>
                             ))}

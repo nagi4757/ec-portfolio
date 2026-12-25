@@ -37,9 +37,11 @@ export const adminJa = {
             delete: '削除',
             save: '保存',
             saving: '保存中...',
+            cancel: 'キャンセル',
             previous: '前へ',
             next: '次へ',
             summary: '全{{total}}件 / {{page}}ページ',
+            count: '全{{total}}件',
         },
         category: {
             title: 'カテゴリー管理',

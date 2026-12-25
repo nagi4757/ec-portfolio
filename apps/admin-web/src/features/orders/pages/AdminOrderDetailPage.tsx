@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 import { formatDateTime } from '@ec/i18n'
+import { DANGER_COLOR, badge, card, label, outlineButton, solidButton } from '@/components/adminStyles'
 import { OrderAdminApi } from '@/features/orders/api'
 import { PaymentAdminApi } from '@/features/payment/api'
 import {
@@ -214,7 +215,7 @@ export default function AdminOrderDetailPage() {
             <div style={summaryBox}>
                 <div>
                     <div style={label}>{t('admin.order.columns.status')}</div>
-                    <span style={{ ...badgeStyle, background: statusColor[order.status] ?? '#555' }}>
+                    <span style={badge(statusColor[order.status] ?? '#555')}>
                         {t(ORDER_STATUS_TRANSLATION_KEY[order.status])}
                     </span>
                 </div>
@@ -259,15 +260,7 @@ export default function AdminOrderDetailPage() {
                                 type="button"
                                 disabled={checkingPayment || updating}
                                 onClick={checkPayment}
-                                style={{
-                                    border: '1px solid #0369a1',
-                                    borderRadius: 6,
-                                    padding: '8px 14px',
-                                    background: checkingPayment ? '#e2e8f0' : '#fff',
-                                    color: '#0369a1',
-                                    cursor: checkingPayment ? 'not-allowed' : 'pointer',
-                                    fontWeight: 600,
-                                }}
+                                style={outlineButton('#0369a1', checkingPayment)}
                             >
                                 {checkingPayment ? t('admin.order.paymentCheck.checking') : t('admin.order.paymentCheck.action')}
                             </button>
@@ -275,15 +268,7 @@ export default function AdminOrderDetailPage() {
                                 type="button"
                                 disabled={checkingPayment || updating}
                                 onClick={closePayment}
-                                style={{
-                                    border: '1px solid #c53030',
-                                    borderRadius: 6,
-                                    padding: '8px 14px',
-                                    background: checkingPayment ? '#e2e8f0' : '#fff',
-                                    color: '#c53030',
-                                    cursor: checkingPayment ? 'not-allowed' : 'pointer',
-                                    fontWeight: 600,
-                                }}
+                                style={outlineButton(DANGER_COLOR, checkingPayment)}
                             >
                                 {t('admin.order.paymentCheck.closeAction')}
                             </button>
@@ -298,15 +283,7 @@ export default function AdminOrderDetailPage() {
                             type="button"
                             disabled={refunding || updating}
                             onClick={refundOrder}
-                            style={{
-                                border: 'none',
-                                borderRadius: 6,
-                                padding: '8px 14px',
-                                background: refunding ? '#a0aec0' : '#c53030',
-                                color: '#fff',
-                                cursor: refunding ? 'not-allowed' : 'pointer',
-                                fontWeight: 600,
-                            }}
+                            style={solidButton(DANGER_COLOR, refunding)}
                         >
                             {refunding
                                 ? t('admin.order.refund.refunding')
@@ -344,25 +321,25 @@ export default function AdminOrderDetailPage() {
             </section>
 
             <h2 style={{ margin: '20px 0 10px' }}>{t('admin.order.items')}</h2>
-            <div style={{ overflowX: 'auto' }}>
-                <table style={{ ...tableStyle, minWidth: 680 }}>
+            <div className="admin-table-scroll">
+                <table className="admin-table admin-list admin-order-items">
                     <thead>
-                        <tr style={{ background: '#f7f8fa' }}>
-                            <th style={th}>{t('admin.order.columns.productId')}</th>
-                            <th style={th}>{t('admin.order.columns.productName')}</th>
-                            <th style={th}>{t('admin.order.columns.unitPrice')}</th>
-                            <th style={th}>{t('admin.order.columns.quantity')}</th>
-                            <th style={th}>{t('admin.order.columns.total')}</th>
+                        <tr>
+                            <th>{t('admin.order.columns.productId')}</th>
+                            <th>{t('admin.order.columns.productName')}</th>
+                            <th>{t('admin.order.columns.unitPrice')}</th>
+                            <th>{t('admin.order.columns.quantity')}</th>
+                            <th>{t('admin.order.columns.total')}</th>
                         </tr>
                     </thead>
                     <tbody>
                         {order.items.map((item) => (
-                            <tr key={item.productId} style={{ borderBottom: '1px solid #eee' }}>
-                                <td style={td}>{item.productId}</td>
-                                <td style={td}>{item.name}</td>
-                                <td style={td}>{t('money.JPY', { amount: item.price })}</td>
-                                <td style={td}>{item.quantity}</td>
-                                <td style={{ ...td, fontWeight: 600 }}>{t('money.JPY', { amount: item.lineAmount })}</td>
+                            <tr key={item.productId}>
+                                <td className="cell-id" data-label={t('admin.order.columns.productId')}>{item.productId}</td>
+                                <td className="cell-name">{item.name}</td>
+                                <td className="cell-price" data-label={t('admin.order.columns.unitPrice')}>{t('money.JPY', { amount: item.price })}</td>
+                                <td className="cell-quantity" data-label={t('admin.order.columns.quantity')}>{item.quantity}</td>
+                                <td className="cell-total is-strong" data-label={t('admin.order.columns.total')}>{t('money.JPY', { amount: item.lineAmount })}</td>
                             </tr>
                         ))}
                     </tbody>
@@ -373,57 +350,13 @@ export default function AdminOrderDetailPage() {
 }
 
 const summaryBox: React.CSSProperties = {
-    border: '1px solid #eee',
-    borderRadius: 10,
-    background: '#fff',
-    padding: 16,
+    ...card,
     display: 'grid',
     gridTemplateColumns: 'repeat(auto-fit, minmax(140px, 1fr))',
     gap: 12,
 }
 
 const shippingBox: React.CSSProperties = {
-    border: '1px solid #eee',
-    borderRadius: 10,
-    background: '#fff',
-    padding: 16,
+    ...card,
     marginTop: 20,
-}
-
-const label: React.CSSProperties = {
-    fontSize: 12,
-    color: '#666',
-    marginBottom: 4,
-}
-
-const badgeStyle: React.CSSProperties = {
-    display: 'inline-block',
-    padding: '2px 10px',
-    borderRadius: 9999,
-    color: '#fff',
-    fontSize: 12,
-    fontWeight: 600,
-}
-
-const tableStyle: React.CSSProperties = {
-    width: '100%',
-    borderCollapse: 'collapse',
-    background: '#fff',
-    border: '1px solid #eee',
-    borderRadius: 8,
-    overflow: 'hidden',
-}
-
-const th: React.CSSProperties = {
-    padding: '10px 14px',
-    textAlign: 'left',
-    fontSize: 13,
-    fontWeight: 600,
-    color: '#555',
-    borderBottom: '1px solid #eee',
-}
-
-const td: React.CSSProperties = {
-    padding: '12px 14px',
-    fontSize: 14,
 }

@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Link, useNavigate } from 'react-router-dom'
+import { DANGER_COLOR, LINK_COLOR, badge, listHeading, listPage, listSummary, solidButton } from '@/components/adminStyles'
 import { ProductApi } from '@/features/products/api'
+import ProductImage from '@/features/products/components/ProductImage'
 import type { Product } from '@/types/product'
 import { ApiError } from '@/lib/api'
 
@@ -60,12 +62,14 @@ export default function AdminProductListPage() {
     }
 
     return (
-        <div style={{ padding: 24 }}>
-            <h1>{t('admin.product.title')}</h1>
-
-            <div style={{ marginBottom: 16 }}>
-                <button onClick={() => navigate('/products/new')}>+ {t('admin.product.new')}</button>
+        <div style={listPage}>
+            <div style={listHeading}>
+                <h1>{t('admin.product.title')}</h1>
+                <button onClick={() => navigate('/products/new')} style={solidButton(LINK_COLOR)}>+ {t('admin.product.new')}</button>
             </div>
+            {!loading && !loadError && (
+                <div style={listSummary}>{t('admin.common.count', { total: items.length })}</div>
+            )}
 
             {actionError && <p role="alert" style={{ color: '#e53e3e' }}>{t(actionError)}</p>}
 
@@ -77,43 +81,56 @@ export default function AdminProductListPage() {
                     <button type="button" onClick={() => void load()}>{t('admin.feedback.retry')}</button>
                 </div>
             ) : (
-                <div style={{ overflowX: 'auto' }}>
-                    <table border={1} cellPadding={8} style={{ minWidth: 760, width: '100%', background: '#fff' }}>
+                <div className="admin-table-scroll">
+                    <table className="admin-table admin-list admin-products">
                         <thead>
                         <tr>
-                            <th>ID</th><th>{t('admin.product.name')}</th><th>{t('admin.product.price')}</th><th>{t('admin.product.stockQuantity')}</th><th>{t('admin.product.status')}</th><th>{t('admin.product.image')}</th><th>{t('admin.product.description')}</th><th>{t('admin.common.actions')}</th>
+                            <th>ID</th>
+                            <th>{t('admin.product.image')}</th>
+                            <th>{t('admin.product.name')}</th>
+                            <th>{t('admin.product.price')}</th>
+                            <th>{t('admin.product.stockQuantity')}</th>
+                            <th>{t('admin.product.status')}</th>
+                            <th>{t('admin.product.description')}</th>
+                            <th>{t('admin.common.actions')}</th>
                         </tr>
                         </thead>
                         <tbody>
                         {items.map(p => (
                             <tr key={p.id}>
-                                <td>{p.id}</td>
-                                <td>{p.name}</td>
-                                <td>{t('money.JPY', { amount: p.price })}</td>
-                                <td>
+                                <td className="cell-id" data-label="ID">{p.id}</td>
+                                <td className="cell-image"><ProductImage src={p.imageUrl} size="small" /></td>
+                                <td className="cell-name">{p.name}</td>
+                                <td className="cell-price is-strong is-one-line">{t('money.JPY', { amount: p.price })}</td>
+                                <td className="cell-stock is-one-line" data-label={t('admin.product.stockQuantity')}>
                                     {p.stockQuantity === 0
-                                        ? t('admin.product.outOfStock')
+                                        ? <span style={badge(DANGER_COLOR)}>{t('admin.product.outOfStock')}</span>
                                         : `${p.stockQuantity} (${t('admin.product.inStock')})`}
                                 </td>
-                                <td>{t(p.active ? 'admin.product.active' : 'admin.product.inactive')}</td>
-                                <td>{p.imageUrl}</td>
-                                <td>{p.description}</td>
-                                <td>
-                                    <Link to={`/products/${p.id}/edit`}>{t('admin.common.edit')}</Link>
-                                    {' | '}
-                                    <button
-                                        type="button"
-                                        disabled={statusAction !== null}
-                                        onClick={() => onStatusChange(p)}
-                                    >
-                                        {statusAction?.productId === p.id
-                                            ? t(statusAction.kind === 'deactivate'
-                                                ? 'admin.product.deactivating'
-                                                : 'admin.product.reactivating')
-                                            : t(p.active
-                                                ? 'admin.product.deactivate'
-                                                : 'admin.product.reactivate')}
-                                    </button>
+                                <td className="cell-status is-one-line">
+                                    <span style={badge(p.active ? '#276749' : '#64748b')}>
+                                        {t(p.active ? 'admin.product.active' : 'admin.product.inactive')}
+                                    </span>
+                                </td>
+                                <td className="cell-description">{p.description && <div className="admin-two-lines">{p.description}</div>}</td>
+                                <td className="cell-actions">
+                                    <div className="admin-row-actions">
+                                        <Link to={`/products/${p.id}/edit`} className="admin-row-button">{t('admin.common.edit')}</Link>
+                                        <button
+                                            type="button"
+                                            disabled={statusAction !== null}
+                                            onClick={() => onStatusChange(p)}
+                                            className={p.active ? 'admin-row-button is-danger' : 'admin-row-button'}
+                                        >
+                                            {statusAction?.productId === p.id
+                                                ? t(statusAction.kind === 'deactivate'
+                                                    ? 'admin.product.deactivating'
+                                                    : 'admin.product.reactivating')
+                                                : t(p.active
+                                                    ? 'admin.product.deactivate'
+                                                    : 'admin.product.reactivate')}
+                                        </button>
+                                    </div>
                                 </td>
                             </tr>
                         ))}
