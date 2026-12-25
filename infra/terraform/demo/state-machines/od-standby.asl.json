@@ -3367,7 +3367,7 @@
       "Resource": "arn:aws:states:::aws-sdk:ssm:sendCommand",
       "Arguments": {
         "DocumentName": "{% ($assert(($exists($states.context.Execution.RedriveCount) ? $states.context.Execution.RedriveCount : 0)=0 and $millis()<$writeUntil,'Redriven or expired write Task'); \"${od_readiness_document_name}\") %}",
-        "DocumentVersion": "2",
+        "DocumentVersion": "3",
         "InstanceIds": [
           "{% '${od_instance_id}' %}"
         ],
@@ -4767,7 +4767,7 @@
       "Resource": "arn:aws:states:::aws-sdk:ssm:sendCommand",
       "Arguments": {
         "DocumentName": "{% ($assert(($exists($states.context.Execution.RedriveCount) ? $states.context.Execution.RedriveCount : 0)=0 and $millis()<$writeUntil,'Redriven or expired write Task'); \"${od_readiness_document_name}\") %}",
-        "DocumentVersion": "2",
+        "DocumentVersion": "3",
         "InstanceIds": [
           "{% '${od_instance_id}' %}"
         ],
@@ -5015,7 +5015,7 @@
       "Resource": "arn:aws:states:::aws-sdk:ssm:sendCommand",
       "Arguments": {
         "DocumentName": "{% ($assert(($exists($states.context.Execution.RedriveCount) ? $states.context.Execution.RedriveCount : 0)=0 and $millis()<$writeUntil,'Redriven or expired write Task'); \"${od_readiness_document_name}\") %}",
-        "DocumentVersion": "2",
+        "DocumentVersion": "3",
         "InstanceIds": [
           "{% '${od_instance_id}' %}"
         ],
@@ -5459,7 +5459,7 @@
       "Resource": "arn:aws:states:::aws-sdk:ssm:sendCommand",
       "Arguments": {
         "DocumentName": "{% ($assert(($exists($states.context.Execution.RedriveCount) ? $states.context.Execution.RedriveCount : 0)=0 and $millis()<$writeUntil,'Redriven or expired write Task'); \"${spot_smoke_document_name}\") %}",
-        "DocumentVersion": "2",
+        "DocumentVersion": "3",
         "InstanceIds": [
           "{% $target %}"
         ],
@@ -6862,7 +6862,7 @@
       "Resource": "arn:aws:states:::aws-sdk:ssm:sendCommand",
       "Arguments": {
         "DocumentName": "{% ($assert(($exists($states.context.Execution.RedriveCount) ? $states.context.Execution.RedriveCount : 0)=0 and $millis()<$writeUntil,'Redriven or expired write Task'); \"${spot_smoke_document_name}\") %}",
-        "DocumentVersion": "2",
+        "DocumentVersion": "3",
         "InstanceIds": [
           "{% $target %}"
         ],
@@ -7677,7 +7677,7 @@
       "Resource": "arn:aws:states:::aws-sdk:ssm:sendCommand",
       "Arguments": {
         "DocumentName": "{% ($assert(($exists($states.context.Execution.RedriveCount) ? $states.context.Execution.RedriveCount : 0)=0 and $millis()<$writeUntil,'Redriven or expired write Task'); \"${spot_smoke_document_name}\") %}",
-        "DocumentVersion": "2",
+        "DocumentVersion": "3",
         "InstanceIds": [
           "{% $target %}"
         ],
@@ -10884,7 +10884,7 @@
       "Resource": "arn:aws:states:::aws-sdk:ssm:sendCommand",
       "Arguments": {
         "DocumentName": "{% ($assert(($exists($states.context.Execution.RedriveCount) ? $states.context.Execution.RedriveCount : 0)=0 and $millis()<$writeUntil,'Redriven or expired write Task'); \"${od_readiness_document_name}\") %}",
-        "DocumentVersion": "2",
+        "DocumentVersion": "3",
         "InstanceIds": [
           "{% '${od_instance_id}' %}"
         ],
@@ -11482,7 +11482,7 @@
       "Resource": "arn:aws:states:::aws-sdk:ssm:sendCommand",
       "Arguments": {
         "DocumentName": "{% ($assert(($exists($states.context.Execution.RedriveCount) ? $states.context.Execution.RedriveCount : 0)=0 and $millis()<$writeUntil,'Redriven or expired write Task'); \"${od_readiness_document_name}\") %}",
-        "DocumentVersion": "2",
+        "DocumentVersion": "3",
         "InstanceIds": [
           "{% '${od_instance_id}' %}"
         ],

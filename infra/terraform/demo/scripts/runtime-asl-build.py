@@ -74,7 +74,7 @@ OPERATOR_STOP = ("$request.trigger='manual' and $request.action='stop' and $coun
 STOP_INPUT = "("+child_start('stop',AUTOMATIC_STOPS)+") or ("+OPERATOR_STOP+")"
 PREPARE_INPUT = "($request.trigger='event' and ($not($exists($request.action)) or $request.action='prepare')) or ("+AUTOMATIC_PREPARE+") or ("+OPERATOR_PREPARE+")"
 # The exact document version each command runs, kept per document because they can diverge. Never $LATEST or $DEFAULT.
-DOCUMENT_VERSIONS = {'${od_readiness_document_name}':'2','${spot_smoke_document_name}':'2'}
+DOCUMENT_VERSIONS = {'${od_readiness_document_name}':'3','${spot_smoke_document_name}':'3'}
 # What a start of the database reports before it is available. A read just after the request can still return stopped. On
 # 2026-11-15 the start went from starting to configuring-enhanced-monitoring, where day-open ended REHEARSAL-20261115 (Enhanced
 # Monitoring is off: the start passed through that status all the same), and the database was backing-up three minutes

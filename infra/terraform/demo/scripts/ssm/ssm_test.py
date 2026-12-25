@@ -37,6 +37,31 @@ CONVERGING = "Result=success\nExecMainStatus=0\nExecMainStartTimestampMonotonic=
 START_QUEUED = "Result=success\nExecMainStatus=0\nExecMainStartTimestampMonotonic=0\nActiveState=inactive\nSubState=dead\nJob=12\n"
 
 
+class Service:
+    """What Amazon ECS documents ("Container image resolution"): the first task of a deployment starts with the reference of the
+    task definition and fixes the digest; every later task of that deployment starts with both. A deployment made while no host
+    runs fixes no digest. Seen on 2026-12-25: 3 releases passed, and the host that replaced the released one was refused (#253)."""
+    IMAGE, DIGEST = ENV["SSM_expectedImageRepository"] + ":" + "a" * 40, "@sha256:" + "5" * 64
+
+    def __init__(self):
+        self.hosts, self.digest = 0, ""
+
+    def start_task(self, first):
+        image = self.IMAGE + self.digest
+        if first:
+            self.digest = self.DIGEST
+        return image
+
+    def deploy(self):
+        """A release: the reference the running host's task starts with; none without a host."""
+        self.digest = ""
+        return self.start_task(True) if self.hosts else None
+
+    def replace_host(self):
+        self.hosts = 1
+        return self.start_task(False)
+
+
 class FakeHost:
     def __init__(self):
         self.calls = []
@@ -274,6 +299,28 @@ class HostChecks(unittest.TestCase):
             for image in (ENV["SSM_expectedImageRepository"] + ":" + "b" * 40, "attacker/image:" + "a" * 40):
                 self.reject(lambda h: h.api["Config"].update(Image=image), kind, code="running-image-mismatch")
 
+    def test_a_spot_host_replaced_after_a_release(self):
+        """#253: a release, then another host (an interruption, the next morning), as often as it happens."""
+        service, seen = Service(), []
+        for step in (service.replace_host, service.deploy, service.replace_host, service.replace_host, service.deploy, service.deploy, service.replace_host):
+            host = FakeHost()
+            host.api["Config"]["Image"] = step()
+            seen.append(host.api["Config"]["Image"])
+            for mode in ("local", "endToEnd"):
+                self.assertEqual(self.run_check("spot", host, mode)["result"], "PASS")
+        self.assertEqual([image.endswith(Service.DIGEST) for image in seen], [False, False, True, True, False, False, True])
+        service.hosts = 0
+        self.assertIsNone(service.deploy())
+        self.assertEqual(service.replace_host(), Service.IMAGE)
+
+    def test_a_digest_does_not_replace_the_tag(self):
+        image, digest = Service.IMAGE, Service.DIGEST
+        for wrong in (ENV["SSM_expectedImageRepository"] + digest, ENV["SSM_expectedImageRepository"] + ":" + "b" * 40 + digest, "attacker/image:" + "a" * 40 + digest, image + digest[:-1],
+                      image + digest + "5", image + digest.replace("5", "F"), image + digest.replace("sha256", "sha512"), image + digest + digest, image + "@", image + digest + "\n", " " + image,
+                      image.replace(".", "x") + digest, "", None, [image]):
+            self.reject(lambda h: h.api["Config"].update(Image=wrong), "spot", code="running-image-mismatch")
+        self.reject(lambda h: h.api["Config"].update(Image=image + digest), "od", code="running-image-mismatch")
+
     def test_running_and_valkey(self):
         self.reject(lambda h: h.api["State"].update(Running=False), code="api-not-running")
         self.reject(lambda h: h.valkey["State"].update(Running=False), code="valkey-not-running")
@@ -488,6 +535,17 @@ BOOT_RACE_MUTATIONS = [
 ]
 
 
+IMAGE_MUTATIONS = [
+    ("no digest accepted", 'r"(?:@sha256:[0-9a-f]{64})?" if kind == "spot" else ""', '""'),
+    ("a digest on the On-Demand host too", ' if kind == "spot" else ""', ''),
+    ("any digest", '@sha256:[0-9a-f]{64}', '@.*'),
+    ("a digest of any length", '[0-9a-f]{64})?', '[0-9a-f]+)?'),
+    ("only the start compared", 're.fullmatch(re.escape(expected) + digest', 're.match(re.escape(expected) + digest'),
+    ("the expected name as a pattern", 're.escape(expected)', 'expected'),
+    ("another type passes on", 'isinstance(reference, str) and ', ''),
+]
+
+
 def mutation_test():
     global MODULE
     source = (Path(__file__).resolve().with_name("ssm_runtime.py")).read_text()
@@ -512,8 +570,8 @@ def mutation_test():
         result = unittest.TextTestRunner(stream=io.StringIO(), verbosity=0).run(suite)
         (killed if not result.wasSuccessful() else survived).append(code)
     race_killed, race_survived = [], []
-    for label, old, new in BOOT_RACE_MUTATIONS:
-        assert source.count(old) == 1, "boot race mutation does not match once: " + label
+    for label, old, new in BOOT_RACE_MUTATIONS + IMAGE_MUTATIONS:
+        assert source.count(old) == 1, "mutation does not match once: " + label
         module = types.ModuleType("mutant_ssm_runtime")
         exec(compile(source.replace(old, new), "<offline-mutant>", "exec"), module.__dict__)
         MODULE = module
@@ -525,7 +583,7 @@ def mutation_test():
     require_control = run_suite(HostChecks, io.StringIO())
     assert require_control.wasSuccessful(), "unmutated behavioural control failed"
     print("SSM mutation: %d/%d killed" % (len(killed), len(killed) + len(survived)))
-    print("SSM boot race mutation: %d/%d killed" % (len(race_killed), len(BOOT_RACE_MUTATIONS)))
+    print("SSM boot race and image mutation: %d/%d killed" % (len(race_killed), len(BOOT_RACE_MUTATIONS + IMAGE_MUTATIONS)))
     if survived or race_survived:
         print("SURVIVED: " + ", ".join(survived + race_survived))
         return 1
