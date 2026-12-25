@@ -3325,7 +3325,7 @@ Of both parameters nothing but the value and the version may differ, as in the r
 
 ### Not verified
 
-- The way back after a failed release (`ROLLED_BACK`), and a release that waits for the service hours (`NOT_NOW`): no release needed them yet. The three of 2026-12-25 took the straight path ([record](../../../docs/architecture/aws-demo.md#2026-12-25-automatic-releases)).
+- The way back after a failed release (`ROLLED_BACK`), and a release that waits for the service hours (`NOT_NOW`): no release needed them yet. The six of 2026-12-25 took the straight path ([record](../../../docs/architecture/aws-demo.md#2026-12-25-automatic-releases)).
 - The condition `ecs:task-definition` on `ecs:UpdateService` with the revision wildcard. It fails closed: the policy simulation before the first release checks it.
 - An outage longer than the measured 37 to 44 seconds, for example with a slow migration.
 

@@ -61,7 +61,7 @@ flowchart TD
 | Database | RDS Single-AZ, scheduled stop | RDS Multi-AZ, PITR/restore drill |
 | Outbound | Internet Gateway, no NAT | Private subnet, NAT/VPC endpoints |
 | Scaling | Vertical/manual | Horizontal autoscaling |
-| Deployment | Image SHA pinned in Terraform, reviewed saved plan, approved apply | ECS rolling/blue-green strategy |
+| Deployment | Automatic release of the merge to `main` (#235); Terraform: reviewed saved plan, approved apply | ECS rolling/blue-green strategy |
 | Secrets | SSM Standard/SecureString | Secrets Manager rotation + SSM config |
 | Security | Geo allowlist, no paid WAF | WAF, rate limit, centralized controls |
 | Cost model | Hard ¥5,000, downtime accepted | SLO/RTO/RPO and traffic determine cost |
