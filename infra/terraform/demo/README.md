@@ -1766,7 +1766,7 @@ The mode accepts only the following plan, and the other modes are unchanged:
 
 **The desired image parameter, before `api-release` (#235).** This is the contract for a state in which Terraform still holds the running image, as it did until 2026-12-25. For the state since then, read [the two image parameters after the adoption](#the-two-image-parameters-after-the-adoption-183): a release changes the SHA, and the gate accepts that.
 
-`day-open` and every failover write the desired image SHA parameter again outside Terraform, with the same SHA, so its version moves between plans: the convergence plan of 2026-12-08 observed it, in `version` only. `p3c1` accepts that one drift, and so do the later modes that name its rule and read-back argument; the shared allow-list is unchanged. The last argument is the parameter as read from AWS right before the plan, `<SHA>@<version>`. The drift is accepted only when all of these hold:
+`od-standby` writes the desired image SHA parameter again outside Terraform before it starts the On-Demand host (`SetDesiredSha`), so in every failover, and with the SHA the service already runs. Its version therefore moves between plans: the convergence plan of 2026-12-08 observed it, in `version` only. `day-open` does not write the parameter. Its `SetDesired` sets the desired capacity of the Auto Scaling group, and the parameter moves on such a morning only when `day-open` hands over to `od-standby` (`OpenMissed`). The `SetDesired` of `api-release` (#235) does write the parameter. `p3c1` accepts that one drift, and so do the later modes that name its rule and read-back argument; the shared allow-list is unchanged. The last argument is the parameter as read from AWS right before the plan, `<SHA>@<version>`. The drift is accepted only when all of these hold:
 
 - it is `aws_ssm_parameter.deploy_desired_image_sha`, at most once, an `update` with no unknown value, no move and no import;
 - only `version` differs, and it goes up. The SHA is the same before and after: a SHA that changed since the state was written is refused and needs its own review;
@@ -3965,11 +3965,13 @@ value serves.
   occurrence in the `start_time` of the Spot and the measurement backstop, the
   origin address's association, the standby's state and public address, the
   database's `status` and `latest_restorable_time`, the distribution's `etag`,
-  and the desired image
-  parameter written again with the same SHA. The database's engine version is
+  and the two image parameters, by
+  [the contract after the adoption](#the-two-image-parameters-after-the-adoption-183).
+  The database's engine version is
   refused here (#213), and so is every other address of that allow-list.
-  `day-open` writes the desired image parameter again, so most plans
-  need the gate's third argument, `<SHA>@<version>` of that parameter as read
+  `od-standby` writes the desired image parameter before it starts the
+  On-Demand host, and `api-release` after a release, so a plan after either
+  needs the gate's third argument, `<SHA>@<version>` of that parameter as read
   right before the plan (the read-back argument of `p3c1`).
 - Drift of the two roles whose policies a step changes
   (`aws_iam_role.ecs_task_execution`, `aws_iam_role.ec2`): an apply stores the
