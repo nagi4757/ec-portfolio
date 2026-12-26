@@ -1193,7 +1193,7 @@ ECS の無料 metric は container 使用量と reservation の比で、host の
 
 ## HTTPS origin configuration
 
-`configure-origin.sh`はAmazon Linux 2023専用です。rootで実行し、Nginxが無い時だけpackageをinstallし、既存設定を退避してから管理対象設定を検証・反映します。`nginx -t`、service activation、listener検証に加え、bundle内の`origin-smoke-check.sh`によるTLS/hostname/header/readiness検証がすべて成功した場合だけ設定をcommitします。途中で失敗した場合は以前の設定とservice状態をbest-effortで復元し、元の検証failure exit codeを維持します。SIGTERM、SIGINT、SIGHUPで止められた時も同じく復元し、143、130、129で終わります（この動作とpackageの判定はコードにあり、Spot hostが使うbundleには未反映、#187）。SIGKILLでは復元できません。
+`configure-origin.sh`はAmazon Linux 2023専用です。rootで実行し、Nginxが無い時だけpackageをinstallし、既存設定を退避してから管理対象設定を検証・反映します。`nginx -t`、service activation、listener検証に加え、bundle内の`origin-smoke-check.sh`によるTLS/hostname/header/readiness検証がすべて成功した場合だけ設定をcommitします。途中で失敗した場合は以前の設定とservice状態をbest-effortで復元し、元の検証failure exit codeを維持します。SIGTERM、SIGINT、SIGHUPで止められた時も同じく復元し、143、130、129で終わります（この動作とpackageの判定は、2026-12-25 11:33にAWSへ適用したbundleに含まれます。signalで止めた時の復元はローカルのテストだけで確認、#187）。SIGKILLでは復元できません。
 
 AWS SSM APIは30秒、systemd操作は30秒、origin smokeは120秒、Nginx package installは10分を上限とし、外部依存やpackage managerを無期限に待機しません。AWS CLI自身にもconnect 10秒/read 20秒のtimeoutを設定します。
 
