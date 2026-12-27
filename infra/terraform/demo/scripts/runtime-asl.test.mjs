@@ -200,6 +200,7 @@ export async function main(){
  await rdsStartTests(test);
  await interruptionTests(test);
  await unannouncedEndTests(test);
+ await failedCheckTests(test);
  await eipRetryAdoptTests(test);
  await launchCooldownTests(test);
  await launchNoticeTests(test);
@@ -844,6 +845,67 @@ export const REFRESH_REFUSALS={
  RecordHealthFailure:{at:'RefreshSpotSmoke',classify:'ClassifyRefreshConflict',reasons:['None','ConditionalCheckFailed','None','None'],conflict:['None','TransactionConflict','None','None'],other:['None','ConditionalCheckFailed','None']}};
 const noWrites=(m,from=0)=>assert.deepEqual(m.writes.slice(from),[]);
 const ended=(r,m,state)=>assert.equal(r.status==='PASS'&&m.trace.at(-1)===state,true,m.trace.slice(-5).join(','));
+
+// #263: the morning (07:15 on a weekday, mode off, the address on the stopped On-Demand host) in which the Spot host is in service
+// and its check does not pass. `check` is the answer of every poll, or a script of answers.
+export const MORNING=Date.parse('2026-10-21T22:15:00.000Z'),morningDay='day#2026-10-22',opensAt=t=>Date.parse('2026-10-22T'+t+'+09:00');
+export const morning=(check,extra={})=>{const md=fixture().store.get('mode');Object.assign(md,{state:{S:'off'},scope:{S:'production'}});delete md.armedUntil;
+ return fixture({now:MORNING,mode:md,dbStatus:'stopped',childNoChange:true,...(check?{invocations:{SpotSmokeRead:[check].flat(),OdReadinessRead:[notReady(),readyResult()],OdEndToEndRead:[readyResult()]}}:{}),...extra})};
+export const checkEnds=(Status,ResponseCode=-1)=>({Status,ResponseCode});
+export const openRun=(m,doc=readDoc('day-open'),execution='open')=>replay(doc,m,{trigger:'scheduler',scheduledTime:new Date(MORNING).toISOString()},1500,execution);
+export const withoutCheckBranch=()=>{const d=readDoc('day-open');const c=d.States.SpotSmokeChoice;assert.deepEqual([c.Choices.length,c.Default],[3,'FenceOpenMissed']);c.Choices.pop();c.Default='Failure';return d};
+// The prepare day-open asks for runs beside it, from the moment of the request: here before the 07:55 reads, on its own clock.
+export const besideOpen=(m,after)=>{let asked;return withHook(m,async(s,x)=>{if(s==='OpenMissed')asked=x.now;if(s==='RefreshSnapshot'&&asked){const keep=x.now,at=asked;asked=0;x.now=at+5000;
+ const input=JSON.parse(x.writes.filter(w=>w.operation==='startExecution').at(-1).args.Input);x.child=await replay(readDoc('od-standby'),x,input,3000,'prepare');x.childEnd=x.now;if(after)await after(x);x.now=Math.max(keep,x.now)}
+ if(s==='ReadOdPromotion'){x.promoted=await guardPromote(x)}})};
+async function failedCheckTests(test){
+ const mode=m=>m.store.get('mode').state.S,failedCheck=checkEnds('Failed',1),odStarts=m=>m.writes.filter(x=>x.operation==='startInstances').length;
+ // The run ends as failed and alerts, asks for nothing, and leaves the mode and a free lease.
+ const stopped=(r,m)=>{assert.equal(r.status,'FAIL',m.trace.slice(-5).join(','));assert.deepEqual([preparesSent(m),mode(m),m.o.odState,m.store.has('lock#runtime'),m.store.has('ready#'+SPOT)],[0,'spot-active','stopped',false,false])};
+ // One request, from a Spot that never got the address or a ready#.
+ const asked=(r,m)=>{assert.equal(r.status,'FAIL','the morning still alerts');assert.equal(preparesSent(m),1,m.trace.slice(-5).join(','));assert.ok(!m.trace.includes('AttestSpot')&&!m.trace.includes('PromoteSpot')&&!m.store.has('ready#'+SPOT));assert.equal(m.o.holder,OD)};
+
+ await test('#263 a failed check opens the day on the On-Demand host at once, and the 08:00 check passes (before: closed all day)',async()=>{
+  const before=morning(failedCheck);stopped(await openRun(before,withoutCheckBranch()),before);
+  const m=besideOpen(morning(failedCheck)),r=await openRun(m);if(m.hookError)throw m.hookError;assert.equal(m.child.status,'PASS',m.trace.slice(-5).join(','));assert.equal(m.promoted.status,'PASS');assert.ok(!m.trace.includes('AttestSpot')&&!m.trace.includes('PromoteSpot'));
+  assert.deepEqual([mode(m),m.o.holder,m.o.odState,m.store.get(morningDay).starts.N,odStarts(m),preparesSent(m),m.store.has('lock#runtime')],['od-active',OD,'running','1',1,1,false]);assert.ok(m.childEnd<opensAt('07:50'),'open before 07:50');
+  assert.equal(r.status,'FAIL','day-open still ends as failed, as for a missing Spot: the alert stays');assert.ok(m.trace.includes('MorningOdAttestation'));
+  m.now=opensAt('08:00');const from=m.writes.length,ready=await replay(readDoc('ready-check'),m,{trigger:'scheduler',scheduledTime:new Date(m.now).toISOString()});assert.equal(ready.status,'PASS',m.trace.slice(-3).join(','));noWrites(m,from)});
+ await test('#263 the evening after it: day-close ends in off with both hosts stopped',async()=>{const m=besideOpen(morning(failedCheck,{spotEnds:true}));await openRun(m);assert.equal(mode(m),'od-active');
+  m.now=opensAt('22:00');closing(m,async(s,x)=>{if(s==='ReadNightRds')x.o.dbStatus='stopped';if(s==='WaitPark'||s==='ReadPark')x.o.holder=OD});const r=await runClose(m);assert.equal(r.status,'PASS',m.trace.slice(-5).join(','));assert.deepEqual([mode(m),m.o.odState,m.o.odPublic,m.o.desired,m.o.holder,m.store.has('lock#runtime')],['off','stopped',false,0,OD,false])});
+
+ for(const[label,check,polls]of [['failed',failedCheck,1],['timed out',checkEnds('TimedOut'),1],['Success with another code, which is no pass',checkEnds('Success',1),1],['timed out after a while',[...Array(29).fill(checkEnds('InProgress')),checkEnds('TimedOut')],30],...['Pending','InProgress','Delayed'].map(x=>['still '+x+' when the polls are spent',checkEnds(x),36])])
+  await test('#263 the check '+label+': one request',async()=>{const m=morning(check);asked(await openRun(m),m);assert.equal(sent(m,'SpotSmokeRead'),polls);assert.equal(sent(m,'SpotSmoke'),1,'the check is not sent again')});
+ for(const[label,check]of [['cancelled',checkEnds('Cancelled')],['being cancelled',checkEnds('Cancelling')],['a status not known',checkEnds('Undeliverable')],['no status',{}]])
+  await test('#263 the check ends in '+label+': no request, as before',async()=>{const m=morning(check),old=morning(check);stopped(await openRun(m),m);stopped(await openRun(old,withoutCheckBranch()),old);assert.deepEqual(m.trace,old.trace)});
+ for(const[state,error]of [['SpotSmoke','Ssm.AccessDeniedException'],['SpotSmoke','Ssm.InvalidInstanceIdException'],['SpotSmoke','States.Timeout'],['SpotSmokeRead','Ssm.AccessDeniedException'],['SpotSmokeRead','Ssm.InvocationDoesNotExistException'],['SpotSmokeRead','States.Timeout']])
+  await test('#263 '+state+' ends in '+error+': the state of the host is not known, no request, as before',async()=>{const m=morning(failedCheck,{failAt:state,error});stopped(await openRun(m),m);assert.equal(sent(m,'FenceOpenMissed'),0)});
+
+ for(const[label,make,runs]of [['a normal morning',()=>morning(readyResult(),{childNoChange:false}),'PASS'],['no Spot capacity',()=>morning(null,{spotNeverReady:true,childPrepareOd:true}),'FAIL'],['a check that passes after 07:50',()=>morning([...Array(3).fill(checkEnds('InProgress')),readyResult()],{midHook:async(s,x)=>{if(s==='SpotSmoke')x.now=opensAt('07:49:45')}}),'FAIL']])
+  await test('#263 '+label+' is the same run as before',async()=>{const m=make(),old=make();assert.equal((await openRun(m)).status,runs,m.trace.slice(-5).join(','));assert.equal((await openRun(old,withoutCheckBranch())).status,runs);
+   assert.deepEqual(m.trace,old.trace);assert.deepEqual(m.writes.map(x=>[x.operation,x.key??x.args]),old.writes.map(x=>[x.operation,x.key??x.args]))});
+
+ // Between the end of the check and the request.
+ const at=(fn,extra)=>{const m=morning(failedCheck,extra);let done=false;return withHook(m,async(s,x)=>{if(s==='FenceOpenMissed'&&!done){done=true;await fn(x)}})};
+ for(const[label,fn]of [['maintenance is set',x=>x.store.set('maintenance',{pk:{S:'maintenance'}})],['the workflows are disarmed',x=>{x.store.get('mode').enabled.BOOL=false}],['an operator moved the mode',x=>{x.store.get('mode').state.S='failover-prep'}],['day-close took the mode',x=>{x.store.get('mode').state.S='day-close'}],['another run has the lease',x=>foreignLease(x,3600000)]])
+  await test('#263 '+label+' during the check: the fence refuses the request',async()=>{const m=at(fn),r=await openRun(m);assert.equal(r.status,'FAIL');assert.deepEqual([preparesSent(m),sent(m,'OpenMissed'),m.o.odState],[0,0,'stopped'])});
+ await test('#263 a transaction conflict at the fence is tried again: one request',async()=>{const m=morning(failedCheck,{conflicts:{FenceOpenMissed:1}});asked(await openRun(m),m)});
+ await test('#263 a second day-open during the check writes nothing, and the first one asks once',async()=>{let second;const m=morning([checkEnds('InProgress'),failedCheck]);let done=false;
+  withHook(m,async(s,x)=>{if(s==='SpotSmokeRead'&&!done){done=true;const keep=x.now,from=x.writes.length,trace=x.trace.length;second=await openRun(x,undefined,'second');second.writes=x.writes.length-from;second.trace=x.trace.slice(trace);x.now=keep}});
+  const r=await openRun(m);assert.deepEqual([second.status,second.writes,second.trace.includes('Bootstrap')],['FAIL',0,false]);asked(r,m)});
+ await test('#263 three starts already that day: od-standby refuses the request, and no host starts',async()=>{const m=besideOpen(morning(failedCheck));m.store.set(morningDay,{pk:{S:morningDay},starts:{N:'3'}});await openRun(m);assert.equal(m.child.status,'FAIL');assert.deepEqual([odStarts(m),m.store.get(morningDay).starts.N,mode(m)],[0,'3','spot-active'])});
+ await test('#263 the On-Demand host does not become ready: degraded with one start and a free lease, exactly as on a morning without Spot',async()=>{
+  const broken={OdReadinessRead:[notReady(),hostFailure()]},left=async m=>{besideOpen(m);const r=await openRun(m);assert.deepEqual([r.status,m.child.status],['FAIL','FAIL']);return [mode(m),m.o.holder,m.o.odState,m.store.get(morningDay).starts.N,odStarts(m),preparesSent(m),m.store.has('lock#runtime'),m.store.has('ready#'+OD)]};
+  const check=morning(failedCheck);check.o.invocations.OdReadinessRead=broken.OdReadinessRead;const none=morning(null,{spotNeverReady:true,invocations:structuredClone(broken)});
+  const a=await left(check),b=await left(none);assert.deepEqual(a,['degraded',OD,'running','1',1,1,false,false]);assert.deepEqual(a,b)});
+
+ // The Spot is interrupted while its check runs. It holds no address, so its events never ask: the end of the check does.
+ await test('#263 an interruption during the check: its event writes nothing under the lease, the check times out, one request and one start',async()=>{let event,done=false;
+  const m=besideOpen(morning([checkEnds('InProgress'),checkEnds('TimedOut')]),async x=>{Object.assign(x.o,{spotLifecycle:'Terminating:Wait',spotState:'terminated'});const from=x.writes.length;x.hook=await hookRun(x,undefined,SPOT);x.hookWrites=x.writes.slice(from)});
+  withHook(m,async(s,x)=>{if(s==='SpotSmokeRead'&&!done){done=true;const keep=x.now,from=x.writes.length;event=await guardRun(x,guardSignal(x,'EC2 Spot Instance Interruption Warning',SPOT),'notice');event.writes=x.writes.length-from;x.now=keep}});
+  await openRun(m);if(m.hookError)throw m.hookError;assert.equal(event.writes,0);assert.equal(m.child.status,'PASS',m.trace.slice(-5).join(','));assert.equal(m.hook.status,'PASS');assert.ok(m.hookWrites.every(x=>x.operation.startsWith('ddb:')),'the terminate hook only records');
+  assert.deepEqual([mode(m),m.o.holder,preparesSent(m),odStarts(m),m.store.get(morningDay).starts.N],['od-active',OD,1,1,'1'])});
+}
 
 // #252, 2026-12-25 14:44:41: the Spot host was ended without a warning. Its terminate hook is delivered about two minutes
 // later, when the host is terminated, no task runs and no instance holds the address any more, still in spot-active.

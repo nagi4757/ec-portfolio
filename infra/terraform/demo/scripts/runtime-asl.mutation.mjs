@@ -5,6 +5,7 @@ import {doomedHolder,launchDocs,noon1210,failuresOnly,churn,graceFixture,supervi
 import {unheldSpotSpentStarts} from './runtime-asl.test.mjs';
 import {guardPrepareAt,guardStopAt,operatorStop,runningOd,operatorPrepare,plannedSpot,protectedState,refreshRace} from './runtime-asl.test.mjs';
 import {spotAttestations,attestRun,failOnce,lateDay,spentDay,duplicatePrepares} from './runtime-asl.test.mjs';
+import {morning,checkEnds,openRun} from './runtime-asl.test.mjs';
 import {endedSpot,hookRun,guardSignal as signalOf,preparesSent as preparesOf} from './runtime-asl.test.mjs';
 import {bootingOd,odRunningEvent,proofRequested,failbackChild,failbackInput,odStopRequested,failbackParent,failbackParentInput,readDoc,fixture,transform,evaluate,contract,vars,replay,caughtResponseLossFixture,notReady,readyResult,hostFailure,prepareFixture,prepareInput,sent,afterFirstRead,raceSpot,raceFixture,guardSignal,guardPromote,foreignLease,QUIESCE,orphanFixture,reconcile,awsWrites,crossedClose,failingRun,racingPrepares,closeFixture,closeInput,runClose,closing,lostResponse,handoff,odHeldClose,closeHandoff,handoffDecisions,LEASE_HANDOFF,RDS_START_PENDING,rdsStart,rdsPolls,recoveredPromotion,spotRecovered,readers,readerRun,guardNotice,preparesSent,peerFixture,guardPrepare,lateDuplicate,preparing,withHook,interruptedSpot,odStateEvent,guardHealth,failingRefresh,promoteOdChild,promoteOdInput,staleEniError,accessDeniedError,ec2Cause,SPOT_ENI,unheldOd,unheldOdAt,adoptRun,adoptRequested,failbackReady,supersededRefresh,cancelCause} from './runtime-asl.test.mjs';
 const fixed=Date.parse('2026-10-21T09:00:00.000Z'),SPOT='i-00000000000000002';
@@ -811,6 +812,22 @@ await behavioral('approval-reset-no-write','origin-guard',()=>fixture({mode:md()
  await pm('late-evening',asks({},'2026-10-21T12:40:00.000Z'),st=>cut(branch(st),"$fromMillis($millis(),'[H01]:[m01]','+0900')<'21:40'"));
  await pm('early-morning',asks({},'2026-10-20T21:59:59.000Z'),st=>cut(branch(st),"$fromMillis($millis(),'[H01]:[m01]','+0900')>='07:00'"));
  await pm('weekend',asks({},'2026-10-24T05:44:41.000Z'),st=>cut(branch(st),"$number($fromMillis($millis(),'[F1]','+0900'))<=5"));
+}
+{
+ // #263. A check that ends without a pass asks for the On-Demand host once, and only a result that says something about the host does.
+ const openDoc=()=>readDoc('day-open'),choice=st=>st.SpotSmokeChoice,list="['Success','Failed','TimedOut','Pending','InProgress','Delayed']";
+ const pm=async(label,run,edit)=>{assert.equal(await run(openDoc()),false,label+': the control keeps the property');controls++;const d=openDoc();edit(d.States);assert.equal(await run(d),true,label+': the mutant breaks it');killed++;byType['failed-check-'+label]=1};
+ const swap=(st,from,to)=>{const c=choice(st).Choices[2];assert.equal(c.Condition.split(from).length,2,'once: '+from);c.Condition=c.Condition.replace(from,()=>to)};
+ const asks=(check,edit)=>async doc=>{const m=morning(check);if(edit)edit(m);const r=await openRun(m,doc);assert.equal(r.status,'FAIL',m.trace.slice(-5).join(','));return preparesOf(m)>0},not=run=>async doc=>!await run(doc);
+ await pm('closed',not(asks(checkEnds('Failed',1))),st=>{choice(st).Default='Failure'});
+ await pm('attested',async doc=>{const m=morning(checkEnds('Failed',1));await openRun(m,doc);return m.store.has('ready#'+SPOT)},st=>{choice(st).Default='AttestSpot'});
+ for(const status of ['Success','Failed','TimedOut','Pending','InProgress','Delayed'])await pm('not-for-'+status,not(asks(checkEnds(status,1))),st=>swap(st,list,list.replace("'"+status+"'","'-'")));
+ for(const status of ['Cancelled','Cancelling','Unknown'])await pm('for-'+status,asks(checkEnds(status)),st=>swap(st,list,list.replace(']',",'"+status+"']")));
+ await pm('for-any-status',asks(checkEnds('Cancelled')),st=>{choice(st).Choices.pop()});
+ const during=change=>m=>{m.o.midHook=async(s,x)=>{if(s==='SpotSmokeRead')change(x)}};
+ for(const[label,change]of[['maintenance',x=>x.store.set('maintenance',{pk:{S:'maintenance'}})],['disarmed',x=>{x.store.get('mode').enabled.BOOL=false}],['mode',x=>{x.store.get('mode').state.S='failover-prep'}],['lease',x=>x.store.delete('lock#runtime')]])
+  await pm('unfenced-'+label,asks(checkEnds('Failed',1),during(change)),st=>{choice(st).Default='OpenMissed'});
+ for(const state of ['SpotSmoke','SpotSmokeRead'])await pm('unknown-'+state,asks(checkEnds('Failed',1),m=>Object.assign(m.o,{failAt:state,error:'Ssm.AccessDeniedException'})),st=>{st[state].Catch[0].Next='FenceOpenMissed'});
 }
 {
  const {apiReleaseMutants}=await import('./api-release.mutation.mjs');const n=await apiReleaseMutants();killed+=n;byType['api-release-behavior']=n;

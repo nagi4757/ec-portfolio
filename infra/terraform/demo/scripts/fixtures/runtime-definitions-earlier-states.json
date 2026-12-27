@@ -1,4 +1,20 @@
 {
+  "aws_sfn_state_machine.runtime[\"day_open\"]": {
+    "SpotSmokeChoice": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Condition": "{% $commandStatus = 'Success' and $commandCode = 0 %}",
+          "Next": "OpeningDeadline"
+        },
+        {
+          "Condition": "{% $commandStatus in ['Pending','InProgress','Delayed'] and $polls < 36 %}",
+          "Next": "SpotSmokeWait"
+        }
+      ],
+      "Default": "Failure"
+    }
+  },
   "aws_sfn_state_machine.runtime[\"origin_guard\"]": {
     "SignalDispatch": {
       "Type": "Choice",

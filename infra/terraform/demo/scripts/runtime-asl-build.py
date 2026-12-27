@@ -412,6 +412,12 @@ def harden(b):
   # Every successful smoke still has to fit the original 07:50 opening deadline.
   s['SpotSmokeChoice']['Choices'][0]['Next']='OpeningDeadline'
   b.choice('OpeningDeadline',[("$mode.scope.S='rehearsal' or $fromMillis($millis(),'[H01]:[m01]','+0900')<'07:50'",'AttestSpot')],'OpenMissed')
+  # #263: a Spot in service whose check failed, timed out or had not ended when its polls were spent (delivery and execution may
+  # take 300 s each) opens the day on the On-Demand host, as a missing or a late Spot does: it holds no address yet, and the
+  # fence and od-standby judge the lease, the mode, the maintenance and the starts as before. A cancelled check, a status not
+  # named here and a request that could not be sent or read say nothing about the host: they end in Failure and alert.
+  s['SpotSmokeChoice']['Choices'].append({'Condition':E("$not($commandStatus in ['Success','Failed','TimedOut','Pending','InProgress','Delayed'])"),'Next':'Failure'})
+  s['SpotSmokeChoice']['Default']='OpenMissed'
  if b.name=='origin-guard':
   # Signals for measurement/foreign hosts and rebalance do not start OD.
   s['SnapshotGate']['Choices'][0]['Next']='SignalChoice'

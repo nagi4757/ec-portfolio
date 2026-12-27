@@ -3665,7 +3665,7 @@ definitions adds its states there.
 
 ### Tests
 
-`cold-standby-plan-test.py`: `DefinitionsTests` (11 tests), 19 mutants (9 checks, 10 scope). The checks are shared with `documents`.
+`cold-standby-plan-test.py`: `DefinitionsTests` (12 tests), 19 mutants (9 checks, 10 scope). The checks are shared with `documents`.
 
 ## Plan gate: a new version of the readiness documents (`documents`)
 
@@ -3738,6 +3738,37 @@ was needed after a release.
 Applied on 2026-12-26 at 03:05 JST: one plan, 0 / 5 / 0 (both documents, now at version 3; `day_open`, `od_standby` and `api-release`), judged
 with `documents`; state serial 95, then `No changes`. No host has been checked with version 3 in production yet: the first is the one of the
 next day-open.
+
+## A Spot host that fails its check in the morning (#263, code only)
+
+At 07:15 `day-open` starts a Spot host, checks it (`SpotSmoke`) and only then gives it the Elastic IP. A morning with no Spot capacity, or with
+a check that passes after 07:50, asks `od-standby` for the On-Demand host (`OpenMissed`). A check that did not pass ended the run instead: the
+mode stayed `spot-active`, the address stayed on the stopped On-Demand host, no later run handles that state, and the Demo stayed closed all day.
+Found by replay. Whether it has happened in production has not been checked.
+
+`SpotSmokeChoice` now takes the same fenced request. Its `Default` is `FenceOpenMissed`, and a result that says nothing about the host is held
+back before it:
+
+| The check | Result (replay) |
+| --- | --- |
+| `Success` with code 0 | as before |
+| `Failed`, `TimedOut`, or not ended after 36 polls (6 minutes; delivery and execution may take 5 minutes each) | one request, then the whole start on the On-Demand host |
+| `Cancelled`, `Cancelling`, a status not named, no status | the run fails and alerts, no request, as before |
+| the command cannot be sent, or its result cannot be read (no permission, host not known to SSM, timeout) | the same |
+| `maintenance`, disarmed, another mode or another lease when the check ends | the fence refuses the request |
+| 3 starts already that day | `od-standby` refuses it, as on a morning with no Spot |
+| the On-Demand host does not become ready | `degraded`, one start, the lease free, as on a morning with no Spot |
+| the Spot host is interrupted during its check | its events only record; the check times out and asks once |
+
+The Spot host never gets the address or a `ready#` on this path. `day-open` still ends as failed, so the alert stays, and `day-close` ends in
+`off`. 32 replay tests and 18 mutants are new.
+
+Not changed: a Spot host lost before its check can be sent, or after it passed and before the address moved, still leaves the Demo closed until
+an operator's prepare (["P3-c9"](#phase-6c-5c-p3-c9-a-refresh-and-an-operators-prepare-on-a-healthy-spot-208)). A Spot host that keeps failing is tried again by every half-hourly
+supervision from an hour after the start, and each failed try alerts, as after any failover.
+
+Not applied. Apply: one plan, 0 / 1 / 0 (`day_open`, `states`: `SpotSmokeChoice` changed), judged with `definitions`, then `No changes`. No new
+permission. Merge it right before the apply: until then the plan of any other change contains it and is refused.
 
 ## Plan gate: a role's copy of its policies (`previous_inline_policies`)
 
