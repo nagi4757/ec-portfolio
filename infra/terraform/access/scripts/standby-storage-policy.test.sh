@@ -11,7 +11,8 @@
 #   - checks each new statement: exactly the reviewed actions, resources,
 #     condition and effect;
 #   - checks that the names are the ones the Demo root gives the resources. They
-#     arrive in three later pull requests; until then there is nothing to compare;
+#     came in three later pull requests (#241, #244, #245); a group that is not
+#     there is not compared;
 #   - mutates the statements and requires the check to reject every mutant.
 #
 # `standby-storage-policy.test.sh render <apply|plan>` prints one whole document.
@@ -32,7 +33,7 @@ readonly APPLY_NEW_SHA="3d33b947be803cff4a91f183437db10625957ce01a690bcb44835dca
 readonly APPLY_PREVIOUS_SHA="b2089da66621d1693e6a4ea7b53d4fb2181e98f1ab15abc5811ee432edc056ce"
 readonly PLAN_NEW_SHA="223b902fd1fa6a309a9b97c9fea6bfbf8c3f0447b278d4e9b34735058f126b86"
 readonly PLAN_PREVIOUS_SHA="ecfe0636ed2f142841321d75d011bc47568a2e77302e7c55d7864335f0ec5be0"
-# The same document without the statement of #125, which is what IAM has.
+# The same document without the statement of #125, which is what IAM had before the session of 2026-12-25.
 readonly PLAN_LIVE_SHA="0cddfdab77886feef085f7382ab373ff4812ea2f7553cd37729dba482cfda8fd"
 
 # Pinned by payjp-policy.test.sh; here only for the table of the session.
@@ -172,7 +173,7 @@ check_digest apply-previous "$APPLY_PREVIOUS_SHA"
 check_digest plan-previous "$PLAN_PREVIOUS_SHA"
 jq '(.Statement[] | select(.Sid == "ReadExactRuntimeExecutions").Action) -= ["states:DescribeStateMachineForExecution"]' \
     "$work_directory/plan-previous.json" >"$work_directory/plan-live.json"
-[[ "$(canonical "$work_directory/plan-live.json")" == "$PLAN_LIVE_SHA" ]] || fail "plan: the document without the statement of #125 is not the one IAM has"
+[[ "$(canonical "$work_directory/plan-live.json")" == "$PLAN_LIVE_SHA" ]] || fail "plan: the document without the statement of #125 is not the one IAM had before the session"
 check_digest apply "$APPLY_NEW_SHA"
 check_digest plan "$PLAN_NEW_SHA"
 for kind in apply plan; do

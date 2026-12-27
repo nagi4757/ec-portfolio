@@ -3829,8 +3829,9 @@ any AccessDenied or difference is a STOP, and nothing is retried.
 > what is live is each of them with the statements below, which is what
 > `scripts/standby-storage-policy.test.sh render` prints.
 
-The Demo root is about to create three groups of resources, each in a pull
-request of its own that is merged right before its apply:
+The Demo root created three groups of resources on 2026-12-25, each with its own
+pull request (the applies of #241, #244 and #245 finished at 11:04:23, 11:34:29
+and 13:38:56 JST):
 
 - what releases the API without Terraform: the `api-release` workflow and its
   role, the GitHub role that only publishes images, and a task definition family
