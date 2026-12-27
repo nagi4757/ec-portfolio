@@ -3739,7 +3739,7 @@ Applied on 2026-12-26 at 03:05 JST: one plan, 0 / 5 / 0 (both documents, now at 
 with `documents`; state serial 95, then `No changes`. No host has been checked with version 3 in production yet: the first is the one of the
 next day-open.
 
-## A Spot host that fails its check in the morning (#263, code only)
+## A Spot host that fails its check in the morning (#263)
 
 At 07:15 `day-open` starts a Spot host, checks it (`SpotSmoke`) and only then gives it the Elastic IP. A morning with no Spot capacity, or with
 a check that passes after 07:50, asks `od-standby` for the On-Demand host (`OpenMissed`). A check that did not pass ended the run instead: the
@@ -3767,8 +3767,8 @@ Not changed: a Spot host lost before its check can be sent, or after it passed a
 an operator's prepare (["P3-c9"](#phase-6c-5c-p3-c9-a-refresh-and-an-operators-prepare-on-a-healthy-spot-208)). A Spot host that keeps failing is tried again by every half-hourly
 supervision from an hour after the start, and each failed try alerts, as after any failover.
 
-Not applied. Apply: one plan, 0 / 1 / 0 (`day_open`, `states`: `SpotSmokeChoice` changed), judged with `definitions`, then `No changes`. No new
-permission. Merge it right before the apply: until then the plan of any other change contains it and is refused.
+The apply finished on 2026-12-27 at 11:08:23 JST: one plan, 0 / 1 / 0 (`day_open`, `states`: `SpotSmokeChoice` changed), judged with
+`definitions`; state serial 96, then `No changes`. No new permission. The new branch has not run in production yet.
 
 ## Plan gate: a role's copy of its policies (`previous_inline_policies`)
 
