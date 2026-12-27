@@ -264,7 +264,7 @@ unitは`KillMode=control-group`、`KillSignal=SIGTERM`、`SendSIGKILL=yes`、`Fi
 
 ### origin 設定の収束（#187）
 
-> **現在の状態**: 適用済みです。承認済み bundle を示す parameter、host role の読み取り権限、`origin-smoke-check.sh`を含む bundle は 2026-12-25 11:33 に AWS へ適用しました（[Demo Terraform README](../../terraform/demo/README.md#on-demand-origin-bundle-187)）。On-Demand host にも同じ日に導入し、17:21 に再起動後の収束を確認しました。
+> **現在の状態**: 適用済みです。承認済み bundle を示す parameter、host role の読み取り権限、`origin-smoke-check.sh`を含む bundle の AWS への適用は、2026-12-25 11:34:29 に終わりました（[Demo Terraform README](../../terraform/demo/README.md#on-demand-origin-bundle-187)）。On-Demand host には同じ日の 17:15 に導入し、17:21 に再起動後の収束を確認しました。
 
 Spot host は起動のたびに、launch template が固定した runtime bundle から origin 設定を作ります。On-Demand host は disk に残った設定を使うため、bundle を変えた後の failover では古い設定で応答することがあります。`ec-portfolio-api-converge.service`は、API の収束が成功した後に 2 つ目の`ExecStart`として`converge-origin-runtime.sh`を実行し、この差をなくします。
 
@@ -1193,7 +1193,7 @@ ECS の無料 metric は container 使用量と reservation の比で、host の
 
 ## HTTPS origin configuration
 
-`configure-origin.sh`はAmazon Linux 2023専用です。rootで実行し、Nginxが無い時だけpackageをinstallし、既存設定を退避してから管理対象設定を検証・反映します。`nginx -t`、service activation、listener検証に加え、bundle内の`origin-smoke-check.sh`によるTLS/hostname/header/readiness検証がすべて成功した場合だけ設定をcommitします。途中で失敗した場合は以前の設定とservice状態をbest-effortで復元し、元の検証failure exit codeを維持します。SIGTERM、SIGINT、SIGHUPで止められた時も同じく復元し、143、130、129で終わります（この動作とpackageの判定は、2026-12-25 11:33にAWSへ適用したbundleに含まれます。signalで止めた時の復元はローカルのテストだけで確認、#187）。SIGKILLでは復元できません。
+`configure-origin.sh`はAmazon Linux 2023専用です。rootで実行し、Nginxが無い時だけpackageをinstallし、既存設定を退避してから管理対象設定を検証・反映します。`nginx -t`、service activation、listener検証に加え、bundle内の`origin-smoke-check.sh`によるTLS/hostname/header/readiness検証がすべて成功した場合だけ設定をcommitします。途中で失敗した場合は以前の設定とservice状態をbest-effortで復元し、元の検証failure exit codeを維持します。SIGTERM、SIGINT、SIGHUPで止められた時も同じく復元し、143、130、129で終わります（この動作とpackageの判定は、2026-12-25 11:34:29にAWSへの適用が終わったbundleに含まれます。signalで止めた時の復元はローカルのテストだけで確認、#187）。SIGKILLでは復元できません。
 
 AWS SSM APIは30秒、systemd操作は30秒、origin smokeは120秒、Nginx package installは10分を上限とし、外部依存やpackage managerを無期限に待機しません。AWS CLI自身にもconnect 10秒/read 20秒のtimeoutを設定します。
 

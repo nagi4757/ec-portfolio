@@ -3029,7 +3029,7 @@ Revert the change and apply (its own reviewed check). The change adds no attribu
 
 ## On-Demand origin bundle (#187)
 
-**Applied on 2026-12-25 at 11:33 JST** (2 added / 5 changed / 0 destroyed; state serial 86), `No changes` after it, and installed on the On-Demand host the same day. A Spot host builds its Nginx configuration from the approved runtime bundle at every launch; the On-Demand standby
+**Applied on 2026-12-25; the apply finished at 11:34:29 JST** (2 added / 5 changed / 0 destroyed; state serial 86), `No changes` after it, and installed on the On-Demand host the same day. A Spot host builds its Nginx configuration from the approved runtime bundle at every launch; the On-Demand standby
 kept the one an operator last installed, so it served without the per-viewer limits. `converge-origin-runtime.sh` brings the standby to the same
 bundle at its boot ([runtime README](../../runtime/demo/README.md)). This change gave it what it reads.
 
@@ -3119,8 +3119,8 @@ Not confirmed: the plan's shape is from an offline plan of provider 6.62.0 with 
 
 ## Carts and receipts on AWS (#230, #229)
 
-**Applied on 2026-12-25 at 13:36 JST** (10 added / 2 changed / 1 destroyed, the replaced task definition; state serial 88), then the refresh-only apply `api-storage-settle` at 13:39 (serial 89); the plan after each reported `No changes`. The API can keep the carts in DynamoDB and the order receipts in S3. The table, the bucket, the role and the settings came first and changed nothing for a member. Each
-feature is then switched by its own plan and its own release: **both are on** (the two values in `api_storage.tf`). Receipts: applied on 2026-12-25 at 19:35 JST, released at 19:45. Carts: applied at 20:09, released at 20:16. Each apply was 1 added / 0 changed / 1 destroyed, the task definition (state serials 92 and 93), with `No changes` after it. It comes after the adoption of the [`api-release` workflow](#backend-release-the-api-release-workflow).
+**Applied on 2026-12-25; the apply finished at 13:38:56 JST** (10 added / 2 changed / 1 destroyed, the replaced task definition; state serial 88), then the refresh-only apply `api-storage-settle`, finished at 13:41:01 (serial 89); the plan after each reported `No changes`. The API can keep the carts in DynamoDB and the order receipts in S3. The table, the bucket, the role and the settings came first and changed nothing for a member. Each
+feature is then switched by its own plan and its own release: **both are on** (the two values in `api_storage.tf`). Receipts: the apply finished on 2026-12-25 at 19:34:28 JST, the release that put the setting on the service at 19:45. Carts: the apply at 20:09:02, the release at 20:16. Each apply was 1 added / 0 changed / 1 destroyed, the task definition (state serials 92 and 93), with `No changes` after it. It comes after the adoption of the [`api-release` workflow](#backend-release-the-api-release-workflow).
 
 ### The change
 
@@ -3243,7 +3243,7 @@ healthy.
 
 ## Backend release: the `api-release` workflow
 
-**Applied on 2026-12-25 at 11:03 JST** (7 added / 2 changed / 0 destroyed; state serial 85); the convergence plan at 11:04 reported `No changes`. `api_release.tf` takes the API image out of Terraform. A merge to `main` releases an image: no pull request that pins it, no plan and no apply. Terraform keeps everything else about the task.
+**Applied on 2026-12-25; the apply finished at 11:04:23 JST** (7 added / 2 changed / 0 destroyed; state serial 85); the convergence plan at 11:04 reported `No changes`. `api_release.tf` takes the API image out of Terraform. A merge to `main` releases an image: no pull request that pins it, no plan and no apply. Terraform keeps everything else about the task.
 
 | Before | After |
 | --- | --- |
@@ -3739,7 +3739,7 @@ Applied on 2026-12-26 at 03:05 JST: one plan, 0 / 5 / 0 (both documents, now at 
 with `documents`; state serial 95, then `No changes`. No host has been checked with version 3 in production yet: the first is the one of the
 next day-open.
 
-## A Spot host that fails its check in the morning (#263, code only)
+## A Spot host that fails its check in the morning (#263)
 
 At 07:15 `day-open` starts a Spot host, checks it (`SpotSmoke`) and only then gives it the Elastic IP. A morning with no Spot capacity, or with
 a check that passes after 07:50, asks `od-standby` for the On-Demand host (`OpenMissed`). A check that did not pass ended the run instead: the
@@ -3767,8 +3767,8 @@ Not changed: a Spot host lost before its check can be sent, or after it passed a
 an operator's prepare (["P3-c9"](#phase-6c-5c-p3-c9-a-refresh-and-an-operators-prepare-on-a-healthy-spot-208)). A Spot host that keeps failing is tried again by every half-hourly
 supervision from an hour after the start, and each failed try alerts, as after any failover.
 
-Not applied. Apply: one plan, 0 / 1 / 0 (`day_open`, `states`: `SpotSmokeChoice` changed), judged with `definitions`, then `No changes`. No new
-permission. Merge it right before the apply: until then the plan of any other change contains it and is refused.
+The apply finished on 2026-12-27 at 11:08:23 JST: one plan, 0 / 1 / 0 (`day_open`, `states`: `SpotSmokeChoice` changed), judged with
+`definitions`; state serial 96, then `No changes`. No new permission. The new branch has not run in production yet.
 
 ## Plan gate: a role's copy of its policies (`previous_inline_policies`)
 

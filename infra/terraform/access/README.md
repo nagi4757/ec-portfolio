@@ -2926,14 +2926,24 @@ the same AccessDenied.
 
 ### Adding the execution definition read to the Plan policy
 
+> **Applied on 2026-12-25, checked on 2026-12-27.** It was not applied alone: the
+> new Plan version of [one administrator session](#one-administrator-session)
+> brought it at 08:55 JST, so that session took the place of steps 1 to 3 below, and
+> the digest of that version is [its own](#standby-and-storage-digests), not the one
+> above. Step 4 ran on 2026-12-27 at 10:40 JST: one execution of each of the five
+> state machines returned its definition, last updated before that execution
+> started, and the name outside the five got `AccessDeniedException` because no
+> identity-based policy allows the action. Do not roll back as described here any
+> more: the version before also lacks what the Demo root now reads
+> ([that section's rollback](#standby-and-storage-rollback)).
+
 The document above adds `states:DescribeStateMachineForExecution` to
 `ReadExactRuntimeExecutions` (#125) and nothing else: the same five execution
 ARNs, no new statement, and the other four documents are unchanged. The Demo
 root's plans do not need it; it is for the operator's records of runs that
-overlap a state machine update. Until it is applied the operator keeps the
-current method (state names unique to one definition) and records a run that
-passes none as undecided. Each step is approved separately; any AccessDenied or
-difference is a STOP.
+overlap a state machine update. Before it, the operator had only the state names
+unique to one definition, and recorded a run that passed none as undecided. Each
+step is approved separately; any AccessDenied or difference is a STOP.
 
 1. Discovery: Plan carries 7 and Apply 17 customer managed policy references, and
    the baseline equals the previous one. The Plan policy has fewer than five
@@ -3819,8 +3829,9 @@ any AccessDenied or difference is a STOP, and nothing is retried.
 > what is live is each of them with the statements below, which is what
 > `scripts/standby-storage-policy.test.sh render` prints.
 
-The Demo root is about to create three groups of resources, each in a pull
-request of its own that is merged right before its apply:
+The Demo root created three groups of resources on 2026-12-25, each with its own
+pull request (the applies of #241, #244 and #245 finished at 11:04:23, 11:34:29
+and 13:38:56 JST):
 
 - what releases the API without Terraform: the `api-release` workflow and its
   role, the GitHub role that only publishes images, and a task definition family
@@ -4150,9 +4161,10 @@ document from this file, placeholder included.
 | `ECPortfolioTerraformApplyEcsApplication` | `3d33b947be803cff4a91f183437db10625957ce01a690bcb44835dca18417a6e` | `b2089da66621d1693e6a4ea7b53d4fb2181e98f1ab15abc5811ee432edc056ce` |
 | `ECPortfolioTerraformPlanRuntimeOrchestration` | `223b902fd1fa6a309a9b97c9fea6bfbf8c3f0447b278d4e9b34735058f126b86` | `ecfe0636ed2f142841321d75d011bc47568a2e77302e7c55d7864335f0ec5be0` |
 
-The new Plan version also brings the statement of #125
-(`states:DescribeStateMachineForExecution`), which the document above has and IAM
-does not yet.
+The new Plan version also brought the read of #125
+(`states:DescribeStateMachineForExecution`), which the document above already had
+and IAM did not. It is live since 2026-12-25 and was checked on 2026-12-27
+([execution definition read](#adding-the-execution-definition-read-to-the-plan-policy)).
 
 The same test pins both digests, checks the exact actions and ARNs, and rejects a
 set of mutants. From the pull request that adds the resources on, it also compares
