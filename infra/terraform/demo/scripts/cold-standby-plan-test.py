@@ -12824,6 +12824,10 @@ class DefinitionsTests(CutoverCase):
         self.assertEqual(result, {"result": "PASS", "mode": "definitions", "creates": 0, "changes": 1, "destroys": 0, "desired": self.READ_BACK,
                                   "states": {GUARD: {"added": [], "removed": [], "changed": ["SignalDispatch"]}}})
 
+    def test_263_changes_day_open_alone(self):
+        result = self.passes(definitions_plan({OPEN: other_definition(OPEN, lambda states: states.update(copy.deepcopy(EARLIER_STATES[OPEN])))}))
+        self.assertEqual((result["changes"], result["states"]), (1, {OPEN: {"added": [], "removed": [], "changed": ["SpotSmokeChoice"]}}))
+
     def test_every_machine_alone_and_all_at_once(self):
         def edit(states):
             first, second, *_ = sorted(name for name in states if states[name]["Type"] == "Pass" or states[name]["Type"] == "Choice")

@@ -1781,9 +1781,13 @@
         {
           "Condition": "{% $commandStatus in ['Pending','InProgress','Delayed'] and $polls < 36 %}",
           "Next": "SpotSmokeWait"
+        },
+        {
+          "Condition": "{% $not($commandStatus in ['Success','Failed','TimedOut','Pending','InProgress','Delayed']) %}",
+          "Next": "Failure"
         }
       ],
-      "Default": "Failure"
+      "Default": "FenceOpenMissed"
     },
     "AttestSpot": {
       "Type": "Task",
