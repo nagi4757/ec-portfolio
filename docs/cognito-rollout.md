@@ -2,7 +2,7 @@
 
 <!-- markdownlint-disable MD013 MD060 -->
 
-Status: the code of stages 4 to 6 is deployed with every flag off (section 2), and the user pool exists. Cognito sign-in is off: the stage `on`, the frontends' values and the Demo E2E (section 5) come next, each with its own approval and under the conditions of section 4. This document was first written as a plan on 2026-12-12; where the plan and what was done differ, both are stated. Design: [ADR-002](adr/ADR-002-cognito-authentication.md); tracking: #131.
+Status: Cognito sign-in is on: the user pool exists, the API is at the stage `on` and the frontends have its values. The Demo E2E (section 5) and then the stage `legacy-admin-off` come next, each with its own approval. This document was first written as a plan on 2026-12-12; where the plan and what was done differ, both are stated. Design: [ADR-002](adr/ADR-002-cognito-authentication.md); tracking: #131.
 
 ## 1. Where things stand
 
@@ -10,8 +10,8 @@ Status: the code of stages 4 to 6 is deployed with every flag off (section 2), a
 |---|---|
 | 1. Design and the Demo Terraform definitions (#132) | Merged. The definitions were kept outside the Demo root from #139 until right before the pool was created |
 | 2. IAM (#116 "Order after merge" 1 to 3) | Applied to the Access root on 2026-12-10 (0 added, 1 changed, 0 destroyed; convergence `No changes`). The local evidence of Units A to D is reused, not repeated |
-| 3. User Pool and App Clients (create window, #120) | Created (7 added). No sign-in uses them until the stage `on` |
-| 4 to 6. Backend, Store / Admin sign-in, legacy cut-off | Merged on 2026-12-16 (#142, #143, #147, #148, #144, #149; section 2); every flag off by default; deployed with the flags off |
+| 3. User Pool and App Clients (create window, #120) | Created (7 added) |
+| 4 to 6. Backend, Store / Admin sign-in, legacy cut-off | Merged on 2026-12-16 (#142, #143, #147, #148, #144, #149; section 2); every flag off by default in the code; on in the Demo but the legacy cut-off |
 
 ## 2. Merge order and contract
 

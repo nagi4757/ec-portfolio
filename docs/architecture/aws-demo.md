@@ -40,7 +40,7 @@ The target architecture for a real production service is a separate document, [P
 | PAY.JP test mode (#163) | On since 2026-12-25: `parameters` applied at 18:05 JST (2 added / 3 changed / 0 destroyed; state serial 90), `on` at 18:49 (1 / 0 / 1; serial 91), `No changes` after each, in service at 18:56. Three payments, one refund and one cancellation were made on the Demo the same day; what was not tried is in [the activation design](../payjp-demo-activation.md) |
 | A Spot host that ends without a warning (#252) | Applied on 2026-12-26 at 02:40 JST (0 added, 1 changed, 0 destroyed; state serial 94), `No changes` after it. The new branch of `origin-guard` has not run in production |
 | The image check of a Spot host that replaced another one after a release (#253) | Applied on 2026-12-26 at 03:05 JST (0 added, 5 changed, 0 destroyed; state serial 95), `No changes` after it. Both readiness documents are at version 3, which has not run in production |
-| Amazon Cognito authentication | In progress: the user pool, its managed login domain, the Store and Admin app clients and the `admin` group exist. The API and the frontends still use the project's own JWT until the stage `on` ([Cognito rollout](../cognito-rollout.md)) |
+| Amazon Cognito authentication | On, beside the project's own JWT: the user pool, its managed login domain, the Store and Admin app clients and the `admin` group. The Admin app offers Cognito sign-in only; the API refuses a legacy `ADMIN` sign-in from the stage `legacy-admin-off` ([Cognito rollout](../cognito-rollout.md)) |
 
 ## Architecture
 
