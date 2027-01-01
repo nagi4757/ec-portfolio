@@ -1,6 +1,7 @@
 package com.nagi4757.ec.api.integration
 
 import com.nagi4757.ec.api.cart.CartProperties
+import com.nagi4757.ec.api.common.aws.StuckNameLookup
 import org.testcontainers.containers.GenericContainer
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider
@@ -84,7 +85,7 @@ class UnreliableHttp : SdkHttpClient.Builder<UnreliableHttp> {
         val real = Apache5HttpClient.builder().buildWithDefaults(defaults)
         return object : SdkHttpClient by real {
             override fun prepareRequest(request: HttpExecuteRequest): ExecutableHttpRequest {
-                val operation = request.httpRequest().firstMatchingHeader("X-Amz-Target").orElseThrow().substringAfter('.')
+                val operation = request.operation()
                 if (operation == "TransactWriteItems") beforeTransaction()
                 val prepared = real.prepareRequest(request)
                 return object : ExecutableHttpRequest by prepared {
@@ -102,3 +103,29 @@ class UnreliableHttp : SdkHttpClient.Builder<UnreliableHttp> {
         }
     }
 }
+
+/**
+ * The API's HTTP client, with every request for [operation] held in the name lookup until
+ * [lookup] answers.
+ *
+ * Those requests have connections of their own. None is open before the first of them, so
+ * it has to look the name up, however fast the requests before it were.
+ */
+class StuckHttp(private val operation: String, private val lookup: StuckNameLookup) : SdkHttpClient.Builder<StuckHttp> {
+    override fun buildWithDefaults(defaults: AttributeMap): SdkHttpClient {
+        val real = Apache5HttpClient.builder().buildWithDefaults(defaults)
+        val stuck = lookup.http().buildWithDefaults(defaults)
+        return object : SdkHttpClient by real {
+            override fun prepareRequest(request: HttpExecuteRequest): ExecutableHttpRequest =
+                (if (request.operation() == operation) stuck else real).prepareRequest(request)
+
+            override fun close() {
+                stuck.close()
+                real.close()
+            }
+        }
+    }
+}
+
+private fun HttpExecuteRequest.operation(): String =
+    httpRequest().firstMatchingHeader("X-Amz-Target").orElseThrow().substringAfter('.')
