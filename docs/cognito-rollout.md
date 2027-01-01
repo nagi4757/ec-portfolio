@@ -2,16 +2,16 @@
 
 <!-- markdownlint-disable MD013 MD060 -->
 
-Status: updated 2026-12-25. The code of stages 4 to 6 is merged to `main` with every flag off (section 2). The API and the Store / Admin frontends are deployed to the Demo since 2026-12-25 with every flag off, and the Demo database has run V14 / V15. Of the AWS changes only the IAM permissions (stage 2, 2026-12-10) are applied: the user pool does not exist, and the Demo E2E (section 5) has not been carried out. Each remaining step needs its own approval, and the conditions in section 4 come before any flag is turned on. This document was first written as a plan on 2026-12-12; where the plan and what was done differ, both are stated. Design: [ADR-002](adr/ADR-002-cognito-authentication.md); tracking: #131.
+Status: the code of stages 4 to 6 is deployed with every flag off (section 2), and the user pool exists. Cognito sign-in is off: the stage `on`, the frontends' values and the Demo E2E (section 5) come next, each with its own approval and under the conditions of section 4. This document was first written as a plan on 2026-12-12; where the plan and what was done differ, both are stated. Design: [ADR-002](adr/ADR-002-cognito-authentication.md); tracking: #131.
 
 ## 1. Where things stand
 
 | Stage (#131) | State |
 |---|---|
-| 1. Design and the Demo Terraform definitions (#132) | Merged. The definitions sit outside the Demo root (`infra/terraform/demo/deferred/`, #139); #156 (Draft) moves them back |
+| 1. Design and the Demo Terraform definitions (#132) | Merged. The definitions were kept outside the Demo root from #139 until right before the pool was created |
 | 2. IAM (#116 "Order after merge" 1 to 3) | Applied to the Access root on 2026-12-10 (0 added, 1 changed, 0 destroyed; convergence `No changes`). The local evidence of Units A to D is reused, not repeated |
-| 3. User Pool and App Clients (create window, #120) | Not started |
-| 4 to 6. Backend, Store / Admin sign-in, legacy cut-off | Merged on 2026-12-16 (#142, #143, #147, #148, #144, #149; section 2); deployed to the Demo on 2026-12-25 with every flag off |
+| 3. User Pool and App Clients (create window, #120) | Created (7 added). No sign-in uses them until the stage `on` |
+| 4 to 6. Backend, Store / Admin sign-in, legacy cut-off | Merged on 2026-12-16 (#142, #143, #147, #148, #144, #149; section 2); every flag off by default; deployed with the flags off |
 
 ## 2. Merge order and contract
 
@@ -66,18 +66,18 @@ None of these values is a secret: the pool ID and the issuer are in every token,
 
 ### Backend (ECS task definition)
 
-Add to `local.ecs_api_environment` in `infra/terraform/demo/ecs_application.tf`, from the Cognito resources in the same root:
+`cognito_settings.tf` in the Demo root adds them to the API's task template from the Cognito resources of the same root. Its one line `cognito_stage` says how far the rollout is:
 
-| Variable | Value | When |
+| Variable | Value | From stage |
 |---|---|---|
-| `APP_AUTH_COGNITO_ISSUER` | `cognito_issuer` | with the pool |
-| `APP_AUTH_COGNITO_MANAGED_LOGIN_URL` | `cognito_managed_login_url` | with the pool |
-| `APP_AUTH_COGNITO_STORE_CLIENT_ID` / `_ADMIN_CLIENT_ID` | `cognito_app_client_ids.store` / `.admin` | with the pool |
-| `APP_AUTH_COGNITO_ENABLED` | `"false"`, then `"true"` | a separate change, after the values are deployed and checked |
-| `APP_AUTH_LEGACY_ADMIN_ENABLED` | `"true"`, then `"false"` before the Admin Cognito flag | a separate change |
-| `APP_AUTH_LEGACY_SIGNUP_ENABLED` | `"true"`, then `"false"` (#146) | a separate change |
+| `APP_AUTH_COGNITO_ISSUER` | `cognito_issuer` | `on` |
+| `APP_AUTH_COGNITO_MANAGED_LOGIN_URL` | `cognito_managed_login_url` | `on` |
+| `APP_AUTH_COGNITO_STORE_CLIENT_ID` / `_ADMIN_CLIENT_ID` | `cognito_app_client_ids.store` / `.admin` | `on` |
+| `APP_AUTH_COGNITO_ENABLED` | `"true"` | `on` |
+| `APP_AUTH_LEGACY_ADMIN_ENABLED` | `"false"` | `legacy-admin-off` |
+| `APP_AUTH_LEGACY_SIGNUP_ENABLED` | `"false"` (#146) | `legacy-signup-off` |
 
-Not through `ecs_api_secrets`: they are not secrets, and plain environment values keep the task definition reviewable in the plan. A change creates a new task definition revision, so it goes through the existing Demo plan gate and deploy path.
+Not through `ecs_api_secrets`: they are not secrets, and plain environment values keep the task definition reviewable in the plan. An apply changes the template only; the settings release (`release=settings`) brings it to the service and takes it back by itself when the new task does not become healthy. The On-Demand host starts with the settings of the revision the service runs.
 
 ### Frontends (CI build)
 
@@ -89,31 +89,36 @@ The Store and Admin are built in one job of `.github/workflows/ci.yml`, and both
 | `VITE_COGNITO_MANAGED_LOGIN_URL` | the managed login URL | the same |
 | `VITE_COGNITO_CLIENT_ID` | the Store client ID | the Admin client ID |
 | `VITE_COGNITO_ACCOUNT_SETTINGS_ENABLED` | stays `false` (ADR-003: no browser email change) | not used |
+| `VITE_COGNITO_SIGN_UP_ENABLED` | stays `false` while the pool's self sign-up is closed: `/signup` keeps the legacy form | not used |
 
-The values are written in the workflow as reviewed literals and checked by the existing "Validate deployment environment" step, the way `VITE_API_BASE_URL` is today, not taken from repository variables that could change without a review.
+The values are written in the workflow as reviewed literals, not taken from repository variables that could change without a review. `infra/runtime/demo/check-frontend-auth.sh` refuses a half-set or malformed one before each build.
 
 ## 4. Deployment order
 
-1. Merge the backend PRs (#142 → #143 → #147 → #148) with the flags off (done 2026-12-16); deploy the API (done 2026-12-25, which ran V14 / V15 on the Demo database).
-2. Merge #144 (flags off) and #149 (done 2026-12-16); deploy the frontends (done 2026-12-25).
-3. Restore the definitions (#156) and create the pool in the create window (#120); confirm the window is closed again.
-4. Deliver the backend values (section 3) with the Cognito flag still off; deploy; check that legacy sign-in and `GET /api/user/auth/me` behave as before.
-5. Turn the backend Cognito flag on; deploy.
-6. Turn legacy ADMIN off; then turn the Admin frontend flag on.
-7. Turn the Store frontend flag on; later, legacy sign-up off.
+1. The API and the frontends with every flag off are deployed; V14 / V15 ran with that API release.
+2. The host files that read the settings from the revision (#221) are installed on the On-Demand host.
+3. The definitions return to the root, and the pool is created in the create window (#120). The window is closed again.
+4. An administrator creates the test accounts (section 5) and copies the managed login URL and the client IDs from the Terraform outputs into the frontend build steps.
+5. `cognito_stage = "on"`: apply, settings release. Legacy sign-in and `GET /api/user/auth/me` behave as before. Then the frontends with their flags on.
+6. The checks of section 5. The Admin app now offers Cognito sign-in only; until the next step the API still accepts a legacy `ADMIN` sign-in, as it did before.
+7. `cognito_stage = "legacy-admin-off"`: apply, settings release.
+8. Later, `legacy-signup-off` (#146), once new members can sign up through Cognito.
 
-Each step is reversed by turning its flag back. The migrations stay: V14 adds a table and V15 makes `users.password_hash` nullable, and the current code works with both. V15 cannot be undone once a Cognito-only member exists (ADR-002, "Rollback limits").
+Each step is reversed by the earlier stage or by the earlier build. The migrations stay: V14 adds a table and V15 makes `users.password_hash` nullable, and the current code works with both. V15 cannot be undone once a Cognito-only member exists (ADR-002, "Rollback limits").
 
 ### Conditions before any flag is turned on
 
 These are not merge conditions; they block turning the flags on, and they stay open:
 
-- **I3, legacy accounts and linking.** Legacy sign-up does not prove that the member owns the address, and a linked legacy member keeps its `password_hash`. Before the first existing member is linked to a Cognito identity, decide what happens to that hash (disable it on linking, or close legacy sign-up first with `APP_AUTH_LEGACY_SIGNUP_ENABLED=false`, #146) and record the decision in ADR-002.
-- **I4, self sign-up and the E2E.** The pool keeps self sign-up closed (`allow_admin_create_user_only = true`), while the Store flag sends sign-up to the managed login `/signup`, and E2E scenarios 1 to 6 assume self sign-up. Before the E2E and before the Store frontend flag (step 7), either a separately approved step opens self sign-up (an in-place `UpdateUserPool`, with the sending limits and bot protection decided first), or the E2E uses administrator-created test accounts and the sign-up scenarios are split out.
+- **The standby's read of the settings (#221).** `deploy-api-from-ssm.sh` takes every `APP_AUTH_` setting from the revision the service runs, and a revision it cannot read stops the run. So a lost grant never starts the On-Demand standby without Cognito and with legacy `ADMIN` sign-in open again. The scripts are installed on the host before the stage `on`.
+- **I3, legacy accounts and linking (decided 2026-12-22: no linking in the first activation).** Existing members keep the legacy sign-in, so I3 does not block the flags; it blocks the first link. Legacy sign-up does not prove that the member owns the address, and a linked legacy member keeps its `password_hash`. Before the first existing member is linked to a Cognito identity, decide what happens to that hash (disable it on linking, or close legacy sign-up first with `APP_AUTH_LEGACY_SIGNUP_ENABLED=false`, #146) and record the decision in ADR-002.
+- **I4, self sign-up and the E2E (decided 2026-12-22: sign-up stays closed, administrator-created test accounts).** `VITE_COGNITO_SIGN_UP_ENABLED` stays `false`, so the Store keeps the legacy sign-up form, and scenarios 1 to 3 of the E2E are split out until sign-up opens with SES and bot protection. The reasoning, as first recorded: The pool keeps self sign-up closed (`allow_admin_create_user_only = true`), while the Store flag sends sign-up to the managed login `/signup`, and E2E scenarios 1 to 6 assume self sign-up. Before the E2E and before the Store frontend flag (step 7), either a separately approved step opens self sign-up (an in-place `UpdateUserPool`, with the sending limits and bot protection decided first), or the E2E uses administrator-created test accounts and the sign-up scenarios are split out.
 
 ## 5. Demo E2E after the pool exists
 
 Evidence rules: no password, verification code, TOTP secret, token or authorization code in any record or screenshot; mask email addresses; use only Demo test accounts.
+
+Scenarios 1 to 3 wait until self sign-up opens (I4). Until then the accounts of the other scenarios are created by an administrator, with a verified address, and the first sign-in replaces the temporary password.
 
 | # | Scenario | Expected |
 |---|---|---|
@@ -134,4 +139,4 @@ Evidence rules: no password, verification code, TOTP secret, token or authorizat
 | 15 | CORS between the frontends and the managed login / API | no console errors |
 | 16 | Existing member data | orders and addresses unchanged; no automatic linking by email |
 
-Not in this round: linking existing accounts (needs an ownership-proof design first), the email change (ADR-003 option 3, server side, pending #145), self sign-up opening (sending limits and bot protection decided first).
+Not in this round (decided 2026-12-22): linking existing accounts (needs an ownership-proof design first), the email change (ADR-003 option 3, server side, pending #145), self sign-up opening (sending limits and bot protection decided first).

@@ -314,7 +314,7 @@ docs              アーキテクチャ設計、ADR、構成図
 
 ### 進行中
 
-- Amazon Cognito による認証: 認証設計の方針を Auth0 から Amazon Cognito に変更し、着手しています。Terraform が Cognito user pool を作成・参照するための IAM 権限の設計と、Demo の Cognito リソース（user pool、Store / Admin の App Client など）の Terraform 定義を main に Merge しました。IAM 権限は 2026-12-10 に AWS へ適用しました。リソースの定義は未適用で、user pool は未作成です。定義は、user pool を作成する直前まで Demo root から外しています（`infra/terraform/demo/deferred/`）。設計は [ADR-002](docs/adr/ADR-002-cognito-authentication.md) にまとめています。API 側の Cognito access token の検証、ID の対応表（`user_identities`）、会員登録とメールアドレスの同期の API と、Store / Admin の Cognito ログイン（Authorization Code + PKCE、トークンはメモリだけに保持、会員登録・ログイン ID・パスワード再設定の案内、マイページ）は feature flag（既定 off）の後ろに実装し、2026-12-16 に main に Merge しました。2026-12-25 に Demo へ配布し（Flyway の V14 / V15 を適用）、Demo では無効のままです。現在の認証は自前の JWT です
+- Amazon Cognito による認証: 自前の JWT から Amazon Cognito への移行を進めています。Demo に user pool、managed login、Store / Admin の App Client を作成しました（Terraform。会員の自己登録は閉じ、MFA は TOTP 必須）。API の access token の検証、ID の対応表（`user_identities`）、会員登録とメールアドレスの同期と、Store / Admin の Cognito ログイン（Authorization Code + PKCE、トークンはメモリだけに保持）は、feature flag を off にして配布済みです。現在のログインは自前の JWT で、Cognito は次の段階で有効にします（[ADR-002](docs/adr/ADR-002-cognito-authentication.md)、[docs/cognito-rollout.md](docs/cognito-rollout.md)）
 
 ### 既知の課題
 
@@ -346,7 +346,7 @@ docs              アーキテクチャ設計、ADR、構成図
 - [ADR-004](docs/adr/ADR-004-payjp-v2-payment-provider.md) — PAY.JP API v2 の冪等性と status lookup の契約の確認、Payment Flow による決済の設計（Demo は test mode で使用。英語）
 - [ADR-005](docs/adr/ADR-005-dynamodb-cart.md) — カートを DynamoDB に保存する設計（保存先の比較、応答が失われても 1 回だけ数える書き込み、期限、障害時の動作。Demo で使用。英語）
 - [Phase 5F-3c boot smoke](docs/phase5f3c-boot-smoke.md) — 起動時の自動収束を実環境で確認した記録（英語）
-- [Cognito rollout](docs/cognito-rollout.md) — Cognito の PR の Merge 順序と実際の結果、設定の受け渡し、User Pool 作成後の Demo E2E の手順（PR の Merge は 2026-12-16、flag off での Demo への配布は 2026-12-25 に完了。User Pool の作成と Demo E2E は未実施。flag を有効にする前の条件を含みます。英語）
+- [Cognito rollout](docs/cognito-rollout.md) — Cognito の PR の Merge 順序と実際の結果、設定の受け渡し、User Pool 作成後の Demo E2E の手順（コードの配布と User Pool の作成は完了。Cognito ログインの有効化と Demo E2E は未実施。有効にする前の条件を含みます。英語）
 - [Access Terraform](infra/terraform/access/README.md) — Terraform の Plan / Apply 権限と guardrail
 - [Runtime deployment](infra/runtime/demo/README.md) / [Terraform](infra/terraform/demo/README.md) — 運用手順とインフラ構成
 - [構成図の生成](docs/diagrams/build_diagrams.py) — README の SVG 構成図（[アイコンの出典](docs/diagrams/icons/SOURCE.md)）

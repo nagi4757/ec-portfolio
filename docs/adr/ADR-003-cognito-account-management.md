@@ -2,7 +2,7 @@
 
 <!-- markdownlint-disable MD013 MD060 -->
 
-- Status: Proposed. The recommendation below waits for approval in #145. Nothing in it is implemented: the email change stays off, and no IAM, SES, WAF or Terraform change is made.
+- Status: Proposed. Decided 2026-12-22 for the first activation of Cognito on the Demo: the email change stays off and option 4 (the administrator's support procedure) is the only path. Option 3, the recommendation below, still waits for approval in #145. Nothing in it is implemented: no IAM, SES, WAF or Terraform change is made.
 - Date: 2026-12-09 (revised 2026-12-10: the request states and recovery, the codes, old access tokens, the support proof and the WAF decision)
 - Decision owners: Architect / Backend / Infra
 - Related: [ADR-002](ADR-002-cognito-authentication.md) ("Account page scope" and "The SDK path")

@@ -80,7 +80,7 @@ locals {
     REDIS_PORT               = "6379"
     SERVER_ADDRESS           = "127.0.0.1"
     SPRING_PROFILES_ACTIVE   = "demo"
-  }, local.ecs_api_storage_environment, local.ecs_api_payjp_environment)
+  }, local.ecs_api_storage_environment, local.ecs_api_payjp_environment, local.ecs_api_cognito_environment)
 
   # Secrets are references, never values: the task definition and the state
   # hold the parameter ARNs, and the ECS agent reads the values with the task

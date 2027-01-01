@@ -41,6 +41,7 @@ VITE_API_BASE_URL=https://api.example.invalid
 | `VITE_COGNITO_MANAGED_LOGIN_URL` | `https://<prefix>.auth.<region>.amazoncognito.com` (Terraform output `cognito_managed_login_url`) |
 | `VITE_COGNITO_CLIENT_ID` | the Store app client ID (`cognito_app_client_ids.store`) |
 | `VITE_COGNITO_ACCOUNT_SETTINGS_ENABLED` | `true` requests `aws.cognito.signin.user.admin` for the email change. Keep it off: the scope lets a stolen access token replace the TOTP authenticator and the sign-in address, and is not added to the Store app client (ADR-002, #145). |
+| `VITE_COGNITO_SIGN_UP_ENABLED` | `true` sends `/signup` to managed login. Keep it off while the user pool's self sign-up is closed: the legacy sign-up form stays, also with Cognito sign-in on (ADR-002). |
 
 The callback URL is `<origin>/auth/callback` and the sign-out URL is `<origin>/`, as registered on the app client. The app client accepts only the custom domain, so the local dev server (`http://127.0.0.1:5174`) cannot complete a real sign-in.
 
@@ -49,7 +50,7 @@ The callback URL is `<origin>/auth/callback` and the sign-out URL is `<origin>/`
 | Function | Where |
 |---|---|
 | Sign-in (`/login`) | Managed login. The page explains that the login ID is the email address. Until existing members are linked (P3), the legacy form stays below it. |
-| Sign-up (`/signup`), email code and resend | Managed login (`/signup`). After the first sign-in, `/auth/callback` asks for a name and calls `POST /api/user/auth/registration`. The email address comes from Cognito through the API, never from this page. |
+| Sign-up (`/signup`), email code and resend | The legacy form while the pool's self sign-up is closed (`VITE_COGNITO_SIGN_UP_ENABLED` off); then managed login (`/signup`). In both cases, after a Cognito user's first sign-in, `/auth/callback` asks for a name and calls `POST /api/user/auth/registration`. The email address comes from Cognito through the API, never from this page. |
 | Forgotten login ID (`/help/login-id`) | Guidance only. It never looks up an account or says whether an address is registered. |
 | Forgotten password (`/help/password`) | Managed login (`/forgotPassword`). After the reset, the callback says that the reset is done. |
 | Account page (`/mypage`), password change (`/mypage/password`) | The password changes through the managed login reset, not with the current password. The page explains the difference, then ends this sign-in (revokes the refresh token, clears the tokens) and opens `/forgotPassword` with PKCE and `state`. The code and the new password go to Cognito only. After the reset the user signs in again and the callback says that the reset is done. Sign-ins on other devices are not ended here; they last until they expire (at most 8 hours). |

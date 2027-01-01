@@ -115,6 +115,12 @@ override_resource {
   values = { arn = "arn:aws:events:ap-northeast-1:000000000000:rule/ec-portfolio-demo-origin-guard-signals" }
 }
 
+# The user pool in the root (cognito.tf): its group validates the pool ID's shape.
+override_resource {
+  target = aws_cognito_user_pool.demo
+  values = { id = "ap-northeast-1_MOCK0000" }
+}
+
 override_data {
   target = data.aws_route53_zone.demo_public
   values = {
@@ -174,7 +180,7 @@ run "off_changes_nothing" {
     error_message = "The host role must read the service and its revision, and nothing else of ECS."
   }
   assert {
-    condition     = [for item in one([for container in jsondecode(aws_ecs_task_definition.api_template.container_definitions) : container if container.name == "api"]).environment : item.name] == var.expected_environment
+    condition     = [for item in one([for container in jsondecode(aws_ecs_task_definition.api_template.container_definitions) : container if container.name == "api"]).environment : item.name if !startswith(item.name, "APP_AUTH_")] == var.expected_environment
     error_message = "Off must keep the task environment exactly today's (the mock provider)."
   }
   assert {
@@ -187,9 +193,9 @@ run "off_changes_nothing" {
       for item in one([for container in jsondecode(aws_ecs_task_definition.measurement[0].container_definitions) : container if container.name == "api"]).environment : item.name => item.value
       } == {
       for item in one([for container in jsondecode(aws_ecs_task_definition.api_template.container_definitions) : container if container.name == "api"]).environment :
-      item.name => item.name == "JAVA_TOOL_OPTIONS" ? "${item.value} -Xlog:gc,gc+init:stdout:uptime,level,tags" : item.value if !anytrue([for prefix in ["APP_PAYMENT_", "APP_AWS_", "APP_CART_", "APP_RECEIPT_"] : startswith(item.name, prefix)])
+      item.name => item.name == "JAVA_TOOL_OPTIONS" ? "${item.value} -Xlog:gc,gc+init:stdout:uptime,level,tags" : item.value if !anytrue([for prefix in ["APP_PAYMENT_", "APP_AWS_", "APP_CART_", "APP_RECEIPT_", "APP_AUTH_"] : startswith(item.name, prefix)])
     }
-    error_message = "The measurement task must run today's environment, without a payment, cart or receipt setting."
+    error_message = "The measurement task must run today's environment, without a payment, cart, receipt or Cognito setting."
   }
   assert {
     condition = aws_ecs_task_definition.measurement[0].task_role_arn == null && {
@@ -244,7 +250,7 @@ run "parameters_store_the_secrets_and_the_mock" {
     error_message = "Parameters must not change the deployment parameters the host role reads."
   }
   assert {
-    condition = ([for item in one([for container in jsondecode(aws_ecs_task_definition.api_template.container_definitions) : container if container.name == "api"]).environment : item.name] == var.expected_environment &&
+    condition = ([for item in one([for container in jsondecode(aws_ecs_task_definition.api_template.container_definitions) : container if container.name == "api"]).environment : item.name if !startswith(item.name, "APP_AUTH_")] == var.expected_environment &&
     [for item in one([for container in jsondecode(aws_ecs_task_definition.api_template.container_definitions) : container if container.name == "api"]).secrets : item.name] == var.expected_secrets)
     error_message = "Parameters must not change the task."
   }
@@ -254,9 +260,9 @@ run "parameters_store_the_secrets_and_the_mock" {
       for item in one([for container in jsondecode(aws_ecs_task_definition.measurement[0].container_definitions) : container if container.name == "api"]).environment : item.name => item.value
       } == {
       for item in one([for container in jsondecode(aws_ecs_task_definition.api_template.container_definitions) : container if container.name == "api"]).environment :
-      item.name => item.name == "JAVA_TOOL_OPTIONS" ? "${item.value} -Xlog:gc,gc+init:stdout:uptime,level,tags" : item.value if !anytrue([for prefix in ["APP_PAYMENT_", "APP_AWS_", "APP_CART_", "APP_RECEIPT_"] : startswith(item.name, prefix)])
+      item.name => item.name == "JAVA_TOOL_OPTIONS" ? "${item.value} -Xlog:gc,gc+init:stdout:uptime,level,tags" : item.value if !anytrue([for prefix in ["APP_PAYMENT_", "APP_AWS_", "APP_CART_", "APP_RECEIPT_", "APP_AUTH_"] : startswith(item.name, prefix)])
     }
-    error_message = "The measurement task must run today's environment, without a payment, cart or receipt setting."
+    error_message = "The measurement task must run today's environment, without a payment, cart, receipt or Cognito setting."
   }
   assert {
     condition = aws_ecs_task_definition.measurement[0].task_role_arn == null && {
@@ -291,7 +297,7 @@ run "on_configures_the_template" {
     error_message = "On must give the task exactly the PAY.JP test-mode environment."
   }
   assert {
-    condition     = [for item in one([for container in jsondecode(aws_ecs_task_definition.api_template.container_definitions) : container if container.name == "api"]).environment : item.name if !startswith(item.name, "APP_PAYMENT_")] == var.expected_environment
+    condition     = [for item in one([for container in jsondecode(aws_ecs_task_definition.api_template.container_definitions) : container if container.name == "api"]).environment : item.name if !startswith(item.name, "APP_PAYMENT_") && !startswith(item.name, "APP_AUTH_")] == var.expected_environment
     error_message = "On must keep every other environment value."
   }
   assert {
@@ -321,9 +327,9 @@ run "on_configures_the_template" {
       for item in one([for container in jsondecode(aws_ecs_task_definition.measurement[0].container_definitions) : container if container.name == "api"]).environment : item.name => item.value
       } == {
       for item in one([for container in jsondecode(aws_ecs_task_definition.api_template.container_definitions) : container if container.name == "api"]).environment :
-      item.name => item.name == "JAVA_TOOL_OPTIONS" ? "${item.value} -Xlog:gc,gc+init:stdout:uptime,level,tags" : item.value if !anytrue([for prefix in ["APP_PAYMENT_", "APP_AWS_", "APP_CART_", "APP_RECEIPT_"] : startswith(item.name, prefix)])
+      item.name => item.name == "JAVA_TOOL_OPTIONS" ? "${item.value} -Xlog:gc,gc+init:stdout:uptime,level,tags" : item.value if !anytrue([for prefix in ["APP_PAYMENT_", "APP_AWS_", "APP_CART_", "APP_RECEIPT_", "APP_AUTH_"] : startswith(item.name, prefix)])
     }
-    error_message = "The measurement task must run today's environment, without a payment, cart or receipt setting."
+    error_message = "The measurement task must run today's environment, without a payment, cart, receipt or Cognito setting."
   }
   assert {
     condition = aws_ecs_task_definition.measurement[0].task_role_arn == null && {
@@ -355,9 +361,9 @@ run "drain_turns_new_checkouts_off" {
       for item in one([for container in jsondecode(aws_ecs_task_definition.measurement[0].container_definitions) : container if container.name == "api"]).environment : item.name => item.value
       } == {
       for item in one([for container in jsondecode(aws_ecs_task_definition.api_template.container_definitions) : container if container.name == "api"]).environment :
-      item.name => item.name == "JAVA_TOOL_OPTIONS" ? "${item.value} -Xlog:gc,gc+init:stdout:uptime,level,tags" : item.value if !anytrue([for prefix in ["APP_PAYMENT_", "APP_AWS_", "APP_CART_", "APP_RECEIPT_"] : startswith(item.name, prefix)])
+      item.name => item.name == "JAVA_TOOL_OPTIONS" ? "${item.value} -Xlog:gc,gc+init:stdout:uptime,level,tags" : item.value if !anytrue([for prefix in ["APP_PAYMENT_", "APP_AWS_", "APP_CART_", "APP_RECEIPT_", "APP_AUTH_"] : startswith(item.name, prefix)])
     }
-    error_message = "The measurement task must run today's environment, without a payment, cart or receipt setting."
+    error_message = "The measurement task must run today's environment, without a payment, cart, receipt or Cognito setting."
   }
   assert {
     condition = aws_ecs_task_definition.measurement[0].task_role_arn == null && {
@@ -383,7 +389,7 @@ run "back_to_parameters_returns_the_template_to_the_mock" {
     error_message = "Going back must keep the grants for the two secrets: the service runs the PAY.JP revision until the next release."
   }
   assert {
-    condition     = [for item in one([for container in jsondecode(aws_ecs_task_definition.api_template.container_definitions) : container if container.name == "api"]).environment : item.name] == var.expected_environment
+    condition     = [for item in one([for container in jsondecode(aws_ecs_task_definition.api_template.container_definitions) : container if container.name == "api"]).environment : item.name if !startswith(item.name, "APP_AUTH_")] == var.expected_environment
     error_message = "Going back must return the task to the mock provider."
   }
   # The measurement task (ecs_measurement.tf) stays on the mock provider and without the cart and receipt settings at every stage, so no step changes it.
@@ -392,9 +398,9 @@ run "back_to_parameters_returns_the_template_to_the_mock" {
       for item in one([for container in jsondecode(aws_ecs_task_definition.measurement[0].container_definitions) : container if container.name == "api"]).environment : item.name => item.value
       } == {
       for item in one([for container in jsondecode(aws_ecs_task_definition.api_template.container_definitions) : container if container.name == "api"]).environment :
-      item.name => item.name == "JAVA_TOOL_OPTIONS" ? "${item.value} -Xlog:gc,gc+init:stdout:uptime,level,tags" : item.value if !anytrue([for prefix in ["APP_PAYMENT_", "APP_AWS_", "APP_CART_", "APP_RECEIPT_"] : startswith(item.name, prefix)])
+      item.name => item.name == "JAVA_TOOL_OPTIONS" ? "${item.value} -Xlog:gc,gc+init:stdout:uptime,level,tags" : item.value if !anytrue([for prefix in ["APP_PAYMENT_", "APP_AWS_", "APP_CART_", "APP_RECEIPT_", "APP_AUTH_"] : startswith(item.name, prefix)])
     }
-    error_message = "The measurement task must run today's environment, without a payment, cart or receipt setting."
+    error_message = "The measurement task must run today's environment, without a payment, cart, receipt or Cognito setting."
   }
   assert {
     condition = aws_ecs_task_definition.measurement[0].task_role_arn == null && {

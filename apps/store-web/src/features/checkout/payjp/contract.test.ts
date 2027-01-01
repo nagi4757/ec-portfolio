@@ -136,7 +136,8 @@ describe('the demo build', () => {
         const withPayjp = steps.filter((step) => step.includes('PAYJP'))
         expect(withPayjp).toHaveLength(1)
         expect(withPayjp[0].trim().split('\n')[0]).toBe('- name: Build Store for production')
-        expect(withPayjp[0]).toContain('run: npm run build --workspace=store-web')
+        expect(withPayjp[0]).toMatch(/^\s+(run: )?npm run build --workspace=store-web$/m)
+        expect(withPayjp[0]).not.toContain('admin-web')
     })
 })
 

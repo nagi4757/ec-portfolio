@@ -62,6 +62,7 @@ ORIGIN = "aws_eip.ec2_origin"
 HOST = "aws_instance.demo"
 DESIRED = "aws_ssm_parameter.deploy_desired_image_sha"
 LAST_GOOD = "aws_ssm_parameter.deploy_last_known_good_image_sha"
+POOL = "aws_cognito_user_pool.demo"
 SHA = "a" * 40
 READ_BACK = SHA + "@9"
 # How the shared rule of the two parameters a release moves names a refusal.
@@ -80,6 +81,7 @@ MOVED = {
     HOST: {"instance_state": "running", "public_ip": "192.0.2.10", "public_dns": "ec2-MOCK", "associate_public_ip_address": True},
     DESIRED: {"version": 8},
     LAST_GOOD: {"value": "b" * 40, "version": 3},
+    POOL: {"domain": "", "estimated_number_of_users": 0, "last_modified_date": "2026-12-31T02:00:00Z"},
 }
 
 
@@ -226,6 +228,8 @@ def untouched():
                                "start_time": "2026-12-22T15:30:00Z", "end_time": None},
         DESIRED: {**stored({"name": "/ec-portfolio/demo/deploy/desired-image-sha", **release}), "version": 9},
         LAST_GOOD: {**stored({"name": "/ec-portfolio/demo/deploy/last-known-good-image-sha", **release}), "version": 4},
+        POOL: {"id": "MOCK-pool", "name": "MOCK", "domain": "ec-portfolio-demo", "estimated_number_of_users": 2, "last_modified_date": "2026-12-31T03:00:00Z",
+               "mfa_configuration": "ON", "deletion_protection": "ACTIVE", "admin_create_user_config": [{"allow_admin_create_user_only": True}]},
     }
 
 
@@ -714,6 +718,7 @@ class RefusalTests(GateCase):
             HOST: {"ami": "ami-OTHER", "instance_type": "t3.medium", "iam_instance_profile": "other", "vpc_security_group_ids": ["sg-OTHER"], "private_ip": "10.0.0.6"},
             DESIRED: {"type": "SecureString", "tier": "Advanced", "tags": {"Name": "other"}},
             LAST_GOOD: {"type": "SecureString", "tier": "Advanced", "tags": {"Name": "other"}},
+            POOL: {"mfa_configuration": "OFF", "deletion_protection": "INACTIVE", "admin_create_user_config": []},
         }
         codes = {DATABASE: "PJ drift fields " + DATABASE, DESIRED: IMAGE + DESIRED, LAST_GOOD: IMAGE + LAST_GOOD}
         self.assertEqual(set(others), set(MOVED))

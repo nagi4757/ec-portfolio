@@ -108,6 +108,7 @@
       "latest_restorable_time",
       "status"
     ],
+    "aws_cognito_user_pool.demo": ["domain", "estimated_number_of_users", "last_modified_date"],
     "aws_eip.ec2_origin": [
       "association_id",
       "instance",
@@ -145,6 +146,9 @@
       "observed_inline_policy": "aws_iam_role_policy.ecs_task_execution_measurement[0]",
       "policy_name": "measurement-task-execution"
     }
+  },
+  "COGNITO_DRIFT_RULES": {
+    "aws_cognito_user_pool.demo": {"attached_domain": "ec-portfolio-demo"}
   },
   "DATABASE_DRIFT_RULES": {
     "aws_db_instance.demo": {

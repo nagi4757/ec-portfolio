@@ -2,7 +2,7 @@
 
 <!-- markdownlint-disable MD013 MD060 -->
 
-- Status: Accepted (design). Implementation in progress: the Demo Terraform resources are code only and nothing is created in AWS. The API's Cognito token validation and the `user_identities` table are implemented behind a flag that is off by default (`app.auth.cognito.enabled`).
+- Status: Accepted (design). Implemented behind flags that are off by default (`app.auth.cognito.enabled` in the API). The Demo has the user pool; how far the sign-in is turned on is the stage in `infra/terraform/demo/cognito_settings.tf` ([rollout](../cognito-rollout.md)).
 - Date: 2026-12-09 (sign-up, email verification, account recovery and account settings added the same day)
 - Decision owners: Architect / Backend / Infra
 
@@ -46,6 +46,9 @@ A user who signs in through the Admin client without the other two gets no admin
 2. The person signs in through the Admin client, registers TOTP, signs out, and signs in again with TOTP.
 3. The administrator reads the user once with their own access (`admin-get-user`) and confirms that `SOFTWARE_TOKEN_MFA` is set up; the second sign-in with TOTP is done in the administrator's presence.
 4. Only then: link the identity, add the user to the `admin` group and set `role = 'ADMIN'`.
+
+   While nobody is linked to an existing account, the internal user of step 1 and the link need no hand work: after step 3 the person signs in to the Store once with the same Cognito user, and the registration creates both, as `USER`. The group and the role stay by hand: no endpoint grants either.
+
 5. Removing administrator rights reverses step 4, with `role` first; it takes effect at once because the API reads the role on every request.
 
 ### Token validation (API)
@@ -109,6 +112,18 @@ The SDK path gives a token with `aws.cognito.signin.user.admin` to anyone holdin
 
 Self sign-up is the final state, with email verification required and `USER` as the only role it can produce. It stays closed while the first checks on the Demo run; opening it is an in-place setting change. Because sign-up is pool wide, the Admin client's managed login offers it as well once it is open; the three conditions above keep such a user out of the Admin API.
 
+### How the first activation starts (decided 2026-12-22)
+
+The first activation on the Demo takes the narrowest choice on three open points. Each can be widened later by its own reviewed change.
+
+| Point | First activation | What keeps it so | Later |
+|---|---|---|---|
+| Email change (#145) | Off. An administrator handles a change by the support procedure ([ADR-003](ADR-003-cognito-account-management.md), option 4) | The Store app client has no `aws.cognito.signin.user.admin` scope, and the build check refuses `VITE_COGNITO_ACCOUNT_SETTINGS_ENABLED=true` | Option 3, server side |
+| Existing members | Not linked to a Cognito identity. They keep the legacy sign-in, which runs beside Cognito | No endpoint or job links an existing account; registration answers `409 EMAIL_ALREADY_EXISTS` for their address | Linking by an administrator after both sides prove ownership (P3). Legacy sign-up is closed first, and the member's legacy password is disabled when the account is linked |
+| Sign-up through Cognito | Closed. The checks use test accounts an administrator creates | `allow_admin_create_user_only = true` in the pool, and the build check refuses `VITE_COGNITO_SIGN_UP_ENABLED=true`, so `/signup` keeps the legacy form | Opened once Amazon SES and bot protection are in place |
+
+Legacy sign-up stays as it is during the first activation: nobody is linked yet, so it adds no path into a Cognito account.
+
 ### Sign-up, account recovery and account settings
 
 Cognito does this work wherever it can: the API and the database never hold a Cognito password, a verification code or a reset code, and the API adds no endpoint that signs a user in or skips a Cognito check. The pool settings already in Terraform are reused: the email address is the sign-in name (`username_attributes = ["email"]`), the address is verified by code (`auto_verified_attributes = ["email"]`), a new address takes effect only once verified (`attributes_require_verification_before_update = ["email"]`), recovery is by verified email only (`account_recovery_setting`), messages go out through `COGNITO_DEFAULT`, and the clients hide whether an account exists at sign-in and password reset (`prevent_user_existence_errors = "ENABLED"`; it does not cover sign-up, see "What self sign-up tells" below).
@@ -124,7 +139,7 @@ Cognito does this work wherever it can: the API and the database never hold a Co
 | Password change (パスワード変更) | Store account page, then the managed login reset | The page explains that the password is reset with a code sent to the registered address, not changed with the current one. It ends this sign-in (refresh token revoked, tokens cleared) and opens the reset with PKCE and `state`; the user signs in again afterwards. `ChangePassword` is not used. Sign-ins on other devices last until they expire. |
 | Sign-out (ログアウト) | Store | As in "Sessions and sign-in lifetime": revoke, clear memory, logout endpoint. |
 
-- **Account page scope (not added; open decision).** `UpdateUserAttributes`, `VerifyUserAttribute` and `ChangePassword` accept only an access token with the `aws.cognito.signin.user.admin` scope. The scope cannot be narrowed to them.
+- **Account page scope (not added).** `UpdateUserAttributes`, `VerifyUserAttribute` and `ChangePassword` accept only an access token with the `aws.cognito.signin.user.admin` scope. The scope cannot be narrowed to them.
   - *What it opens.* It opens every operation Cognito authorizes with the user's own access token:
     - `GetUser`, `UpdateUserAttributes`, `DeleteUserAttributes`;
     - `GetUserAttributeVerificationCode`, `VerifyUserAttribute`;
@@ -191,7 +206,7 @@ Both sign-in paths run side by side behind feature flags that are off by default
 |---|---|---|
 | P0 | Cognito resources (Terraform), API readiness (missing-hash rejection, identity table) | revert; the unused pool costs nothing and is kept |
 | P1 | API accepts Cognito tokens (flag on); frontends unchanged | flag off |
-| P2 | frontends add Cognito sign-in; new users register through Cognito | frontend flag off: the legacy screens return |
+| P2 | frontends add Cognito sign-in for accounts an administrator creates; new users register through Cognito once its sign-up opens | frontend flag off: the legacy screens return |
 | P3 | existing users are linked, under administrator control | links are kept; nothing is deleted |
 | P4 | legacy sign-in and sign-up are disabled; the code and the HS256 secret stay | flag on again |
 | P5 | after an observation period, the legacy code is removed (separate change) | revert of that change |
@@ -200,7 +215,7 @@ Both sign-in paths run side by side behind feature flags that are off by default
   - The switch is `app.auth.legacy.admin-enabled` (`APP_AUTH_LEGACY_ADMIN_ENABLED`), on by default.
   - Off, the legacy sign-in refuses a user whose role is `ADMIN` after the password check, with the same `401 INVALID_CREDENTIALS` as a wrong password. A legacy token whose `role` claim is `ADMIN` authenticates nothing, whenever it was issued: every protected endpoint answers `401`. Legacy `USER` sign-in and tokens do not change.
   - Off needs `app.auth.cognito.enabled=true`; with both off no administrator could sign in, so the API refuses to start. A value Spring cannot read as a boolean also stops the start-up.
-  - The order is: the Admin frontend's Cognito sign-in is checked on the Demo, then legacy `ADMIN` is turned off, then the Admin frontend flag is turned on for everyone.
+  - The order on the Demo is: the Admin frontend flag is turned on, its Cognito sign-in is checked, then legacy `ADMIN` is turned off. The Admin client accepts the callback of the Demo's own address only, so its sign-in cannot be checked before the flag is on. In between, the API accepts a legacy administrator as it did before; the Admin app already offers Cognito only.
 - **What the legacy endpoints tell an unauthenticated caller (#146).**
   - Sign-in: an unknown address, a member without a password (Cognito only), a wrong password and a refused administrator (legacy `ADMIN` off) get the same `401 INVALID_CREDENTIALS`. Each runs exactly one BCrypt verification at the encoder's cost: an address without a usable hash is checked against a random hash made by the same encoder at start-up. The time is equalized by doing the same work, not by waiting. Only the database lookup still differs, which is small next to BCrypt; it is not measured.
   - Sign-up: open, it answers `409 EMAIL_ALREADY_EXISTS` for a registered address, because it signs the new member in at once and cannot answer the same without a confirmation step. `app.auth.legacy.signup-enabled` (`APP_AUTH_LEGACY_SIGNUP_ENABLED`, on by default) closes it once new members sign up through Cognito (P2): every address then gets the same `403 SIGN_UP_CLOSED`, before any lookup.
@@ -227,6 +242,6 @@ Both sign-in paths run side by side behind feature flags that are off by default
 
 ## References
 
-- Demo Terraform: [`infra/terraform/demo/README.md`](../../infra/terraform/demo/README.md#cognito-user-pool-code-only)
+- Demo Terraform: [`infra/terraform/demo/README.md`](../../infra/terraform/demo/README.md#cognito-user-pool)
 - Terraform grants and the create window: [`infra/terraform/access/README.md`](../../infra/terraform/access/README.md#cognito-user-pool-permissions)
 - Amazon Cognito: [Refresh tokens and rotation](https://docs.aws.amazon.com/cognito/latest/developerguide/amazon-cognito-user-pools-using-the-refresh-token.html), [Authentication flows](https://docs.aws.amazon.com/cognito/latest/developerguide/amazon-cognito-user-pools-authentication-flow-methods.html), [MFA](https://docs.aws.amazon.com/cognito/latest/developerguide/user-pool-settings-mfa.html), [`CreateUserPoolClient`](https://docs.aws.amazon.com/cognito-user-identity-pools/latest/APIReference/API_CreateUserPoolClient.html)

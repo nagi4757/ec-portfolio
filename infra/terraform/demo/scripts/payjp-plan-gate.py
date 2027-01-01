@@ -79,7 +79,7 @@ SECRET_NAMES = {"APP_PAYMENT_PAYJP_SECRETKEY": "aws_ssm_parameter.payjp_secret_k
 # The drifts judged by the cold standby gate's rules. Its allow-list names more addresses; those are refused here.
 DATABASE = "aws_db_instance.demo"
 SHARED_DRIFT = {"aws_cloudfront_distribution.api", "aws_autoscaling_schedule.ecs_spot_backstop", "aws_autoscaling_schedule.ecs_spot_measurement_backstop[0]",
-                "aws_eip.ec2_origin", "aws_instance.demo", DATABASE, COLD.P3C1_DESIRED, COLD.P3C1_LAST_GOOD}
+                "aws_eip.ec2_origin", "aws_instance.demo", DATABASE, COLD.COGNITO_POOL, COLD.P3C1_DESIRED, COLD.P3C1_LAST_GOOD}
 # The database's engine version stays refused here, also once the cold standby gate accepts a minor upgrade (#213).
 DATABASE_DRIFT = {"latest_restorable_time", "status"}
 TOUCHED = set(PARAMETERS) | set(POLICIES) | {ORIGIN_POLICY, TASK}
