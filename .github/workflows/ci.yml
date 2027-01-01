@@ -703,9 +703,9 @@ jobs:
         env:
           VITE_PAYJP_DEMO_TEST_ENABLED: 'true'
           VITE_PAYJP_PUBLIC_KEY: 'pk_test_487a853d21ed7cfe2cd91746'
-          VITE_AUTH_COGNITO_ENABLED: "false"
-          VITE_COGNITO_MANAGED_LOGIN_URL: ""
-          VITE_COGNITO_CLIENT_ID: ""
+          VITE_AUTH_COGNITO_ENABLED: "true"
+          VITE_COGNITO_MANAGED_LOGIN_URL: "https://ec-portfolio-demo.auth.ap-northeast-1.amazoncognito.com"
+          VITE_COGNITO_CLIENT_ID: "1k9hetknjt17v7sctn6elme8h4"
           VITE_COGNITO_ACCOUNT_SETTINGS_ENABLED: "false"
           VITE_COGNITO_SIGN_UP_ENABLED: "false"
         run: |
@@ -715,9 +715,9 @@ jobs:
 
       - name: Build Admin for production
         env:
-          VITE_AUTH_COGNITO_ENABLED: "false"
-          VITE_COGNITO_MANAGED_LOGIN_URL: ""
-          VITE_COGNITO_CLIENT_ID: ""
+          VITE_AUTH_COGNITO_ENABLED: "true"
+          VITE_COGNITO_MANAGED_LOGIN_URL: "https://ec-portfolio-demo.auth.ap-northeast-1.amazoncognito.com"
+          VITE_COGNITO_CLIENT_ID: "6ctl7v4v3q97vlv5mo57vn0juh"
         run: |
           set -euo pipefail
           infra/runtime/demo/check-frontend-auth.sh admin

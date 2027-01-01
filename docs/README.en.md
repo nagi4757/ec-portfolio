@@ -53,7 +53,7 @@ Implemented on the main branch:
 
 | Area | Store | Admin |
 |---|---|---|
-| Auth | Sign-up / login (JWT) | Admin login, route guard on `ROLE_ADMIN` |
+| Auth | Sign-up / login (JWT), Amazon Cognito sign-in | Amazon Cognito sign-in, route guard on `ROLE_ADMIN` |
 | Products | List, detail, keyword search, price range filter, sorting, pagination | CRUD, stock and visibility |
 | Categories | Filter | CRUD |
 | Cart | Kept in DynamoDB (made to outlive a host replacement and the night stop; not yet seen in production). Add / change quantity / remove / clear | — |
@@ -314,7 +314,7 @@ Deployment and operations: [infra/runtime/demo/README.md](../infra/runtime/demo/
 
 ### In progress
 
-- Amazon Cognito authentication: sign-in is moving from the project's own JWT to Amazon Cognito. The Demo has the user pool, managed login and the Store and Admin app clients (Terraform; self sign-up closed, MFA with TOTP required). The API's validation of access tokens, the identity table (`user_identities`), member registration and email address refresh, and the Store and Admin Cognito sign-in (authorization code with PKCE, tokens kept in memory only) are deployed with their feature flags off. Sign-in still uses the project's own JWT; Cognito is turned on in the next step ([ADR-002](adr/ADR-002-cognito-authentication.md), [docs/cognito-rollout.md](cognito-rollout.md))
+- Amazon Cognito authentication: sign-in is moving from the project's own JWT to Amazon Cognito. The Demo has the user pool, managed login and the Store and Admin app clients (Terraform; self sign-up closed, MFA with TOTP required). The API's validation of access tokens, the identity table (`user_identities`), member registration and email address refresh, and the Store and Admin Cognito sign-in (authorization code with PKCE, tokens kept in memory only) are on. The Store shows it beside its own sign-in, the Admin app shows Cognito only. In the next step the API refuses an administrator's sign-in with the project's own JWT too ([ADR-002](adr/ADR-002-cognito-authentication.md), [docs/cognito-rollout.md](cognito-rollout.md))
 
 ### Known issues
 
@@ -346,7 +346,7 @@ Other open work is tracked in [GitHub Issues](https://github.com/nagi4757/ec-por
 - [ADR-004](adr/ADR-004-payjp-v2-payment-provider.md) — the PAY.JP API v2 idempotency and status lookup contracts as checked, and the payment design with the Payment Flow (used by the Demo in test mode)
 - [ADR-005](adr/ADR-005-dynamodb-cart.md) — the carts in DynamoDB: the stores compared, writes that count once although an answer is lost, expiry, and what happens in an outage (used by the Demo)
 - [Phase 5F-3c boot smoke](phase5f3c-boot-smoke.md) — the record of the boot-time convergence verified on the real host
-- [Cognito rollout](cognito-rollout.md) — the merge order of the Cognito PRs and what was done, the settings delivery, and the Demo E2E steps after the User Pool is created (the code is deployed and the User Pool exists; turning Cognito sign-in on and the Demo E2E are not done; includes the conditions before that)
+- [Cognito rollout](cognito-rollout.md) — the merge order of the Cognito PRs and what was done, the settings delivery, and the Demo E2E steps after the User Pool is created (Cognito sign-in is on; turning the project's own administrator sign-in off is not done; includes the conditions before that)
 - [Access Terraform](../infra/terraform/access/README.md) — Terraform Plan / Apply permissions and guardrails
 - [Runtime deployment](../infra/runtime/demo/README.md) / [Terraform](../infra/terraform/demo/README.md) — operations procedures and infrastructure
 - [Diagram generator](diagrams/build_diagrams.py) — the README's SVG diagrams ([icon source](diagrams/icons/SOURCE.md))

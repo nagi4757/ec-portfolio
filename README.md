@@ -53,7 +53,7 @@ main branch に実装済みの機能です。
 
 | 領域 | Store | Admin |
 |---|---|---|
-| 認証 | 会員登録 / ログイン（JWT） | 管理者ログイン、`ROLE_ADMIN` によるルートガード |
+| 認証 | 会員登録 / ログイン（JWT）、Amazon Cognito ログイン | Amazon Cognito ログイン、`ROLE_ADMIN` によるルートガード |
 | 商品 | 一覧・詳細、キーワード検索、価格帯フィルタ、並び替え、ページネーション | CRUD、在庫・公開状態の管理 |
 | カテゴリ | 絞り込み | CRUD |
 | カート | DynamoDB に保存（host の置き換えと夜間停止の後も残る設計。本番では未確認）。追加 / 数量変更 / 削除 / 全消去 | — |
@@ -314,7 +314,7 @@ docs              アーキテクチャ設計、ADR、構成図
 
 ### 進行中
 
-- Amazon Cognito による認証: 自前の JWT から Amazon Cognito への移行を進めています。Demo に user pool、managed login、Store / Admin の App Client を作成しました（Terraform。会員の自己登録は閉じ、MFA は TOTP 必須）。API の access token の検証、ID の対応表（`user_identities`）、会員登録とメールアドレスの同期と、Store / Admin の Cognito ログイン（Authorization Code + PKCE、トークンはメモリだけに保持）は、feature flag を off にして配布済みです。現在のログインは自前の JWT で、Cognito は次の段階で有効にします（[ADR-002](docs/adr/ADR-002-cognito-authentication.md)、[docs/cognito-rollout.md](docs/cognito-rollout.md)）
+- Amazon Cognito による認証: 自前の JWT から Amazon Cognito への移行を進めています。Demo に user pool、managed login、Store / Admin の App Client を作成しました（Terraform。会員の自己登録は閉じ、MFA は TOTP 必須）。API の access token の検証、ID の対応表（`user_identities`）、会員登録とメールアドレスの同期と、Store / Admin の Cognito ログイン（Authorization Code + PKCE、トークンはメモリだけに保持）は有効です。Store は自前のログインと並べて表示し、Admin は Cognito だけを表示します。自前の JWT での管理者ログインは、次の段階で API でも拒否します（[ADR-002](docs/adr/ADR-002-cognito-authentication.md)、[docs/cognito-rollout.md](docs/cognito-rollout.md)）
 
 ### 既知の課題
 
@@ -346,7 +346,7 @@ docs              アーキテクチャ設計、ADR、構成図
 - [ADR-004](docs/adr/ADR-004-payjp-v2-payment-provider.md) — PAY.JP API v2 の冪等性と status lookup の契約の確認、Payment Flow による決済の設計（Demo は test mode で使用。英語）
 - [ADR-005](docs/adr/ADR-005-dynamodb-cart.md) — カートを DynamoDB に保存する設計（保存先の比較、応答が失われても 1 回だけ数える書き込み、期限、障害時の動作。Demo で使用。英語）
 - [Phase 5F-3c boot smoke](docs/phase5f3c-boot-smoke.md) — 起動時の自動収束を実環境で確認した記録（英語）
-- [Cognito rollout](docs/cognito-rollout.md) — Cognito の PR の Merge 順序と実際の結果、設定の受け渡し、User Pool 作成後の Demo E2E の手順（コードの配布と User Pool の作成は完了。Cognito ログインの有効化と Demo E2E は未実施。有効にする前の条件を含みます。英語）
+- [Cognito rollout](docs/cognito-rollout.md) — Cognito の PR の Merge 順序と実際の結果、設定の受け渡し、User Pool 作成後の Demo E2E の手順（Cognito ログインは有効。自前の管理者ログインの停止は未実施。有効にする前の条件を含みます。英語）
 - [Access Terraform](infra/terraform/access/README.md) — Terraform の Plan / Apply 権限と guardrail
 - [Runtime deployment](infra/runtime/demo/README.md) / [Terraform](infra/terraform/demo/README.md) — 運用手順とインフラ構成
 - [構成図の生成](docs/diagrams/build_diagrams.py) — README の SVG 構成図（[アイコンの出典](docs/diagrams/icons/SOURCE.md)）

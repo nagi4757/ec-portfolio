@@ -53,7 +53,7 @@ main branch에 구현된 기능입니다.
 
 | 영역 | Store | Admin |
 |---|---|---|
-| 인증 | 회원가입 / 로그인(JWT) | 관리자 로그인, `ROLE_ADMIN` 라우트 가드 |
+| 인증 | 회원가입 / 로그인(JWT), Amazon Cognito 로그인 | Amazon Cognito 로그인, `ROLE_ADMIN` 라우트 가드 |
 | 상품 | 목록·상세, 키워드 검색, 가격대 필터, 정렬, 페이지네이션 | CRUD, 재고·공개 상태 관리 |
 | 카테고리 | 필터 | CRUD |
 | 장바구니 | DynamoDB에 저장(host 교체와 야간 정지 뒤에도 남는 설계. 운영 미확인). 추가 / 수량 변경 / 삭제 / 전체 비우기 | — |
@@ -314,7 +314,7 @@ docs              아키텍처 설계, ADR, 구성도
 
 ### 진행 중
 
-- Amazon Cognito 인증: 자체 JWT에서 Amazon Cognito로 옮기고 있습니다. Demo에 user pool, managed login, Store / Admin App Client를 만들었습니다(Terraform. 회원의 자가 가입은 닫고, MFA는 TOTP 필수). API의 access token 검증, ID 대응표(`user_identities`), 회원 등록과 이메일 주소 동기화, Store / Admin의 Cognito 로그인(Authorization Code + PKCE, 토큰은 메모리에만 보관)은 feature flag를 끈 상태로 배포했습니다. 지금의 로그인은 자체 JWT이고, Cognito는 다음 단계에서 켭니다([ADR-002](adr/ADR-002-cognito-authentication.md), [docs/cognito-rollout.md](cognito-rollout.md))
+- Amazon Cognito 인증: 자체 JWT에서 Amazon Cognito로 옮기고 있습니다. Demo에 user pool, managed login, Store / Admin App Client를 만들었습니다(Terraform. 회원의 자가 가입은 닫고, MFA는 TOTP 필수). API의 access token 검증, ID 대응표(`user_identities`), 회원 등록과 이메일 주소 동기화, Store / Admin의 Cognito 로그인(Authorization Code + PKCE, 토큰은 메모리에만 보관)은 켜져 있습니다. Store는 자체 로그인과 함께 보여 주고, Admin은 Cognito만 보여 줍니다. 자체 JWT의 관리자 로그인은 다음 단계에서 API도 거부합니다([ADR-002](adr/ADR-002-cognito-authentication.md), [docs/cognito-rollout.md](cognito-rollout.md))
 
 ### 알려진 문제
 
@@ -346,7 +346,7 @@ docs              아키텍처 설계, ADR, 구성도
 - [ADR-004](adr/ADR-004-payjp-v2-payment-provider.md) — PAY.JP API v2의 멱등성과 status lookup 계약 확인, Payment Flow 기반 결제 설계(Demo는 test mode로 사용. 영어)
 - [ADR-005](adr/ADR-005-dynamodb-cart.md) — 장바구니를 DynamoDB에 저장하는 설계(저장소 비교, 응답을 잃어도 한 번만 반영되는 쓰기, 만료, 장애 시 동작. Demo에서 사용. 영어)
 - [Phase 5F-3c boot smoke](phase5f3c-boot-smoke.md) — 기동 시 자동 수렴을 실제 환경에서 확인한 기록(영어)
-- [Cognito rollout](cognito-rollout.md) — Cognito PR의 Merge 순서와 실제 결과, 설정 전달, User Pool 생성 후 Demo E2E 절차(코드 배포와 User Pool 생성은 완료. Cognito 로그인 활성화와 Demo E2E는 미실시. 활성화 전 조건 포함. 영어)
+- [Cognito rollout](cognito-rollout.md) — Cognito PR의 Merge 순서와 실제 결과, 설정 전달, User Pool 생성 후 Demo E2E 절차(Cognito 로그인은 켜져 있음. 자체 관리자 로그인 끄기는 미실시. 활성화 전 조건 포함. 영어)
 - [Access Terraform](../infra/terraform/access/README.md) — Terraform Plan / Apply 권한과 guardrail
 - [Runtime deployment](../infra/runtime/demo/README.md) / [Terraform](../infra/terraform/demo/README.md) — 운영 절차와 인프라 구성
 - [구성도 생성](diagrams/build_diagrams.py) — README의 SVG 구성도([아이콘 출처](diagrams/icons/SOURCE.md))
