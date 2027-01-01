@@ -17,7 +17,7 @@
 # One list in this order, not three switches: legacy sign-in cannot be off while
 # Cognito is, and the API would refuse to start if it were.
 locals {
-  cognito_stage  = "off"
+  cognito_stage  = "on"
   cognito_stages = ["off", "on", "legacy-admin-off", "legacy-signup-off"]
   # An unknown stage fails the plan here.
   cognito_step = index(local.cognito_stages, local.cognito_stage)
