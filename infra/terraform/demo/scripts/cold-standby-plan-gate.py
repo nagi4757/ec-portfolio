@@ -441,7 +441,7 @@ USAGE = ("usage: cold-standby-plan-gate.sh p3a <saved.tfplan> <plan.json> <appro
          "       cold-standby-plan-gate.sh api-settle <saved-refresh-only.tfplan> <plan.json> <approved-account-sha256> <previous-image-sha> <desired-image-sha>@<desired-version> <last-known-good-image-sha>@<last-known-good-version> none@<pending-version>\n"
          "       cold-standby-plan-gate.sh api-storage <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>\n"
          "       cold-standby-plan-gate.sh api-storage-settle <saved-refresh-only.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version>\n"
-         "       cold-standby-plan-gate.sh api-switch <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version> cart-store=valkey|dynamodb or receipt-storage=none|s3\n"
+         "       cold-standby-plan-gate.sh api-switch <saved.tfplan> <plan.json> <approved-account-sha256> <desired-image-sha>@<desired-version> cart-store=valkey|dynamodb, receipt-storage=none|s3 or cognito=off|on|legacy-admin-off|legacy-signup-off\n"
          "       cold-standby-plan-gate.sh verify <saved.tfplan> <saved-plan-sha256> <source-commit>\n"
          "Every mode but verify also takes --runtime-posture day|rest right after the mode: the posture the plan was made in.\n"
          "It accepts the drift of the Spot group's desired_capacity and the API service's desired_count toward it (day 0 -> 1,\n"
@@ -665,7 +665,7 @@ def drift_check(plan, first_refresh=None):
     prior = indexed(resources(plan.get("prior_state", {}).get("values", {}).get("root_module", {})), "PG4 prior")
     changes = indexed(plan.get("resource_changes", []), "PG4 changes")
     drifts = indexed(plan.get("resource_drift", []), "PG4 duplicate drift")
-    rules = {**ADDRESSES["MEASUREMENT_DRIFT_RULES"], **ADDRESSES["DATABASE_DRIFT_RULES"], **ADDRESSES["CUTOVER_DRIFT_RULES"], **first_refresh}
+    rules = {**ADDRESSES["MEASUREMENT_DRIFT_RULES"], **ADDRESSES["DATABASE_DRIFT_RULES"], **ADDRESSES["COGNITO_DRIFT_RULES"], **ADDRESSES["CUTOVER_DRIFT_RULES"], **first_refresh}
     for address, drift in drifts.items():
         check(address in first_refresh or (address in DRIFT and address not in NEW), "PG4 unexpected drift")
         change = drift.get("change", {})
@@ -742,6 +742,9 @@ def drift_check(plan, first_refresh=None):
             # ahead of it. The other listed fields may drift with it or alone, as before.
             field = rule["patch_upgrade"]
             check(field not in changed or patch_raised(before[field], after[field], rule["family"]), "PG4 database patch upgrade")
+        elif "attached_domain" in rule:
+            # The pool learns of its domain after both exist, and counts its users and dates its last change by itself.
+            check("domain" not in changed or (before["domain"] in (None, "") and after["domain"] == rule["attached_domain"]), "PG4 user pool domain")
         elif "policy_mirror" in rule:
             # A refreshed copy of a grant in the role or topic it is attached to: now the stored grant, and before it
             # exactly that grant without the statement P3-c0 added. Any other statement added, removed or changed fails.
@@ -3697,7 +3700,7 @@ STORAGE_ROLE, STORAGE_ROLE_NAME = "aws_iam_role.api_task", "ec-portfolio-demo-ap
 API_ARGUMENTS = {"api-release": ("desired", "pending"), "api-converged": ("desired", "pending"), "api-rollback": ("desired", "pending"),
                  "api-settle": ("previous", "desired", "last-known-good", "pending"),
                  "api-storage": ("desired",), "api-storage-settle": ("desired",),
-                 # <cart-store or receipt-storage>=<the new value>
+                 # <cart-store, receipt-storage or cognito>=<the new value>
                  "api-switch": ("desired", "switch")}
 
 
@@ -4022,7 +4025,8 @@ def validate_api_settle(plan, rendered, grants, read_back, release_sha, ignores=
 
 # The API's own access to AWS (api_storage.tf): the table of the carts (#230), the bucket of the receipts (#229) and the one
 # role both hosts give the API. api-storage creates them while both features are off, api-storage-settle records the copies
-# that apply leaves behind, api-switch turns one feature on or off in the template. None of the three changes what runs.
+# that apply leaves behind, api-switch turns one feature on or off in the template, or gives it another stage of the Cognito
+# sign-in (cognito_settings.tf). None of the three changes what runs.
 # The values below are the reviewed ones, not read from the source; the provider's shapes are those of an offline plan of
 # AWS provider 6.62.0 / Terraform 1.16.0.
 STORAGE_POLICY, STORAGE_TABLE, STORAGE_BUCKET = "aws_iam_role_policy.api_task_storage", "aws_dynamodb_table.cart", "aws_s3_bucket.receipts"
@@ -4035,6 +4039,8 @@ STORAGE_ENVIRONMENT = {"APP_AWS_CREDENTIALS": "container", "APP_CART_DYNAMODB_RE
                        "APP_RECEIPT_STORAGE": "none"}
 # switch: (the variable of the API, the two values)
 STORAGE_SWITCHES = {"cart-store": ("APP_CART_STORE", ("valkey", "dynamodb")), "receipt-storage": ("APP_RECEIPT_STORAGE", ("none", "s3"))}
+# The stages of cognito_settings.tf, in its order. Each adds its variables to those of the one before it (cognito_stages).
+COGNITO_STAGES = ("off", "on", "legacy-admin-off", "legacy-signup-off")
 # What the template waits for in every apply, so a release never takes settings whose grants or table are not there yet. Not the
 # policy of api-release: it names the service, which was created from the template. A release before that grant fails at
 # RegisterTaskDefinition and changes nothing.
@@ -4141,15 +4147,20 @@ def storage_references(configured, address, label):
               label + " reference " + address + "/" + key)
 
 
-def storage_environment(old, new, wanted, label):
-    """The api container's environment: exactly these variables new or changed, each other one kept, no name twice."""
+def api_variables(old, new, label):
+    """{name: value} of the api container's environment, before and after: no name twice."""
     named = []
     for definitions in (old, new):
         items = [c for c in definitions if c["name"] == "api"][0].get("environment")
         check(isinstance(items, list) and all(isinstance(item, dict) and set(item) == {"name", "value"} for item in items), label + " environment shape")
         named.append({item["name"]: item["value"] for item in items})
         check(len(named[-1]) == len(items), label + " environment names")
-    before, after = named
+    return named
+
+
+def storage_environment(old, new, wanted, label):
+    """The api container's environment: exactly these variables new or changed, each other one kept."""
+    before, after = api_variables(old, new, label)
     check(set(before) <= set(after) and {name: value for name, value in after.items() if before.get(name) != value} == wanted, label + " environment")
     return before
 
@@ -4244,19 +4255,51 @@ def validate_api_storage(plan, rendered, grants, read_back, ignores=None):
 def storage_switch(argument):
     """(the switch, its new value) of `cart-store=dynamodb` and the like."""
     name, _, value = argument.partition("=") if isinstance(argument, str) else ("", "", "")
-    check(name in STORAGE_SWITCHES and value in STORAGE_SWITCHES[name][1], "APISWITCH argument")
+    check(value in (COGNITO_STAGES if name == "cognito" else STORAGE_SWITCHES.get(name, ("", ()))[1]), "APISWITCH argument")
     return name, value
 
 
+def cognito_stages(prior_managed, label):
+    """{stage: the APP_AUTH_ variables of the template at it}, with the values of the pool in the refreshed state."""
+    check(set(COGNITO_CREATES) <= set(prior_managed), label + " user pool missing")
+    values = lambda address: prior_managed.get(address, {}).get("values", {})
+    pool, clients = values(COGNITO_POOL), {key: values(COGNITO_CLIENT + '["' + key + '"]') for key in COGNITO_CLIENTS}
+    check(re.fullmatch(COGNITO_REGION + r"_[A-Za-z0-9]+", str(pool.get("id"))) is not None
+          and pool.get("endpoint") == "cognito-idp." + COGNITO_REGION + ".amazonaws.com/" + pool["id"], label + " user pool")
+    check(all(item.get("user_pool_id") == pool["id"] for item in (values(COGNITO_DOMAIN), *clients.values()))
+          and values(COGNITO_DOMAIN).get("domain") == COGNITO_NAME, label + " user pool domain or client")
+    check(all(re.fullmatch(r"[a-z0-9]+", str(client.get("id"))) for client in clients.values()) and clients["store"]["id"] != clients["admin"]["id"],
+          label + " client IDs")
+    added = ({}, {"APP_AUTH_COGNITO_ENABLED": "true", "APP_AUTH_COGNITO_ISSUER": "https://" + pool["endpoint"], "APP_AUTH_COGNITO_MANAGED_LOGIN_URL": COGNITO_LOGIN_URL,
+                  "APP_AUTH_COGNITO_STORE_CLIENT_ID": clients["store"]["id"], "APP_AUTH_COGNITO_ADMIN_CLIENT_ID": clients["admin"]["id"]},
+             {"APP_AUTH_LEGACY_ADMIN_ENABLED": "false"}, {"APP_AUTH_LEGACY_SIGNUP_ENABLED": "false"})
+    stages, variables = {}, {}
+    for stage, more in zip(COGNITO_STAGES, added):
+        variables = {**variables, **more}
+        stages[stage] = variables
+    return stages
+
+
+def cognito_switch(old, new, value, prior_managed, label):
+    """The stage the template had. Its APP_AUTH_ variables were exactly those of another stage, they become exactly those of
+    `value`, and no other variable changes."""
+    stages, sides = cognito_stages(prior_managed, label), api_variables(old, new, label)
+    before, after = [{name: item for name, item in side.items() if name.startswith("APP_AUTH_")} for side in sides]
+    kept = [{name: item for name, item in side.items() if not name.startswith("APP_AUTH_")} for side in sides]
+    check(kept[0] == kept[1], label + " other variables")
+    check(after == stages[value], label + " stage after")
+    previous = [stage for stage, variables in stages.items() if variables == before]
+    check(len(previous) == 1 and previous[0] != value, label + " stage before")
+    return previous[0]
+
+
 def validate_api_switch(plan, rendered, grants, read_back, ignores=None):
-    """1 add / 0 change / 1 destroy: one feature to the value the command names, in the one variable of the task template. The
-    other feature, the image, the role and everything else stay, the service on its revision too: the next api-release brings
-    the value to both hosts at once, since the standby starts with the settings of the revision the service runs. Both
-    directions: back is the same plan with the old value. No drift beyond the allow-list but the image parameters and the
+    """1 add / 0 change / 1 destroy: one feature to the value the command names, in the one variable of the task template, or
+    the Cognito sign-in to the stage it names, in its variables. The other features, the image, the role and everything else
+    stay, the service on its revision too: the next api-release brings the value to both hosts at once, since the standby
+    starts with the settings of the revision the service runs. Both directions: back is the same plan with the old value. No drift beyond the allow-list but the image parameters and the
     revision a release left and the role copies of a PAY.JP step."""
     name, value = storage_switch(read_back[1])
-    variable, values = STORAGE_SWITCHES[name]
-    previous = next(item for item in values if item != value)
     changes, managed, prior, prior_managed = cutover_common(plan, rendered, grants, "APISWITCH")
     actions = {address: item.get("change", {}).get("actions") for address, item in managed.items()}
     check({address: action for address, action in actions.items() if action != ["no-op"]} == STORAGE_ACTIONS, "APISWITCH exact changes")
@@ -4266,7 +4309,12 @@ def validate_api_switch(plan, rendered, grants, read_back, ignores=None):
     p3c_state(prior_managed, rendered, ignores, "APISWITCH")
     _, old, new = api_task_settings(managed, prior_managed, STORAGE_TASK, "APISWITCH task")
     api_same_containers(old, new, "environment", "APISWITCH task")
-    check(storage_environment(old, new, {variable: value}, "APISWITCH task").get(variable) == previous, "APISWITCH variable before")
+    if name == "cognito":
+        previous = cognito_switch(old, new, value, prior_managed, "APISWITCH cognito")
+    else:
+        variable, values = STORAGE_SWITCHES[name]
+        previous = next(item for item in values if item != value)
+        check(storage_environment(old, new, {variable: value}, "APISWITCH task").get(variable) == previous, "APISWITCH variable before")
     storage_order(indexed(plan.get("configuration", {}).get("root_module", {}).get("resources", []), "APISWITCH configuration"), "APISWITCH")
     cutover_tail(plan, managed, "APISWITCH")
     settled = p3c1_desired(plan, prior_managed, read_back[0])

@@ -12,6 +12,7 @@ import functools
 import hashlib
 import importlib.util
 import io
+import itertools
 import json
 import os
 from pathlib import Path
@@ -986,8 +987,10 @@ class P3a2FirstRefreshTests(unittest.TestCase):
         self.assertLessEqual(FIRST_REFRESH_ADDRESSES, G.NEW)
         self.assertFalse(FIRST_REFRESH_ADDRESSES & set(G.DRIFT))
         self.assertFalse(FIRST_REFRESH_ADDRESSES & set(G.ADDRESSES["MEASUREMENT_DRIFT_RULES"]))
-        self.assertEqual(len(G.DRIFT), 10)
+        self.assertEqual(len(G.DRIFT), 11)
         self.assertEqual(len(G.ADDRESSES["MEASUREMENT_DRIFT_RULES"]), 5)
+        self.assertEqual(set(G.ADDRESSES["COGNITO_DRIFT_RULES"]), {G.COGNITO_POOL})
+        self.assertFalse(FIRST_REFRESH_ADDRESSES & set(G.ADDRESSES["COGNITO_DRIFT_RULES"]))
         self.assertEqual(set(G.ADDRESSES["CUTOVER_DRIFT_RULES"]), {"aws_autoscaling_schedule.ecs_spot_backstop"})
         self.assertFalse(FIRST_REFRESH_ADDRESSES & set(G.ADDRESSES["CUTOVER_DRIFT_RULES"]))
         for address, rule in G.P3A2_DRIFT_RULES.items():
@@ -2855,6 +2858,7 @@ def suite():
                                unittest.defaultTestLoader.loadTestsFromTestCase(ApiSwitchTests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(DefinitionsTests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(DocumentsTests),
+                               unittest.defaultTestLoader.loadTestsFromTestCase(CognitoStageTests),
                                                           unittest.defaultTestLoader.loadTestsFromTestCase(ApiStorageEntryTests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(RuntimePostureTests),
                                unittest.defaultTestLoader.loadTestsFromTestCase(EntryTests),
@@ -8614,6 +8618,11 @@ def cognito_plan():
     bind_refreshed(plan, LAST_GOOD, ssm_values("/ec-portfolio/demo/deploy/last-known-good-image-sha", P3C1_SHA, 12))
     bind_refreshed(plan, "aws_ssm_parameter.deploy_pending_migration_image_sha", ssm_values("/ec-portfolio/demo/deploy/pending-migration-image-sha", "none", 3))
     running(plan, [{"name": "api", "image": "000000000000.dkr.ecr.ap-northeast-1.amazonaws.com/ec-portfolio-demo-api:" + P3C1_SHA}, {"name": "valkey", "image": "valkey/valkey:8"}])
+    return cognito_created(plan)
+
+
+def cognito_created(plan):
+    """The seven creates and the four outputs, added to a plan that changes nothing."""
     plan["resource_changes"] += copy.deepcopy(COGNITO_SHAPE["resource_changes"])
     plan["configuration"]["root_module"]["resources"] += copy.deepcopy(COGNITO_SHAPE["configuration"]["resources"])
     plan["configuration"]["root_module"]["outputs"] = {**plan["configuration"]["root_module"].get("outputs", {}), **copy.deepcopy(COGNITO_SHAPE["configuration"]["outputs"])}
@@ -9071,7 +9080,9 @@ class CognitoTests(CutoverCase):
                 plan["resource_drift"] = [{"address": address, "mode": "managed", "type": address.split(".")[0], "change": {
                     "actions": ["update"], "before": {"name": "x"}, "after": {"name": "y"}, "after_unknown": {}}}]
             return mutate
-        self.reject(drift(POOL), "PG4 unexpected drift")
+        self.reject(drift(DOMAIN), "PG4 unexpected drift")
+        # The allow-list has what the pool moves by itself; before its create there is no pool to move.
+        self.reject(drift(POOL), "PG4 drift refreshed no-op binding")
         self.reject(lambda p: p3a7_mirrors(p, (P3A7_ROLE,)), "PG4 unexpected drift")
         self.reject(lambda p: p.update(resource_drift=[other_drift(p, LAST_GOOD)]), "PG4 unexpected drift")
         self.reject(lambda p: p.update(resource_drift=[desired_drift(p, before={"value": "f" * 40})]), "P3C1 desired drift")
@@ -10877,6 +10888,23 @@ SCOPE_MUTATIONS = [
     ("api storage: any role to pass before", 'check(len(named) == 1 and str(named[0][0]).endswith(":role/ec-portfolio-demo-ecs-task-execution"), "APISTORAGE grant roles")', 'check(len(named) == 1, "APISTORAGE grant roles")'),
     ("api storage: two statements that pass a role", 'check(len(named) == 1 and str(named[0][0]).endswith(":role/ec-portfolio-demo-ecs-task-execution"), "APISTORAGE grant roles")', 'check(bool(named) and str(named[0][0]).endswith(":role/ec-portfolio-demo-ecs-task-execution"), "APISTORAGE grant roles")'),
     ("api storage: settled without the new grants", 'check(strict_json(document) == now, "APISTORAGE settle grant missing " + address)', 'pass'),
+    ("cognito stage: the pool's drift rule not read", '**ADDRESSES["COGNITO_DRIFT_RULES"], ', ''),
+    ("cognito stage: any domain of the pool", 'and after["domain"] == rule["attached_domain"]', ''),
+    ("cognito stage: a domain that was another", 'before["domain"] in (None, "") and after["domain"]', 'after["domain"]'),
+    ("cognito stage: the stages of any switch", 'check(value in (COGNITO_STAGES if name == "cognito" else STORAGE_SWITCHES.get(name, ("", ()))[1]), "APISWITCH argument")', 'check(value in COGNITO_STAGES or value in STORAGE_SWITCHES.get(name, ("", ()))[1], "APISWITCH argument")'),
+    ("cognito stage: a part of the pool suffices", 'check(set(COGNITO_CREATES) <= set(prior_managed), label + " user pool missing")', 'check(bool(set(COGNITO_CREATES) & set(prior_managed)), label + " user pool missing")'),
+    ("cognito stage: the pool of any region", 're.fullmatch(COGNITO_REGION + r"_[A-Za-z0-9]+", str(pool.get("id"))) is not None', 'isinstance(pool.get("id"), str)'),
+    ("cognito stage: the pool's ID may go on", 're.fullmatch(COGNITO_REGION + r"_[A-Za-z0-9]+"', 're.match(COGNITO_REGION + r"_[A-Za-z0-9]+"'),
+    ("cognito stage: a client of another pool", 'for item in (values(COGNITO_DOMAIN), *clients.values()))', 'for item in (values(COGNITO_DOMAIN),))'),
+    ("cognito stage: the domain of another pool", 'for item in (values(COGNITO_DOMAIN), *clients.values()))', 'for item in clients.values())'),
+    ("cognito stage: any prefix of the domain", 'and values(COGNITO_DOMAIN).get("domain") == COGNITO_NAME', ''),
+    ("cognito stage: one client for both", ' and clients["store"]["id"] != clients["admin"]["id"]', ''),
+    ("cognito stage: the clients the other way round", '"APP_AUTH_COGNITO_STORE_CLIENT_ID": clients["store"]["id"]', '"APP_AUTH_COGNITO_STORE_CLIENT_ID": clients["admin"]["id"]'),
+    ("cognito stage: a stage without the one before it", 'variables = {**variables, **more}', 'variables = dict(more)'),
+    ("cognito stage: a setting of the sign-in lost", 'check(after == stages[value], label + " stage after")', 'check(set(after.items()) <= set(stages[value].items()), label + " stage after")'),
+    ("cognito stage: one setting more", 'check(after == stages[value], label + " stage after")', 'check(set(after.items()) >= set(stages[value].items()), label + " stage after")'),
+    ("cognito stage: the same stage again", 'check(len(previous) == 1 and previous[0] != value, label + " stage before")', 'check(len(previous) == 1, label + " stage before")'),
+    ("cognito stage: any other prefix is another variable", 'if not name.startswith("APP_AUTH_")', 'if not name.startswith("APP_")'),
     ("api storage: a removed variable not seen", 'check(set(before) <= set(after) and {name: value', 'check({name: value'),
     ("api storage: one role's copy suffices", 'check(set(rules) <= moved, "APISTORAGE settle role copies missing")', 'check(bool(set(rules) & moved), "APISTORAGE settle role copies missing")'),
     ('api storage: the reference of a value not compared', 'set(expression) == {"references"} and exporter.canonical_refs(expression["references"]) == references,\n              label + " reference " + address', 'set(expression) == {"references"},\n              label + " reference " + address'),
@@ -11967,6 +11995,180 @@ class ApiSwitchTests(StorageCase):
         for changed in ({"name": "other"}, {"arn": STORAGE_HOST_ARN}, {"arn": None}):
             self.reject(lambda p: api_rebind(p, STORAGE_ROLE, lambda v: v.update(changed)), "API task role")
         self.reject(self.configured(API_TEMPLATE, lambda c: c["depends_on"].remove(STORAGE_TABLE)), "APISWITCH template order")
+
+
+# What each stage of cognito_settings.tf adds, written out, with the values of the pool below.
+COGNITO_SETTINGS = (("off", {}), ("on", {"APP_AUTH_COGNITO_ENABLED": "true",
+                                       "APP_AUTH_COGNITO_ISSUER": "https://cognito-idp.ap-northeast-1.amazonaws.com/ap-northeast-1_MOCK0000",
+                                       "APP_AUTH_COGNITO_MANAGED_LOGIN_URL": "https://ec-portfolio-demo.auth.ap-northeast-1.amazoncognito.com",
+                                       "APP_AUTH_COGNITO_STORE_CLIENT_ID": "mockstoreclient0000000000a", "APP_AUTH_COGNITO_ADMIN_CLIENT_ID": "mockadminclient0000000000a"}),
+                    ("legacy-admin-off", {"APP_AUTH_LEGACY_ADMIN_ENABLED": "false"}), ("legacy-signup-off", {"APP_AUTH_LEGACY_SIGNUP_ENABLED": "false"}))
+
+
+def cognito_at(stage):
+    """The APP_AUTH_ variables of the template at a stage."""
+    names = [name for name, _ in COGNITO_SETTINGS]
+    return {name: value for _, added in COGNITO_SETTINGS[:names.index(stage) + 1] for name, value in added.items()}
+
+
+def cognito_refreshed(address):
+    """One resource of the pool as the state has it after its create: the planned values, and MOCK ones of AWS."""
+    values = copy.deepcopy(next(r for r in COGNITO_SHAPE["resource_changes"] if r["address"] == address)["change"]["after"])
+    values.update({"id": address, "user_pool_id": "ap-northeast-1_MOCK0000"} if address != POOL else {
+        "id": "ap-northeast-1_MOCK0000", "endpoint": "cognito-idp.ap-northeast-1.amazonaws.com/ap-northeast-1_MOCK0000", "domain": "ec-portfolio-demo", "custom_domain": "",
+        "estimated_number_of_users": 2, "last_modified_date": "2026-12-31T03:00:00Z"})
+    values.update({STORE_CLIENT: {"id": "mockstoreclient0000000000a"}, ADMIN_CLIENT: {"id": "mockadminclient0000000000a"}}.get(address, {}))
+    return values
+
+
+def cognito_put(plan):
+    for address in COGNITO_ADDRESSES:
+        payjp_put(plan, address, cognito_refreshed(address))
+    return plan
+
+
+def cognito_stage_plan(before="off", value="on", stage="off", **variables):
+    """The exact 1 / 0 / 1 plan that gives the Cognito sign-in another stage, once the pool exists."""
+    plan = cognito_put(storage_state(stage, **variables, **cognito_at(before)))
+    storage_replace(plan, {**STORAGE_OFF, **variables, **cognito_at(value)})
+    p3a3_sync(plan)
+    return plan
+
+
+class CognitoStageTests(StorageCase):
+    """validate_api_switch: the stage of cognito_settings.tf."""
+    MODE, PLAN, READ_BACK = "api-switch", staticmethod(cognito_stage_plan), (API_NEW + "@31", "cognito=on")
+    STAGES = tuple(name for name, _ in COGNITO_SETTINGS)
+
+    def test_the_create_on_the_state_of_the_features_before_it(self):
+        """The pool comes after PAY.JP, the receipts and the carts, with releases that own the image."""
+        for stage, variables in (("off", {}), ("parameters", {}), ("on", {"APP_CART_STORE": "dynamodb", "APP_RECEIPT_STORAGE": "s3"})):
+            with self.subTest(stage=stage):
+                plan = cognito_created(storage_state(stage, **variables))
+                try:
+                    result = G.validate_cognito(G.released_service(plan), SOURCE_ADOPTED, GRANTS, API_NEW + "@31", COGNITO_INPUTS)
+                except G.Rejected as error:
+                    self.fail("the exact plan was refused: %s" % error)
+                self.assertEqual((result["result"], result["creates"], result["changes"], result["destroys"]), ("PASS", 7, 0, 0))
+
+    def test_between_every_two_stages(self):
+        both_on = {"APP_CART_STORE": "dynamodb", "APP_RECEIPT_STORAGE": "s3"}
+        for before, value in itertools.permutations(self.STAGES, 2):
+            for stage, variables in (("off", {}), ("on", both_on)):
+                with self.subTest(before=before, value=value, stage=stage):
+                    result = self.passes(cognito_stage_plan(before, value, stage, **variables), (API_NEW + "@31", "cognito=" + value))
+                    result.pop("scope")
+                    self.assertEqual(result, {"result": "PASS", "mode": "api-switch", "creates": 1, "changes": 0, "destroys": 1, "switch": "cognito",
+                                              "value_before": before, "value_after": value, "desired": API_NEW + "@31"})
+            # The command names the stage.
+            for other in set(self.STAGES) - {value}:
+                self.judge(lambda: storage_judge(self.MODE, cognito_stage_plan(before, value), (API_NEW + "@31", "cognito=" + other)), "APISWITCH cognito stage after")
+
+    def test_the_argument(self):
+        for value in ("cognito", "cognito=", "cognito=true", "cognito=settings", "cognito=valkey", "cognito=on=x"):
+            self.judge(lambda: storage_judge(self.MODE, cognito_stage_plan(), (API_NEW + "@31", value)), "APISWITCH argument")
+        for value in ("cart-store=on", "receipt-storage=off"):
+            self.judge(lambda: storage_judge(self.MODE, cognito_stage_plan(), (API_NEW + "@31", value)), "APISWITCH argument")
+
+    def test_only_its_own_variables(self):
+        label = "APISWITCH cognito"
+        one = lambda name, value: lambda e: next(item for item in e if item["name"] == name).update(value=value)
+        for name, value in (("APP_CART_STORE", "dynamodb"), ("DB_HOST", "other"), ("APP_RECEIPT_STORAGE", "s3")):
+            self.reject(self.variables(one(name, value)), label + " other variables")
+        self.reject(self.variables(lambda e: e.append({"name": "APP_NEW", "value": "x"})), label + " other variables")
+        self.reject(self.variables(lambda e: e.remove(next(item for item in e if item["name"] == "APP_CART_STORE"))), label + " other variables")
+        for name in cognito_at("on"):
+            self.reject(self.variables(one(name, "other")), label + " stage after")
+            self.reject(self.variables(lambda e: e.remove(next(item for item in e if item["name"] == name))), label + " stage after")
+        self.reject(self.variables(lambda e: e.append({"name": "APP_AUTH_NEW", "value": "x"})), label + " stage after")
+        self.reject(self.variables(lambda e: e.append({"name": "APP_AUTH_LEGACY_SIGNUP_ENABLED", "value": "false"})), label + " stage after")
+        self.reject(self.variables(lambda e: e.append({"name": "APP_AUTH_COGNITO_ENABLED", "value": "true"})), label + " environment names")
+        self.reject(api_planned_containers(API_TEMPLATE, lambda c: c[0].update(image=API_REPO + ":" + API_NEW)), "APISWITCH task container api")
+
+    def test_the_stage_before(self):
+        label = "APISWITCH cognito stage before"
+        self.judge(lambda: storage_judge(self.MODE, cognito_stage_plan("on", "on"), self.READ_BACK), label)
+
+        def had(name, value):
+            def edit(values):
+                containers = json.loads(values["container_definitions"])
+                containers[0]["environment"].append({"name": name, "value": value})
+                values["container_definitions"] = json.dumps(containers)
+            return lambda plan: api_restate(plan, API_TEMPLATE, edit)
+        for name, value in (("APP_AUTH_COGNITO_ENABLED", "false"), ("APP_AUTH_LEGACY_ADMIN_ENABLED", "false"), ("APP_AUTH_OTHER", "x")):
+            self.reject(had(name, value), label)
+
+    def test_the_pool_of_the_state(self):
+        label = "APISWITCH cognito"
+        def without(address):
+            def apply(plan):
+                items = plan["prior_state"]["values"]["root_module"]["resources"]
+                items[:] = [item for item in items if item["address"] != address]
+                plan["resource_changes"].remove(resource(plan, address))
+            return apply
+        for address in COGNITO_ADDRESSES:
+            self.reject(without(address), label + " user pool missing")
+        restated = lambda address, **values: lambda plan: api_rebind(plan, address, lambda v: v.update(values))
+        for values in ({"id": "us-east-1_MOCK0000"}, {"id": "ap-northeast-1_MOCK0000/x"}, {"id": None}, {"endpoint": "cognito-idp.ap-northeast-1.amazonaws.com/ap-northeast-1_OTHER"}):
+            self.reject(restated(POOL, **values), label + " user pool")
+        for identity in ("us-east-1_MOCK0000", "ap-northeast-1_MOCK0000/x"):  # an ID everything else agrees with
+            def renamed(plan):
+                api_rebind(plan, POOL, lambda v: v.update(id=identity, endpoint="cognito-idp.ap-northeast-1.amazonaws.com/" + identity))
+                for address in (DOMAIN, STORE_CLIENT, ADMIN_CLIENT):
+                    api_rebind(plan, address, lambda v: v.update(user_pool_id=identity))
+            self.reject(renamed, label + " user pool")
+        self.reject(restated(DOMAIN, domain="other"), label + " user pool domain or client")
+        for address in (DOMAIN, STORE_CLIENT, ADMIN_CLIENT):
+            self.reject(restated(address, user_pool_id="ap-northeast-1_OTHER"), label + " user pool domain or client")
+        for value in ("mockadminclient0000000000a", "", "MOCK CLIENT", None):
+            self.reject(restated(STORE_CLIENT, id=value), label + " client IDs")
+
+    def test_the_pool_that_moves_by_itself(self):
+        """What the pool reports about itself moves between two plans, in every mode, and nothing else of it."""
+        moved = {"domain": "", "estimated_number_of_users": 0, "last_modified_date": "2026-12-31T02:00:00Z"}
+        for before in (*({field: value} for field, value in moved.items()), moved, {"domain": None}):
+            plan = cognito_stage_plan()
+            plan["resource_drift"].append(storage_copy_drift(plan, POOL, **before))
+            self.passes(plan)
+        plan = cognito_put(storage_switch_plan())
+        p3a3_sync(plan)
+        plan["resource_drift"].append(storage_copy_drift(plan, POOL, **moved))
+        try:
+            storage_judge("api-switch", plan, ApiSwitchTests.READ_BACK)
+        except G.Rejected as error:
+            self.fail("the exact plan was refused: %s" % error)
+        for before in ({"mfa_configuration": "OFF"}, {**moved, "deletion_protection": "INACTIVE"}, {"custom_domain": "x"}):
+            self.reject(lambda p: p["resource_drift"].append(storage_copy_drift(p, POOL, **before)), "PG4 unexpected drift fields")
+        self.reject(lambda p: p["resource_drift"].append(storage_copy_drift(p, POOL, domain="other")), "PG4 user pool domain")
+
+        def renamed(plan):
+            api_rebind(plan, POOL, lambda v: v.update(domain="other"))
+            plan["resource_drift"].append(storage_copy_drift(plan, POOL, domain=""))
+        self.reject(renamed, "PG4 user pool domain")
+        for address in (DOMAIN, STORE_CLIENT, ADMIN_GROUP):
+            self.reject(lambda p: p["resource_drift"].append(other_drift(p, address)), "PG4 unexpected drift")
+
+    def test_the_other_switches_leave_the_stage(self):
+        for before in self.STAGES:
+            for name, variable, off, on in ApiSwitchTests.CASES:
+                with self.subTest(stage=before, switch=name):
+                    plan = cognito_put(storage_switch_plan(variable, on, "on", **cognito_at(before)))
+                    p3a3_sync(plan)
+                    self.assertEqual(self.passes(plan, (API_NEW + "@31", name + "=" + on))["value_after"], on)
+        plan = cognito_put(storage_switch_plan(**cognito_at("on")))
+        self.variables(lambda e: next(item for item in e if item["name"] == "APP_AUTH_COGNITO_ENABLED").update(value="false"))(plan)
+        p3a3_sync(plan)
+        self.judge(lambda: storage_judge(self.MODE, plan, ApiSwitchTests.READ_BACK), "APISWITCH task environment")
+
+    def test_no_stage_moves_a_role(self):
+        """A stage changes no policy, so the plan after it shows no role's copy: api-switch takes the ones a PAY.JP step left, and no other."""
+        self.reject(lambda p: p["resource_drift"].append(storage_copy_drift(p, HOST_ROLE, inline_policy=[])), "PG4 role policies previous value")
+        plan = payjp_left(cognito_stage_plan(stage="parameters"), "off", HOST_ROLE)
+        for drift in plan["resource_drift"]:
+            for copied in drift["change"]["before"]["inline_policy"]:
+                if copied["name"] == "deployment-state":
+                    copied["policy"] = json.dumps(storage_documents()[STORAGE_HOST_GRANT][1])
+        self.assertEqual(self.passes(plan)["role_policy_copies"], {"payjp_stage": "parameters", "roles": [HOST_ROLE]})
 
 
 class ApiStorageEntryTests(CutoverCase):

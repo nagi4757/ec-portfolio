@@ -3,14 +3,15 @@ import { Link, useNavigate } from 'react-router-dom'
 import { authApi } from '@/features/auth/api'
 import { authStore } from '@/lib/authStore'
 import { pageTitle, useTitle } from '@/lib/pageTitle'
-import { ApiError } from '@/lib/api'
+import { ApiError, isApiErrorCode } from '@/lib/api'
 import { useTranslation } from 'react-i18next'
 import CognitoSignUp from '@/features/auth/components/CognitoSignUp'
-import { cognitoSession } from '@/lib/cognitoAuth'
+import { cognitoSession, cognitoSignUpOpen } from '@/lib/cognitoAuth'
 
-// With Cognito sign-in on, new members sign up through managed login (ADR-002, P2).
+// New members sign up through managed login once its sign-up is open (ADR-002);
+// until then the legacy form stays, also with Cognito sign-in on.
 export default function SignUpPage() {
-    return cognitoSession ? <CognitoSignUp session={cognitoSession} /> : <LegacySignUpForm />
+    return cognitoSession && cognitoSignUpOpen ? <CognitoSignUp session={cognitoSession} /> : <LegacySignUpForm />
 }
 
 function LegacySignUpForm() {
@@ -43,6 +44,8 @@ function LegacySignUpForm() {
         } catch (err: unknown) {
             if (err instanceof ApiError && err.status === 409) {
                 setError('store.auth.emailAlreadyUsed')
+            } else if (isApiErrorCode(err, 'SIGN_UP_CLOSED')) {
+                setError('store.auth.signUpClosed')
             } else if (err instanceof ApiError && err.status === 400) {
                 setError('store.auth.invalidInput')
             } else {

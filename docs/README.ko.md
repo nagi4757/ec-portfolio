@@ -314,7 +314,7 @@ docs              아키텍처 설계, ADR, 구성도
 
 ### 진행 중
 
-- Amazon Cognito 인증: 인증 설계 방침을 Auth0에서 Amazon Cognito로 바꾸고 착수했습니다. Terraform이 Cognito user pool을 생성·조회하기 위한 IAM 권한 설계와 Demo의 Cognito 리소스(user pool, Store / Admin App Client 등) Terraform 정의를 main에 Merge했습니다. IAM 권한은 2026-12-10에 AWS에 적용했습니다. 리소스 정의는 미적용이고 user pool은 미생성입니다. 정의는 user pool을 만들기 직전까지 Demo root에서 빼 두었습니다(`infra/terraform/demo/deferred/`). 설계는 [ADR-002](adr/ADR-002-cognito-authentication.md)에 정리했습니다. API의 Cognito access token 검증, ID 대응표(`user_identities`), 회원 등록과 이메일 주소 동기화 API와 Store / Admin의 Cognito 로그인(Authorization Code + PKCE, 토큰은 메모리에만 보관, 회원가입·로그인 ID·비밀번호 재설정 안내, 마이페이지)은 feature flag(기본 off) 뒤에 구현해 2026-12-16에 main에 Merge했습니다. 2026-12-25에 Demo에 배포했고(Flyway V14 / V15 적용), Demo에서는 계속 비활성입니다. 현재 인증은 자체 JWT입니다
+- Amazon Cognito 인증: 자체 JWT에서 Amazon Cognito로 옮기고 있습니다. Demo에 user pool, managed login, Store / Admin App Client를 만들었습니다(Terraform. 회원의 자가 가입은 닫고, MFA는 TOTP 필수). API의 access token 검증, ID 대응표(`user_identities`), 회원 등록과 이메일 주소 동기화, Store / Admin의 Cognito 로그인(Authorization Code + PKCE, 토큰은 메모리에만 보관)은 feature flag를 끈 상태로 배포했습니다. 지금의 로그인은 자체 JWT이고, Cognito는 다음 단계에서 켭니다([ADR-002](adr/ADR-002-cognito-authentication.md), [docs/cognito-rollout.md](cognito-rollout.md))
 
 ### 알려진 문제
 
@@ -346,7 +346,7 @@ docs              아키텍처 설계, ADR, 구성도
 - [ADR-004](adr/ADR-004-payjp-v2-payment-provider.md) — PAY.JP API v2의 멱등성과 status lookup 계약 확인, Payment Flow 기반 결제 설계(Demo는 test mode로 사용. 영어)
 - [ADR-005](adr/ADR-005-dynamodb-cart.md) — 장바구니를 DynamoDB에 저장하는 설계(저장소 비교, 응답을 잃어도 한 번만 반영되는 쓰기, 만료, 장애 시 동작. Demo에서 사용. 영어)
 - [Phase 5F-3c boot smoke](phase5f3c-boot-smoke.md) — 기동 시 자동 수렴을 실제 환경에서 확인한 기록(영어)
-- [Cognito rollout](cognito-rollout.md) — Cognito PR의 Merge 순서와 실제 결과, 설정 전달, User Pool 생성 후 Demo E2E 절차(PR Merge는 2026-12-16, flag off 상태의 Demo 배포는 2026-12-25에 완료. User Pool 생성과 Demo E2E는 미실시. flag 활성화 전 조건 포함. 영어)
+- [Cognito rollout](cognito-rollout.md) — Cognito PR의 Merge 순서와 실제 결과, 설정 전달, User Pool 생성 후 Demo E2E 절차(코드 배포와 User Pool 생성은 완료. Cognito 로그인 활성화와 Demo E2E는 미실시. 활성화 전 조건 포함. 영어)
 - [Access Terraform](../infra/terraform/access/README.md) — Terraform Plan / Apply 권한과 guardrail
 - [Runtime deployment](../infra/runtime/demo/README.md) / [Terraform](../infra/terraform/demo/README.md) — 운영 절차와 인프라 구성
 - [구성도 생성](diagrams/build_diagrams.py) — README의 SVG 구성도([아이콘 출처](diagrams/icons/SOURCE.md))

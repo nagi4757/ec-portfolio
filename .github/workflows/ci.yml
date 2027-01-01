@@ -241,6 +241,7 @@ jobs:
           infra/runtime/demo/deploy-api-payjp.test.sh
           infra/runtime/demo/deploy-api-auth.test.sh
           infra/runtime/demo/deploy-api-from-ssm.test.sh
+          infra/runtime/demo/check-frontend-auth.test.sh
           infra/runtime/demo/install-api-convergence.test.sh
           infra/runtime/demo/refresh-api-credentials.test.sh
           infra/runtime/demo/converge-origin-runtime.test.sh
@@ -551,11 +552,12 @@ jobs:
 
   # PAY.JP test mode on the Demo (payjp.tf): the gate every saved plan of a
   # stage step must pass, with its mutants, and each stage planned and applied
-  # by `terraform test` against mock providers. Unlike the cold standby suite,
+  # by `terraform test` against mock providers, as the Cognito stages are
+  # (cognito_settings.tf). Unlike the cold standby suite,
   # this downloads the locked providers; it needs no credential and makes no
   # AWS call.
   payjp-offline-tests:
-    name: PAY.JP offline tests
+    name: PAY.JP and Cognito offline tests
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
@@ -579,6 +581,20 @@ jobs:
           set -euo pipefail
           "$COLD_STANDBY_TERRAFORM" init -backend=false -input=false -lockfile=readonly
           "$COLD_STANDBY_TERRAFORM" test -filter=tests/payjp.tftest.hcl
+
+      # The stage is a line of the source, so each one is tested by setting that
+      # line in this checkout.
+      - name: Test the Cognito stages against mock providers
+        working-directory: infra/terraform/demo
+        env:
+          AWS_EC2_METADATA_DISABLED: "true"
+        run: |
+          set -euo pipefail
+          for stage in off on legacy-admin-off legacy-signup-off; do
+            sed -i -E "s/^  cognito_stage  = \"[a-z-]+\"$/  cognito_stage  = \"$stage\"/" cognito_settings.tf
+            grep -Fxq "  cognito_stage  = \"$stage\"" cognito_settings.tf
+            "$COLD_STANDBY_TERRAFORM" test -filter=tests/cognito_settings.tftest.hcl
+          done
 
   # Compares with the last successful demo-frontend deployment, before the
   # protected environment or its concurrency slot is acquired. publish-api
@@ -674,6 +690,10 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      # Cognito sign-in (docs/cognito-rollout.md): reviewed literals per
+      # build step, since both builds read VITE_COGNITO_CLIENT_ID. Off until the pool
+      # exists and the API serves its settings; turning a flag back to false
+      # (and the values to empty) is the rollback.
       - name: Build Store for production
         # PAY.JP test mode: on since payjp_demo_stage=on, by a reviewed change of
         # these two literals (#195, infra/terraform/demo/README.md). A merge of that
@@ -683,10 +703,25 @@ jobs:
         env:
           VITE_PAYJP_DEMO_TEST_ENABLED: 'true'
           VITE_PAYJP_PUBLIC_KEY: 'pk_test_487a853d21ed7cfe2cd91746'
-        run: npm run build --workspace=store-web
+          VITE_AUTH_COGNITO_ENABLED: "false"
+          VITE_COGNITO_MANAGED_LOGIN_URL: ""
+          VITE_COGNITO_CLIENT_ID: ""
+          VITE_COGNITO_ACCOUNT_SETTINGS_ENABLED: "false"
+          VITE_COGNITO_SIGN_UP_ENABLED: "false"
+        run: |
+          set -euo pipefail
+          infra/runtime/demo/check-frontend-auth.sh store
+          npm run build --workspace=store-web
 
       - name: Build Admin for production
-        run: npm run build --workspace=admin-web
+        env:
+          VITE_AUTH_COGNITO_ENABLED: "false"
+          VITE_COGNITO_MANAGED_LOGIN_URL: ""
+          VITE_COGNITO_CLIENT_ID: ""
+        run: |
+          set -euo pipefail
+          infra/runtime/demo/check-frontend-auth.sh admin
+          npm run build --workspace=admin-web
 
       - name: Validate deployment environment
         run: |

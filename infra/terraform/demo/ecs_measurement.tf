@@ -86,7 +86,7 @@ locals {
 
   # Only three things change: every container logs to the measurement log group
   # under a measure- prefix, the API adds GC logging, and it never gets the
-  # settings of two features, so none of their steps changes this task definition
+  # settings of the API's switches, so none of their steps changes this task definition
   # or its service:
   # - PAY.JP, settings and secrets of stage on (payjp.tf): the execution role
   #   cannot read the two secrets, and a second API with PAY.JP would run the
@@ -101,7 +101,7 @@ locals {
           name  = variable.name
           value = "${variable.value} ${local.measurement_gc_log_option}"
         } : variable
-        if !contains(concat(keys(local.ecs_api_payjp_environment), keys(local.ecs_api_storage_environment)), variable.name)
+        if !contains(concat(keys(local.ecs_api_payjp_environment), keys(local.ecs_api_storage_environment), keys(local.ecs_api_cognito_environment)), variable.name)
       ]
 
       logConfiguration = merge(container.logConfiguration, {

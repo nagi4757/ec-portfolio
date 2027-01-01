@@ -28,6 +28,14 @@ export const cognitoSession: CognitoSession | null = config.status === 'enabled'
     : null
 
 /**
+ * Whether new members sign up through managed login. The user pool keeps self
+ * sign-up closed (ADR-002), so this needs its own flag: without it /signup keeps
+ * the legacy form instead of sending visitors to a screen that refuses them.
+ */
+export const cognitoSignUpOpen: boolean =
+    cognitoSession !== null && import.meta.env.VITE_COGNITO_SIGN_UP_ENABLED?.trim() === 'true'
+
+/**
  * The member behind the session, as the API reported it. Memory only, like the tokens. An answer
  * that arrives after the session ended is dropped, so it cannot bring a member back.
  */

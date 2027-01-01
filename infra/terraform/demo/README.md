@@ -1784,7 +1784,7 @@ Expected, not from a real plan:
 Plan: 0 to add, 2 to change, 0 to destroy.
 ```
 
-`aws_sfn_state_machine.runtime["origin_guard"]` and `["od_standby"]`, in place, in `definition` only. The Cognito files are out of the root since #139 (`deferred/`), so the plan creates no user pool. Any other change, a replacement or a destroy stops the apply.
+`aws_sfn_state_machine.runtime["origin_guard"]` and `["od_standby"]`, in place, in `definition` only. When it was applied, the Cognito files were out of the root (#139), so the plan created no user pool. Any other change, a replacement or a destroy stops the apply.
 
 ### Not verified
 
@@ -3171,8 +3171,8 @@ scripts/cold-standby-plan-gate.sh api-switch "$PRIVATE_DIR/switch.tfplan" "$PRIV
 - `api-storage` holds every value of the 9 creates to the reviewed ones, the policies as documents, and what is left to the apply to the source it comes
   from. The two grants gain exactly the reviewed statements and the service stays as it is. It takes the drift a PAY.JP step leaves in the two roles.
 - `api-storage-settle` takes only a refresh-only plan, and in it only those copies, each equal to the policy or setting it is a copy of.
-- `api-switch` takes the drift a PAY.JP step leaves in the two roles as well. It takes the feature and the new value from the command line, `cart-store=valkey|dynamodb` or `receipt-storage=none|s3`, and refuses a plan
-  that changes the other feature, another value or the image.
+- `api-switch` takes the drift a PAY.JP step leaves in the two roles as well. It takes the feature and the new value from the command line, `cart-store=valkey|dynamodb`, `receipt-storage=none|s3` or
+  [`cognito=<stage>`](#plan-gate-api-switch-cognito), and refuses a plan that changes another feature, another value or the image.
 - All three take `--runtime-posture`, and judge the state after the adoption only.
   `measurement-plan-gate.sh` still refuses any task role.
 
@@ -3414,20 +3414,16 @@ Read both families' revisions and the services: the services run the new revisio
 
 `scripts/cold-standby-plan-test.py`: 385 tests (360 before). `ApiReleaseTests`, `ApiConvergedTests`, `ApiRollbackTests`, `ApiSettleTests` and `ApiEntryTests` check the modes on synthetic plans on the state P3-c8 leaves, in the shapes of the 2026-12-07 plan and the refresh-only plan of 2026-12-04, one violation at a time, with the release SHA read from the real `ecs_application.tf`. The modes' 56 checks and 20 scope mutants are in the mutation run (1200 mutants, 1124 before), and `cold-standby-plan-gate.killers.json` is recorded again with them.
 
-## Cognito user pool (code only)
+## Cognito user pool
 
-`deferred/cognito.tf` defines the Amazon Cognito user pool that Store and Admin sign-in
-will use ([ADR-002](../../../docs/adr/ADR-002-cognito-authentication.md)).
-**Nothing is created in AWS yet**, and no application reads it: the API and the
-frontends keep the current JWT sign-in until later changes, each with its own
-approval.
+`cognito.tf` defines the Amazon Cognito user pool of the Store and Admin sign-in
+([ADR-002](../../../docs/adr/ADR-002-cognito-authentication.md)). The pool alone changes
+nothing for a user: what the API and the frontends do with it is switched by
+[its own stage](#cognito-settings-of-the-api-and-the-frontends).
 
-**Deferred.** `cognito.tf` and its four outputs are kept in
-[`deferred/`](deferred/README.md), outside the root, until right before the pool
-is created. Every plan of the root from main would otherwise create the
-pool, which is on hold, and `-target` is not used. The files are unchanged and
-the addresses below stay the same; reverting the commit that moved them
-restores them before the steps under Apply.
+The definition was outside the root from #139 until then, because every plan of the root
+creates the pool until it exists. For the same reason it returns right before its own apply:
+in between, the gate refuses every other plan of the Demo, and `-target` is not used.
 
 | Address | What it is |
 |---|---|
@@ -3555,9 +3551,7 @@ modes are unchanged:
 
 **The source.** `prevent_destroy` and the precondition are not in the plan
 JSON. The mode runs the checks of `scripts/cognito.test.py` on the source of
-the plan's commit and refuses if any fails. That script also names where
-`cognito.tf` is (in `deferred/` until it returns to the root), so the mode
-does not change when the file moves.
+the plan's commit and refuses if any fails.
 
 **Where the unknown set comes from.** Not from a real plan.
 `scripts/fixtures/provider662-cognito-create.json` is the Cognito part of an
@@ -3581,15 +3575,13 @@ before).
 ### Tests
 
 `scripts/cognito.test.py` (CI: "Test the Cognito user pool configuration")
-reads `deferred/cognito.tf` and checks the resource types, `prevent_destroy`, the pool
+reads `cognito.tf` and checks the resource types, `prevent_destroy`, the pool
 and client settings, the SDK flows against rotation, the tag keys, the URLs and
 the token lifetimes against the grants and ADR-002. Each of its broken variants
 of the real source must fail with the problem it was written for, among them
 the flow list of the first version of this change (`ALLOW_REFRESH_TOKEN_AUTH`
-with rotation on) and a client that leaves the list out. While the files are
-deferred it also requires that no `.tf` file of the root declares or refers to
-a Cognito resource. `terraform fmt` and an offline `terraform validate` with
-provider 6.62.0 pass.
+with rotation on) and a client that leaves the list out. `terraform fmt` and an
+offline `terraform validate` with provider 6.62.0 pass.
 
 ### Rollback
 
@@ -4060,6 +4052,59 @@ value serves.
   unset while the stage is not `off`, and a plan left at the default `off`
   deletes what the stage created. Update every local wrapper before step 2.
 
+## Cognito settings of the API and the frontends
+
+`cognito_settings.tf` gives the API the user pool's settings. The stage is one line of that file, `cognito_stage`, as the switches of
+[carts and receipts](#carts-and-receipts-on-aws-230-229) are: main always says what runs, and no `-var` can be left out.
+
+| `cognito_stage` | The API gets | What it does |
+| --- | --- | --- |
+| `off` | nothing | its own sign-in only |
+| `on` | the issuer, the managed login URL and the two client IDs of the pool, `APP_AUTH_COGNITO_ENABLED=true` | Cognito sign-in beside its own |
+| `legacy-admin-off` | and `APP_AUTH_LEGACY_ADMIN_ENABLED=false` | refuses its own sign-in to an `ADMIN` |
+| `legacy-signup-off` | and `APP_AUTH_LEGACY_SIGNUP_ENABLED=false` | refuses its own sign-up (#146) |
+
+- **One line in this order, not three switches.** Legacy sign-in off without Cognito would leave nobody a way in, and the API refuses to start with it. No stage can say that.
+- **Spot and On-Demand.** A stage changes the environment of the task template and nothing else: no parameter, no grant, no role. The settings release brings it to the
+  service, and the On-Demand host takes every `APP_AUTH_` setting from the revision the service runs. If it cannot read that revision, it does not start the API, so a lost
+  grant never brings back a host without Cognito and with legacy `ADMIN` sign-in open (#221). `deploy-api.sh` refuses a setting it does not know.
+- **Frontends.** The Store and Admin production builds set `VITE_AUTH_COGNITO_ENABLED`, `VITE_COGNITO_MANAGED_LOGIN_URL` and `VITE_COGNITO_CLIENT_ID` as literals on the build
+  step, copied from the outputs `cognito_managed_login_url` and `cognito_app_client_ids` in a reviewed change. The Store keeps `VITE_COGNITO_ACCOUNT_SETTINGS_ENABLED`
+  (#145) and `VITE_COGNITO_SIGN_UP_ENABLED` false: self sign-up is closed in `cognito.tf`, and `/signup` stays the legacy form.
+  `infra/runtime/demo/check-frontend-auth.sh` refuses a malformed or half-set value before the build.
+
+None of these values is a secret: the issuer and the client IDs are in every token, and the app clients are public clients with PKCE.
+
+### Order
+
+1. The pool exists (the create window above).
+2. The host files with this reading are on the On-Demand host. Older ones know no Cognito setting, and a failover would take Cognito sign-in away without a word.
+3. `cognito_stage = "on"`: plan, gate, apply (1 / 0 / 1), settings release. Then the frontends' build with their values.
+4. After the checks of the [rollout](../../../docs/cognito-rollout.md), `legacy-admin-off` the same way.
+
+Back: the earlier stage, the same way. The frontends first, when Cognito itself goes off.
+
+### Plan gate (`api-switch cognito=...`)
+
+```bash
+scripts/cold-standby-plan-gate.sh api-switch "$PRIVATE_DIR/switch.tfplan" "$PRIVATE_DIR/switch.plan.json" <sha256 of the 12-digit account id> <desired image SHA>@<its version> cognito=on
+```
+
+The mode of the carts and receipts, with the stage as the value. The settings before and after the plan are each exactly those of a stage, with the values of the pool in the
+state, and every other setting stays. A stage may be skipped, in both directions: both sides are exact.
+
+The user pool then moves by itself in the state: `domain`, once its domain exists, and `estimated_number_of_users` and `last_modified_date`. Every mode, and the gate of PAY.JP, takes
+that drift of `aws_cognito_user_pool.demo` (`DRIFT_ALLOWLIST`, `COGNITO_DRIFT_RULES`), the domain only from empty to `ec-portfolio-demo`. Any other field of it is refused.
+**Not seen in a real plan yet**: these are the fields the provider's schema computes alone and AWS can move (`custom_domain` stays empty). If the first plan after the create shows another one, the gate
+refuses it and the field is reviewed then.
+
+### Tests
+
+- `scripts/cold-standby-plan-test.py`: each move between the stages, and what is refused.
+- `tests/cognito_settings.tftest.hcl` (CI: "PAY.JP and Cognito offline tests"): the template at each of the four stages, applied against mock providers.
+- `../../runtime/demo/deploy-api-from-ssm.test.sh` and `deploy-api-auth.test.sh`: the standby's reading and what it refuses.
+- `../../runtime/demo/check-frontend-auth.test.sh`: the frontend check and the literals of the build steps.
+
 ## Local validation
 
 Run static checks in the isolated code worktree without AWS credentials or runtime input files:
@@ -4069,6 +4114,8 @@ node --test functions/frontend-spa-rewrite.test.mjs
 ../../runtime/demo/deploy-frontends.test.sh
 ../../runtime/demo/publish-api-image.test.sh
 python3 -I -B scripts/cognito.test.py
+../../runtime/demo/deploy-api-auth.test.sh
+../../runtime/demo/check-frontend-auth.test.sh
 terraform init -backend=false -input=false -lockfile=readonly
 terraform fmt -check -recursive
 terraform validate
