@@ -165,6 +165,7 @@
   "guard 0 COGNITO output ": "CognitoTests.test_outputs",
   "guard 0 COGNITO output reference ": "CognitoTests.test_outputs",
   "guard 0 COGNITO output set": "CognitoTests.test_outputs",
+  "guard 0 COGNITO output set: prior state": "CognitoTests.test_the_login_url_may_be_known_before_the_first_apply",
   "guard 0 COGNITO output snapshot": "CognitoTests.test_outputs",
   "guard 0 COGNITO owner variable": "CognitoTests.test_urls_and_token_lifetimes_are_exact",
   "guard 0 COGNITO planned values ": "CognitoTests.test_the_security_contract_is_exact",

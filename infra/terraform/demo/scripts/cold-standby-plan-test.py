@@ -8640,6 +8640,13 @@ def with_existing_output(plan):
                                            "before_sensitive": False, "after_sensitive": False}
 
 
+def with_known_login_url(plan):
+    """The prior state of the first real plan (2027-01-01): its refresh stored the login URL, the one of the four new outputs
+    whose value does not wait for AWS. The plan still creates it."""
+    plan["prior_state"]["values"]["outputs"]["cognito_managed_login_url"] = {
+        "sensitive": False, "type": "string", "value": "https://ec-portfolio-demo.auth.ap-northeast-1.amazoncognito.com"}
+
+
 class RolePoliciesTests(CutoverCase):
     """A role's own copy of its separate policies, after an apply that changed some of them (PAY.JP's stages, #179): it may
     move only for a caller that names what that apply changed, and only between exactly those documents and the state's."""
@@ -9063,6 +9070,56 @@ class CognitoTests(CutoverCase):
             with self.subTest(reference=name):
                 self.reject(lambda p, n=name, e=expression: p["configuration"]["root_module"]["outputs"][n].update(expression=e), "COGNITO output reference " + name)
         self.reject(lambda p: p["configuration"]["root_module"]["outputs"].pop("cognito_issuer"), "COGNITO output reference cognito_issuer")
+
+    def test_the_login_url_may_be_known_before_the_first_apply(self):
+        plan = cognito_plan()
+        with_existing_output(plan)
+        with_known_login_url(plan)
+        cognito_sync(plan)
+        self.assertEqual(self.passes(plan)["output_creates"], 4)
+        def known(mutate):
+            def edit(plan):
+                with_existing_output(plan)
+                with_known_login_url(plan)
+                mutate(plan)
+            return edit
+        prior = lambda plan: plan["prior_state"]["values"]["outputs"]
+        url = "cognito_managed_login_url"
+        # Exactly the contract's value, or it is not that output.
+        for change in ({"value": "https://evil.auth.ap-northeast-1.amazoncognito.com"}, {"value": "https://ec-portfolio-demo.auth.ap-northeast-1.amazoncognito.com/"},
+                       {"value": None}, {"type": "number"}, {"type": ["list", "string"]}, {"sensitive": True}, {"deprecated": "x"}):
+            with self.subTest(change=change):
+                self.reject(known(lambda p, c=change: prior(p)[url].update(c)), "COGNITO output set: prior state")
+        for key in ("value", "type", "sensitive"):
+            with self.subTest(missing=key):
+                self.reject(known(lambda p, k=key: prior(p)[url].pop(k)), "COGNITO output set: prior state")
+        # None of the other three can be known: with the login URL or alone.
+        for name in ("cognito_app_client_ids", "cognito_issuer", "cognito_user_pool_id"):
+            for alone in (False, True):
+                with self.subTest(output=name, alone=alone):
+                    def another(plan, n=name, only=alone):
+                        prior(plan)[n] = {"sensitive": False, "type": "string", "value": "x"}
+                        if only:
+                            del prior(plan)[url]
+                    self.reject(known(another), "COGNITO output set: prior state")
+        # The plan still creates all four, and shows every output of the prior state.
+        self.reject(known(lambda p: p["output_changes"][url].update(actions=["no-op"])), "COGNITO output " + url)
+        self.reject(known(lambda p: p["output_changes"][url].update(before=p["output_changes"][url]["after"])), "COGNITO output " + url)
+        for name in (url, "cognito_issuer", "store_url"):
+            with self.subTest(not_shown=name):
+                self.judge_output_set(known(lambda p, n=name: p["output_changes"].pop(n)))
+        def unexpected(plan):
+            plan["output_changes"]["admin_url"] = {**plan["output_changes"]["store_url"], "actions": ["create"], "before": None}
+        self.judge_output_set(known(unexpected))
+
+    def judge_output_set(self, mutate):
+        """Refused by the names alone: the whole message, as the check of the prior state begins with the same words."""
+        plan = cognito_plan()
+        mutate(plan)
+        cognito_sync(plan)
+        with self.assertRaises(G.Rejected) as caught:
+            G.validate_cognito(plan, RENDERED_LIVE, GRANTS, P3C1_READ_BACK, COGNITO_INPUTS)
+        self.assertEqual(str(caught.exception), "COGNITO output set")
 
     def test_planned_values_follow_the_creates(self):
         def planned(mutate):
