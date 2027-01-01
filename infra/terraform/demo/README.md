@@ -3542,7 +3542,10 @@ modes are unchanged:
   output unchanged, and exactly the four outputs above added:
   `cognito_managed_login_url` known, `cognito_issuer`,
   `cognito_user_pool_id` and `cognito_app_client_ids` from the pool and the
-  clients;
+  clients. The refreshed state in the plan has none of the four, or
+  `cognito_managed_login_url` alone with exactly that URL: its value does not
+  wait for AWS, so the refresh can store it before the apply. The plan still
+  creates all four, and shows every other output of that state unchanged;
 - no drift beyond the allow-list, but the `version` of the desired image
   parameter, with the rule and the read-back argument of `p3c1`; and, after a PAY.JP
   step, the copies `aws_iam_role.ec2` and `aws_iam_role.ecs_task_execution`
@@ -3561,6 +3564,9 @@ credentialed plan of step 4 is the first real one. If its unknown set or
 planned values differ, the gate refuses it; that is a STOP, and the set is
 widened only in a reviewed change, never to let a plan through. The values
 AWS assigns are known only after the apply, from the read-back.
+The first real plan (2027-01-01, 7 / 0 / 0, not applied) was refused with
+`COGNITO output set`: its refreshed state had the login URL, which the fixture,
+made without a state, could not show. The rule above is that reviewed change.
 
 `scripts/cold-standby-plan-test.py` (`CognitoTests`) checks the mode on that
 fixture: the exact plan passes, also with the allowed drifts; each of these

@@ -381,6 +381,8 @@ COGNITO_OUTPUTS = {
 COGNITO_PLANNED_OUTPUTS = {"cognito_app_client_ids": {"sensitive": False}, "cognito_issuer": {"sensitive": False},
                            "cognito_managed_login_url": {"sensitive": False, "type": "string", "value": COGNITO_LOGIN_URL},
                            "cognito_user_pool_id": {"sensitive": False}}
+# The one of the four whose value does not wait for AWS: the refresh of the plan already stores it in the prior state.
+COGNITO_KNOWN_OUTPUT = "cognito_managed_login_url"
 COGNITO_OUTPUT_REFERENCES = {"cognito_app_client_ids": ["aws_cognito_user_pool_client.app"], "cognito_issuer": ["aws_cognito_user_pool.demo.endpoint"],
                              "cognito_managed_login_url": ["aws_cognito_user_pool_domain.demo.domain", "local.aws_region"],
                              "cognito_user_pool_id": ["aws_cognito_user_pool.demo.id"]}
@@ -3639,7 +3641,10 @@ def validate_cognito(plan, rendered, grants, read_back, source, ignores=None):
               "COGNITO planned values " + address)
     planned_check(plan, managed, "COGNITO")
     outputs, prior_outputs = plan.get("output_changes"), plan.get("prior_state", {}).get("values", {}).get("outputs", {})
-    check(isinstance(outputs, dict) and isinstance(prior_outputs, dict) and set(outputs) - set(prior_outputs) == set(COGNITO_OUTPUTS), "COGNITO output set")
+    check(isinstance(outputs, dict) and isinstance(prior_outputs, dict) and set(outputs) == set(prior_outputs) | set(COGNITO_OUTPUTS), "COGNITO output set")
+    # Before the first apply the prior state has none of the four, or the login URL alone with exactly the contract's value.
+    known = {name: value for name, value in prior_outputs.items() if name in COGNITO_OUTPUTS}
+    check(known in ({}, {COGNITO_KNOWN_OUTPUT: COGNITO_PLANNED_OUTPUTS[COGNITO_KNOWN_OUTPUT]}), "COGNITO output set: prior state")
     for name, value in outputs.items():
         if name in COGNITO_OUTPUTS:
             check(value == COGNITO_OUTPUTS[name], "COGNITO output " + name)
