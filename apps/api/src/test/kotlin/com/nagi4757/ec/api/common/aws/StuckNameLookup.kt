@@ -6,14 +6,12 @@ import java.net.InetAddress
 import java.net.UnknownHostException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * A name lookup that stops answering after the first [answered] names and, like the
- * JVM's own, ignores an interrupt. It goes on with [answer], or fails after five seconds.
+ * A name lookup that does not answer and, like the JVM's own, ignores an interrupt. It
+ * goes on with [answer], or fails after [seconds].
  */
-class StuckNameLookup(private val answered: Int = 0) : DnsResolver {
-    private val asked = AtomicInteger()
+class StuckNameLookup(private val seconds: Long = 5) : DnsResolver {
     private val answer = CountDownLatch(1)
 
     /** The thread that waits, or waited, for the lookup. */
@@ -21,15 +19,19 @@ class StuckNameLookup(private val answered: Int = 0) : DnsResolver {
     var waiting: Thread? = null
         private set
 
+    /** Whether a lookup went on with [answer], so that its call could connect. */
+    @Volatile
+    var answered = false
+        private set
+
     fun http(): Apache5HttpClient.Builder = Apache5HttpClient.builder().dnsResolver(this)
 
     fun answer() = answer.countDown()
 
     override fun resolve(host: String): Array<InetAddress> {
-        if (asked.incrementAndGet() > answered) {
-            waiting = Thread.currentThread()
-            if (!answer.awaitIgnoringInterrupts(5)) throw UnknownHostException(host)
-        }
+        waiting = Thread.currentThread()
+        if (!answer.awaitIgnoringInterrupts(seconds)) throw UnknownHostException(host)
+        answered = true
         return InetAddress.getAllByName(host)
     }
 

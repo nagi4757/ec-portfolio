@@ -110,20 +110,20 @@ class DynamoDbCartRepositoryIntegrationTest : CartRepositoryContract() {
 
     // --- a call is released after the request gave up on it ---------------------------
 
-    enum class GivenUp(val answeredLookups: Int, val change: CartRepository.(Long) -> Unit) {
-        ADD_WHILE_READING(0, { increment(it, PRODUCT, 10) }),
-        ADD_WHILE_WRITING(1, { increment(it, PRODUCT, 10) }),
-        SET(0, { setQuantity(it, PRODUCT, 10) }),
-        REMOVE(0, { remove(it, PRODUCT) }),
-        CLEAR(1, { clear(it) })
+    /** @property stuckIn the operation whose request gets no connection while the member waits. */
+    enum class GivenUp(val stuckIn: String, val change: CartRepository.(Long) -> Unit) {
+        ADD_WHILE_READING(QUERY, { increment(it, PRODUCT, 10) }),
+        ADD_WHILE_WRITING(TRANSACTION, { increment(it, PRODUCT, 10) }),
+        SET(TRANSACTION, { setQuantity(it, PRODUCT, 10) }),
+        REMOVE(TRANSACTION, { remove(it, PRODUCT) }),
+        CLEAR(TRANSACTION, { clear(it) })
     }
 
     @ParameterizedTest
     @EnumSource
     fun `a call the request gave up on writes nothing later, and what the member did since stays`(givenUp: GivenUp) {
-        val lookup = StuckNameLookup(givenUp.answeredLookups)
-        // A connection serves one request only, so that each request looks the name up.
-        val stuckHttp = lookup.http().connectionTimeToLive(Duration.ofMillis(1))
+        val lookup = StuckNameLookup(seconds = 30)
+        val stuckHttp = StuckHttp(givenUp.stuckIn, lookup)
         otherTab.setQuantity(user, PRODUCT, 1)
 
         DynamoDbCartRepository(
@@ -133,11 +133,12 @@ class DynamoDbCartRepositoryIntegrationTest : CartRepositoryContract() {
                 nanos += Duration.ofSeconds(2).toNanos()
                 assertUnavailable { givenUp.change(stuck, user) }
             }
-            val call = requireNotNull(lookup.waiting) { "the lookup was not reached" }
+            val call = requireNotNull(lookup.waiting) { "the request gave up before ${givenUp.stuckIn} reached the lookup" }
             otherTab.setQuantity(user, PRODUCT, 4)
 
             lookup.answer()
             await().until { call.stackTrace.none { it.className.startsWith(AwsCalls::class.java.name) } }
+            assertThat(lookup.answered).isTrue()
         }
 
         assertThat(quantity()).isEqualTo(4)
